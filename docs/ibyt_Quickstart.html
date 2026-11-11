@@ -1,0 +1,234 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<title>ibyt Quickstart</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one calm reading column, a quiet left rail of step numbers only where the order is real. */
+:root{
+  --bg:#eef0f2; --panel:#ffffff; --fg:#161b20; --muted:#58626d; --line:#d5dade;
+  --accent:#0d7566; --accent-fg:#ffffff; --code-bg:#14191e; --code-fg:#dfe6ec; --code-dim:#7d8a96; --code-hi:#6fd9c2;
+  --warn:#9a5b00; --warn-bg:#fbf1dc;
+  --sans:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0f1317; --panel:#171c22; --fg:#e6ebef; --muted:#9aa5af; --line:#2a323a;
+  --accent:#4fd1b5; --accent-fg:#0b1a16; --code-bg:#0a0d10; --code-fg:#dfe6ec; --code-dim:#76828d; --code-hi:#6fd9c2;
+  --warn:#f0b75a; --warn-bg:#2a2112; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0f1317; --panel:#171c22; --fg:#e6ebef; --muted:#9aa5af; --line:#2a323a;
+  --accent:#4fd1b5; --accent-fg:#0b1a16; --code-bg:#0a0d10; --code-fg:#dfe6ec; --code-dim:#76828d; --code-hi:#6fd9c2;
+  --warn:#f0b75a; --warn-bg:#2a2112; color-scheme:dark}
+body{background:var(--bg);color:var(--fg);font:16px/1.65 var(--sans);
+  padding-block:0 4rem;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+*{box-sizing:border-box}
+.wrap{max-width:46rem;margin:0 auto}
+h1,h2,h3{font-weight:600;line-height:1.2;text-wrap:balance;margin:0}
+h1{font-size:clamp(2.1rem,6vw,3.2rem);letter-spacing:-.02em}
+h2{font-size:1.6rem;letter-spacing:-.01em;margin-top:3.5rem}
+h3{font-size:1.05rem;margin-top:1.8rem}
+p{margin:.8rem 0;max-width:65ch}
+a{color:var(--accent)}
+code{font-family:var(--mono);font-size:.9em;background:color-mix(in srgb,var(--fg) 8%,transparent);padding:.1em .35em;border-radius:4px}
+.kicker{font:500 .75rem/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--accent)}
+header{padding-top:clamp(2.5rem,8vw,5rem)}
+.lead{font-size:1.2rem;color:var(--muted);max-width:40rem;margin-top:1.1rem}
+.facts{display:flex;flex-wrap:wrap;gap:.6rem 2rem;margin:2rem 0 0;padding:1.1rem 0 0;border-top:1px solid var(--line);list-style:none}
+.facts li{min-width:0}
+.facts b{display:block;font:500 1.5rem/1.2 var(--mono);font-variant-numeric:tabular-nums}
+.facts span{font-size:.82rem;color:var(--muted)}
+nav.toc{display:flex;flex-wrap:wrap;gap:.4rem 1.2rem;margin-top:1.6rem;font-size:.92rem}
+nav.toc a{text-decoration:none;color:var(--muted)}
+nav.toc a:hover{color:var(--accent)}
+.steps{list-style:none;counter-reset:s;padding:0;margin:1.2rem 0}
+.steps>li{counter-increment:s;position:relative;padding-left:2.6rem;margin:1.1rem 0}
+.steps>li::before{content:counter(s);position:absolute;left:0;top:.05rem;width:1.8rem;height:1.8rem;border-radius:50%;
+  background:var(--accent);color:var(--accent-fg);font:500 .85rem/1.8rem var(--mono);text-align:center}
+.steps p{margin:.3rem 0}
+.code{position:relative;margin:.9rem 0;background:var(--code-bg);color:var(--code-fg);border-radius:8px}
+.code .cap{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:.45rem .5rem .45rem .9rem;
+  border-bottom:1px solid #ffffff14;font:500 .72rem/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--code-dim)}
+.code pre{margin:0;padding:.9rem 1rem;overflow-x:auto;font:400 .88rem/1.6 var(--mono);tab-size:4}
+.code .c{color:var(--code-dim)} .code .k{color:var(--code-hi)}
+.copy{font:500 .72rem/1 var(--mono);letter-spacing:.04em;text-transform:uppercase;background:transparent;color:var(--code-fg);
+  border:1px solid #ffffff30;border-radius:5px;padding:.35rem .6rem;cursor:pointer}
+.copy:hover{border-color:var(--code-hi);color:var(--code-hi)}
+.copy:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.out{margin:-.4rem 0 1rem;font:400 .85rem/1.5 var(--mono);color:var(--muted)}
+.out::before{content:"output  ";color:var(--accent);font-weight:500}
+.note{background:var(--warn-bg);color:var(--fg);border-left:3px solid var(--warn);padding:.7rem 1rem;border-radius:0 6px 6px 0;margin:1.2rem 0;max-width:65ch}
+.note b{color:var(--warn)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:1rem;margin:1.2rem 0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:1rem 1.1rem;min-width:0}
+.card h3{margin:0 0 .3rem;font-size:1rem}
+.card p{margin:.3rem 0;font-size:.93rem;color:var(--muted)}
+.card .path{font:500 .8rem/1.4 var(--mono);color:var(--accent);overflow-wrap:anywhere}
+.loop{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:1.2rem 0;font:500 .85rem/1 var(--mono)}
+.loop span{background:var(--panel);border:1px solid var(--line);padding:.55rem .8rem;border-radius:6px}
+.loop i{color:var(--accent);font-style:normal}
+table{border-collapse:collapse;width:100%;font-size:.93rem}
+th,td{text-align:left;padding:.55rem .7rem;border-bottom:1px solid var(--line);vertical-align:top}
+th{font:500 .72rem/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.scroll{overflow-x:auto}
+footer{margin-top:4rem;padding-top:1.2rem;border-top:1px solid var(--line);color:var(--muted);font-size:.88rem}
+@media (prefers-reduced-motion:no-preference){.copy{transition:color .15s,border-color .15s}}
+</style>
+
+<div class="wrap">
+<header>
+  <div class="kicker">Quickstart · Version 1</div>
+  <h1>ibyt in ten minutes</h1>
+  <p class="lead">ibyt is a small language between assembler and C. You work with named registers, you decide every byte, and the compiler turns each line into a few machine instructions. This page takes you from download to a running program, then to a program that boots without an operating system, then shows how to let an AI write ibyt with you.</p>
+  <ul class="facts">
+    <li><b>253 B</b><span>Hello World as a Linux program</span></li>
+    <li><b>0.6 s</b><span>to compile the whole compiler (53,000 lines)</span></li>
+    <li><b>0</b><span>external tools needed: no nasm, no ld</span></li>
+  </ul>
+  <nav class="toc" aria-label="Contents">
+    <a href="#install">Install</a><a href="#hello">Hello World</a><a href="#feel">The feel of the language</a><a href="#bare">Bare metal</a><a href="#ai">Working with an AI</a><a href="#next">Where next</a>
+  </nav>
+</header>
+
+<h2 id="install">Install</h2>
+<p>ibyt runs on Linux (x86-64). Windows and macOS are planned for after Version 1.</p>
+<ol class="steps">
+  <li><p><b>Download</b> the release package and unpack it. It contains the compiler and a folder named <code>library</code>.</p></li>
+  <li><p><b>Make a project folder</b> and copy the compiler and the <code>library</code> folder into it. Every ibyt project looks like this:</p>
+    <div class="code"><div class="cap"><span>project folder</span></div><pre>HelloWorld/
+├── ibytCompiler          <span class="c">the compiler</span>
+├── library/       <span class="c">the modules you import</span>
+└── Main.ibyt      <span class="c">your program, required</span></pre></div></li>
+  <li><p><b>Compile</b> by running the compiler inside the folder with no arguments. It reads <code>Main.ibyt</code> and writes the finished program next to it.</p></li>
+</ol>
+
+<h2 id="hello">Hello World</h2>
+<p>Create <code>Main.ibyt</code> with this content:</p>
+<div class="code"><div class="cap"><span>Main.ibyt</span><button class="copy" type="button">Copy</button></div><pre><span class="k">import</span> &lt;Basic.ibyt&gt;
+
+<span class="k">Start</span>{
+    <span class="k">prepare</span> $pBase: "Hello World\n" <span class="k">call</span> Basic.Print(solid base)
+}</pre></div>
+<div class="code"><div class="cap"><span>terminal</span><button class="copy" type="button">Copy</button></div><pre>./ibytCompiler
+./MyProgram</pre></div>
+<p class="out">Hello World</p>
+<p>The result is a 253-byte Linux program. That is the whole thing, with no runtime and no libc. Here is what each line does:</p>
+<ul>
+  <li><code>import &lt;Basic.ibyt&gt;</code> loads a module from the <code>library</code> folder. Without that folder the compiler cannot find it.</li>
+  <li><code>Start{ … }</code> is where the program begins. The program ends when it reaches the closing brace.</li>
+  <li><code>prepare</code> puts the values a method needs into its registers. Here the address of the text goes into <code>$pBase</code>.</li>
+  <li><code>call Basic.Print(…)</code> runs a method. The list in brackets tells you which registers the method changes and which it leaves alone.</li>
+</ul>
+
+<h2 id="feel">The feel of the language</h2>
+<p>There are no function arguments in the C sense and no local variables. You compute in <b>named registers</b>, which you use like global variables. The colon is assignment, and <code>+:</code> means "add to".</p>
+<div class="code"><div class="cap"><span>Main.ibyt</span><button class="copy" type="button">Copy</button></div><pre><span class="k">import</span> &lt;Basic.ibyt&gt;
+
+<span class="k">Start</span>{
+    $work: 40
+    $work +: 2
+    <span class="k">prepare</span> $base: $work <span class="k">call</span> Basic.PrintInt(solid base)
+    <span class="k">prepare</span> $base: 10    <span class="k">call</span> Basic.PrintChar(solid base)
+}</pre></div>
+<p class="out">42</p>
+<div class="scroll"><table>
+  <thead><tr><th>Name</th><th>Register</th><th>Usually used for</th></tr></thead>
+  <tbody>
+    <tr><td><code>_</code></td><td>rax</td><td>result, accumulator</td></tr>
+    <tr><td><code>$base</code> / <code>$pBase</code></td><td>r14</td><td>main parameter, or a pointer (the <code>p</code> form)</td></tr>
+    <tr><td><code>$temp</code> / <code>$pTemp</code></td><td>r15</td><td>second parameter or pointer</td></tr>
+    <tr><td><code>$work</code></td><td>rbx</td><td>working register</td></tr>
+    <tr><td><code>$index</code>, <code>$counter</code></td><td>r13, r12</td><td>index, counter and search results</td></tr>
+  </tbody>
+</table></div>
+<p>Variables are declared with a size, so you choose how many bits they take: <code>byte</code>, <code>int16</code>, <code>int32</code>, <code>int64</code>, <code>float32</code>, <code>float64</code>, and bit arrays such as <code>bit1</code> and <code>bit4</code> that pack several values into one byte. A method that succeeds sets the carry flag, and you test it right after the call with <code>goto_flag carry</code> or <code>not_carry</code>.</p>
+<div class="note"><b>Know this early:</b> comparisons and shifts are unsigned unless you write <code>signed</code>, and array indexes are not checked. The reference manual lists these traps one by one.</div>
+
+<h2 id="bare">Bare metal</h2>
+<p>Add one line to the top of <code>Main.ibyt</code> and the same language produces a boot image that runs without an operating system. For bare metal you use <code>BasicBare</code> instead of <code>Basic</code>, because there are no system calls.</p>
+<div class="code"><div class="cap"><span>Main.ibyt</span><button class="copy" type="button">Copy</button></div><pre><span class="k">ibyt_bare</span>
+<span class="k">import</span> &lt;BasicBare.ibyt&gt;
+
+<span class="k">Start</span>{
+    <span class="k">prepare</span> $pBase: "Hello from bare metal\n" <span class="k">call</span> BasicBare.Print(solid base)
+    <span class="k">prepare</span> $base: 42 <span class="k">call</span> BasicBare.PrintInt(solid base)
+    <span class="k">prepare</span> $base: 10 <span class="k">call</span> BasicBare.PutChar(solid base)
+    <span class="k">exit</span>
+}</pre></div>
+<div class="code"><div class="cap"><span>terminal</span><button class="copy" type="button">Copy</button></div><pre>./ibytc
+qemu-system-x86_64 -drive format=raw,file=MyProgram.img</pre></div>
+<p>The compiler writes <code>MyProgram.img</code>, and QEMU starts it like a real PC would. The text appears on the screen and on the serial port.</p>
+<p>To run it on real hardware, write the image to a USB stick with the ibytWriter tool. It lists the drives, asks which one, and checks again before it writes. The computer must start in Legacy/CSM mode with Secure Boot off.</p>
+<div class="note"><b>Careful with drives:</b> writing an image replaces everything on the stick. Pick the stick, never your system disk, and make a backup first.</div>
+<p>Add <code>ibyt_trap</code> next to <code>ibyt_bare</code> and a crash (page fault, division by zero) shows its cause, the failing address and all registers instead of a black screen.</p>
+
+<h2 id="ai">Working with an AI</h2>
+<p>ibyt is a new language, so no AI has seen it in its training data. That is fixable. Give the AI the right documents and a way to compile, and it writes working ibyt. The language is strict on purpose: the compiler tells you exactly what is wrong, and an AI that reads those messages corrects itself quickly.</p>
+
+<h3>What the AI needs</h3>
+<div class="cols">
+  <div class="card"><div class="path">Ibyt-124 AI Reference Manual</div><h3>The language</h3><p>Every statement, register rule and trap, with examples that were compiled and run. Give this first and give all of it.</p></div>
+  <div class="card"><div class="path">Ibyt-128 Library Reference</div><h3>The library</h3><p>All 43 modules with every method, its registers and its <code>prepare</code> line. Without it the AI guesses method names.</p></div>
+  <div class="card"><div class="path">library/*.md and apps/</div><h3>Examples</h3><p>One page per module, and complete programs to copy from. The AI should start from an example, not from a blank page.</p></div>
+  <div class="card"><div class="path">the compiler itself</div><h3>A way to run it</h3><p>An AI that can run <code>./ibytc</code> and read the output fixes its own mistakes. One that cannot will hand you code it never tested.</p></div>
+</div>
+
+<h3>The working loop</h3>
+<div class="loop" role="list"><span role="listitem">AI writes</span><i>→</i><span role="listitem">compile</span><i>→</i><span role="listitem">read the message</span><i>→</i><span role="listitem">fix</span><i>→</i><span role="listitem">run</span></div>
+<p>If your AI tool can run commands (Claude Code, for example), put the manuals in the project folder and let it run the loop itself. If it only chats, paste the compiler messages back to it. Each message names the module, the line, the faulty part and a hint for the fix.</p>
+
+<h3>A starting prompt</h3>
+<p>Paste this at the start of a session, with the two manuals attached or placed in the project folder.</p>
+<div class="code"><div class="cap"><span>prompt</span><button class="copy" type="button">Copy</button></div><pre>You are writing programs in ibyt, a language between assembler and C.
+Read the AI Reference Manual completely before writing any code.
+
+Rules:
+1. Do not invent syntax or library methods. If something is not in the
+   manual or the Library Reference, ask me or use the simplest known form.
+2. Start from a complete example in the manual and change it.
+3. Put ibyt_regcheck and ibyt_labelcheck at the top of Main.ibyt.
+4. Compile after every change with ./ibytCompiler. Read the Faulty and Hint
+   lines of any error and fix them before going on.
+5. Aim for zero warnings (see Debug/Warnings.txt).
+6. Call library methods only with their documented register list and
+   prepare line.
+7. Keep each method small. Test with Basic.PrintInt before adding more.
+
+My task: </pre></div>
+
+<h3>What goes wrong, and what to say</h3>
+<div class="scroll"><table>
+  <thead><tr><th>Symptom</th><th>Usually</th><th>Tell the AI</th></tr></thead>
+  <tbody>
+    <tr><td>It uses a method that does not exist</td><td>Guessing a name</td><td>"Look it up in the Library Reference first."</td></tr>
+    <tr><td>Compiler: wrong number of registers</td><td>Register list differs from the declaration</td><td>"Copy the list from the declaration, or use <code>(=)</code>."</td></tr>
+    <tr><td>Negative numbers print wrong, or <code>&lt; 0</code> is never true</td><td>Unsigned default</td><td>"Use <code>signed</code>, see section 5 of the manual."</td></tr>
+    <tr><td>Program crashes on bare metal</td><td>Array index out of range</td><td>"Add <code>ibyt_trap</code> and show me the register dump."</td></tr>
+  </tbody>
+</table></div>
+<p>When the AI finds a case where the compiler gives a wrong result without a message, write it down with the smallest program that shows it. Those cases are what the bug list is for.</p>
+
+<h2 id="next">Where next</h2>
+<div class="cols">
+  <div class="card"><h3>Look things up</h3><p>The AI Reference Manual covers the whole language. The Library Reference lists every module and method.</p></div>
+  <div class="card"><h3>Read real programs</h3><p>Brix is a terminal game of 612 lines in 6.7 KB. Horde is a bare-metal game with up to 1,800 enemies at over 60 frames per second in 45 KB.</p></div>
+  <div class="card"><h3>Try ibytBMS</h3><p>A small boot environment written in ibyt, with a shell, disk tools and installable programs. Boot it from a USB stick.</p></div>
+</div>
+
+<footer>ibyt Quickstart for Version 1. The library is frozen as it is for Version 1; bugs are recorded and extensions follow afterwards.</footer>
+</div>
+
+<script>
+document.querySelectorAll('.copy').forEach(function(b){
+  b.addEventListener('click',function(){
+    var pre=b.closest('.code').querySelector('pre');
+    var text=pre.innerText.replace(/ /g,' ');
+    function done(ok){b.textContent=ok?'Copied':'Select text';setTimeout(function(){b.textContent='Copy'},1600)}
+    try{
+      navigator.clipboard.writeText(text).then(function(){done(true)},function(){sel()});
+    }catch(e){sel()}
+    function sel(){var r=document.createRange();r.selectNodeContents(pre);var s=getSelection();s.removeAllRanges();s.addRange(r);done(false)}
+  });
+});
+</script>
+
+</body></html>
