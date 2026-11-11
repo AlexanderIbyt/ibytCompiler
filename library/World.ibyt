@@ -1,0 +1,342 @@
+// World — grosses Spielfeld, das ueber den Bildschirm hinausreicht: Kachelkarte mit Kamera, Zeichnen des sichtbaren Ausschnitts, Hindernisse.
+//
+// Aufgabe:    Eine Karte (ein Byte je Feld, 0 = frei, n = Hindernis mit Kachel n-1 des Kachelblatts) ist viel groesser als der Bildschirm.
+//             Die Kamera folgt einem Punkt (meist der Figur) und bleibt am Kartenrand stehen. Gezeichnet wird nur, was zu sehen ist.
+//             Weltkoordinaten sind Pixel (x nach rechts, y nach unten, 0/0 = linke obere Ecke der Karte).
+// Benutzen:   import <Game.ibyt> <World.ibyt>      (Game.Sheet muss das Kachelblatt der Karte sein, wenn Draw laeuft)
+//             Einmal:  prepare $pBase: Karte, $work: Spalten, $temp: Zeilen call World.Setup(...)
+//                      prepare $base: Kachelgroesse call World.TileSize(...)
+//                      prepare $base: 0x2E7D32 call World.Ground(...)                           Bodenfarbe
+//                      prepare $base: Kachel, $work: Maske call World.Decor(...)                Bodenschmuck: auf jedem (Maske+1)-ten freien Feld ungefaehr
+//             Je Bild: prepare $base: x, $work: y call World.Camera(...)                       Kamera auf Weltpunkt richten
+//                      call World.Draw(...)                                                     Boden und Hindernisse zeichnen
+//                      call World.GetX(...) / World.GetY(...)  → $counter = linke obere Ecke des Bildschirms in Weltpixeln (vorzeichenbehaftet)
+//             Abfragen (Weltpixel): World.Value(x, y) → $counter = Kartenwert (255 ausserhalb)
+//                      World.Solid(x, y) → $counter = 1, wenn dort ein Hindernis oder der Kartenrand ist
+//                      World.Free(x, y, halbe Groesse) → $counter = 1, wenn ein Quadrat um (x, y) frei ist
+//                      World.Visible(x, y, Rand) → $counter = 1, wenn der Punkt (mit Rand) auf dem Bildschirm liegt
+//             Aufruf: call World.Methode(_, base, temp, work, index, counter, slot, value, unit), belegt werden nur die genannten Register.
+
+needs ibyt_bare
+
+private int64 WMap: 0
+private int64 Cols: 0
+private int64 Rows: 0
+private int64 TS: 24
+private int64 WW: 0
+private int64 WH: 0
+private int64 CamXv: 0
+private int64 CamYv: 0
+private int64 GroundRgb: 0x2E7D32
+private int64 DecTile: 0
+private int64 DecMask: 7
+private int64 ScrWv: 0
+private int64 ScrHv: 0
+private int64 QX: 0
+private int64 QY: 0
+private int64 Half: 0
+private int64 C0: 0
+private int64 R0: 0
+private int64 C1: 0
+private int64 R1: 0
+private int64 CC: 0
+private int64 RR: 0
+private int64 VV: 0
+
+// Setup: $base = Karte, $work = Spalten, $temp = Zeilen.
+prepare $base@Map, $work@Cols, $temp@Rows
+public asm methode Setup(_, base, temp, work, index, counter, slot, value, unit){
+    mov  [World_WMap], r14
+    mov  [World_Cols], rbx
+    mov  [World_Rows], r15
+    mov  qword [World_DecTile], -1
+    ret
+}
+
+// MapAt: $base = Feldnummer → $counter = Kartenwert
+private asm methode MapAt(_, base, temp, work, index, counter, slot, value, unit){
+    mov  rax, [World_WMap]
+    movzx r12d, byte [rax + r14]
+    ret
+}
+
+// Screen: ScrWv, ScrHv = Bildschirmgroesse
+private asm methode Screen(_, base, temp, work, index, counter, slot, value, unit){
+    mov  rax, [Gfx_SW]
+    mov  [World_ScrWv], rax
+    mov  rax, [Gfx_SH]
+    mov  [World_ScrHv], rax
+    ret
+}
+
+// TileSize: $base = Kantenlaenge eines Feldes in Pixeln.
+prepare $base@Pixels
+public methode TileSize(_, base, temp, work, index, counter, slot, value, unit){
+    TS: $base
+    $base *: Cols
+    WW: $base
+    $base: TS
+    $base *: Rows
+    WH: $base
+}
+
+// Ground: $base = Bodenfarbe 0xRRGGBB.
+prepare $base@Rgb
+public methode Ground(_, base, temp, work, index, counter, slot, value, unit){
+    GroundRgb: $base
+}
+
+// Decor: $base = Kachel fuer Bodenschmuck (-1 = keiner), $work = Maske (1, 3, 7, 15 ...): je kleiner, desto mehr Schmuck.
+prepare $base@Tile, $work@Mask
+public methode Decor(_, base, temp, work, index, counter, slot, value, unit){
+    DecTile: $base
+    DecMask: $work
+}
+
+// Camera: $base = x, $work = y (Weltpunkt, der in der Bildschirmmitte liegen soll). Am Kartenrand bleibt die Kamera stehen.
+prepare $base@X, $work@Y
+public methode Camera(_, base, temp, work, index, counter, slot, value, unit){
+    QX: $base
+    QY: $work
+    call Screen(_, base, temp, work, index, counter, slot, value, unit)
+    $base: ScrWv
+    $work: WW
+    compare($work > $base) goto_true WideX
+    $temp: $base
+    $temp -: $work
+    $temp /: 2
+    $base: 0
+    $base -: $temp
+    CamXv: $base
+    goto DoY
+    ->WideX
+    $temp: ScrWv
+    $temp /: 2
+    $base: QX
+    compare($base > $temp) goto_true XOk1
+    $base: $temp
+    ->XOk1
+    $base -: $temp
+    $work: WW
+    $work -: ScrWv
+    compare($base <= $work) goto_true XOk2
+    $base: $work
+    ->XOk2
+    CamXv: $base
+    ->DoY
+    $base: ScrHv
+    $work: WH
+    compare($work > $base) goto_true WideY
+    $temp: $base
+    $temp -: $work
+    $temp /: 2
+    $base: 0
+    $base -: $temp
+    CamYv: $base
+    goto Done
+    ->WideY
+    $temp: ScrHv
+    $temp /: 2
+    $base: QY
+    compare($base > $temp) goto_true YOk1
+    $base: $temp
+    ->YOk1
+    $base -: $temp
+    $work: WH
+    $work -: ScrHv
+    compare($base <= $work) goto_true YOk2
+    $base: $work
+    ->YOk2
+    CamYv: $base
+    ->Done
+}
+
+// GetX / GetY: → $counter = linke obere Ecke des Bildschirms in Weltpixeln (negativ, wenn die Karte kleiner als der Bildschirm ist).
+public methode GetX(_, base, temp, work, index, counter, slot, value, unit){
+    $counter: CamXv
+}
+
+public methode GetY(_, base, temp, work, index, counter, slot, value, unit){
+    $counter: CamYv
+}
+
+// Value: $base = x, $work = y (Weltpixel) → $counter = Kartenwert, 255 ausserhalb der Karte.
+prepare $base@X, $work@Y
+public methode Value(_, base, temp, work, index, counter, slot, value, unit){
+    $counter: 255
+    compare(signed $base < 0) goto_true Done
+    compare(signed $work < 0) goto_true Done
+    compare($base >= WW) goto_true Done
+    compare($work >= WH) goto_true Done
+    $base /: TS
+    $work /: TS
+    $work *: Cols
+    $base +: $work
+    call MapAt(_, base, temp, work, index, counter, slot, value, unit)
+    ->Done
+}
+
+// Solid: $base = x, $work = y (Weltpixel) → $counter = 1, wenn dort etwas steht (oder ausserhalb der Karte).
+prepare $base@X, $work@Y
+public methode Solid(_, base, temp, work, index, counter, slot, value, unit){
+    prepare $base, $work call Value(_, base, temp, work, index, counter, slot, value, unit)
+    compare($counter = 0) goto_true Free
+    $counter: 1
+    goto Done
+    ->Free
+    $counter: 0
+    ->Done
+}
+
+// Free: $base = x, $work = y (Mitte), $temp = halbe Kantenlaenge → $counter = 1, wenn alle vier Ecken des Quadrats frei sind.
+prepare $base@X, $work@Y, $temp@Half
+public methode Free(_, base, temp, work, index, counter, slot, value, unit){
+    QX: $base
+    QY: $work
+    Half: $temp
+    $base -: $temp
+    $work -: $temp
+    prepare $base, $work call Solid(_, base, temp, work, index, counter, slot, value, unit)
+    compare($counter != 0) goto_true Blocked
+    $base: QX
+    $base +: Half
+    $work: QY
+    $work -: Half
+    prepare $base, $work call Solid(_, base, temp, work, index, counter, slot, value, unit)
+    compare($counter != 0) goto_true Blocked
+    $base: QX
+    $base -: Half
+    $work: QY
+    $work +: Half
+    prepare $base, $work call Solid(_, base, temp, work, index, counter, slot, value, unit)
+    compare($counter != 0) goto_true Blocked
+    $base: QX
+    $base +: Half
+    $work: QY
+    $work +: Half
+    prepare $base, $work call Solid(_, base, temp, work, index, counter, slot, value, unit)
+    compare($counter != 0) goto_true Blocked
+    $counter: 1
+    goto Done
+    ->Blocked
+    $counter: 0
+    ->Done
+}
+
+// Visible: $base = x, $work = y (Weltpixel), $temp = Rand in Pixeln → $counter = 1, wenn der Punkt (um den Rand erweitert) auf dem Bildschirm liegt.
+prepare $base@X, $work@Y, $temp@Margin
+public methode Visible(_, base, temp, work, index, counter, slot, value, unit){
+    $counter: 0
+    $base -: CamXv
+    $work -: CamYv
+    $base +: $temp
+    $work +: $temp
+    compare(signed $base < 0) goto_true Done
+    compare(signed $work < 0) goto_true Done
+    $temp *: 2
+    $unit: $temp
+    $temp +: ScrWv
+    compare($base >= $temp) goto_true Done
+    $unit +: ScrHv
+    compare($work >= $unit) goto_true Done
+    $counter: 1
+    ->Done
+}
+
+// Draw: zeichnet Boden, Bodenschmuck und Hindernisse des sichtbaren Ausschnitts. Game.Sheet muss das Kachelblatt sein.
+public methode Draw(_, base, temp, work, index, counter, slot, value, unit){
+    call Screen(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: GroundRgb call Gfx.Color(solid counter)
+    prepare $base: 0, $work: 0, $temp: ScrWv, $value: ScrHv call Gfx.Fill(solid base, solid work, solid temp, solid value, solid unit, solid counter)
+    // sichtbare Felder
+    $base: CamXv
+    compare(signed $base >= 0) goto_true C0Ok
+    $base: 0
+    ->C0Ok
+    $base /: TS
+    C0: $base
+    $base: CamYv
+    compare(signed $base >= 0) goto_true R0Ok
+    $base: 0
+    ->R0Ok
+    $base /: TS
+    R0: $base
+    $base: CamXv
+    $base +: ScrWv
+    $base /: TS
+    $base +: 1
+    compare($base <= Cols) goto_true C1Ok
+    $base: Cols
+    ->C1Ok
+    C1: $base
+    $base: CamYv
+    $base +: ScrHv
+    $base /: TS
+    $base +: 1
+    compare($base <= Rows) goto_true R1Ok
+    $base: Rows
+    ->R1Ok
+    R1: $base
+    $base: R0
+    RR: $base
+    ->RowLoop
+        $base: RR
+        compare($base >= R1) goto_true Done
+        $base: C0
+        CC: $base
+        ->ColLoop
+            $base: CC
+            compare($base >= C1) goto_true NextRow
+            $work: RR
+            $work *: Cols
+            $base +: $work
+            call MapAt(_, base, temp, work, index, counter, slot, value, unit)
+            VV: $counter
+            compare($counter != 0) goto_true Thing
+            // Bodenschmuck?
+            $base: DecTile
+            compare(signed $base < 0) goto_true NextCol
+            $base: CC
+            $base *: 73
+            $work: RR
+            $work *: 151
+            $base +: $work
+            $work: CC
+            $work *: RR
+            $work *: 37
+            $base +: $work
+            $base >>: 3
+            $work: DecMask
+            $base &: $work
+            compare($base != 0) goto_true NextCol
+            VV: DecTile
+            $unit: 1
+            goto Put
+            ->Thing
+            $unit: 0
+            ->Put
+            $base: CC
+            $base *: TS
+            $base -: CamXv
+            $work: RR
+            $work *: TS
+            $work -: CamYv
+            $temp: VV
+            compare($unit = 0) goto_true Sub1
+            goto Show
+            ->Sub1
+            $temp -: 1
+            ->Show
+            prepare $base, $work, $temp call Game.Tile(solid base, solid work, solid temp)
+            ->NextCol
+            $base: CC
+            $base +: 1
+            CC: $base
+            goto ColLoop↑
+        ->NextRow
+        $base: RR
+        $base +: 1
+        RR: $base
+        goto RowLoop↑
+    ->Done
+}

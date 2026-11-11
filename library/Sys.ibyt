@@ -1,0 +1,772 @@
+// Sys — dünne Schicht über den Linux-Systemaufrufen (nur Linux, nicht für ibyt_bare).
+//
+// Konventionen:
+//   - Die Werte für den Systemaufruf kommen über prepare, in der Reihenfolge der Zeile vor der Methode:
+//     fd bzw. Pfad nach rdi, Puffer nach rsi, Anzahl nach rdx. Beispiel: prepare $work, $base, $temp  call Sys.Read(_, focus counter)
+//     (Open ist die Ausnahme: der Pfad steht in $base, prepare gibt Flags und Rechte.)
+//   - Ergebnis in $counter. carry = 1: Erfolg, $counter = Ergebnis (fd, Byteanzahl, Position).
+//                           carry = 0: Fehler,  $counter = Fehlernummer (errno, positiv, z. B. 2 = ENOENT, 13 = EACCES).
+//   - rax wird durch den Systemaufruf verändert und steht deshalb als `_` in der Liste.
+//     Scratch: rcx, rdx, rsi, rdi, r11. Alle anderen Register bleiben unberührt (Linux erhält sie bei einem Systemaufruf).
+
+needs not ibyt_bare
+
+public define O_RDONLY:     0
+public define O_WRONLY:     1
+public define O_RDWR:       2
+public define O_CREAT:      64
+public define O_TRUNC:      512
+public define O_DIRECTORY:  65536
+public define SEEK_SET:     0
+public define SEEK_CUR:     1
+public define SEEK_END:     2
+public define BLKGETSIZE64: 2148012658   // 0x80081272, ioctl: Größe eines Blockgeräts in Byte (int64)
+
+// Zwischenspeicher von ReadFull/WriteFull (die Register werden vom Aufruf überschrieben)
+int64 FullFd: 0
+int64 FullBuf: 0
+int64 FullCount: 0
+
+// Open: öffnet eine Datei oder ein Verzeichnis.
+// rdi = Pfad (0-terminiert), prepare rsi = Flags (O_*), rdx = Zugriffsrechte (nur mit O_CREAT, z. B. 420 = 0644)
+// Ergebnis: $counter = fd
+prepare rsi, rdx, rdi
+public asm methode Open(_, focus counter){
+    mov    eax, 2
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Open_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Open_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Close: schließt die Datei rdi (fd). Ergebnis: carry.
+prepare rdi
+public asm methode Close(_, focus counter){
+    mov    eax, 3
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Close_err
+    xor    r12d, r12d
+    stc
+    ret
+.Sys_Close_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Umount: hängt das Dateisystem am Pfad rdi aus (umount2). prepare rsi = Flags (0 = normal).
+// Ergebnis: carry = 1 ok, carry = 0: $counter = Fehlernummer (16 = EBUSY: wird noch benutzt, 22 = nicht eingehängt).
+prepare rsi, rdi
+public asm methode Umount(_, focus counter){
+    mov    eax, 166
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Umount_err
+    xor    r12d, r12d
+    stc
+    ret
+.Sys_Umount_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Read: liest höchstens rdx Byte aus der Datei rdi (fd) in den Puffer rsi
+// prepare rdx = Anzahl. Ergebnis: $counter = gelesene Bytes (0 = Dateiende).
+prepare rdx, rdi, rsi
+public asm methode Read(_, focus counter){
+    xor    eax, eax
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Read_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Read_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Siehe oben
+prepare rdx, rdi, rsi
+public asm codeblock Read_Inline(_, focus counter){
+    xor    eax, eax
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Read_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Read_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Write: schreibt rdx Byte aus dem Puffer rsi in die Datei rdi (fd).
+// prepare rdx = Anzahl. Ergebnis: $counter = geschriebene Bytes (kann kleiner sein als rdx).
+prepare rdx, rdi, rsi
+public asm methode Write(_, focus counter){
+    mov    eax, 1
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Write_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Write_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Seek: setzt die Position der Datei rdi (fd). prepare rsi = Offset, rdx = SEEK_SET/SEEK_CUR/SEEK_END.
+// Ergebnis: $counter = neue Position (bei SEEK_END mit Offset 0: die Dateigröße).
+prepare rsi, rdx, rdi
+public asm methode Seek(_, focus counter){
+    mov    eax, 8
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Seek_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Seek_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Ioctl: prepare rsi = Anforderung, rdx = Zeiger auf das Argument. $base = fd.
+prepare rsi, rdi, rdx
+public asm methode Ioctl(_, focus counter){
+    mov    eax, 16
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Ioctl_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Ioctl_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Fsync: erzwingt das Schreiben der Datei rdi (fd) auf den Datenträger.
+prepare rdi
+public asm methode Fsync(_, focus counter){
+    mov    eax, 74
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Fsync_err
+    xor    r12d, r12d
+    stc
+    ret
+.Sys_Fsync_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// GetEuid: wirksame Benutzernummer des Programms. 0 = root. Ergebnis: $counter.
+public asm methode GetEuid(_, focus counter){
+    mov    eax, 107
+    syscall
+    mov    r12, rax
+    ret
+}
+
+// Access: prüft, ob der Pfad rdi erreichbar ist. prepare rsi = Modus (0 = existiert, 4 = lesbar, 2 = schreibbar, 1 = ausführbar).
+// Ergebnis: carry = 1 ja, carry = 0: $counter = Fehlernummer (2 = ENOENT: gibt es nicht, 13 = EACCES).
+prepare rsi, rdi
+public asm methode Access(_, focus counter){
+    mov    eax, 21
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Access_err
+    xor    r12d, r12d
+    stc
+    ret
+.Sys_Access_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Stat: liest die Eigenschaften der Datei rdi in den Puffer rsi (mindestens 144 Byte, struct stat).
+// st_mode steht bei Byte 24 (4 Byte, Typ = Bits 12 bis 15: 4 = Verzeichnis, 8 = Datei), st_size bei Byte 48 (8 Byte). Ergebnis: carry.
+prepare rdi, rsi
+public asm methode Stat(_, focus counter){
+    mov    eax, 4
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Stat_err
+    xor    r12d, r12d
+    stc
+    ret
+.Sys_Stat_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Unlink: löscht die Datei rdi (keine Verzeichnisse). Ergebnis: carry, bei Fehler $counter = Fehlernummer (2 = gibt es nicht, 21 = ist ein Verzeichnis).
+prepare rdi
+public asm methode Unlink(_, focus counter){
+    mov    eax, 87
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Unlink_err
+    xor    r12d, r12d
+    stc
+    ret
+.Sys_Unlink_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Rmdir: löscht das leere Verzeichnis rdi. Ergebnis: carry, bei Fehler $counter = Fehlernummer (39 = nicht leer, 20 = kein Verzeichnis).
+prepare rdi
+public asm methode Rmdir(_, focus counter){
+    mov    eax, 84
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Rmdir_err
+    xor    r12d, r12d
+    stc
+    ret
+.Sys_Rmdir_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Mkdir: legt das Verzeichnis rdi an. prepare rsi = Zugriffsrechte (493 = 0755). Ergebnis: carry, bei Fehler $counter = Fehlernummer (17 = gibt es schon).
+prepare rsi, rdi
+public asm methode Mkdir(_, focus counter){
+    mov    eax, 83
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Mkdir_err
+    xor    r12d, r12d
+    stc
+    ret
+.Sys_Mkdir_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Rename: benennt rdi in $temp um (oder verschiebt, im selben Dateisystem). Gibt es rsi schon als Datei, wird sie ersetzt.
+// Ergebnis: carry, bei Fehler $counter = Fehlernummer (18 = anderes Dateisystem).
+prepare rdi, rsi
+public asm methode Rename(_, focus counter){
+    mov    eax, 82
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Rename_err
+    xor    r12d, r12d
+    stc
+    ret
+.Sys_Rename_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// GetDents: liest Verzeichniseinträge (linux_dirent64) der Datei rdi (fd) in den Puffer rsi.
+// prepare rdx = Puffergröße. Ergebnis: $counter = Bytes im Puffer (0 = keine weiteren Einträge).
+// Eintrag: d_ino 8 Byte, d_off 8 Byte, d_reclen 2 Byte (ab Offset 16), d_type 1 Byte, danach der Name (0-terminiert, ab Offset 19).
+prepare rdx, rdi, rsi
+public asm methode GetDents(_, focus counter){
+    mov    eax, 217
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_GetDents_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_GetDents_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// ============================================================
+// Sockets (Netzwerk). Dieselben Konventionen: Ergebnis $counter, carry = 1 Erfolg, carry = 0: $counter = errno.
+// Üblich: 98 EADDRINUSE, 104 ECONNRESET, 110 ETIMEDOUT, 111 ECONNREFUSED, 97 EAFNOSUPPORT, 11 EAGAIN (Zeitgrenze abgelaufen).
+// Für den Alltag gibt es das Modul Net; diese Aufrufe sind die dünne Schicht darunter.
+// Aufrufe mit mehr als drei Argumenten sichern r8, r9, r10 selbst (das sind $value, $unit, $slot).
+// ============================================================
+
+// Socket: legt einen Socket an. prepare rdi = Familie (2 = IPv4, 10 = IPv6), rsi = Art (1 = TCP, 2 = UDP), rdx = Protokoll (0).
+// Ergebnis: $counter = fd
+prepare rdi, rsi, rdx
+public asm methode Socket(_, focus counter){
+    mov    eax, 41
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Socket_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Socket_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Connect: verbindet den Socket rdi mit der Adresse rsi (sockaddr). prepare rdx = Länge der Adresse (16 oder 28).
+prepare rdx, rdi, rsi
+public asm methode Connect(_, focus counter){
+    mov    eax, 42
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Connect_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Connect_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Bind: bindet den Socket rdi an die Adresse rsi. prepare rdx = Länge der Adresse.
+prepare rdx, rdi, rsi
+public asm methode Bind(_, focus counter){
+    mov    eax, 49
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Bind_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Bind_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Listen: der Socket rdi nimmt Verbindungen an. prepare rsi = Warteschlange (zum Beispiel 128).
+prepare rsi, rdi
+public asm methode Listen(_, focus counter){
+    mov    eax, 50
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Listen_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Listen_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Accept: wartet auf eine Verbindung am Listen-Socket rdi. Ergebnis: $counter = neuer fd.
+// rsi = Puffer (mindestens 28 Byte) für die Adresse des Gegenübers, oder 0. Die Verbindung wird mit SOCK_CLOEXEC angelegt.
+prepare rdi, rsi
+public asm methode Accept(_, focus counter){
+    push   r10
+    sub    rsp, 16
+    mov    qword [rsp], 28
+    mov    rdx, rsp
+    test   rsi, rsi
+    jnz    .Sys_Accept_addr
+    xor    edx, edx
+.Sys_Accept_addr:
+    mov    r10d, 0x80000          ; SOCK_CLOEXEC
+    mov    eax, 288               ; accept4
+    syscall
+    add    rsp, 16
+    pop    r10
+    cmp    rax, -4096
+    jae    .Sys_Accept_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Accept_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Send: sendet rdx Byte aus dem Puffer rsi über den Socket rdi (kein SIGPIPE: bei geschlossenem Gegenüber kommt EPIPE).
+// prepare rdx = Anzahl. Ergebnis: $counter = gesendete Bytes (kann kleiner sein).
+prepare rdx, rdi, rsi
+public asm methode Send(_, focus counter){
+    push   r8
+    push   r9
+    push   r10
+    mov    r10d, 0x4000           ; MSG_NOSIGNAL
+    xor    r8d, r8d
+    xor    r9d, r9d
+    mov    eax, 44                ; sendto ohne Adresse
+    syscall
+    pop    r10
+    pop    r9
+    pop    r8
+    cmp    rax, -4096
+    jae    .Sys_Send_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Send_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Recv: empfängt höchstens rdx Byte vom Socket rdi in den Puffer rsi.
+// prepare rdx = Anzahl. Ergebnis: $counter = empfangene Bytes (0 = Gegenüber hat geschlossen).
+prepare rdx, rdi, rsi
+public asm methode Recv(_, focus counter){
+    push   r8
+    push   r9
+    push   r10
+    xor    r10d, r10d
+    xor    r8d, r8d
+    xor    r9d, r9d
+    mov    eax, 45                ; recvfrom ohne Adresse
+    syscall
+    pop    r10
+    pop    r9
+    pop    r8
+    cmp    rax, -4096
+    jae    .Sys_Recv_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Recv_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// SendTo: sendet rdx Byte aus rsi über den (UDP-)Socket rdi an die Adresse, auf die $value zeigt.
+// prepare rdx = Anzahl. Die Länge der Adresse folgt aus der Familie (2 = 16 Byte, 10 = 28 Byte).
+prepare $value@Address, rdx, rdi, rsi
+public asm methode SendTo(_, solid value, focus counter){
+    push   r8
+    push   r9
+    push   r10
+    mov    r10d, 0x4000
+    mov    r9d, 16
+    cmp    word [r8], 10
+    jne    .Sys_SendTo_len
+    mov    r9d, 28
+.Sys_SendTo_len:
+    mov    eax, 44
+    syscall
+    pop    r10
+    pop    r9
+    pop    r8
+    cmp    rax, -4096
+    jae    .Sys_SendTo_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_SendTo_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// RecvFrom: empfängt höchstens rdx Byte vom (UDP-)Socket rdi in rsi; die Absenderadresse kommt nach $value (mindestens 28 Byte, oder 0).
+// prepare rdx = Anzahl. Ergebnis: $counter = empfangene Bytes.
+prepare $value@Address, rdx, rdi, rsi
+public asm methode RecvFrom(_, solid value, focus counter){
+    push   r8
+    push   r9
+    push   r10
+    sub    rsp, 16
+    mov    qword [rsp], 28
+    xor    r10d, r10d             ; Flags
+    mov    r9, rsp                ; Zeiger auf die Länge
+    test   r8, r8
+    jnz    .Sys_RecvFrom_go
+    xor    r9d, r9d
+.Sys_RecvFrom_go:
+    mov    eax, 45
+    syscall
+    add    rsp, 16
+    pop    r10
+    pop    r9
+    pop    r8
+    cmp    rax, -4096
+    jae    .Sys_RecvFrom_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_RecvFrom_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// SetSockOpt: setzt eine Option am Socket rdi. base zeigt auf den Wert (4 Byte; bei Option 20/21 SO_RCVTIMEO/SO_SNDTIMEO 16 Byte timeval).
+// prepare rsi = Ebene (1 = SOL_SOCKET, 6 = TCP, 41 = IPv6), rdx = Option (2 SO_REUSEADDR, 20 SO_RCVTIMEO, 21 SO_SNDTIMEO, TCP 1 = TCP_NODELAY, IPv6 26 = V6ONLY).
+prepare $base@Value, rsi, rdx, rdi
+public asm methode SetSockOpt(_, solid base, focus counter){
+    push   r8
+    push   r10
+    mov    r10, r14
+    mov    r8d, 4
+    cmp    rsi, 1
+    jne    .Sys_SetSockOpt_go
+    cmp    rdx, 20
+    je     .Sys_SetSockOpt_tv
+    cmp    rdx, 21
+    jne    .Sys_SetSockOpt_go
+.Sys_SetSockOpt_tv:
+    mov    r8d, 16
+.Sys_SetSockOpt_go:
+    mov    eax, 54
+    syscall
+    pop    r10
+    pop    r8
+    cmp    rax, -4096
+    jae    .Sys_SetSockOpt_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_SetSockOpt_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// GetSockName: schreibt die eigene Adresse des Sockets rdi nach rsi (mindestens 28 Byte). Ergebnis: $counter = Länge der Adresse.
+prepare rdi, rsi
+public asm methode GetSockName(_, focus counter){
+    sub    rsp, 16
+    mov    qword [rsp], 28
+    mov    rdx, rsp
+    mov    eax, 51
+    syscall
+    mov    rcx, [rsp]
+    add    rsp, 16
+    cmp    rax, -4096
+    jae    .Sys_GetSockName_err
+    mov    r12, rcx
+    stc
+    ret
+.Sys_GetSockName_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Shutdown: schließt eine Richtung des Sockets rdi. prepare rsi = 0 lesen, 1 schreiben, 2 beides.
+prepare rsi, rdi
+public asm methode Shutdown(_, focus counter){
+    mov    eax, 48
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Shutdown_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Shutdown_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// Poll: wartet auf Ereignisse. rdi zeigt auf ein Feld von pollfd (je 8 Byte: fd int32, events int16, revents int16).
+// prepare rsi = Anzahl der Einträge, rdx = Wartezeit in Millisekunden (-1 = ewig). Ergebnis: $counter = Anzahl der Einträge mit Ereignis (0 = Zeit abgelaufen).
+prepare rsi, rdx, rdi
+public asm methode Poll(_, focus counter){
+    mov    eax, 7
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Poll_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_Poll_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+
+// Exit: beendet das Programm mit dem Rückgabewert $base (0 = ok). Das ibyt-Wort `exit` liefert immer 0.
+prepare $base@Code
+public asm methode Exit(solid base){
+    mov    edi, r14d
+    mov    eax, 231
+    syscall
+    ret
+}
+
+// ReadFile: liest eine ganze, kleine Datei.
+// $base = Pfad, $temp = Puffer, $work = Puffergröße (mindestens 2; das Ende bekommt eine 0, es werden höchstens work - 1 Byte gelesen).
+// Ergebnis: carry = 1: $counter = gelesene Bytes, Puffer 0-terminiert.  carry = 0: $counter = errno.
+prepare $base@Path, $temp@Buffer, $work@Size
+public methode ReadFile(_, base, temp, work, counter){
+    prepare 0, 0, $base
+    call Open(_, focus counter)
+    goto_flag not_carry Fail
+    
+    $base: $counter                      // fd
+    $work--                              // Platz für die 0
+    prepare $work, $base, $temp
+    call Read(_, focus counter)
+    goto_flag not_carry CloseFail
+    
+    $work: $counter                      // gelesene Bytes
+    prepare $base
+    call Close(_, focus counter)
+    
+    $pTemp[$work]: 0
+    $counter: $work
+    set_carry
+    return
+
+    ->CloseFail
+        $work: $counter                      // errno merken
+        prepare $base
+        call Close(_, focus counter)
+    
+        $counter: $work
+
+    ->Fail
+        unset_carry
+}
+
+// ReadFull: liest bis zu $work Byte aus $base (fd) in den Puffer $temp; wiederholt, bis alles da ist oder die Datei endet.
+// Ergebnis: carry = 1: $counter = gelesene Bytes (kleiner als $work nur am Dateiende).  carry = 0: $counter = errno.
+prepare $base@Fd, $temp@Buffer, $work@Size
+public methode ReadFull(_, base, temp, work, index, counter){
+    FullFd: $base
+    FullBuf: $temp
+    FullCount: $work
+    $index: 0
+
+    ->Loop
+		compare($index >= FullCount) goto_true Done
+		$base: FullFd
+		$temp: FullBuf
+		$temp +: $index
+		$work: FullCount
+		$work -: $index
+		
+		prepare $work, $base, $temp
+		call Read(_, focus counter)
+		goto_flag not_carry Fail
+		compare($counter = 0) goto_true Done
+		$index +: $counter
+    goto Loop↑
+
+    ->Done
+    	$counter: $index
+    	set_carry
+    	return
+
+    ->Fail
+    	unset_carry
+}
+
+public codeblock ReadFull_Inline(_, base, temp, work, index, counter){
+    $index: 0
+    
+    ->Loop
+		compare($index >= $work) goto_true Done
+		$temp +: $index          // temp zeigt jetzt auf buf+index
+		$work -: $index          // work = noch zu lesen
+		prepare $work, $base, $temp
+		inline Read_Inline(_, focus counter)
+		goto_flag not_carry Fail
+		compare($counter = 0) goto_true Done
+		$index +: $counter
+		goto Loop↑
+    
+    ->Done
+    	$counter: $index
+    	set_carry
+    	end
+
+    ->Fail
+    	unset_carry
+}
+
+// WriteFull: schreibt genau $work Byte aus dem Puffer $temp in $base (fd).
+// Ergebnis: carry = 1: $counter = $work.  carry = 0: $counter = errno (5 = EIO, wenn der Datenträger nichts mehr annimmt).
+prepare $base@Fd, $temp@Buffer, $work@Size
+public methode WriteFull(_, base, temp, work, index, counter){
+    FullFd: $base
+    FullBuf: $temp
+    FullCount: $work
+    $index: 0
+
+    ->Loop
+        compare($index >= FullCount) goto_true Done
+        
+        $base: FullFd
+        $temp: FullBuf
+        $temp +: $index
+        $work: FullCount
+        $work -: $index
+        
+        prepare $work, $base, $temp
+        call Write(_, focus counter)
+        goto_flag not_carry Fail
+        
+        compare($counter = 0) goto_true Stuck
+        
+        $index +: $counter
+        goto Loop↑
+
+    ->Done
+        $counter: $index
+        set_carry
+        return
+
+    ->Stuck
+        $counter: 5
+
+    ->Fail
+        unset_carry
+}
+

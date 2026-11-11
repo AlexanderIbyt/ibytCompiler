@@ -1,0 +1,55 @@
+// Float.ibyt — Gleitkommazahlen: Text prüfen und normalisieren
+//
+// Aufgabe:    Normalize prüft einen Zahlentext und hängt ".0" an, wenn kein Punkt dabei ist.
+//             Carry = gültige Zahl. Details stehen im Kommentar darunter.
+
+/*; Float_Normalize
+; Eingang: r14 = 0-terminierter Zahlentext (nach der 0 müssen 2 Bytes frei sein)
+; Ausgang: CF=1 gültig (".0" angehängt, falls kein Punkt dabei war)
+;          CF=0 ungültig (Text unverändert)
+; Verwendet: rax, rdx, rsi, rdi   (r14 bleibt erhalten)
+*/
+prepare $base@Value
+public asm methode Normalize(solid base)
+{
+    mov     rsi, r14                ; Zeiger
+    xor     edi, edi                ; Punkte gesehen
+    xor     edx, edx                ; 1 = letztes Zeichen war Ziffer
+    cmp     byte [rsi], 45          ; '-'
+    jne     .loop
+    inc     rsi
+.loop:
+    movzx   eax, byte [rsi]
+    test    eax, eax
+    jz      .finish
+    cmp     al, 46                  ; '.'
+    je      .point
+    sub     eax, 48
+    cmp     eax, 9
+    ja      .fail                   ; keine Ziffer
+    mov     edx, 1
+    inc     rsi
+    jmp     .loop
+.point:
+    test    edx, edx
+    jz      .fail                   ; ".5" / "-.5"
+    test    edi, edi
+    jnz     .fail                   ; zweiter Punkt
+    mov     edi, 1
+    xor     edx, edx                ; nach dem Punkt muss eine Ziffer folgen
+    inc     rsi
+    jmp     .loop
+.finish:
+    test    edx, edx
+    jz      .fail                   ; leer, "-" oder "5."
+    test    edi, edi
+    jnz     .ok
+    mov     word [rsi], 0x302E      ; ".0"
+    mov     byte [rsi+2], 0
+.ok:
+    stc
+    ret
+.fail:
+    clc
+    ret
+}

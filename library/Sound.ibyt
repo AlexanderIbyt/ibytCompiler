@@ -1,0 +1,353 @@
+// Sound.ibyt — einfache Töne und Melodien (Linux, über den Player aplay)
+//
+// Aufgabe:    Rechteckton und Melodien auf der Soundkarte, 8000 Hz, 8 Bit, mono. Der Ton geht über eine Pipe an den
+//             Player-Prozess aplay, den die Methode Start startet.
+// Benutzung:  call Sound.Start(_)   ...   call Sound.Beep(_, solid base, solid temp) oder call Sound.Play(solid base, solid _)   ...   call Sound.Stop(_)
+//             Play spielt Paare (Ton, Länge) ab, Tempo steht in Sound.Tempo. Näheres bei den Methoden unten.
+// Hinweise:   Ob aplay vorhanden ist, merkt man erst beim Hören (Start meldet nur, ob der Prozess lief).
+
+needs not ibyt_bare
+
+private int64 Fd: -1                     // Schreibende der Pipe, -1 = kein Player
+private int64 SigIgn[]: {1, 0, 0, 0}     // sigaction fuer SIGPIPE: SIG_IGN, flags, restorer, mask
+
+// Der Player wird ueber die Shell gestartet: execve("/bin/sh", {"sh", "-c", Cmd, 0}, {0})
+private byte Path[]:  "/bin/sh"
+private byte ArgSh[]: "sh"
+private byte ArgC[]:  "-c"
+private byte Cmd[]:   "XDG_RUNTIME_DIR=/run/user/$(/usr/bin/id -u) exec /usr/bin/aplay -q -t raw -f U8 -r 8000 -c 1 -B 60000 2>/dev/null"
+
+private int64 Argv[4]                    // Zeiger auf ArgSh, ArgC, Cmd, 0 (wird in Start gefuellt)
+private int64 Envp[1]                    // leere Umgebung (nur ein 0-Zeiger)
+
+private int32 Pipe[2]                    // [0] lesen, [1] schreiben
+private byte  Buf[8192]                  // Sample-Puffer, reicht fuer 1000 ms bei 8000 Hz
+
+// ---- Melodien ----
+// Tonhoehe: Halbtonschritte ab dem kleinen c (130,81 Hz). c1 = 261,63 Hz, a1 = 440 Hz. cis = c#, dis = d# usw., h = deutsches H.
+// Pause = 255. Die Zahl dient als Index in Step (Phasenschritt pro Sample).
+public enum Tone{
+    C,
+    Cis,
+    D,
+    Dis,
+    E,
+    F,
+    Fis,
+    G,
+    Gis,
+    A,
+    Ais,
+    H,
+    C1,
+    Cis1,
+    D1,
+    Dis1,
+    E1,
+    F1,
+    Fis1,
+    G1,
+    Gis1,
+    A1,
+    Ais1,
+    H1,
+    C2,
+    Cis2,
+    D2,
+    Dis2,
+    E2,
+    F2,
+    Fis2,
+    G2,
+    Gis2,
+    A2,
+    Ais2,
+    H2,
+    C3,
+    Cis3,
+    D3,
+    Dis3,
+    E3,
+    F3,
+    Fis3,
+    G3,
+    Gis3,
+    A3,
+    Ais3,
+    H3,
+    C4,
+    Pause: 255
+}
+
+// Notenwert in 1/64 einer ganzen Note. 0 beendet die Melodie, 1 springt an den Anfang (Wiederholung).
+public enum Length{
+    End,
+    Repeat,
+    ThirtySecond: 2,
+    ThirtySecond_Dotted: 3,
+    Sixteenth: 4,
+    Sixteenth_Dotted: 6,
+    Eighth: 8,
+    Eighth_Dotted: 12,
+    Quarter: 16,
+    Quarter_Dotted: 24,
+    Half: 32,
+    Half_Dotted: 48,
+    Whole: 64,
+    Whole_Dotted: 96
+}
+
+public int32 Tempo: 120                  // Viertelnoten pro Minute
+public byte  Halt                        // ungleich 0: Play hoert nach der laufenden Note auf
+
+// Phasenschritt pro Sample (8000 Hz) = Frequenz * 2^32 / 8000 fuer die 12 Toene der kleinen Oktave (c..h).
+// Jede Oktave darueber ist genau eine Verdopplung: Schritt = Step[Ton mod 12] << (Ton / 12).
+private int32 Step[]: {70229578, 74405646, 78830036, 83517514, 88483724, 93745240, 99319622, 105225474, 111482506, 118111601, 125134882, 132575789}
+
+// ---- Sound: Methoden ----
+// Rechteckton ueber einen Player-Prozess (aplay), 8000 Hz, 8 Bit, mono.
+
+// Startet den Player. Carry = Prozess gestartet (ob aplay existiert, merkt man erst beim Hoeren).
+public asm methode Start(_){
+    push    r10
+    mov     eax, 13                 ; rt_sigaction
+    mov     edi, 13                 ; SIGPIPE
+    lea     rsi, [Sound_SigIgn]
+    xor     edx, edx
+    mov     r10d, 8
+    syscall                         ; SIGPIPE ignorieren: toter Player beendet uns nicht
+    pop     r10
+    lea     rax, [Sound_ArgSh]      ; Argv 
+    mov     [Sound_Argv], rax
+    lea     rax, [Sound_ArgC]
+    mov     [Sound_Argv+8], rax
+    lea     rax, [Sound_Cmd]
+    mov     [Sound_Argv+16], rax
+    mov     eax, 22                 ; pipe
+    lea     rdi, [Sound_Pipe]
+    syscall
+    test    rax, rax
+    jnz     .fail
+    mov     eax, 57                 ; fork
+    syscall
+    test    rax, rax
+    js      .fail
+    jnz     .parent
+    mov     edi, [Sound_Pipe]       ; Kind: Lesende der Pipe wird stdin
+    xor     esi, esi
+    mov     eax, 33                 ; dup2
+    syscall
+    mov     edi, [Sound_Pipe]
+    mov     eax, 3                  ; close
+    syscall
+    mov     edi, [Sound_Pipe+4]
+    mov     eax, 3
+    syscall
+    lea     rdi, [Sound_Path]
+    lea     rsi, [Sound_Argv]
+    lea     rdx, [Sound_Envp]
+    mov     eax, 59                 ; execve
+    syscall
+    mov     eax, 60                 ; execve gescheitert: Kind beenden
+    mov     edi, 127
+    syscall
+.parent:
+    mov     edi, [Sound_Pipe]       ; Lesende im Elternprozess schliessen
+    mov     eax, 3
+    syscall
+    mov     eax, [Sound_Pipe+4]
+    mov     [Sound_Fd], rax
+    stc
+    ret
+.fail:
+    clc
+    ret
+}
+
+// Rechteckton. in: $base = Frequenz in Hz (0 = Pause), $temp = Dauer in ms (max. 1000).
+// Kehrt sofort zurueck, der Ton laeuft im Player weiter.
+prepare $base@Hz, $temp@Ms
+public asm methode Beep(_, solid base, solid temp){
+    mov     rax, r15
+    cmp     rax, 1000
+    jbe     .ms
+    mov     eax, 1000
+.ms:
+    shl     rax, 3                  ; Samples = ms * 8
+    jz      .done
+    mov     r11, rax
+    test    r14, r14
+    jz      .silence
+    mov     eax, 4000
+    xor     edx, edx
+    div     r14                     ; halbe Periode in Samples = 4000 / Hz
+    test    rax, rax
+    jnz     .half
+    mov     eax, 1
+.half:
+    mov     rdx, rax                ; Nachladewert
+    mov     rcx, rax                ; Zaehler
+    lea     rdi, [Sound_Buf]
+    mov     rsi, r11
+    mov     al, 168                 ; 128 + 40
+.gen:
+    mov     [rdi], al
+    inc     rdi
+    dec     rcx
+    jnz     .same
+    mov     rcx, rdx
+    xor     al, 0xF0                ; 168 <-> 88
+.same:
+    dec     rsi
+    jnz     .gen
+    jmp     .send
+.silence:
+    lea     rdi, [Sound_Buf]
+    mov     rcx, r11
+    mov     al, 128
+    rep stosb
+.send:
+    mov     rdx, r11
+    lea     rsi, [Sound_Buf]
+    mov     rdi, [Sound_Fd]
+    mov     eax, 1                  ; write
+    syscall
+.done:
+    ret
+}
+
+// Beendet den Player und wartet, bis alles gespielt ist.
+public asm methode Stop(_){
+    push    r10
+    mov     rdi, [Sound_Fd]
+    mov     qword [Sound_Fd], -1
+    mov     eax, 3                  ; close
+    syscall
+    mov     edi, -1
+    xor     esi, esi
+    xor     edx, edx
+    xor     r10d, r10d
+    mov     eax, 61                 ; wait4
+    syscall
+    pop     r10
+    ret
+}
+
+// Spielt eine Melodie. in: $pBase = Zeiger auf Paare (Tone, Length), je 1 Byte.
+// Die Melodie endet bei Length.End (0); Length.Repeat (1) springt an den Anfang zurueck.
+// Tempo steht in Sound.Tempo (Viertelnoten pro Minute). Sound.Halt ungleich 0 beendet Play nach der laufenden Note.
+// Jede Note klingt zu 15/16, das letzte 1/16 ist Stille, damit gleiche Toene hintereinander getrennt klingen.
+// Play kehrt erst zurueck, wenn alles in die Pipe geschrieben ist (die Pipe fasst etwa 8 Sekunden). Fuer Hintergrundmusik
+// in einem eigenen Thread als core-Methode aufrufen. Alle Register bleiben erhalten.
+prepare $base@Melody
+public asm methode Play(solid base, solid _){
+    push    rax
+    push    rbx
+    push    r8
+    push    r9
+    push    r12
+    push    r13
+    push    r15
+    mov     r15, r14                ; Lesezeiger
+    mov     r12, r14                ; Anfang fuer Repeat
+    xor     r8d, r8d                ; Phase
+.next:
+    cmp     byte [Sound_Halt], 0
+    jne     .end
+    movzx   edi, byte [r15]         ; Ton
+    movzx   eax, byte [r15+1]       ; Notenwert
+    add     r15, 2
+    test    eax, eax
+    jz      .end
+    cmp     eax, 1
+    je      .repeat
+    imul    eax, eax, 30000         ; Samples = Wert * 30000 / Tempo  (Wert in 1/64, 8000 Hz)
+    mov     ecx, [Sound_Tempo]
+    test    ecx, ecx
+    jnz     .tempo
+    mov     ecx, 120
+.tempo:
+    xor     edx, edx
+    div     ecx
+    mov     r13d, eax
+    shr     r13d, 4                 ; Stille am Ende
+    sub     eax, r13d
+    mov     ebx, eax                ; Ton-Samples
+    cmp     edi, 48
+    ja      .rest                   ; Pause (255) oder ungueltig
+    mov     eax, edi
+    xor     edx, edx
+    mov     ecx, 12
+    div     ecx                     ; eax = Oktave, edx = Ton in der Oktave
+    lea     rsi, [Sound_Step]
+    mov     r9d, [rsi+rdx*4]
+    mov     ecx, eax
+    shl     r9d, cl                 ; eine Verdopplung je Oktave
+    jmp     .tone_loop
+.rest:
+    add     r13d, ebx
+    xor     ebx, ebx
+.tone_loop:
+    test    ebx, ebx
+    jz      .gap_loop
+    mov     ecx, ebx
+    cmp     ecx, 8192
+    jbe     .chunk
+    mov     ecx, 8192
+.chunk:
+    sub     ebx, ecx
+    mov     edx, ecx                ; Anzahl fuer write
+    lea     rdi, [Sound_Buf]
+.gen:
+    mov     eax, r8d
+    sar     eax, 31                 ; 0 oder -1 je nach oberstem Phasenbit
+    and     al, 80
+    add     al, 88                  ; 88 oder 168
+    mov     [rdi], al
+    inc     rdi
+    add     r8d, r9d
+    dec     ecx
+    jnz     .gen
+    lea     rsi, [Sound_Buf]
+    mov     rdi, [Sound_Fd]
+    mov     eax, 1                  ; write
+    syscall
+    test    rax, rax
+    js      .end                    ; Player weg oder nicht gestartet
+    jmp     .tone_loop
+.gap_loop:
+    test    r13d, r13d
+    jz      .next
+    mov     ecx, r13d
+    cmp     ecx, 8192
+    jbe     .gchunk
+    mov     ecx, 8192
+.gchunk:
+    sub     r13d, ecx
+    mov     edx, ecx
+    lea     rdi, [Sound_Buf]
+    mov     al, 128
+    rep stosb
+    lea     rsi, [Sound_Buf]
+    mov     rdi, [Sound_Fd]
+    mov     eax, 1
+    syscall
+    test    rax, rax
+    js      .end
+    jmp     .gap_loop
+.repeat:
+    lea     rax, [r12+2]
+    cmp     r15, rax
+    je      .end                    ; Melodie ohne Note: sonst Endlosschleife
+    mov     r15, r12
+    jmp     .next
+.end:
+    pop     r15
+    pop     r13
+    pop     r12
+    pop     r9
+    pop     r8
+    pop     rbx
+    pop     rax
+    ret
+}

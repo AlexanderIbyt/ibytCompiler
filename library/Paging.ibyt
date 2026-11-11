@@ -1,0 +1,219 @@
+// Paging — den ganzen Arbeitsspeicher erreichbar machen (nur mit ibyt_bare und ibyt_app).
+//
+// Aufgabe:    ibytBMS und ibyt_bare bilden beim Start nur das erste GiB ab (Identity-Mapping). Alles darueber ist zwar im RAM,
+//             aber fuer die CPU nicht erreichbar. Paging baut aus der Speicherkarte (Memmap) neue Seitentabellen und schaltet
+//             um. Danach sind alle Adressen bis mindestens 4 GiB (oder bis zum obersten nutzbaren RAM, hoechstens 64 GiB)
+//             lesbar und beschreibbar, jede Adresse bleibt gleich (Identity: virtuell = physisch).
+// Verfahren:  2-MiB-Seiten. Eine 2-MiB-Seite wird als normaler Speicher (Write-Back, mit Cache) eingetragen, wenn sie
+//             nutzbares RAM (Art 1) oder ACPI-Tabellen (Art 3) enthaelt. Alles andere (Geraete, APIC, Grafikspeicher, das
+//             Loch unter 4 GiB, reservierte Bereiche) wird ohne Cache eingetragen, damit die CPU keine veralteten Geraetewerte
+//             liest. Die erste Seite (0 bis 2 MiB: BIOS-Bereiche, VGA, Stack, Programm) bleibt immer normal.
+//             Pro GiB braucht es eine Tabellenseite (4096 Byte). Die oberen Ebenen (PML4, PDPT) liegen schon bei 0x1000 und
+//             0x2000; MapAll liest sie ueber CR3 und traegt nur die neuen Tabellen im PDPT ein.
+// Benutzen:   call Paging.Need(focus counter)                        → $counter = Bytes, die der Platz fuer die Tabellen haben muss
+//             prepare $base: Platz call Paging.MapAll(solid base, focus counter)         → Carry = 1: fertig, $counter = oberste abgebildete Adresse (exklusiv)
+//                                                         Carry = 0: nichts geaendert (Platz nicht 4096-ausgerichtet oder
+//                                                         keine Speicherkarte)
+//             Platz: eine 4096-ausgerichtete Adresse im ersten GiB (also schon erreichbar), mit Need() Bytes frei, die weder
+//             das Programm noch Stack noch Daten belegen. Beispiel: 0x800000 (8 MiB), wenn das Programm kleiner ist.
+// Hinweise:   Aufruf einmal am Anfang des Programms. Der Platz gehoert danach den Seitentabellen und darf nicht mehr
+//             beschrieben werden. Ein Programm ist nur sicher, wenn es nur Adressen benutzt, die die Speicherkarte als
+//             nutzbar meldet (Memmap.RegionEnd). Auf echter Hardware noch nicht getestet.
+
+// Need: wie viel Platz MapAll braucht → $counter (r12) = Bytes (4096 je GiB). Verändert: rax, rcx, rdx, rsi.
+needs ibyt_bare
+
+public asm methode Need(focus counter){
+    mov  rax, 0x100000000               ; mindestens 4 GiB (Loch fuer Geraete unter 4 GiB)
+    cmp  dword [0x4000], 0x30323845
+    jne  .Paging_Need_done
+    mov  ecx, [0x4004]
+    mov  edx, 0x4010
+.Paging_Need_loop:
+    test ecx, ecx
+    jz   .Paging_Need_done
+    cmp  dword [rdx + 16], 1
+    jne  .Paging_Need_next
+    mov  rsi, [rdx]
+    add  rsi, [rdx + 8]
+    cmp  rsi, rax
+    jbe  .Paging_Need_next
+    mov  rax, rsi
+.Paging_Need_next:
+    add  rdx, 24
+    dec  ecx
+    jmp  .Paging_Need_loop
+.Paging_Need_done:
+    add  rax, 0x3FFFFFFF
+    and  rax, -0x40000000
+    mov  rsi, 0x1000000000              ; hoechstens 64 GiB
+    cmp  rax, rsi
+    jbe  .Paging_Need_ok
+    mov  rax, rsi
+.Paging_Need_ok:
+    shr  rax, 30
+    shl  rax, 12
+    mov  r12, rax
+    ret
+}
+
+// MapAll: $base = Platz (4096-ausgerichtet, Need() Bytes) → neue Seitentabellen, umschalten.
+// Carry = 1: ok, $counter (r12) = oberste abgebildete Adresse (exklusiv). Carry = 0: nichts geaendert.
+// Verändert: rax, rcx, rdx, rsi, rdi, r11, CR3.
+prepare $base@Space
+public asm methode MapAll(solid base, focus counter){
+%macro PG_LIMIT 0
+    mov  rax, 0x100000000
+    cmp  dword [0x4000], 0x30323845
+    jne  %%done
+    mov  ecx, [0x4004]
+    mov  edx, 0x4010
+%%loop:
+    test ecx, ecx
+    jz   %%done
+    cmp  dword [rdx + 16], 1
+    jne  %%next
+    mov  rsi, [rdx]
+    add  rsi, [rdx + 8]
+    cmp  rsi, rax
+    jbe  %%next
+    mov  rax, rsi
+%%next:
+    add  rdx, 24
+    dec  ecx
+    jmp  %%loop
+%%done:
+    add  rax, 0x3FFFFFFF
+    and  rax, -0x40000000
+    mov  rsi, 0x1000000000
+    cmp  rax, rsi
+    jbe  %%ok
+    mov  rax, rsi
+%%ok:
+%endmacro
+    test r14, 0xFFF
+    jnz  .Paging_MapAll_fail
+    cmp  dword [0x4000], 0x30323845
+    jne  .Paging_MapAll_fail
+    PG_LIMIT
+    mov  r12, rax
+    mov  r11, rax
+    shr  r11, 21                        ; Anzahl der 2-MiB-Seiten
+    mov  rdi, r14
+    xor  esi, esi                       ; rsi = Anfang der aktuellen Seite
+.Paging_MapAll_page:
+    test rsi, rsi
+    jz   .Paging_MapAll_wb              ; Seite 0 immer normal
+    mov  ecx, [0x4004]
+    mov  edx, 0x4010
+.Paging_MapAll_scan:
+    test ecx, ecx
+    jz   .Paging_MapAll_uc
+    mov  eax, [rdx + 16]
+    cmp  eax, 1
+    je   .Paging_MapAll_chk
+    cmp  eax, 3
+    jne  .Paging_MapAll_next
+.Paging_MapAll_chk:
+    lea  rax, [rsi + 0x200000]
+    cmp  [rdx], rax                     ; Basis >= Ende der Seite: keine Ueberdeckung
+    jae  .Paging_MapAll_next
+    mov  rax, [rdx]
+    add  rax, [rdx + 8]
+    cmp  rax, rsi                       ; Ende des Bereichs > Anfang der Seite: Ueberdeckung
+    ja   .Paging_MapAll_wb
+.Paging_MapAll_next:
+    add  rdx, 24
+    dec  ecx
+    jmp  .Paging_MapAll_scan
+.Paging_MapAll_wb:
+    lea  rax, [rsi + 0x83]              ; vorhanden, schreibbar, 2-MiB-Seite
+    jmp  .Paging_MapAll_store
+.Paging_MapAll_uc:
+    lea  rax, [rsi + 0x9B]              ; wie oben plus PWT und PCD (ohne Cache)
+.Paging_MapAll_store:
+    mov  [rdi], rax
+    add  rdi, 8
+    add  rsi, 0x200000
+    dec  r11
+    jnz  .Paging_MapAll_page
+    mov  rax, cr3
+    and  rax, -4096
+    mov  rdi, [rax]
+    and  rdi, -4096                     ; rdi = PDPT
+    mov  rcx, r12
+    shr  rcx, 30                        ; Anzahl der GiB
+    mov  rdx, r14
+.Paging_MapAll_pd:
+    lea  rax, [rdx + 3]
+    mov  [rdi], rax
+    add  rdi, 8
+    add  rdx, 4096
+    dec  rcx
+    jnz  .Paging_MapAll_pd
+    mov  rax, cr3
+    mov  cr3, rax                       ; TLB leeren, neue Tabellen gelten
+    mov  [0x4C18], r12                  ; Obergrenze merken (Acpi prueft Zeiger dagegen)
+    stc
+    ret
+.Paging_MapAll_fail:
+    clc
+    ret
+}
+
+// Wc: Grafikspeicher beschreiben wird viel schneller, wenn die CPU Schreibzugriffe sammelt (Write-Combining) statt jeden einzeln
+// zu senden. Wc stellt die 2-MiB-Seiten von Adresse bis Adresse + Laenge darauf um (PAT-Eintrag 4 = Write-Combining).
+// Aufruf nach Paging.MapAll bzw. Gfx.Open, fuer den Bildspeicher: prepare $base: Frame, $work: Pitch * Hoehe call Paging.Wc(solid base, solid work)
+// Carry = 1: umgestellt. Carry = 0: die CPU hat kein PAT, nichts geaendert. Verändert: rax, rcx, rdx, rsi, rdi, r11, CR3, MSR 0x277.
+// Auf echter Hardware nur mit Vorsicht benutzen: Aenderungen am Speichertyp wirken sofort fuer den ganzen Bereich.
+prepare $base@Address, $work@Bytes
+public asm methode Wc(solid base, solid work){
+    mov  r11, rbx                       ; Laenge merken (cpuid ueberschreibt rbx)
+    mov  eax, 1
+    push rbx
+    cpuid
+    pop  rbx
+    test edx, 0x10000                   ; PAT vorhanden?
+    jz   .Paging_Wc_fail
+    mov  ecx, 0x277                     ; IA32_PAT
+    rdmsr
+    and  edx, 0xFFFFFF00                ; Eintrag 4 = 01 (Write-Combining)
+    or   edx, 1
+    wrmsr
+    mov  rax, cr3
+    and  rax, -4096
+    mov  rdi, [rax]
+    and  rdi, -4096                     ; rdi = PDPT
+    mov  rsi, r14
+    and  rsi, -0x200000                 ; Anfang der ersten Seite
+    lea  rcx, [r14 + r11]               ; Ende
+.Paging_Wc_loop:
+    cmp  rsi, rcx
+    jae  .Paging_Wc_done
+    mov  rax, rsi
+    shr  rax, 30
+    mov  rdx, [rdi + rax*8]
+    test dl, 1
+    jz   .Paging_Wc_next
+    and  rdx, -4096                     ; rdx = Seitenverzeichnis dieses GiB
+    mov  rax, rsi
+    shr  rax, 21
+    and  eax, 511
+    lea  rdx, [rdx + rax*8]
+    mov  rax, [rdx]
+    and  rax, -25                       ; PWT und PCD weg
+    or   rax, 0x1000                    ; PAT-Bit der 2-MiB-Seite
+    mov  [rdx], rax
+.Paging_Wc_next:
+    add  rsi, 0x200000
+    jmp  .Paging_Wc_loop
+.Paging_Wc_done:
+    wbinvd
+    mov  rax, cr3
+    mov  cr3, rax
+    stc
+    ret
+.Paging_Wc_fail:
+    clc
+    ret
+}

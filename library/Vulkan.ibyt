@@ -1,0 +1,1592 @@
+// Vulkan — GPU-Rechnen ueber die Systembibliothek libvulkan.so.1 (ibyt-66, extern).
+//
+// Verfahren:  Das Programm wird dynamisch gebunden (extern). Alle Vulkan-Funktionen holt die Bibliothek ueber
+//             vkGetInstanceProcAddr; aufgerufen werden sie ueber einen kleinen Baustein (Cf), der die Argumente aus
+//             dem Feld Arg nach der C-Aufrufkonvention verteilt. Vulkan-Strukturen entstehen im Arbeitsfeld Sc
+//             (Byte-Versatz = Versatz im C-Struct der Vulkan-Spezifikation 1.0).
+// Aufgabe:    Wie GpuI915.Mix: jede 32-Bit-Zahl in Runden mischen (x = x + 0x9E3779B9; x ^= x << 13; x ^= x >> 17; x ^= x << 5).
+//             Der Compute-Shader (SPIR-V) steht als Zahlenfeld unten; er wurde mit glslangValidator aus mix.comp erzeugt.
+// Stand:      Hardwaretest bestanden (2026-11-01, Intel HD 4600 mit Mesa hasvk, dazu Software-Vulkan lavapipe); andere Karten nicht getestet.
+//
+// Konventionen wie GpuI915:  carry = 1 Erfolg, $counter = Ergebnis.  carry = 0 Fehler, $counter = Fehlernummer:
+//             1 bis 255  = Vulkan-Fehler VkResult, ohne Vorzeichen (9 = VK_ERROR_INCOMPATIBLE_DRIVER, 3 = OUT_OF_HOST_MEMORY ...)
+//             1000 = kein Vulkan-Geraet, 1001 = Geraetenummer ungueltig, 1002 = keine Rechenwarteschlange,
+//             1003 = kein sichtbarer Speicher, 1004 = zu viele Puffer, 1005 = falsche Handles oder Werte.
+//
+// Benutzen:   call Vulkan.Init(_, base, temp, work, index, counter, slot, value, unit)                       -> $counter = Anzahl der Geraete
+//             prepare $base: Nr call Vulkan.DeviceInfo(_, base, temp, work, index, counter, slot, value, unit)       -> $counter = Typ (1 integriert, 2 diskret, 3 virtuell, 4 CPU), $work = Hersteller, $temp = Zeiger auf den Namen
+//             prepare $base: Nr call Vulkan.Select(_, base, temp, work, index, counter, slot, value, unit)           -> Geraet waehlen, Pipeline bauen
+//             prepare $base: Bytes call Vulkan.Alloc(_, base, temp, work, index, counter, slot, value, unit)         -> $counter = Puffer-Nummer (handle)
+//             prepare $base: handle call Vulkan.Pointer(_, base, temp, work, index, counter, slot, value, unit)      -> $counter = Adresse im Speicher der CPU (die CPU liest und schreibt direkt)
+//             prepare $base: in, $temp: out, $work: Zahlen, $index: Runden call Vulkan.Mix(_, base, temp, work, index, counter, slot, value, unit)
+needs not ibyt_bare
+extern "libvulkan.so.1"
+
+// Nummern der Funktionen in der Tabelle (Reihenfolge wie in der Namensliste von LoadFns)
+private define F_CREATE_INSTANCE: 0
+private define F_ENUM_DEVICES: 1
+private define F_GET_PROPS: 2
+private define F_GET_QFAM: 3
+private define F_CREATE_DEVICE: 4
+private define F_GET_QUEUE: 5
+private define F_GET_MEMPROPS: 6
+private define F_CREATE_BUFFER: 7
+private define F_GET_BUFREQ: 8
+private define F_ALLOC_MEM: 9
+private define F_BIND_BUF: 10
+private define F_MAP_MEM: 11
+private define F_CREATE_SHADER: 12
+private define F_CREATE_DSLAYOUT: 13
+private define F_CREATE_PIPELAYOUT: 14
+private define F_CREATE_PIPELINE: 15
+private define F_CREATE_DPOOL: 16
+private define F_ALLOC_DSET: 17
+private define F_UPDATE_DSET: 18
+private define F_CREATE_CPOOL: 19
+private define F_ALLOC_CMD: 20
+private define F_RESET_CMD: 21
+private define F_BEGIN_CMD: 22
+private define F_CMD_BIND_PIPE: 23
+private define F_CMD_BIND_DSET: 24
+private define F_CMD_PUSH: 25
+private define F_CMD_DISPATCH: 26
+private define F_END_CMD: 27
+private define F_SUBMIT: 28
+private define F_WAIT_IDLE: 29
+private define F_DESTROY_INSTANCE: 30
+
+private define MAX_BUFS: 8
+
+// Compute-Shader (SPIR-V, 511 Woerter)
+// Quelle: mix.comp (GLSL 450, local_size_x = 64; Bindung 0 = Eingabe, Bindung 1 = Ausgabe, Push-Konstanten { n, rounds }),
+// uebersetzt mit: glslangValidator -V mix.comp -o mix.spv
+private define SPIRV_BYTES: 2044
+private int32 Spirv[511]
+
+
+private int64 Arg[10]             // Argumente des naechsten C-Aufrufs (Arg[0] = erstes Argument)
+private int64 Sc[1024]            // Arbeitsfeld fuer Vulkan-Strukturen (8192 Byte)
+private int64 Inst: 0
+private int64 Devs[8]
+private int64 DevCount: 0
+private int64 Phys: 0
+private int64 Dev: 0
+private int64 Queue: 0
+private int64 QFam: 0
+private int64 ShaderMod: 0
+private int64 DsLayout: 0
+private int64 PipeLayout: 0
+private int64 Pipe: 0
+private int64 DPool: 0
+private int64 DSet: 0
+private int64 CPool: 0
+private int64 Cmd: 0
+private int64 TmpA: 0
+private int64 TmpB: 0
+private int64 TmpC: 0
+private int64 BufH[8]
+private int64 MemH[8]
+private int64 MapP[8]
+private int64 BufCount: 0
+private int64 Count: 0
+private int64 Want: 0
+
+// ── Bausteine in asm ────────────────────────────────────────────────────────────────────────────
+
+// Cf: ruft die C-Funktion mit der Nummer $base auf. Argumente: Arg[0..7] (rdi, rsi, rdx, rcx, r8, r9, dann zwei auf dem Stack).
+// Ergebnis: rax = die unteren 32 Bit (VkResult; bei Funktionen ohne Ergebnis nicht benutzen).
+private asm methode Cf(_, base){
+    push    rbp
+    push    r8
+    push    r9
+    push    r10
+    mov     rbp, rsp
+    and     rsp, -16
+    sub     rsp, 16
+    lea     rax, [Vulkan_Arg]
+    mov     rdi, [rax]
+    mov     rsi, [rax + 8]
+    mov     rdx, [rax + 16]
+    mov     rcx, [rax + 24]
+    mov     r8,  [rax + 32]
+    mov     r9,  [rax + 40]
+    mov     r10, [rax + 48]
+    mov     [rsp], r10
+    mov     r10, [rax + 56]
+    mov     [rsp + 8], r10
+    lea     rax, [Vulkan_fn]
+    mov     r11, [rax + r14 * 8]
+    xor     eax, eax
+    call    r11
+    mov     eax, eax
+    mov     rsp, rbp
+    pop     r10
+    pop     r9
+    pop     r8
+    pop     rbp
+    ret
+    section .bss
+    alignb 8
+Vulkan_fn: resq 64
+    section .text
+}
+
+// LoadFns: holt die Adressen aller Funktionen der Liste ueber vkGetInstanceProcAddr. $base = Instanz (0 vor dem Anlegen).
+private asm methode LoadFns(_, base){
+    extern vkGetInstanceProcAddr
+    push    rbp
+    mov     rbp, rsp
+    push    rbx
+    push    r12
+    push    r13
+    push    r8
+    push    r9
+    push    r10
+    and     rsp, -16
+    mov     rbx, r14
+    lea     r12, [Vulkan_names]
+    xor     r13d, r13d
+.lf_next:
+    cmp     byte [r12], 0
+    je      .lf_done
+    mov     rdi, rbx
+    mov     rsi, r12
+    call    vkGetInstanceProcAddr wrt ..plt
+    lea     rdx, [Vulkan_fn]
+    mov     [rdx + r13 * 8], rax
+    inc     r13
+.lf_skip:
+    cmp     byte [r12], 0
+    je      .lf_adv
+    inc     r12
+    jmp     .lf_skip
+.lf_adv:
+    inc     r12
+    jmp     .lf_next
+.lf_done:
+    lea     rsp, [rbp - 48]
+    pop     r10
+    pop     r9
+    pop     r8
+    pop     r13
+    pop     r12
+    pop     rbx
+    pop     rbp
+    ret
+    section .rodata
+Vulkan_names:
+    db "vkCreateInstance", 0
+    db "vkEnumeratePhysicalDevices", 0
+    db "vkGetPhysicalDeviceProperties", 0
+    db "vkGetPhysicalDeviceQueueFamilyProperties", 0
+    db "vkCreateDevice", 0
+    db "vkGetDeviceQueue", 0
+    db "vkGetPhysicalDeviceMemoryProperties", 0
+    db "vkCreateBuffer", 0
+    db "vkGetBufferMemoryRequirements", 0
+    db "vkAllocateMemory", 0
+    db "vkBindBufferMemory", 0
+    db "vkMapMemory", 0
+    db "vkCreateShaderModule", 0
+    db "vkCreateDescriptorSetLayout", 0
+    db "vkCreatePipelineLayout", 0
+    db "vkCreateComputePipelines", 0
+    db "vkCreateDescriptorPool", 0
+    db "vkAllocateDescriptorSets", 0
+    db "vkUpdateDescriptorSets", 0
+    db "vkCreateCommandPool", 0
+    db "vkAllocateCommandBuffers", 0
+    db "vkResetCommandBuffer", 0
+    db "vkBeginCommandBuffer", 0
+    db "vkCmdBindPipeline", 0
+    db "vkCmdBindDescriptorSets", 0
+    db "vkCmdPushConstants", 0
+    db "vkCmdDispatch", 0
+    db "vkEndCommandBuffer", 0
+    db "vkQueueSubmit", 0
+    db "vkQueueWaitIdle", 0
+    db "vkDestroyInstance", 0
+    db 0
+    section .text
+}
+
+// Poke32 / Poke64: schreibt $temp (32 oder 64 Bit) an Byte $base im Arbeitsfeld Sc.
+private asm methode Poke32(_, base, temp){
+    lea     rax, [Vulkan_Sc]
+    mov     [rax + r14], r15d
+    ret
+}
+private asm methode Poke64(_, base, temp){
+    lea     rax, [Vulkan_Sc]
+    mov     [rax + r14], r15
+    ret
+}
+
+// PokeP: schreibt die Adresse von Sc + $temp an Byte $base im Arbeitsfeld (ein Zeiger auf ein anderes Feld des Arbeitsfelds).
+private asm methode PokeP(_, base, temp){
+    lea     rax, [Vulkan_Sc]
+    lea     rdx, [rax + r15]
+    mov     [rax + r14], rdx
+    ret
+}
+
+// Peek32 / Peek64: liest 32 oder 64 Bit an Byte $base des Arbeitsfelds. Ergebnis in rax.
+private asm methode Peek32(_, base){
+    lea     rax, [Vulkan_Sc]
+    mov     eax, [rax + r14]
+    ret
+}
+private asm methode Peek64(_, base){
+    lea     rax, [Vulkan_Sc]
+    mov     rax, [rax + r14]
+    ret
+}
+
+// Zero: loescht $temp Byte ab Byte $base im Arbeitsfeld.
+private asm methode Zero(_, base, temp){
+    lea     rdi, [Vulkan_Sc]
+    add     rdi, r14
+    mov     rcx, r15
+    xor     eax, eax
+    rep     stosb
+    ret
+}
+
+// ArgP: Arg[$base] = Adresse von Sc + $temp.
+private asm methode ArgP(_, base, temp){
+    lea     rax, [Vulkan_Sc]
+    add     rax, r15
+    lea     rdx, [Vulkan_Arg]
+    mov     [rdx + r14 * 8], rax
+    ret
+}
+
+// ── Hilfen in ibyt ──────────────────────────────────────────────────────────────────────────────
+
+// Fail: $base = VkResult (32 Bit, Zweierkomplement). Setzt $counter = der Fehlerwert ohne Vorzeichen.
+private methode Fail(_, base, temp, work, index, counter, slot, value, unit){
+    $counter: 4294967296
+    $counter -: $base
+    $counter &: 0xFFFFFFFF
+}
+
+// ── Anlegen ─────────────────────────────────────────────────────────────────────────────────────
+
+// Init: laedt Vulkan, legt eine Instanz an und zaehlt die Geraete. Ergebnis: $counter = Anzahl (1 bis 8).
+public methode Init(_, base, temp, work, index, counter, slot, value, unit){
+    // Funktionen ohne Instanz holen (vkCreateInstance)
+    $base: 0
+    call LoadFns(_, base)
+
+    // VkInstanceCreateInfo (64 Byte): sType = 1, alles andere 0
+    $base: 0 $temp: 128
+    call Zero(_, base, temp)
+    $base: 0 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 0 $temp: 0
+    call ArgP(_, base, temp)
+    Arg[1]: 0
+    $pBase: Inst
+    Arg[2]: $base
+    $base: F_CREATE_INSTANCE
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    // jetzt alle Funktionen mit der Instanz holen
+    $base: Inst
+    call LoadFns(_, base)
+
+    // Geraete zaehlen
+    Count: 0
+    $base: Inst
+    Arg[0]: $base
+    $pBase: Count
+    Arg[1]: $base
+    Arg[2]: 0
+    $base: F_ENUM_DEVICES
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+    $work: Count
+    compare ($work = 0) goto_true NoDevice
+    compare ($work > MAX_BUFS) goto_false CountOk
+    Count: MAX_BUFS
+        ->CountOk
+    // und lesen
+    $base: Inst
+    Arg[0]: $base
+    $pBase: Count
+    Arg[1]: $base
+    $pBase: Devs
+    Arg[2]: $base
+    $base: F_ENUM_DEVICES
+    call Cf(_, base)
+    $base: _
+    // VK_INCOMPLETE (5) ist hier kein Fehler
+    compare ($base = 0) goto_true ReadOk
+    compare ($base != 5) goto_true Failed
+        ->ReadOk
+    $counter: Count
+    DevCount: $counter
+    set_carry
+    return
+
+        ->NoDevice
+    $counter: 1000
+    unset_carry
+    return
+
+        ->Failed
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    unset_carry
+}
+
+// DeviceInfo: $base = Geraetenummer (0 bis Anzahl-1). Ergebnis: $counter = Typ (1 integriert, 2 diskret, 3 virtuell, 4 CPU),
+// $work = Hersteller-Kennung, $temp = Zeiger auf den Namen (nullterminiert, gueltig bis zum naechsten DeviceInfo).
+prepare $base@Number
+public methode DeviceInfo(_, base, temp, work, index, counter, slot, value, unit){
+    $work: DevCount
+    compare ($base >= $work) goto_true Bad
+    $index: $base
+    $base: Devs[$index]
+    Arg[0]: $base
+    $base: 1 $temp: 1600
+    call ArgP(_, base, temp)
+    $base: F_GET_PROPS
+    call Cf(_, base)
+    $base: 1608
+    call Peek32(_, base)
+    $slot: _
+    $base: 1616
+    call Peek32(_, base)
+    $counter: _
+    $work: $slot
+    $pTemp: Sc
+    $temp +: 1620
+    set_carry
+    return
+
+        ->Bad
+    $counter: 1001
+    unset_carry
+}
+
+// LoadShader: schreibt den Shader (SPIR-V) in das Feld Spirv (die Deklarationszeile waere zu lang fuer eine Startliste).
+private methode LoadShader(_, base, temp, work, index, counter, slot, value, unit){
+    Spirv[0]: 119734787
+    Spirv[1]: 65536
+    Spirv[2]: 524299
+    Spirv[3]: 80
+    Spirv[4]: 0
+    Spirv[5]: 131089
+    Spirv[6]: 1
+    Spirv[7]: 393227
+    Spirv[8]: 1
+    Spirv[9]: 1280527431
+    Spirv[10]: 1685353262
+    Spirv[11]: 808793134
+    Spirv[12]: 0
+    Spirv[13]: 196622
+    Spirv[14]: 0
+    Spirv[15]: 1
+    Spirv[16]: 393231
+    Spirv[17]: 5
+    Spirv[18]: 4
+    Spirv[19]: 1852399981
+    Spirv[20]: 0
+    Spirv[21]: 11
+    Spirv[22]: 393232
+    Spirv[23]: 4
+    Spirv[24]: 17
+    Spirv[25]: 64
+    Spirv[26]: 1
+    Spirv[27]: 1
+    Spirv[28]: 196611
+    Spirv[29]: 2
+    Spirv[30]: 450
+    Spirv[31]: 262149
+    Spirv[32]: 4
+    Spirv[33]: 1852399981
+    Spirv[34]: 0
+    Spirv[35]: 196613
+    Spirv[36]: 8
+    Spirv[37]: 105
+    Spirv[38]: 524293
+    Spirv[39]: 11
+    Spirv[40]: 1197436007
+    Spirv[41]: 1633841004
+    Spirv[42]: 1986939244
+    Spirv[43]: 1952539503
+    Spirv[44]: 1231974249
+    Spirv[45]: 68
+    Spirv[46]: 196613
+    Spirv[47]: 17
+    Spirv[48]: 80
+    Spirv[49]: 262150
+    Spirv[50]: 17
+    Spirv[51]: 0
+    Spirv[52]: 110
+    Spirv[53]: 327686
+    Spirv[54]: 17
+    Spirv[55]: 1
+    Spirv[56]: 1853190002
+    Spirv[57]: 29540
+    Spirv[58]: 196613
+    Spirv[59]: 19
+    Spirv[60]: 112
+    Spirv[61]: 196613
+    Spirv[62]: 30
+    Spirv[63]: 120
+    Spirv[64]: 196613
+    Spirv[65]: 32
+    Spirv[66]: 28233
+    Spirv[67]: 262150
+    Spirv[68]: 32
+    Spirv[69]: 0
+    Spirv[70]: 97
+    Spirv[71]: 196613
+    Spirv[72]: 34
+    Spirv[73]: 0
+    Spirv[74]: 196613
+    Spirv[75]: 39
+    Spirv[76]: 114
+    Spirv[77]: 196613
+    Spirv[78]: 71
+    Spirv[79]: 7632207
+    Spirv[80]: 262150
+    Spirv[81]: 71
+    Spirv[82]: 0
+    Spirv[83]: 98
+    Spirv[84]: 196613
+    Spirv[85]: 73
+    Spirv[86]: 0
+    Spirv[87]: 262215
+    Spirv[88]: 11
+    Spirv[89]: 11
+    Spirv[90]: 28
+    Spirv[91]: 196679
+    Spirv[92]: 17
+    Spirv[93]: 2
+    Spirv[94]: 327752
+    Spirv[95]: 17
+    Spirv[96]: 0
+    Spirv[97]: 35
+    Spirv[98]: 0
+    Spirv[99]: 327752
+    Spirv[100]: 17
+    Spirv[101]: 1
+    Spirv[102]: 35
+    Spirv[103]: 4
+    Spirv[104]: 262215
+    Spirv[105]: 31
+    Spirv[106]: 6
+    Spirv[107]: 4
+    Spirv[108]: 196679
+    Spirv[109]: 32
+    Spirv[110]: 3
+    Spirv[111]: 262216
+    Spirv[112]: 32
+    Spirv[113]: 0
+    Spirv[114]: 24
+    Spirv[115]: 327752
+    Spirv[116]: 32
+    Spirv[117]: 0
+    Spirv[118]: 35
+    Spirv[119]: 0
+    Spirv[120]: 196679
+    Spirv[121]: 34
+    Spirv[122]: 24
+    Spirv[123]: 262215
+    Spirv[124]: 34
+    Spirv[125]: 33
+    Spirv[126]: 0
+    Spirv[127]: 262215
+    Spirv[128]: 34
+    Spirv[129]: 34
+    Spirv[130]: 0
+    Spirv[131]: 262215
+    Spirv[132]: 70
+    Spirv[133]: 6
+    Spirv[134]: 4
+    Spirv[135]: 196679
+    Spirv[136]: 71
+    Spirv[137]: 3
+    Spirv[138]: 327752
+    Spirv[139]: 71
+    Spirv[140]: 0
+    Spirv[141]: 35
+    Spirv[142]: 0
+    Spirv[143]: 262215
+    Spirv[144]: 73
+    Spirv[145]: 33
+    Spirv[146]: 1
+    Spirv[147]: 262215
+    Spirv[148]: 73
+    Spirv[149]: 34
+    Spirv[150]: 0
+    Spirv[151]: 262215
+    Spirv[152]: 79
+    Spirv[153]: 11
+    Spirv[154]: 25
+    Spirv[155]: 131091
+    Spirv[156]: 2
+    Spirv[157]: 196641
+    Spirv[158]: 3
+    Spirv[159]: 2
+    Spirv[160]: 262165
+    Spirv[161]: 6
+    Spirv[162]: 32
+    Spirv[163]: 0
+    Spirv[164]: 262176
+    Spirv[165]: 7
+    Spirv[166]: 7
+    Spirv[167]: 6
+    Spirv[168]: 262167
+    Spirv[169]: 9
+    Spirv[170]: 6
+    Spirv[171]: 3
+    Spirv[172]: 262176
+    Spirv[173]: 10
+    Spirv[174]: 1
+    Spirv[175]: 9
+    Spirv[176]: 262203
+    Spirv[177]: 10
+    Spirv[178]: 11
+    Spirv[179]: 1
+    Spirv[180]: 262187
+    Spirv[181]: 6
+    Spirv[182]: 12
+    Spirv[183]: 0
+    Spirv[184]: 262176
+    Spirv[185]: 13
+    Spirv[186]: 1
+    Spirv[187]: 6
+    Spirv[188]: 262174
+    Spirv[189]: 17
+    Spirv[190]: 6
+    Spirv[191]: 6
+    Spirv[192]: 262176
+    Spirv[193]: 18
+    Spirv[194]: 9
+    Spirv[195]: 17
+    Spirv[196]: 262203
+    Spirv[197]: 18
+    Spirv[198]: 19
+    Spirv[199]: 9
+    Spirv[200]: 262165
+    Spirv[201]: 20
+    Spirv[202]: 32
+    Spirv[203]: 1
+    Spirv[204]: 262187
+    Spirv[205]: 20
+    Spirv[206]: 21
+    Spirv[207]: 0
+    Spirv[208]: 262176
+    Spirv[209]: 22
+    Spirv[210]: 9
+    Spirv[211]: 6
+    Spirv[212]: 131092
+    Spirv[213]: 25
+    Spirv[214]: 196637
+    Spirv[215]: 31
+    Spirv[216]: 6
+    Spirv[217]: 196638
+    Spirv[218]: 32
+    Spirv[219]: 31
+    Spirv[220]: 262176
+    Spirv[221]: 33
+    Spirv[222]: 2
+    Spirv[223]: 32
+    Spirv[224]: 262203
+    Spirv[225]: 33
+    Spirv[226]: 34
+    Spirv[227]: 2
+    Spirv[228]: 262176
+    Spirv[229]: 36
+    Spirv[230]: 2
+    Spirv[231]: 6
+    Spirv[232]: 262187
+    Spirv[233]: 20
+    Spirv[234]: 46
+    Spirv[235]: 1
+    Spirv[236]: 262187
+    Spirv[237]: 6
+    Spirv[238]: 50
+    Spirv[239]: 2654435769
+    Spirv[240]: 262187
+    Spirv[241]: 20
+    Spirv[242]: 54
+    Spirv[243]: 13
+    Spirv[244]: 262187
+    Spirv[245]: 20
+    Spirv[246]: 59
+    Spirv[247]: 17
+    Spirv[248]: 262187
+    Spirv[249]: 20
+    Spirv[250]: 64
+    Spirv[251]: 5
+    Spirv[252]: 196637
+    Spirv[253]: 70
+    Spirv[254]: 6
+    Spirv[255]: 196638
+    Spirv[256]: 71
+    Spirv[257]: 70
+    Spirv[258]: 262176
+    Spirv[259]: 72
+    Spirv[260]: 2
+    Spirv[261]: 71
+    Spirv[262]: 262203
+    Spirv[263]: 72
+    Spirv[264]: 73
+    Spirv[265]: 2
+    Spirv[266]: 262187
+    Spirv[267]: 6
+    Spirv[268]: 77
+    Spirv[269]: 64
+    Spirv[270]: 262187
+    Spirv[271]: 6
+    Spirv[272]: 78
+    Spirv[273]: 1
+    Spirv[274]: 393260
+    Spirv[275]: 9
+    Spirv[276]: 79
+    Spirv[277]: 77
+    Spirv[278]: 78
+    Spirv[279]: 78
+    Spirv[280]: 327734
+    Spirv[281]: 2
+    Spirv[282]: 4
+    Spirv[283]: 0
+    Spirv[284]: 3
+    Spirv[285]: 131320
+    Spirv[286]: 5
+    Spirv[287]: 262203
+    Spirv[288]: 7
+    Spirv[289]: 8
+    Spirv[290]: 7
+    Spirv[291]: 262203
+    Spirv[292]: 7
+    Spirv[293]: 30
+    Spirv[294]: 7
+    Spirv[295]: 262203
+    Spirv[296]: 7
+    Spirv[297]: 39
+    Spirv[298]: 7
+    Spirv[299]: 327745
+    Spirv[300]: 13
+    Spirv[301]: 14
+    Spirv[302]: 11
+    Spirv[303]: 12
+    Spirv[304]: 262205
+    Spirv[305]: 6
+    Spirv[306]: 15
+    Spirv[307]: 14
+    Spirv[308]: 196670
+    Spirv[309]: 8
+    Spirv[310]: 15
+    Spirv[311]: 262205
+    Spirv[312]: 6
+    Spirv[313]: 16
+    Spirv[314]: 8
+    Spirv[315]: 327745
+    Spirv[316]: 22
+    Spirv[317]: 23
+    Spirv[318]: 19
+    Spirv[319]: 21
+    Spirv[320]: 262205
+    Spirv[321]: 6
+    Spirv[322]: 24
+    Spirv[323]: 23
+    Spirv[324]: 327854
+    Spirv[325]: 25
+    Spirv[326]: 26
+    Spirv[327]: 16
+    Spirv[328]: 24
+    Spirv[329]: 196855
+    Spirv[330]: 28
+    Spirv[331]: 0
+    Spirv[332]: 262394
+    Spirv[333]: 26
+    Spirv[334]: 27
+    Spirv[335]: 28
+    Spirv[336]: 131320
+    Spirv[337]: 27
+    Spirv[338]: 65789
+    Spirv[339]: 131320
+    Spirv[340]: 28
+    Spirv[341]: 262205
+    Spirv[342]: 6
+    Spirv[343]: 35
+    Spirv[344]: 8
+    Spirv[345]: 393281
+    Spirv[346]: 36
+    Spirv[347]: 37
+    Spirv[348]: 34
+    Spirv[349]: 21
+    Spirv[350]: 35
+    Spirv[351]: 262205
+    Spirv[352]: 6
+    Spirv[353]: 38
+    Spirv[354]: 37
+    Spirv[355]: 196670
+    Spirv[356]: 30
+    Spirv[357]: 38
+    Spirv[358]: 196670
+    Spirv[359]: 39
+    Spirv[360]: 12
+    Spirv[361]: 131321
+    Spirv[362]: 40
+    Spirv[363]: 131320
+    Spirv[364]: 40
+    Spirv[365]: 262390
+    Spirv[366]: 42
+    Spirv[367]: 43
+    Spirv[368]: 0
+    Spirv[369]: 131321
+    Spirv[370]: 44
+    Spirv[371]: 131320
+    Spirv[372]: 44
+    Spirv[373]: 262205
+    Spirv[374]: 6
+    Spirv[375]: 45
+    Spirv[376]: 39
+    Spirv[377]: 327745
+    Spirv[378]: 22
+    Spirv[379]: 47
+    Spirv[380]: 19
+    Spirv[381]: 46
+    Spirv[382]: 262205
+    Spirv[383]: 6
+    Spirv[384]: 48
+    Spirv[385]: 47
+    Spirv[386]: 327856
+    Spirv[387]: 25
+    Spirv[388]: 49
+    Spirv[389]: 45
+    Spirv[390]: 48
+    Spirv[391]: 262394
+    Spirv[392]: 49
+    Spirv[393]: 41
+    Spirv[394]: 42
+    Spirv[395]: 131320
+    Spirv[396]: 41
+    Spirv[397]: 262205
+    Spirv[398]: 6
+    Spirv[399]: 51
+    Spirv[400]: 30
+    Spirv[401]: 327808
+    Spirv[402]: 6
+    Spirv[403]: 52
+    Spirv[404]: 51
+    Spirv[405]: 50
+    Spirv[406]: 196670
+    Spirv[407]: 30
+    Spirv[408]: 52
+    Spirv[409]: 262205
+    Spirv[410]: 6
+    Spirv[411]: 53
+    Spirv[412]: 30
+    Spirv[413]: 327876
+    Spirv[414]: 6
+    Spirv[415]: 55
+    Spirv[416]: 53
+    Spirv[417]: 54
+    Spirv[418]: 262205
+    Spirv[419]: 6
+    Spirv[420]: 56
+    Spirv[421]: 30
+    Spirv[422]: 327878
+    Spirv[423]: 6
+    Spirv[424]: 57
+    Spirv[425]: 56
+    Spirv[426]: 55
+    Spirv[427]: 196670
+    Spirv[428]: 30
+    Spirv[429]: 57
+    Spirv[430]: 262205
+    Spirv[431]: 6
+    Spirv[432]: 58
+    Spirv[433]: 30
+    Spirv[434]: 327874
+    Spirv[435]: 6
+    Spirv[436]: 60
+    Spirv[437]: 58
+    Spirv[438]: 59
+    Spirv[439]: 262205
+    Spirv[440]: 6
+    Spirv[441]: 61
+    Spirv[442]: 30
+    Spirv[443]: 327878
+    Spirv[444]: 6
+    Spirv[445]: 62
+    Spirv[446]: 61
+    Spirv[447]: 60
+    Spirv[448]: 196670
+    Spirv[449]: 30
+    Spirv[450]: 62
+    Spirv[451]: 262205
+    Spirv[452]: 6
+    Spirv[453]: 63
+    Spirv[454]: 30
+    Spirv[455]: 327876
+    Spirv[456]: 6
+    Spirv[457]: 65
+    Spirv[458]: 63
+    Spirv[459]: 64
+    Spirv[460]: 262205
+    Spirv[461]: 6
+    Spirv[462]: 66
+    Spirv[463]: 30
+    Spirv[464]: 327878
+    Spirv[465]: 6
+    Spirv[466]: 67
+    Spirv[467]: 66
+    Spirv[468]: 65
+    Spirv[469]: 196670
+    Spirv[470]: 30
+    Spirv[471]: 67
+    Spirv[472]: 131321
+    Spirv[473]: 43
+    Spirv[474]: 131320
+    Spirv[475]: 43
+    Spirv[476]: 262205
+    Spirv[477]: 6
+    Spirv[478]: 68
+    Spirv[479]: 39
+    Spirv[480]: 327808
+    Spirv[481]: 6
+    Spirv[482]: 69
+    Spirv[483]: 68
+    Spirv[484]: 46
+    Spirv[485]: 196670
+    Spirv[486]: 39
+    Spirv[487]: 69
+    Spirv[488]: 131321
+    Spirv[489]: 40
+    Spirv[490]: 131320
+    Spirv[491]: 42
+    Spirv[492]: 262205
+    Spirv[493]: 6
+    Spirv[494]: 74
+    Spirv[495]: 8
+    Spirv[496]: 262205
+    Spirv[497]: 6
+    Spirv[498]: 75
+    Spirv[499]: 30
+    Spirv[500]: 393281
+    Spirv[501]: 36
+    Spirv[502]: 76
+    Spirv[503]: 73
+    Spirv[504]: 21
+    Spirv[505]: 74
+    Spirv[506]: 196670
+    Spirv[507]: 76
+    Spirv[508]: 75
+    Spirv[509]: 65789
+    Spirv[510]: 65592
+}
+
+// Select: waehlt das Geraet $base, legt Geraet, Warteschlange, Shader, Pipeline und Befehlspuffer an.
+prepare $base@Number
+public methode Select(_, base, temp, work, index, counter, slot, value, unit){
+    $work: DevCount
+    compare ($base >= $work) goto_true BadDev
+    $index: $base
+    $base: Devs[$index]
+    Phys: $base
+
+    // Rechenwarteschlange suchen (VkQueueFamilyProperties: 24 Byte, queueFlags am Anfang, Bit 1 = COMPUTE)
+    $base: 512 $temp: 8
+    call Zero(_, base, temp)
+    $base: Phys
+    Arg[0]: $base
+    $base: 1 $temp: 512
+    call ArgP(_, base, temp)
+    Arg[2]: 0
+    $base: F_GET_QFAM
+    call Cf(_, base)
+    $base: 512
+    call Peek32(_, base)
+    $work: _
+    compare ($work > 8) goto_false QfCountOk
+    $work: 8
+        ->QfCountOk
+    $base: Phys
+    Arg[0]: $base
+    $base: 1 $temp: 512
+    call ArgP(_, base, temp)
+    $base: 2 $temp: 520
+    call ArgP(_, base, temp)
+    $base: F_GET_QFAM
+    call Cf(_, base)
+    $index: 0
+        ->QfLoop
+    compare ($index >= $work) goto_true NoQueue
+    $base: $index
+    $base *: 24
+    $base +: 520
+    call Peek32(_, base)
+    $temp: _
+    $temp &: 2
+    compare ($temp != 0) goto_true QfFound
+    $index++
+    goto QfLoop
+        ->QfFound
+    QFam: $index
+
+    // Logisches Geraet: VkDeviceQueueCreateInfo bei 0 (40 Byte), VkDeviceCreateInfo bei 128 (72 Byte), Prioritaet 1.0 bei 112
+    $base: 0 $temp: 256
+    call Zero(_, base, temp)
+    $base: 0 $temp: 2
+    call Poke32(_, base, temp)
+    $base: 20 $temp: QFam
+    call Poke32(_, base, temp)
+    $base: 24 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 32 $temp: 112
+    call PokeP(_, base, temp)
+    $base: 112 $temp: 0x3F800000
+    call Poke32(_, base, temp)
+    $base: 128 $temp: 3
+    call Poke32(_, base, temp)
+    $base: 148 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 152 $temp: 0
+    call PokeP(_, base, temp)
+    $base: Phys
+    Arg[0]: $base
+    $base: 1 $temp: 128
+    call ArgP(_, base, temp)
+    Arg[2]: 0
+    $pBase: Dev
+    Arg[3]: $base
+    $base: F_CREATE_DEVICE
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    // Warteschlange holen
+    $base: Dev
+    Arg[0]: $base
+    $base: QFam
+    Arg[1]: $base
+    Arg[2]: 0
+    $pBase: Queue
+    Arg[3]: $base
+    $base: F_GET_QUEUE
+    call Cf(_, base)
+
+    // Speichertypen merken (VkPhysicalDeviceMemoryProperties, 520 Byte, bei 1024)
+    $base: Phys
+    Arg[0]: $base
+    $base: 1 $temp: 1024
+    call ArgP(_, base, temp)
+    $base: F_GET_MEMPROPS
+    call Cf(_, base)
+
+    call LoadShader(_, base, temp, work, index, counter, slot, value, unit)
+
+    // Shader-Modul: VkShaderModuleCreateInfo bei 0 (40 Byte)
+    $base: 0 $temp: 64
+    call Zero(_, base, temp)
+    $base: 0 $temp: 16
+    call Poke32(_, base, temp)
+    $base: 24 $temp: SPIRV_BYTES
+    call Poke64(_, base, temp)
+    $base: 32
+    $pTemp: Spirv
+    call Poke64(_, base, temp)
+    $base: Dev
+    Arg[0]: $base
+    $base: 1 $temp: 0
+    call ArgP(_, base, temp)
+    Arg[2]: 0
+    $pBase: ShaderMod
+    Arg[3]: $base
+    $base: F_CREATE_SHADER
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    // Deskriptor-Layout: zwei Bindungen (VkDescriptorSetLayoutBinding, 24 Byte) bei 0 und 24, Info bei 64
+    //   Bindung: binding, Typ 7 = STORAGE_BUFFER, Anzahl 1, Stufe 0x20 = COMPUTE
+    $base: 0 $temp: 128
+    call Zero(_, base, temp)
+    $base: 0 $temp: 0
+    call Poke32(_, base, temp)
+    $base: 4 $temp: 7
+    call Poke32(_, base, temp)
+    $base: 8 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 12 $temp: 0x20
+    call Poke32(_, base, temp)
+    $base: 24 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 28 $temp: 7
+    call Poke32(_, base, temp)
+    $base: 32 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 36 $temp: 0x20
+    call Poke32(_, base, temp)
+    $base: 64 $temp: 32
+    call Poke32(_, base, temp)
+    $base: 84 $temp: 2
+    call Poke32(_, base, temp)
+    $base: 88 $temp: 0
+    call PokeP(_, base, temp)
+    $base: Dev
+    Arg[0]: $base
+    $base: 1 $temp: 64
+    call ArgP(_, base, temp)
+    Arg[2]: 0
+    $pBase: DsLayout
+    Arg[3]: $base
+    $base: F_CREATE_DSLAYOUT
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    // Pipeline-Layout: Push-Konstanten (VkPushConstantRange bei 0: Stufe 0x20, Versatz 0, Groesse 8), Info bei 32 (48 Byte)
+    $base: 0 $temp: 128
+    call Zero(_, base, temp)
+    $base: 0 $temp: 0x20
+    call Poke32(_, base, temp)
+    $base: 8 $temp: 8
+    call Poke32(_, base, temp)
+    $base: 32 $temp: 30
+    call Poke32(_, base, temp)
+    $base: 52 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 56
+    $pTemp: DsLayout
+    call Poke64(_, base, temp)
+    $base: 64 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 72 $temp: 0
+    call PokeP(_, base, temp)
+    $base: Dev
+    Arg[0]: $base
+    $base: 1 $temp: 32
+    call ArgP(_, base, temp)
+    Arg[2]: 0
+    $pBase: PipeLayout
+    Arg[3]: $base
+    $base: F_CREATE_PIPELAYOUT
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    // Compute-Pipeline: VkComputePipelineCreateInfo bei 0 (96 Byte); Stufe bei 24; der Name "main" bei 128
+    $base: 0 $temp: 256
+    call Zero(_, base, temp)
+    $base: 0 $temp: 29
+    call Poke32(_, base, temp)
+    $base: 24 $temp: 18
+    call Poke32(_, base, temp)
+    $base: 44 $temp: 0x20
+    call Poke32(_, base, temp)
+    $base: 48 $temp: ShaderMod
+    call Poke64(_, base, temp)
+    $base: 56 $temp: 128
+    call PokeP(_, base, temp)
+    $base: 128 $temp: 0x6E69616D
+    call Poke32(_, base, temp)
+    $base: 72 $temp: PipeLayout
+    call Poke64(_, base, temp)
+    $base: 88 $temp: 0xFFFFFFFF
+    call Poke32(_, base, temp)
+    $base: Dev
+    Arg[0]: $base
+    Arg[1]: 0
+    Arg[2]: 1
+    $base: 3 $temp: 0
+    call ArgP(_, base, temp)
+    Arg[4]: 0
+    $pBase: Pipe
+    Arg[5]: $base
+    $base: F_CREATE_PIPELINE
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    // Deskriptor-Pool: VkDescriptorPoolSize bei 0 (Typ 7, Anzahl 2), Info bei 16 (40 Byte): maxSets 1
+    $base: 0 $temp: 128
+    call Zero(_, base, temp)
+    $base: 0 $temp: 7
+    call Poke32(_, base, temp)
+    $base: 4 $temp: 2
+    call Poke32(_, base, temp)
+    $base: 16 $temp: 33
+    call Poke32(_, base, temp)
+    $base: 36 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 40 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 48 $temp: 0
+    call PokeP(_, base, temp)
+    $base: Dev
+    Arg[0]: $base
+    $base: 1 $temp: 16
+    call ArgP(_, base, temp)
+    Arg[2]: 0
+    $pBase: DPool
+    Arg[3]: $base
+    $base: F_CREATE_DPOOL
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    // Deskriptor-Satz: VkDescriptorSetAllocateInfo bei 0 (40 Byte)
+    $base: 0 $temp: 64
+    call Zero(_, base, temp)
+    $base: 0 $temp: 34
+    call Poke32(_, base, temp)
+    $base: 16 $temp: DPool
+    call Poke64(_, base, temp)
+    $base: 24 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 32
+    $pTemp: DsLayout
+    call Poke64(_, base, temp)
+    $base: Dev
+    Arg[0]: $base
+    $base: 1 $temp: 0
+    call ArgP(_, base, temp)
+    $pBase: DSet
+    Arg[2]: $base
+    $base: F_ALLOC_DSET
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    // Befehls-Pool (Flag 2: einzelne Puffer duerfen zurueckgesetzt werden) und ein Befehlspuffer
+    $base: 0 $temp: 64
+    call Zero(_, base, temp)
+    $base: 0 $temp: 39
+    call Poke32(_, base, temp)
+    $base: 16 $temp: 2
+    call Poke32(_, base, temp)
+    $base: 20 $temp: QFam
+    call Poke32(_, base, temp)
+    $base: Dev
+    Arg[0]: $base
+    $base: 1 $temp: 0
+    call ArgP(_, base, temp)
+    Arg[2]: 0
+    $pBase: CPool
+    Arg[3]: $base
+    $base: F_CREATE_CPOOL
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    $base: 0 $temp: 64
+    call Zero(_, base, temp)
+    $base: 0 $temp: 40
+    call Poke32(_, base, temp)
+    $base: 16 $temp: CPool
+    call Poke64(_, base, temp)
+    $base: 28 $temp: 1
+    call Poke32(_, base, temp)
+    $base: Dev
+    Arg[0]: $base
+    $base: 1 $temp: 0
+    call ArgP(_, base, temp)
+    $pBase: Cmd
+    Arg[2]: $base
+    $base: F_ALLOC_CMD
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+    set_carry
+    return
+
+        ->BadDev
+    $counter: 1001
+    unset_carry
+    return
+
+        ->NoQueue
+    $counter: 1002
+    unset_carry
+    return
+
+        ->Failed
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    unset_carry
+}
+
+// ── Puffer ──────────────────────────────────────────────────────────────────────────────────────
+
+// Alloc: legt einen Puffer mit $base Byte an, fuer CPU und GPU sichtbar (und von der CPU eingeblendet). Ergebnis: $counter = handle (1 bis 8).
+prepare $base@Bytes
+public methode Alloc(_, base, temp, work, index, counter, slot, value, unit){
+    $work: BufCount
+    compare ($work >= MAX_BUFS) goto_true TooMany
+    Want: $base
+
+    // VkBufferCreateInfo bei 0 (56 Byte): Groesse, Nutzung 0x20 = STORAGE_BUFFER
+    $base: 0 $temp: 64
+    call Zero(_, base, temp)
+    $base: 0 $temp: 12
+    call Poke32(_, base, temp)
+    $base: 24 $temp: Want
+    call Poke64(_, base, temp)
+    $base: 32 $temp: 0x20
+    call Poke32(_, base, temp)
+    $base: Dev
+    Arg[0]: $base
+    $base: 1 $temp: 0
+    call ArgP(_, base, temp)
+    Arg[2]: 0
+    $pBase: TmpA
+    Arg[3]: $base
+    $base: F_CREATE_BUFFER
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    // Speicherbedarf (VkMemoryRequirements bei 256: Groesse, Ausrichtung, erlaubte Typen)
+    $base: Dev
+    Arg[0]: $base
+    $base: TmpA
+    Arg[1]: $base
+    $base: 2 $temp: 256
+    call ArgP(_, base, temp)
+    $base: F_GET_BUFREQ
+    call Cf(_, base)
+
+    // Speichertyp: sichtbar fuer die CPU (Bit 1) und gleichgehalten (Bit 2), erlaubt fuer den Puffer
+    $base: 1024
+    call Peek32(_, base)
+    $work: _
+    $base: 272
+    call Peek32(_, base)
+    $value: _
+    $index: 0
+    $unit: 1
+        ->MtLoop
+    compare ($index >= $work) goto_true NoMemory
+    $temp: $value
+    $temp &: $unit
+    compare ($temp = 0) goto_true MtNext
+    $base: $index
+    $base *: 8
+    $base +: 1028
+    call Peek32(_, base)
+    $temp: _
+    $temp &: 6
+    compare ($temp = 6) goto_true MtFound
+        ->MtNext
+    $index++
+    $unit +: $unit
+    goto MtLoop
+        ->MtFound
+
+    // Speicher anlegen: VkMemoryAllocateInfo bei 0 (32 Byte)
+    $slot: $index
+    $base: 256
+    call Peek64(_, base)
+    Want: _
+    $base: 0 $temp: 64
+    call Zero(_, base, temp)
+    $base: 0 $temp: 5
+    call Poke32(_, base, temp)
+    $base: 16 $temp: Want
+    call Poke64(_, base, temp)
+    $base: 24 $temp: $slot
+    call Poke32(_, base, temp)
+    $base: Dev
+    Arg[0]: $base
+    $base: 1 $temp: 0
+    call ArgP(_, base, temp)
+    Arg[2]: 0
+    $pBase: TmpB
+    Arg[3]: $base
+    $base: F_ALLOC_MEM
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    // Puffer an den Speicher binden
+    $base: Dev
+    Arg[0]: $base
+    $base: TmpA
+    Arg[1]: $base
+    $base: TmpB
+    Arg[2]: $base
+    Arg[3]: 0
+    $base: F_BIND_BUF
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    // In den Speicher der CPU einblenden (VK_WHOLE_SIZE = alle Bits 1)
+    $base: Dev
+    Arg[0]: $base
+    $base: TmpB
+    Arg[1]: $base
+    Arg[2]: 0
+    $base: 0
+    $base -: 1
+    Arg[3]: $base
+    Arg[4]: 0
+    $pBase: TmpC
+    Arg[5]: $base
+    $base: F_MAP_MEM
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    $index: BufCount
+    $base: TmpA
+    BufH[$index]: $base
+    $base: TmpB
+    MemH[$index]: $base
+    $base: TmpC
+    MapP[$index]: $base
+    $index++
+    BufCount: $index
+    $counter: $index
+    set_carry
+    return
+
+        ->TooMany
+    $counter: 1004
+    unset_carry
+    return
+
+        ->NoMemory
+    $counter: 1003
+    unset_carry
+    return
+
+        ->Failed
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    unset_carry
+}
+
+// Pointer: $base = handle. Ergebnis: $counter = Adresse des Puffers im Speicher der CPU.
+prepare $base@Handle
+public methode Pointer(_, base, temp, work, index, counter, slot, value, unit){
+    compare ($base = 0) goto_true Bad
+    $work: BufCount
+    compare ($base > $work) goto_true Bad
+    $index: $base
+    $index -: 1
+    $counter: MapP[$index]
+    set_carry
+    return
+
+        ->Bad
+    $counter: 1005
+    unset_carry
+}
+
+// ── Rechnen ─────────────────────────────────────────────────────────────────────────────────────
+
+// Mix: mischt $work Zahlen aus Puffer $base in Puffer $temp, $index Runden (1 bis 16). Wartet auf das Ende.
+// Zahlen: 1 bis 4194240 (Obergrenze 65535 Gruppen zu 64). Die Puffer brauchen mindestens 4 Byte je Zahl (nicht geprueft).
+prepare $base@Input, $temp@Output, $work@Count, $index@Rounds
+public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
+    compare ($base = 0) goto_true Bad
+    compare ($temp = 0) goto_true Bad
+    compare ($work = 0) goto_true Bad
+    compare ($index = 0) goto_true Bad
+    compare ($index > 16) goto_true Bad
+    compare ($work > 4194240) goto_true Bad
+    $value: BufCount
+    compare ($base > $value) goto_true Bad
+    compare ($temp > $value) goto_true Bad
+    Want: $work
+    TmpC: $index
+    $slot: $base
+    $slot -: 1
+    $base: BufH[$slot]
+    TmpA: $base
+    $slot: $temp
+    $slot -: 1
+    $base: BufH[$slot]
+    TmpB: $base
+
+    // Deskriptoren: zwei VkDescriptorBufferInfo (24 Byte) bei 0 und 24, zwei VkWriteDescriptorSet (64 Byte) bei 64 und 128
+    $base: 0 $temp: 256
+    call Zero(_, base, temp)
+    $base: 0 $temp: TmpA
+    call Poke64(_, base, temp)
+    $base: 16 $temp: 0
+    $temp -: 1
+    call Poke64(_, base, temp)
+    $base: 24 $temp: TmpB
+    call Poke64(_, base, temp)
+    $base: 40 $temp: 0
+    $temp -: 1
+    call Poke64(_, base, temp)
+
+    $base: 64 $temp: 35
+    call Poke32(_, base, temp)
+    $base: 80 $temp: DSet
+    call Poke64(_, base, temp)
+    $base: 88 $temp: 0
+    call Poke32(_, base, temp)
+    $base: 96 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 100 $temp: 7
+    call Poke32(_, base, temp)
+    $base: 112 $temp: 0
+    call PokeP(_, base, temp)
+
+    $base: 128 $temp: 35
+    call Poke32(_, base, temp)
+    $base: 144 $temp: DSet
+    call Poke64(_, base, temp)
+    $base: 152 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 160 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 164 $temp: 7
+    call Poke32(_, base, temp)
+    $base: 176 $temp: 24
+    call PokeP(_, base, temp)
+
+    $base: Dev
+    Arg[0]: $base
+    Arg[1]: 2
+    $base: 2 $temp: 64
+    call ArgP(_, base, temp)
+    Arg[3]: 0
+    Arg[4]: 0
+    $base: F_UPDATE_DSET
+    call Cf(_, base)
+
+    // Befehlspuffer neu aufnehmen
+    $base: Cmd
+    Arg[0]: $base
+    Arg[1]: 0
+    $base: F_RESET_CMD
+    call Cf(_, base)
+
+    $base: 256 $temp: 64
+    call Zero(_, base, temp)
+    $base: 256 $temp: 42
+    call Poke32(_, base, temp)
+    $base: 272 $temp: 1
+    call Poke32(_, base, temp)
+    $base: Cmd
+    Arg[0]: $base
+    $base: 1 $temp: 256
+    call ArgP(_, base, temp)
+    $base: F_BEGIN_CMD
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    $base: Cmd
+    Arg[0]: $base
+    Arg[1]: 1
+    $base: Pipe
+    Arg[2]: $base
+    $base: F_CMD_BIND_PIPE
+    call Cf(_, base)
+
+    $base: Cmd
+    Arg[0]: $base
+    Arg[1]: 1
+    $base: PipeLayout
+    Arg[2]: $base
+    Arg[3]: 0
+    Arg[4]: 1
+    $pBase: DSet
+    Arg[5]: $base
+    Arg[6]: 0
+    Arg[7]: 0
+    $base: F_CMD_BIND_DSET
+    call Cf(_, base)
+
+    // Push-Konstanten: { Anzahl der Zahlen, Runden } bei 512
+    $base: 512 $temp: Want
+    call Poke32(_, base, temp)
+    $base: 516 $temp: TmpC
+    call Poke32(_, base, temp)
+    $base: Cmd
+    Arg[0]: $base
+    $base: PipeLayout
+    Arg[1]: $base
+    Arg[2]: 0x20
+    Arg[3]: 0
+    Arg[4]: 8
+    $base: 5 $temp: 512
+    call ArgP(_, base, temp)
+    $base: F_CMD_PUSH
+    call Cf(_, base)
+
+    // Gruppen zu 64 Zahlen
+    $base: Want
+    $base +: 63
+    $base >>: 6
+    $work: $base
+    $base: Cmd
+    Arg[0]: $base
+    Arg[1]: $work
+    Arg[2]: 1
+    Arg[3]: 1
+    $base: F_CMD_DISPATCH
+    call Cf(_, base)
+
+    $base: Cmd
+    Arg[0]: $base
+    $base: F_END_CMD
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    // Abschicken (VkSubmitInfo bei 256, 72 Byte) und warten
+    $base: 256 $temp: 128
+    call Zero(_, base, temp)
+    $base: 256 $temp: 4
+    call Poke32(_, base, temp)
+    $base: 296 $temp: 1
+    call Poke32(_, base, temp)
+    $base: 304
+    $pTemp: Cmd
+    call Poke64(_, base, temp)
+    $base: Queue
+    Arg[0]: $base
+    Arg[1]: 1
+    $base: 2 $temp: 256
+    call ArgP(_, base, temp)
+    Arg[3]: 0
+    $base: F_SUBMIT
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+
+    $base: Queue
+    Arg[0]: $base
+    $base: F_WAIT_IDLE
+    call Cf(_, base)
+    $base: _
+    compare ($base != 0) goto_true Failed
+    set_carry
+    return
+
+        ->Bad
+    $counter: 1005
+    unset_carry
+    return
+
+        ->Failed
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    unset_carry
+}
+
+// Close: gibt die Vulkan-Instanz frei (die Objekte darunter raeumt das Betriebssystem beim Beenden ab).
+public methode Close(_, base, temp, work, index, counter, slot, value, unit){
+    $base: Inst
+    Arg[0]: $base
+    Arg[1]: 0
+    $base: F_DESTROY_INSTANCE
+    call Cf(_, base)
+}
+

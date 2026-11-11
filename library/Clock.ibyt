@@ -1,0 +1,173 @@
+// Clock - Zeit, Lautsprecher und Zufall fuer BareMetal-Spiele (nur mit ibyt_bare und ibyt_app)
+//
+// Zeit:      Der PIT-Zaehler (Kanal 0, 1,193182 MHz) wird auf 65536 Takte je Umlauf gestellt und bei jedem Aufruf von Ms gelesen.
+//            Die Differenz zum letzten Lesen wird aufsummiert. Das gilt, solange Ms mindestens alle 50 ms aufgerufen wird.
+//            Ms liefert die Millisekunden seit Init. Keine Unterbrechungen, keine Eichung gegen den TSC noetig.
+// Ton:       Der PC-Lautsprecher (PIT-Kanal 2, Port 0x61) spielt Toene aus einer kleinen Warteschlange (bis zu 15 Toene).
+//            Tone legt einen Ton an (Frequenz in Hz, 0 = Pause; Dauer in ms), Pump (jede Runde aufrufen) schaltet weiter.
+//            Manche Laptops haben keinen Lautsprecher: dann bleibt es still, das Spiel laeuft trotzdem.
+// Zufall:    Rand liefert eine Zahl von 0 bis base-1 (xorshift, Startwert aus dem TSC).
+
+needs ibyt_bare
+
+private int64 Ticks: 0         // PIT-Takte seit Init
+private int64 LastCnt: 0       // Zaehlerstand beim letzten Lesen
+private int64 SndEnd: 0        // Zeit (ms), zu der der laufende Ton endet; 0 = kein Ton
+private int64 QHead: 0
+private int64 QTail: 0
+private int64 QBuf[32]         // Paare (Frequenz, Dauer in ms); 16 Plaetze, einer bleibt frei
+private int64 RandState: 0x2545F4914F6CDD1D
+
+// Init: Zaehler stellen (Betriebsart 2, Teiler 65536), Zeit auf 0, Zufall mischen, Lautsprecher aus.
+public asm methode Init(_){
+    mov  al, 0x34
+    out  0x43, al
+    xor  eax, eax
+    out  0x40, al
+    out  0x40, al
+    xor  eax, eax
+    out  0x43, al
+    in   al, 0x40
+    mov  cl, al
+    in   al, 0x40
+    mov  ch, al
+    movzx ecx, cx
+    mov  [Clock_LastCnt], rcx
+    mov  qword [Clock_Ticks], 0
+    mov  qword [Clock_SndEnd], 0
+    mov  qword [Clock_QHead], 0
+    mov  qword [Clock_QTail], 0
+    rdtsc
+    shl  rdx, 32
+    or   rax, rdx
+    xor  [Clock_RandState], rax
+    in   al, 0x61
+    and  al, 0xFC
+    out  0x61, al
+    ret
+}
+
+// Ms: rax = Millisekunden seit Init. Verändert: rax, rcx, rdx.
+public asm methode Ms(_){
+    xor  eax, eax
+    out  0x43, al
+    in   al, 0x40
+    mov  cl, al
+    in   al, 0x40
+    mov  ch, al
+    movzx ecx, cx
+    mov  rax, [Clock_LastCnt]
+    sub  eax, ecx
+    and  eax, 0xFFFF
+    mov  [Clock_LastCnt], rcx
+    add  rax, [Clock_Ticks]
+    mov  [Clock_Ticks], rax
+    mov  ecx, 1000
+    mul  rcx
+    mov  ecx, 1193182
+    div  rcx
+    ret
+}
+
+// Rand: $base = n -> $counter = Zahl von 0 bis n-1. Verändert: rax, rcx, rdx, r11.
+prepare $base@Limit
+public asm methode Rand(solid base, focus counter){
+    mov  rax, [Clock_RandState]
+    mov  rcx, rax
+    shl  rcx, 13
+    xor  rax, rcx
+    mov  rcx, rax
+    shr  rcx, 7
+    xor  rax, rcx
+    mov  rcx, rax
+    shl  rcx, 17
+    xor  rax, rcx
+    mov  [Clock_RandState], rax
+    shr  rax, 11
+    xor  edx, edx
+    mov  r11, r14
+    test r11, r11
+    jz   .Clock_Rand_zero
+    div  r11
+    mov  r12, rdx
+    ret
+.Clock_Rand_zero:
+    xor  r12d, r12d
+    ret
+}
+
+// Tone: $base = Frequenz in Hz (0 = Pause), $work = Dauer in ms. Reiht den Ton ein (ist die Warteschlange voll, wird er verworfen).
+prepare $base@Hz, $work@Ms
+public asm methode Tone(solid base, solid work){
+    mov  rax, [Clock_QTail]
+    lea  rcx, [rax + 1]
+    and  ecx, 15
+    cmp  rcx, [Clock_QHead]
+    je   .Clock_Tone_full
+    shl  rax, 4
+    lea  rdx, [Clock_QBuf]
+    mov  [rdx + rax], r14
+    mov  [rdx + rax + 8], rbx
+    mov  [Clock_QTail], rcx
+.Clock_Tone_full:
+    ret
+}
+
+// Pump: in jeder Spielrunde aufrufen. Beendet abgelaufene Toene und startet den naechsten aus der Warteschlange.
+public asm methode Pump(solid base){
+    push r14
+    call Clock_Ms
+    mov  r11, rax                       ; jetzt
+    mov  rax, [Clock_SndEnd]
+    test rax, rax
+    jz   .Clock_Pump_next
+    cmp  r11, rax
+    jb   .Clock_Pump_done
+    in   al, 0x61                       ; Ton zu Ende: Lautsprecher aus
+    and  al, 0xFC
+    out  0x61, al
+    mov  qword [Clock_SndEnd], 0
+.Clock_Pump_next:
+    mov  rax, [Clock_QHead]
+    cmp  rax, [Clock_QTail]
+    je   .Clock_Pump_done
+    shl  rax, 4
+    lea  rdx, [Clock_QBuf]
+    mov  rcx, [rdx + rax]               ; Frequenz
+    mov  rax, [rdx + rax + 8]           ; Dauer
+    add  r11, rax
+    mov  [Clock_SndEnd], r11
+    mov  rax, [Clock_QHead]
+    inc  eax
+    and  eax, 15
+    mov  [Clock_QHead], rax
+    test rcx, rcx
+    jz   .Clock_Pump_done               ; Pause: nur warten
+    mov  eax, 1193182
+    xor  edx, edx
+    div  rcx
+    mov  rcx, rax                       ; Teiler
+    mov  al, 0xB6
+    out  0x43, al
+    mov  al, cl
+    out  0x42, al
+    mov  al, ch
+    out  0x42, al
+    in   al, 0x61
+    or   al, 3
+    out  0x61, al
+.Clock_Pump_done:
+    pop  r14
+    ret
+}
+
+// Silence: Lautsprecher aus, Warteschlange leeren.
+public asm methode Silence(_){
+    in   al, 0x61
+    and  al, 0xFC
+    out  0x61, al
+    mov  qword [Clock_SndEnd], 0
+    mov  qword [Clock_QHead], 0
+    mov  qword [Clock_QTail], 0
+    ret
+}

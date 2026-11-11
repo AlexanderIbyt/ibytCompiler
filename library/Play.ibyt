@@ -1,0 +1,855 @@
+// Play — Spielverwaltung fuer BareMetal-Spiele: Tastenlenkung, Spieltakt, weiche Bewegung, Kachelkarte zeichnen (nur Aenderungen).
+//
+// Aufgabe:    Nimmt dem Spiel (Main.ibyt) alles ab, was bei jedem Kachelspiel gleich ist: Ein Spielfeld aus Kacheln wird nur dort neu
+//             gezeichnet, wo sich etwas aendert. Figuren, die sich in einem Takt von Feld zu Feld bewegen, gleiten im Zwischenraum
+//             der Takte weich (Zwischenpositionen mit Lerp). Gehaltene Tasten laufen erst nach kurzer Verzoegerung los, ein Antippen
+//             bewegt genau ein Feld; haengende Tasten (verlorenes Loslassen) verlieren nach kurzer Zeit ihre Wirkung.
+// Benutzen:   import <BasicBare.ibyt> <Keyboard.ibyt> <Bios.ibyt> <Paging.ibyt> <Vbe.ibyt> <Gfx.ibyt> <Clock.ibyt> <Game.ibyt> <Play.ibyt>
+//             Einmal:     prepare $base: Karte, $work: Spalten, $temp: Zeilen call Play.Setup(...)     Karte = Bytes, ein Byte je Feld
+//                         prepare $base: x, $work: y, $temp: Kachelgroesse call Play.Origin(...)     linke obere Ecke der Karte
+//                         (Kacheln kommen aus Game.Sheet; Kachel Nr. n-1 gehoert zum Kartenwert n, Wert 0 = leer)
+//             Je Bild:    prepare $base: Tasten, $work: gehalten call Play.Begin(...)                  (Game.Poll und Game.Held liefern beides)
+//                         prepare $base: 130 call Play.TickDue(...)  → $counter = 1: ein neuer Spieltakt beginnt
+//                         Ein Takt:   call Play.MoveEnd(...)          die Bewegungen des letzten Taktes abschliessen
+//                                     call Play.Dir(...)              → $base = gewaehlte Richtung (GK_LEFT..GK_DOWN) + GK_FIRE
+//                                     ... Spielregeln; jede Bewegung melden mit prepare $base: von, $work: nach, $temp: Kachel call Play.MoveAdd(...)
+//                                     call Play.MoveMark(...)
+//                         call Play.Draw(...)                         geaenderte Felder zeichnen (nach der Anzeige, vor Game.Frame)
+//                         call Play.MoveDraw(...)                     bewegte Figuren weich zeichnen (jedes Bild)
+// Sprites:    Kacheln als Text zeichnen (Pixelbild in Buchstaben, wird auf die Kachelgroesse skaliert):
+//                         prepare $pBase: Blatt, $work: Kachelgroesse, $temp: Anzahl call Play.SheetBegin(...)     Blatt loeschen (Platz: Anzahl * Groesse * Groesse Pixel)
+//                         prepare $base: Zeichen, $work: 0xRRGGBB call Play.Pal(...)                          Farbe eines Buchstabens ('.' = durchsichtig)
+//                         call Play.SpriteBegin(...)
+//                         prepare $pTemp: "...." call Play.SpriteRow(...)      eine Bildzeile (so viele Zeilen wie Spalten, hoechstens 32 x 32)
+//                         prepare $base: Kachel call Play.SpriteEnd(...)       Bild auf die Kachel
+//                         prepare $base: von, $work: nach call Play.SpriteCopy(...) / Play.SpriteFlip(...)    Kachel kopieren / spiegeln
+//             Dann Game.Sheet mit dem Blatt (Breite = Anzahl * Groesse).
+// Tafeln:     prepare $base: y, $work: Hoehe call Play.Panel(...)                                             dunkle Tafel mit Rahmen, mittig
+//             prepare $base: y, $work: Groesse, $pTemp: "Text", $value: 0xRRGGBB call Play.TextCenter(...)      Text mittig
+// Hinweise:   Felder werden mit Index = Zeile * Spalten + Spalte angegeben. Hoechstens 64 x 32 Felder, 256 Bewegungen je Takt.
+//             Aendert das Spiel ein Feld ausserhalb von MoveAdd, wird es beim naechsten Draw selbst erkannt (Vergleich mit dem Zuletztgezeichneten).
+//             Play.Skin zeigt einem Kartenwert eine andere Kachel (Figur blinzelt); Play.Dirty/DirtyAll erzwingen neues Zeichnen.
+
+needs ibyt_bare
+
+private int64 PMap: 0
+private int64 Cols: 0
+private int64 Rows: 0
+private int64 TSz: 24
+private int64 OrgX: 0
+private int64 OrgY: 0
+private byte Prev[2048]
+private byte Anim[2048]
+private byte Skins[256]
+private int32 MvFrom[256]
+private int32 MvTo[256]
+private int32 MvTile[256]
+private int64 MvN: 0
+private int64 NowMs: 0
+private int64 NextTick: 0
+private int64 TickStart: 0
+private int64 TickLen: 130
+private int64 AnimT: 0
+private int64 FirstT: 0
+private int64 FreshIn: 0
+private int64 FreshOut: 0
+private int64 LastDir: 0
+private int64 StL: 0
+private int64 StR: 0
+private int64 StU: 0
+private int64 StD: 0
+private int64 HeldEff: 0
+private int64 HeldCnt: 0
+private int64 WantK: 0
+private int64 MaskAll
+private int64 PressK: 0
+private int64 HeldK: 0
+private int64 MaskOut: 0
+private int64 WDir: 0
+private int64 TX: 0
+private int64 TY: 0
+private int64 TIdx: 0
+private int64 FX: 0
+private int64 FY: 0
+private int64 SlotK: 0
+private int64 TileJ: 0
+private int64 SheetPtr: 0
+private int64 SheetTS: 24
+private int64 SheetN: 1
+private int64 PatN: 0
+private int64 PatRows: 0
+private int64 PatTile: 0
+private byte Pat[1024]
+private int32 PalTab[256]
+private int64 PX: 0
+private int64 PY: 0
+private int64 SX: 0
+private int64 SY: 0
+private int64 TxtPtr: 0
+private int64 TxtLen: 0
+private int64 TxtX: 0
+private int64 PanY: 0
+private int64 PanH: 0
+private int64 FlipF: 0
+
+// ───────────── Karte ─────────────
+
+// Setup: $base = Karte, $work = Spalten, $temp = Zeilen. Alles gilt als noch nicht gezeichnet.
+prepare $base@Map, $work@Cols, $temp@Rows
+public asm methode Setup(_, base, temp, work, index, counter, slot, value, unit){
+    mov  [Play_PMap], r14
+    mov  [Play_Cols], rbx
+    mov  [Play_Rows], r15
+    cld
+    lea  rdi, [Play_Anim]
+    xor  eax, eax
+    mov  ecx, 2048
+    rep  stosb
+    lea  rdi, [Play_Skins]
+    mov  ecx, 256
+    rep  stosb
+    lea  rdi, [Play_Prev]
+    mov  eax, 255
+    mov  ecx, 2048
+    rep  stosb
+    mov  qword [Play_MvN], 0
+    mov  qword [Play_NextTick], 0
+    ret
+}
+
+// MapGet: $base = Feldindex → $counter = Kartenwert
+private asm methode MapGet(_, base, temp, work, index, counter, slot, value, unit){
+    mov  rax, [Play_PMap]
+    movzx r12d, byte [rax + r14]
+    ret
+}
+
+// Origin: $base = x, $work = y (linke obere Ecke der Karte auf dem Bildschirm), $temp = Kachelgroesse in Pixeln.
+prepare $base@X, $work@Y, $temp@TileSize
+public methode Origin(_, base, temp, work, index, counter, slot, value, unit){
+    OrgX: $base
+    OrgY: $work
+    TSz: $temp
+}
+
+// Skin: $base = Kartenwert, $work = Kachelnummer, die stattdessen gezeichnet wird (Standard ist Wert - 1). Betroffene Felder danach mit Dirty neu zeichnen lassen.
+prepare $base@Value, $work@Tile
+public methode Skin(_, base, temp, work, index, counter, slot, value, unit){
+    $index: $base
+    $work +: 1
+    Skins[$index]: $work
+}
+
+// Dirty: $base = Feldindex: wird beim naechsten Draw neu gezeichnet.
+prepare $base@Cell
+public methode Dirty(_, base, temp, work, index, counter, slot, value, unit){
+    $index: $base
+    $value: 255
+    Prev[$index]: $value
+}
+
+// DirtyAll: die ganze Karte wird beim naechsten Draw neu gezeichnet (nach Panels, Levelwechsel).
+public methode DirtyAll(_, base, temp, work, index, counter, slot, value, unit){
+    $index: 0
+    $value: 255
+    ->Each
+        Prev[$index]: $value
+        $index +: 1
+        compare($index < 2048) goto_true Each↑
+}
+
+// ───────────── Zeichnen ─────────────
+
+// CellXY: TIdx = Feldindex → TX, TY = Bildschirmposition
+private methode CellXY(_, base, temp, work, index, counter, slot, value, unit){
+    $base: TIdx
+    $work: $base
+    $temp: Cols
+    $work /: $temp
+    $temp: $work
+    $temp *: Cols
+    $base -: $temp
+    $base *: TSz
+    $base +: OrgX
+    TX: $base
+    $work *: TSz
+    $work +: OrgY
+    TY: $work
+}
+
+// Draw: zeichnet jedes Feld neu, das sich seit dem letzten Mal geaendert hat (bewegte Felder uebergeht es).
+public methode Draw(_, base, temp, work, index, counter, slot, value, unit){
+    $index: 0
+    ->Each
+        TIdx: $index
+        $base: Cols
+        $work: Rows
+        $base *: $work
+        compare($index >= $base) goto_true Done
+        $value: Anim[$index]
+        compare($value != 0) goto_true Next
+        $base: $index
+        call MapGet(_, base, temp, work, index, counter, slot, value, unit)
+        $value: $counter
+        $index: TIdx
+        $work: Prev[$index]
+        compare($value = $work) goto_true Next
+        Prev[$index]: $value
+        TileJ: $value
+        call CellXY(_, base, temp, work, index, counter, slot, value, unit)
+        prepare $base: 0 call Gfx.Color(solid counter)
+        prepare $base: TX, $work: TY, $temp: TSz, $value: TSz call Gfx.Fill(solid base, solid work, solid temp, solid value, solid unit, solid counter)
+        $value: TileJ
+        compare($value = 0) goto_true Next
+        $index: $value
+        $value: Skins[$index]
+        compare($value != 0) goto_true Skinned
+        $value: TileJ
+        ->Skinned
+        $value -: 1
+        TileJ: $value
+        prepare $base: TX, $work: TY, $temp: TileJ call Game.Tile(solid base, solid work, solid temp)
+        ->Next
+        $index: TIdx
+        $index +: 1
+        goto Each↑
+    ->Done
+}
+
+// ───────────── Bewegungen ─────────────
+
+// MoveAdd: $base = von Feld, $work = nach Feld, $temp = Kachel, die unterwegs gezeichnet wird. Das Spiel hat die Karte schon geaendert.
+prepare $base@From, $work@To, $temp@Tile
+public methode MoveAdd(_, base, temp, work, index, counter, slot, value, unit){
+    $index: MvN
+    compare($index >= 256) goto_true Done
+    MvFrom[$index]: $base
+    MvTo[$index]: $work
+    MvTile[$index]: $temp
+    $index +: 1
+    MvN: $index
+    ->Done
+}
+
+// MoveEnd: zu Beginn eines Taktes: die Felder der Bewegungen des letzten Taktes werden wieder fest gezeichnet.
+public methode MoveEnd(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: 0
+    ->Each
+        $base: MvN
+        compare($slot >= $base) goto_true Done
+        $index: $slot
+        $value: MvFrom[$index]
+        $index: $value
+        $value: 0
+        Anim[$index]: $value
+        $value: 255
+        Prev[$index]: $value
+        $index: $slot
+        $value: MvTo[$index]
+        $index: $value
+        $value: 0
+        Anim[$index]: $value
+        $value: 255
+        Prev[$index]: $value
+        $slot +: 1
+        goto Each↑
+    ->Done
+    MvN: 0
+}
+
+// MoveClear: alle gemeldeten Bewegungen verwerfen (Levelwechsel).
+public methode MoveClear(_, base, temp, work, index, counter, slot, value, unit){
+    MvN: 0
+    $index: 0
+    $value: 0
+    ->Each
+        Anim[$index]: $value
+        $index +: 1
+        compare($index < 2048) goto_true Each↑
+}
+
+// MoveMark: am Ende eines Taktes: die gemeldeten Felder werden nicht mehr fest gezeichnet, MoveDraw uebernimmt.
+public methode MoveMark(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: 0
+    ->Each
+        $base: MvN
+        compare($slot >= $base) goto_true Done
+        $index: $slot
+        $value: MvFrom[$index]
+        $index: $value
+        $value: 1
+        Anim[$index]: $value
+        $index: $slot
+        $value: MvTo[$index]
+        $index: $value
+        $value: 1
+        Anim[$index]: $value
+        $slot +: 1
+        goto Each↑
+    ->Done
+}
+
+// Lerp: $base = a, $work = b, $temp = t (0..256) → $counter = a + (b - a) * t / 256
+prepare $base@A, $work@B, $temp@T
+private asm methode Lerp(solid base, solid work, solid temp, focus counter){
+    mov  rax, rbx
+    sub  rax, r14
+    imul rax, r15
+    sar  rax, 8                         ; mit Vorzeichen: auch nach links/oben
+    add  rax, r14
+    mov  r12, rax
+    ret
+}
+
+// MoveDraw: jedes Bild: die bewegten Figuren zwischen Von- und Nach-Feld zeichnen (je nach Zeit seit Taktbeginn).
+public methode MoveDraw(_, base, temp, work, index, counter, slot, value, unit){
+    $base: MvN
+    compare($base = 0) goto_true Done
+    $base: NowMs
+    $base -: TickStart
+    $work: TickLen
+    compare($base < $work) goto_true TOk
+    $base: $work
+    ->TOk
+    $base *: 256
+    $base /: $work
+    AnimT: $base
+    prepare $base: 0 call Gfx.Color(solid counter)
+    SlotK: 0
+    ->Erase
+        $base: MvN
+        $work: SlotK
+        compare($work >= $base) goto_true Draw
+        $index: $work
+        $value: MvFrom[$index]
+        TIdx: $value
+        call CellXY(_, base, temp, work, index, counter, slot, value, unit)
+        prepare $base: TX, $work: TY, $temp: TSz, $value: TSz call Gfx.Fill(solid base, solid work, solid temp, solid value, solid unit, solid counter)
+        $index: SlotK
+        $value: MvTo[$index]
+        TIdx: $value
+        call CellXY(_, base, temp, work, index, counter, slot, value, unit)
+        prepare $base: TX, $work: TY, $temp: TSz, $value: TSz call Gfx.Fill(solid base, solid work, solid temp, solid value, solid unit, solid counter)
+        $base: SlotK
+        $base +: 1
+        SlotK: $base
+        goto Erase↑
+    ->Draw
+    SlotK: 0
+    ->Each
+        $base: MvN
+        $work: SlotK
+        compare($work >= $base) goto_true Done
+        $index: $work
+        $value: MvFrom[$index]
+        TIdx: $value
+        call CellXY(_, base, temp, work, index, counter, slot, value, unit)
+        $base: TX
+        FX: $base
+        $base: TY
+        FY: $base
+        $index: SlotK
+        $value: MvTo[$index]
+        TIdx: $value
+        call CellXY(_, base, temp, work, index, counter, slot, value, unit)
+        prepare $base: FX, $work: TX, $temp: AnimT call Lerp(solid base, solid work, solid temp, focus counter)
+        FX: $counter
+        prepare $base: FY, $work: TY, $temp: AnimT call Lerp(solid base, solid work, solid temp, focus counter)
+        FY: $counter
+        $index: SlotK
+        $value: MvTile[$index]
+        TileJ: $value
+        prepare $base: FX, $work: FY, $temp: TileJ call Game.Tile(solid base, solid work, solid temp)
+        $base: SlotK
+        $base +: 1
+        SlotK: $base
+        goto Each↑
+    ->Done
+}
+
+// ───────────── Tasten und Takt ─────────────
+
+// Begin: jedes Bild zuerst. $base = Tasten seit dem letzten Bild (Game.Poll), $work = gerade gehaltene Tasten (Game.Held).
+prepare $base@Pressed, $work@Held
+public methode Begin(_, base, temp, work, index, counter, slot, value, unit){
+    PressK: $base
+    HeldK: $work
+    $base: WantK
+    $base |: PressK
+    WantK: $base
+    call Clock.Ms(_)
+    NowMs: _
+    $base: PressK
+    $work: $base
+    $work &: 1
+    compare($work = 0) goto_true NoL
+    $temp: NowMs
+    $temp -: StL
+    compare($temp < 200) goto_true KL
+    $temp: NowMs
+    FirstT: $temp
+    ->KL
+    $temp: NowMs
+    StL: $temp
+    LastDir: 1
+    ->NoL
+    $work: $base
+    $work &: 2
+    compare($work = 0) goto_true NoR
+    $temp: NowMs
+    $temp -: StR
+    compare($temp < 200) goto_true KR
+    $temp: NowMs
+    FirstT: $temp
+    ->KR
+    $temp: NowMs
+    StR: $temp
+    LastDir: 2
+    ->NoR
+    $work: $base
+    $work &: 4
+    compare($work = 0) goto_true NoU
+    $temp: NowMs
+    $temp -: StU
+    compare($temp < 200) goto_true KU
+    $temp: NowMs
+    FirstT: $temp
+    ->KU
+    $temp: NowMs
+    StU: $temp
+    LastDir: 4
+    ->NoU
+    $work: $base
+    $work &: 8
+    compare($work = 0) goto_true NoD
+    $temp: NowMs
+    $temp -: StD
+    compare($temp < 200) goto_true KD
+    $temp: NowMs
+    FirstT: $temp
+    ->KD
+    $temp: NowMs
+    StD: $temp
+    LastDir: 8
+    ->NoD
+}
+
+// Fresh: FreshIn = Zeitpunkt des letzten Tastensignals → FreshOut = 1, wenn die Taste noch als gehalten gilt.
+// Kurz nach dem ersten Druck (Wartezeit der Tastatur vor dem Wiederholen) 600 ms Toleranz, danach nur 160 ms.
+private methode Fresh(_, base, temp, work, index, counter, slot, value, unit){
+    $base: NowMs
+    $base -: FreshIn
+    $work: FreshIn
+    $work -: FirstT
+    FreshOut: 0
+    $temp: 160
+    compare($work >= 50) goto_true Lim
+    $temp: 600
+    ->Lim
+    compare($base >= $temp) goto_true Done
+    FreshOut: 1
+    ->Done
+}
+
+// Steer: waehlt fuer diesen Takt die Richtung (zuletzt gedrueckte gewinnt) → MaskOut.
+private methode Steer(_, base, temp, work, index, counter, slot, value, unit){
+    HeldEff: 0
+    $work: HeldK
+    $work &: 1
+    compare($work = 0) goto_true FL
+    $work: StL
+    FreshIn: $work
+    call Fresh(_, base, temp, work, index, counter, slot, value, unit)
+    $work: FreshOut
+    compare($work = 0) goto_true FL
+    $base: HeldEff
+    $base |: 1
+    HeldEff: $base
+    ->FL
+    $work: HeldK
+    $work &: 2
+    compare($work = 0) goto_true FR
+    $work: StR
+    FreshIn: $work
+    call Fresh(_, base, temp, work, index, counter, slot, value, unit)
+    $work: FreshOut
+    compare($work = 0) goto_true FR
+    $base: HeldEff
+    $base |: 2
+    HeldEff: $base
+    ->FR
+    $work: HeldK
+    $work &: 4
+    compare($work = 0) goto_true FU
+    $work: StU
+    FreshIn: $work
+    call Fresh(_, base, temp, work, index, counter, slot, value, unit)
+    $work: FreshOut
+    compare($work = 0) goto_true FU
+    $base: HeldEff
+    $base |: 4
+    HeldEff: $base
+    ->FU
+    $work: HeldK
+    $work &: 8
+    compare($work = 0) goto_true FD
+    $work: StD
+    FreshIn: $work
+    call Fresh(_, base, temp, work, index, counter, slot, value, unit)
+    $work: FreshOut
+    compare($work = 0) goto_true FD
+    $base: HeldEff
+    $base |: 8
+    HeldEff: $base
+    ->FD
+    $base: HeldEff
+    compare($base != 0) goto_true Holding
+    HeldCnt: 0
+    goto Mixed
+    ->Holding
+    $work: HeldCnt
+    $work +: 1
+    HeldCnt: $work
+    ->Mixed
+    $base: WantK
+    $base &: 15
+    $work: HeldCnt
+    compare($work < 3) goto_true NoHold
+    $work: HeldEff
+    $base |: $work
+    ->NoHold
+    MaskAll: $base
+    WDir: 0
+    compare($base = 0) goto_true Fire
+    $temp: LastDir
+    $temp &: $base
+    compare($temp = 0) goto_true First
+    WDir: $temp
+    goto Fire
+    ->First
+    $temp: $base
+    $temp &: 1
+    compare($temp = 0) goto_true F2
+    WDir: 1
+    goto Fire
+    ->F2
+    $temp: $base
+    $temp &: 2
+    compare($temp = 0) goto_true F3
+    WDir: 2
+    goto Fire
+    ->F3
+    $temp: $base
+    $temp &: 4
+    compare($temp = 0) goto_true F4
+    WDir: 4
+    goto Fire
+    ->F4
+    WDir: 8
+    ->Fire
+    $base: HeldK
+    $work: WantK
+    $base |: $work
+    $base &: 16
+    $work: WDir
+    $base |: $work
+    MaskOut: $base
+    WantK: 0
+}
+
+// TickDue: $base = Dauer eines Taktes in ms → $counter = 1, wenn jetzt ein neuer Takt beginnt (Richtung ist gewaehlt, Play.Dir fragt sie ab).
+prepare $base@Ms
+public methode TickDue(_, base, temp, work, index, counter, slot, value, unit){
+    TickLen: $base
+    $counter: 0
+    $work: NextTick
+    $base: NowMs
+    compare($base < $work) goto_true Done
+    TickStart: $base
+    $base +: TickLen
+    NextTick: $base
+    call Steer(_, base, temp, work, index, counter, slot, value, unit)
+    $counter: 1
+    ->Done
+}
+
+// Dir: → $base = Richtung dieses Taktes (GK_LEFT 1, GK_RIGHT 2, GK_UP 4, GK_DOWN 8, nur eine) plus GK_FIRE 16, wenn die Feuertaste gehalten oder getippt wurde.
+public methode Dir(_, base, temp, work, index, counter, slot, value, unit){
+    $base: MaskOut
+}
+
+// Keys: → $base = alle Richtungen, die in diesem Takt gelten (mehrere gleichzeitig, Diagonalen), mit Schutz gegen haengende Tasten.
+public methode Keys(_, base, temp, work, index, counter, slot, value, unit){
+    $base: MaskAll
+}
+
+// Now: → $base = Millisekunden seit Programmstart (so wie bei Play.Begin gelesen).
+public methode Now(_, base, temp, work, index, counter, slot, value, unit){
+    $base: NowMs
+}
+
+// ───────────── Sprites aus Text ─────────────
+
+// SheetBegin: $base = Blatt (int32 je Pixel, Kacheln nebeneinander), $work = Kachelgroesse, $temp = Anzahl Kacheln. Loescht Blatt und Farbtabelle.
+prepare $base@Sheet, $work@TileSize, $temp@Tiles
+public asm methode SheetBegin(_, base, temp, work, index, counter, slot, value, unit){
+    mov  [Play_SheetPtr], r14
+    mov  [Play_SheetTS], rbx
+    mov  [Play_SheetN], r15
+    mov  rax, rbx
+    imul rax, rbx
+    imul rax, r15                       ; Pixel
+    mov  rdi, r14
+    mov  rcx, rax
+    xor  eax, eax
+    cld
+    rep  stosd
+    lea  rdi, [Play_PalTab]
+    mov  ecx, 256
+    rep  stosd
+    ret
+}
+
+// Pal: $base = Buchstabe (ASCII), $work = Farbe 0xRRGGBB. Ein Buchstabe ohne Farbe ist durchsichtig.
+prepare $base@Char, $work@Rgb
+public methode Pal(_, base, temp, work, index, counter, slot, value, unit){
+    $index: $base
+    PalTab[$index]: $work
+}
+
+// SpriteBegin: beginnt ein neues Pixelbild.
+public methode SpriteBegin(_, base, temp, work, index, counter, slot, value, unit){
+    PatRows: 0
+    PatN: 0
+}
+
+// SpriteRow: $temp = Text (Zeile des Pixelbildes, hoechstens 32 Zeichen). Die Laenge der ersten Zeile gilt fuer alle.
+prepare $temp@Row
+public asm methode SpriteRow(_, base, temp, work, index, counter, slot, value, unit){
+    mov  rax, [Play_PatRows]
+    cmp  rax, 32
+    jae  .Play_SpriteRow_end
+    shl  rax, 5
+    lea  rdi, [Play_Pat]
+    add  rdi, rax
+    xor  ecx, ecx
+.Play_SpriteRow_c:
+    cmp  ecx, 32
+    jae  .Play_SpriteRow_done
+    movzx eax, byte [r15 + rcx]
+    test eax, eax
+    jz   .Play_SpriteRow_done
+    mov  [rdi + rcx], al
+    inc  ecx
+    jmp  .Play_SpriteRow_c
+.Play_SpriteRow_done:
+    cmp  qword [Play_PatRows], 0
+    jne  .Play_SpriteRow_n
+    mov  [Play_PatN], rcx
+.Play_SpriteRow_n:
+    inc  qword [Play_PatRows]
+.Play_SpriteRow_end:
+    ret
+}
+
+// PutPx: $base = Pixelnummer im Blatt, $work = Farbe
+private asm methode PutPx(_, base, temp, work, index, counter, slot, value, unit){
+    mov  rax, [Play_SheetPtr]
+    mov  [rax + r14*4], ebx
+    ret
+}
+
+// GetPx: $base = Pixelnummer im Blatt → $counter = Farbe
+private asm methode GetPx(_, base, temp, work, index, counter, slot, value, unit){
+    mov  rax, [Play_SheetPtr]
+    mov  r12d, [rax + r14*4]
+    ret
+}
+
+// SpriteEnd: $base = Kachelnummer. Das Pixelbild wird auf die Kachelgroesse gebracht (Pixel wiederholt) und ins Blatt geschrieben.
+prepare $base@Tile
+public methode SpriteEnd(_, base, temp, work, index, counter, slot, value, unit){
+    PatTile: $base
+    PY: 0
+    ->RowLoop
+        $base: PY
+        $work: SheetTS
+        compare($base >= $work) goto_true Done
+        $base: PY
+        $base *: PatRows
+        $base /: $work
+        SY: $base
+        PX: 0
+        ->ColLoop
+            $base: PX
+            $work: SheetTS
+            compare($base >= $work) goto_true NextRow
+            $base *: PatN
+            $base /: $work
+            $work: SY
+            $work *: 32
+            $work +: $base
+            $index: $work
+            $value: Pat[$index]
+            $index: $value
+            $work: PalTab[$index]
+            $base: PY
+            $unit: SheetN
+            $unit *: SheetTS
+            $base *: $unit
+            $unit: PatTile
+            $unit *: SheetTS
+            $base +: $unit
+            $unit: PX
+            $base +: $unit
+            call PutPx(_, base, temp, work, index, counter, slot, value, unit)
+            $base: PX
+            $base +: 1
+            PX: $base
+            goto ColLoop↑
+        ->NextRow
+        $base: PY
+        $base +: 1
+        PY: $base
+        goto RowLoop↑
+    ->Done
+}
+
+// CopyTile: SX = von Kachel, SY = nach Kachel, FlipF = 1: gespiegelt.
+private methode CopyTile(_, base, temp, work, index, counter, slot, value, unit){
+    PY: 0
+    ->RowLoop
+        $base: PY
+        $work: SheetTS
+        compare($base >= $work) goto_true Done
+        PX: 0
+        ->ColLoop
+            $base: PX
+            $work: SheetTS
+            compare($base >= $work) goto_true NextRow
+            $index: FlipF
+            compare($index = 0) goto_true NoF
+            $base: SheetTS
+            $base -: 1
+            $unit: PX
+            $base -: $unit
+            ->NoF
+            $unit: SX
+            $unit *: SheetTS
+            $base +: $unit
+            $unit: PY
+            $work: SheetN
+            $work *: SheetTS
+            $unit *: $work
+            $base +: $unit
+            call GetPx(_, base, temp, work, index, counter, slot, value, unit)
+            TxtLen: $counter
+            $base: PY
+            $work: SheetN
+            $work *: SheetTS
+            $base *: $work
+            $unit: SY
+            $unit *: SheetTS
+            $base +: $unit
+            $unit: PX
+            $base +: $unit
+            $work: TxtLen
+            call PutPx(_, base, temp, work, index, counter, slot, value, unit)
+            $base: PX
+            $base +: 1
+            PX: $base
+            goto ColLoop↑
+        ->NextRow
+        $base: PY
+        $base +: 1
+        PY: $base
+        goto RowLoop↑
+    ->Done
+}
+
+// SpriteCopy: $base = von Kachel, $work = nach Kachel.
+prepare $base@From, $work@To
+public methode SpriteCopy(_, base, temp, work, index, counter, slot, value, unit){
+    SX: $base
+    SY: $work
+    FlipF: 0
+    call CopyTile(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// SpriteFlip: $base = von Kachel, $work = nach Kachel, links und rechts vertauscht.
+prepare $base@From, $work@To
+public methode SpriteFlip(_, base, temp, work, index, counter, slot, value, unit){
+    SX: $base
+    SY: $work
+    FlipF: 1
+    call CopyTile(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// ───────────── Tafeln und Text ─────────────
+
+// ScreenW: → $counter = Breite des Bildschirms
+private asm methode ScreenW(_, base, temp, work, index, counter, slot, value, unit){
+    mov  r12, [Gfx_SW]
+    ret
+}
+
+// StrLen: $temp = Text → $counter = Laenge
+private asm methode StrLen(_, base, temp, work, index, counter, slot, value, unit){
+    xor  r12d, r12d
+.Play_StrLen_c:
+    cmp  byte [r15 + r12], 0
+    je   .Play_StrLen_e
+    inc  r12
+    jmp  .Play_StrLen_c
+.Play_StrLen_e:
+    ret
+}
+
+// Panel: $base = y, $work = Hoehe. Dunkle Tafel mit hellem Rahmen, mittig (600 Pixel breit, auf kleinen Bildschirmen schmaler).
+prepare $base@Y, $work@Height
+public methode Panel(_, base, temp, work, index, counter, slot, value, unit){
+    PanY: $base
+    PanH: $work
+    call ScreenW(_, base, temp, work, index, counter, slot, value, unit)
+    $base: $counter
+    $base -: 16
+    $work: 600
+    compare($base >= $work) goto_true WOk
+    $work: $base
+    ->WOk
+    TxtLen: $work
+    $base: $counter
+    $base -: $work
+    $base /: 2
+    TxtX: $base
+    prepare $base: 0 call Gfx.Color(solid counter)
+    prepare $base: TxtX, $work: PanY, $temp: TxtLen, $value: PanH call Gfx.Fill(solid base, solid work, solid temp, solid value, solid unit, solid counter)
+    prepare $base: 0x8090C0 call Gfx.Color(solid counter)
+    prepare $base: TxtX, $work: PanY, $temp: TxtLen, $value: PanH call Gfx.Rect(solid base, solid work, solid temp, solid value, solid unit, solid counter)
+}
+
+// TextCenter: $base = y, $work = Vergroesserung (1..16), $temp = Text, $value = Farbe 0xRRGGBB. Zeichnet den Text mittig.
+prepare $base@Y, $work@Scale, $temp@Text, $value@Rgb
+public methode TextCenter(_, base, temp, work, index, counter, slot, value, unit){
+    PanY: $base
+    SX: $work
+    TxtPtr: $temp
+    SY: $value
+    call StrLen(_, base, temp, work, index, counter, slot, value, unit)
+    $base: $counter
+    $base *: SX
+    $base *: 8
+    TxtLen: $base
+    call ScreenW(_, base, temp, work, index, counter, slot, value, unit)
+    $base: $counter
+    $base -: TxtLen
+    compare(signed $base >= 0) goto_true XOk
+    $base: 0
+    ->XOk
+    $base /: 2
+    TxtX: $base
+    prepare $base: SX call Gfx.TextScale(solid base)
+    prepare $base: SY call Gfx.Color(solid counter)
+    $temp: TxtPtr
+    prepare $base: TxtX, $work: PanY, $temp call Gfx.Text(solid base, solid work, solid temp, solid value, solid unit)
+}

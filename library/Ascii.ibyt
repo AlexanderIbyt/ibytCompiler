@@ -1,0 +1,170 @@
+// ══════════════════════════════════════════════════════════════
+// Ascii.ibyt — Standard-ASCII-Zeichen (0–127) als Defines
+// ══════════════════════════════════════════════════════════════
+// Zweck: Statt dass jeder Programmierer sich seine eigenen Defines
+// für Zeichencodes baut, importiert er einfach dieses Modul und
+// greift auf einheitliche, geprüfte Konstanten zu.
+//
+// Beispiel:
+//   import <Ascii.ibyt>
+//   prepare $base: NEWLINE call IO.AddBufChar(solid base)
+//
+// Bewusst als DEFINE, nicht enum8 — ASCII-Codes sind feste,
+// historisch vorgegebene Zahlen ohne fortlaufende Zähl-Semantik,
+// jeder Wert steht unabhängig für sich.
+//
+// Bereich: nur 0–127 (klassisches 7-Bit-ASCII). Umlaute/Erweiterungen
+// bewusst nicht enthalten — dafür wäre ein eigenes Modul sinnvoll.
+// ══════════════════════════════════════════════════════════════
+
+
+// ── Steuerzeichen (0–31) ─────────────────────────────────────────
+public define NULL_BYTE: 0
+public define START_OF_HEADING: 1
+public define START_OF_TEXT: 2
+public define END_OF_TEXT: 3
+public define END_OF_TRANSMISSION: 4
+public define ENQUIRY: 5
+public define ACKNOWLEDGE: 6
+public define BELL: 7
+public define BACKSPACE: 8
+public define TAB: 9
+public define NEWLINE: 10
+public define VERTICAL_TAB: 11
+public define FORM_FEED: 12
+public define CARRIAGE_RETURN: 13
+public define SHIFT_OUT: 14
+public define SHIFT_IN: 15
+public define ESCAPE: 27
+
+
+// ── Whitespace / Satzzeichen / Trennzeichen (32–47) ──────────────
+public define SPACE: 32
+public define EXCLAMATION_MARK: 33
+public define QUOTATION_MARKS: 34
+public define HASH_SIGN: 35
+public define DOLLAR_SIGN: 36
+public define PERCENT_SIGN: 37
+public define AMPERSAND: 38
+public define APOSTROPHE: 39
+public define ROUND_BRACKET_L: 40
+public define ROUND_BRACKET_R: 41
+public define STAR_SIGN: 42
+public define PLUS_SIGN: 43
+public define COMMA: 44
+public define MINUS_SIGN: 45
+public define DOT: 46
+public define SLASH_SIGN: 47
+
+
+// ── Ziffern (48–57) ───────────────────────────────────────────────
+public define DIGIT_0: 48
+public define DIGIT_1: 49
+public define DIGIT_2: 50
+public define DIGIT_3: 51
+public define DIGIT_4: 52
+public define DIGIT_5: 53
+public define DIGIT_6: 54
+public define DIGIT_7: 55
+public define DIGIT_8: 56
+public define DIGIT_9: 57
+
+// Grenzwerte, nützlich für "ist das eine Ziffer"-Vergleiche
+public define DIGIT_MIN: 48
+public define DIGIT_MAX: 57
+
+
+// ── Satzzeichen (58–64) ────────────────────────────────────────────
+public define COLON: 58
+public define SEMICOLON: 59
+public define LESS_THAN: 60
+public define EQUAL_SIGN: 61
+public define GREATER_THAN: 62
+public define QUESTION_MARK: 63
+public define AT_SIGN: 64
+
+
+// ── Großbuchstaben (65–90) ─────────────────────────────────────────
+public define UPPER_A: 65
+public define UPPER_B: 66
+public define UPPER_C: 67
+public define UPPER_D: 68
+public define UPPER_E: 69
+public define UPPER_F: 70
+public define UPPER_G: 71
+public define UPPER_H: 72
+public define UPPER_I: 73
+public define UPPER_J: 74
+public define UPPER_K: 75
+public define UPPER_L: 76
+public define UPPER_M: 77
+public define UPPER_N: 78
+public define UPPER_O: 79
+public define UPPER_P: 80
+public define UPPER_Q: 81
+public define UPPER_R: 82
+public define UPPER_S: 83
+public define UPPER_T: 84
+public define UPPER_U: 85
+public define UPPER_V: 86
+public define UPPER_W: 87
+public define UPPER_X: 88
+public define UPPER_Y: 89
+public define UPPER_Z: 90
+
+// Grenzwerte, nützlich für "ist das ein Großbuchstabe"-Vergleiche
+public define UPPER_MIN: 65
+public define UPPER_MAX: 90
+
+
+// ── Klammern / Sonderzeichen (91–96) ───────────────────────────────
+public define SQUARE_BRACKET_L: 91
+public define BACKSLASH: 92
+public define SQUARE_BRACKET_R: 93
+public define CARET_SIGN: 94
+public define UNDERSCORE_SIGN: 95
+public define GRAVE_ACCENT: 96
+
+
+// ── Kleinbuchstaben (97–122) ────────────────────────────────────────
+public define LOWER_A: 97
+public define LOWER_B: 98
+public define LOWER_C: 99
+public define LOWER_D: 100
+public define LOWER_E: 101
+public define LOWER_F: 102
+public define LOWER_G: 103
+public define LOWER_H: 104
+public define LOWER_I: 105
+public define LOWER_J: 106
+public define LOWER_K: 107
+public define LOWER_L: 108
+public define LOWER_M: 109
+public define LOWER_N: 110
+public define LOWER_O: 111
+public define LOWER_P: 112
+public define LOWER_Q: 113
+public define LOWER_R: 114
+public define LOWER_S: 115
+public define LOWER_T: 116
+public define LOWER_U: 117
+public define LOWER_V: 118
+public define LOWER_W: 119
+public define LOWER_X: 120
+public define LOWER_Y: 121
+public define LOWER_Z: 122
+
+// Grenzwerte, nützlich für "ist das ein Kleinbuchstabe"-Vergleiche
+public define LOWER_MIN: 97
+public define LOWER_MAX: 122
+
+
+// ── Klammern / Sonderzeichen (123–126) ─────────────────────────────
+public define CURLY_BRACKET_L: 123
+public define PIPE_SIGN: 124
+public define CURLY_BRACKET_R: 125
+public define TILDE_SIGN: 126
+
+
+// ── Steuerzeichen (127) ─────────────────────────────────────────────
+public define DELETE: 127

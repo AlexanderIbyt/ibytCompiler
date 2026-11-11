@@ -1,0 +1,113 @@
+// Timer.ibyt — Zeitmessung: CPU-Ticks und Nanosekunden
+//
+// Aufgabe:    Ticks liefert den CPU-Takt-Zähler (kein Systemaufruf). Start und Stop messen die Zeit in CPU-Takt-Ticks (TSC, rdtsc; nicht in Nanosekunden - durch die Takt-Frequenz in GHz geteilt ergibt es Nanosekunden):
+//             Stop schreibt die Dauer seit Start nach Timer.Result.
+// Benutzung:  call Timer.Start(_)   ...   call Timer.Stop(_)   prepare $base: Timer.Result call Basic.PrintInt(solid base)
+
+// Timer.ibyt - CPU-Tick und Nanosekunden Zeitmessung
+
+needs not ibyt_bare
+
+private int64 timer_start_ticks
+private int64 _timer_start_nano
+private int64 _timespec_sec
+private int64 _timespec_nsec
+public int64 Result
+
+/*
+// ============================================================
+//  Ticks — CPU-Takt-Zähler (kein Syscall, extrem schnell)
+// ============================================================
+public asm methode Ticks(_){
+    rdtsc
+    shl rdx, 32
+    or  rax, rdx
+    mov qword [rbp-8], rax
+}
+
+// ============================================================
+//  NanoSeconds — Wanduhrzeit via sys_clock_gettime
+// ============================================================
+public func NanoSeconds() -> int64 result {
+    asm "mov rax, 228";                    // sys_clock_gettime
+    asm "mov rdi, 1";                      // CLOCK_MONOTONIC
+    asm "lea rsi, [_g__timespec_sec]";     // timespec Buffer
+    asm "syscall";
+    asm "mov rax, qword [_g__timespec_sec]";
+    asm "mov rcx, 1000000000";
+    asm "imul rax, rcx";
+    asm "add  rax, qword [_g__timespec_nsec]";
+    asm "mov qword [rbp-8], rax";          // result
+}
+*/
+// ============================================================
+//  Start — Startzeitpunkt merken (Ticks)
+// ============================================================
+public asm methode Start(_){
+    rdtsc
+    shl rdx, 32
+    or  rax, rdx
+    mov qword [Timer_timer_start_ticks], rax
+    ret
+}
+/*
+// ============================================================
+//  StartNano — Startzeitpunkt merken (Nanosekunden)
+// ============================================================
+public func StartNano() {
+    asm "mov rax, 228";
+    asm "mov rdi, 1";
+    asm "lea rsi, [_g__timespec_sec]";
+    asm "syscall";
+    asm "mov rax, qword [_g__timespec_sec]";
+    asm "mov rcx, 1000000000";
+    asm "imul rax, rcx";
+    asm "add  rax, qword [_g__timespec_nsec]";
+    asm "mov qword [_g__timer_start_nano], rax";
+}
+*/
+// ============================================================
+//  Stop — Differenz seit Start() ausgeben (Ticks)
+// ============================================================
+public asm methode Stop(_){
+    rdtsc
+    shl rdx, 32
+    or  rax, rdx
+    sub rax, qword [Timer_timer_start_ticks]
+    mov qword [Timer_Result], rax
+    ret
+}
+/*
+// ============================================================
+//  StopNano — Differenz seit StartNano() in Nanosekunden
+// ============================================================
+public func StopNano() -> int64 result {
+    asm "mov rax, 228";
+    asm "mov rdi, 1";
+    asm "lea rsi, [_g__timespec_sec]";
+    asm "syscall";
+    asm "mov rax, qword [_g__timespec_sec]";
+    asm "mov rcx, 1000000000";
+    asm "imul rax, rcx";
+    asm "add  rax, qword [_g__timespec_nsec]";
+    asm "sub rax, qword [_g__timer_start_nano]";
+    asm "mov qword [_g__timer_result], rax";
+    result = _timer_result;
+}*/
+
+// ============================================================
+//  Nano — Nanosekunden seit einem festen Zeitpunkt (CLOCK_MONOTONIC, Systemaufruf).
+//  Ergebnis: _ (rax). Für Zeitmessungen: zweimal aufrufen und die Differenz bilden.
+// ============================================================
+public asm methode Nano(_){
+    sub     rsp, 16
+    mov     eax, 228                ; clock_gettime
+    mov     edi, 1                  ; CLOCK_MONOTONIC
+    mov     rsi, rsp
+    syscall
+    mov     rax, [rsp]
+    imul    rax, rax, 1000000000
+    add     rax, [rsp + 8]
+    add     rsp, 16
+    ret
+}

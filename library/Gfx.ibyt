@@ -1,0 +1,1061 @@
+// Gfx — Zeichnen im Grafikmodus: Pixel, Rechtecke, Linien, Text (nur mit ibyt_bare und ibyt_app; 32 Bit je Pixel).
+//
+// Aufgabe:    Ein Programm schaltet selbst in den Grafikmodus und zeichnet auf den Bildschirm. ibytBMS bleibt im Textmodus; Gfx
+//             ist fuer Programme, die Grafik wollen (Spiele, Diagramme, ein Desktop). Ein Pixel ist ein 32-Bit-Wert im Bildspeicher.
+// Verfahren:  Open sucht mit Vbe einen Modus (Breite x Hoehe x 32), schaltet ihn ein und sorgt mit Paging.MapAll dafuer, dass der
+//             Bildspeicher (meist oberhalb von 1 GiB) erreichbar ist. Gezeichnet wird direkt in den Bildspeicher. Der Zeichensatz
+//             8x16 kommt aus dem BIOS (Vbe.Font). Alles wird an den Bildschirmrand angepasst (clipping): Koordinaten ausserhalb
+//             schaden nicht. Koordinaten sind vorzeichenbehaftet (links oben = 0, 0).
+// Benutzen:   prepare $base: 1024, $work: 768, $temp: 0x800000 call Gfx.Open(base, temp, solid work, counter, solid value, solid unit)      → Carry = 1: Grafikmodus an.
+//                                  Carry = 0: es gibt den Modus nicht (Programm bleibt im Textmodus; andere Groesse probieren).
+//                                  $temp = Platz fuer Seitentabellen (4096-ausgerichtet, 4096 Byte je GiB frei), siehe Paging.MapAll.
+//                                  Hat das Programm schon Paging.MapAll aufgerufen, wird der Platz nicht gebraucht.
+//             prepare $base: 0xRRGGBB call Gfx.Color(solid counter)                  aktuelle Zeichenfarbe (Rot, Gruen, Blau je 0..255)
+//             prepare $base: x, $work: y call Gfx.Pixel(solid base, solid work)            ein Pixel
+//             prepare $base: x, $work: y, $temp: Breite, $value: Hoehe call Gfx.Fill(solid base, solid work, solid temp, solid value, solid unit, solid counter)      gefuelltes Rechteck
+//             prepare $base: x0, $work: y0, $temp: x1, $value: y1 call Gfx.Line(solid base, solid work, solid temp, solid value, solid unit, solid counter)      Linie von (x0,y0) nach (x1,y1)
+//             prepare $base: x, $work: y, $value: Zeichen call Gfx.Char(solid base, solid work, solid value, solid unit)   ein Zeichen (8x16)
+//             prepare $base: x, $work: y, $pTemp: Text call Gfx.Text(solid base, solid work, solid temp, solid value, solid unit)    Text, 0-terminiert; Zeilenumbruch bei Zeichen 10
+//             call Gfx.Clear(solid base, solid work, solid temp, solid value)                                  ganzen Bildschirm mit der Farbe fuellen
+//             prepare $base: 0xRRGGBB call Gfx.Rgb(solid base, focus counter)                    → $counter = Pixelwert (ohne Farbe zu setzen)
+//             prepare $base: Pixelwert call Gfx.ColorRaw(solid base)              Farbe als fertigen Pixelwert setzen
+//             call Gfx.Close(_)                                  zurueck in den Textmodus (vor dem Programmende aufrufen!)
+// Hinweise:   Breite, Hoehe, Frame, Pitch fragt man bei Vbe ab. Der Bildspeicher ist ungepuffert gemappt: grosse Flaechen
+//             zu fuellen dauert auf echter Hardware einige Millisekunden. Zeichensatz: Text steht auf transparentem Grund (nur
+//             die Buchstabenpixel werden gesetzt); wer einen Hintergrund will, fuellt vorher mit Fill. Modus 8 oder 16 Bit je Pixel
+//             wird nicht unterstuetzt (Open sucht 32 Bit). Die Methoden ausser Open, Close und Clear aendern nur rax, rcx, rdx, rsi,
+//             rdi, r11 (alle anderen Register bleiben erhalten).
+
+needs ibyt_bare
+
+private int64 SFb: 0             // Bildspeicher
+private int64 SPitch: 0
+private int64 SW: 0
+private int64 SH: 0
+private int64 SCol: 0xFFFFFF     // aktuelle Farbe als Pixelwert
+private int64 SFont: 0           // BIOS-Zeichensatz 8x16
+private int64 OpenW: 0
+private int64 OpenH: 0
+private int64 OpenArea: 0
+private int64 ScrFb: 0           // der echte Bildspeicher (SFb zeigt waehrend BackOn auf den Rueckpuffer)
+private int64 ScrPitch: 0
+private int64 BackAddr: 0        // Rueckpuffer (0 = keiner)
+private int64 SScale: 1          // Textvergroesserung
+private int64 SBack: -1          // Textuntergrund als Pixelwert (-1 = durchsichtig)
+private int64 SKey: -1           // Transparenzfarbe fuer Blit als 0xRRGGBB (-1 = keine)
+private int64 SSrcW: 0           // Pixel je Zeile der Blit-Quelle (0 = Breite)
+private int64 TmpA: 0
+private int64 TmpB: 0
+private int64 Tri[6]
+private byte NumBuf[32]
+
+// Init: uebernimmt den mit Vbe eingeschalteten Modus (32 Bit je Pixel). $base = Platz fuer Seitentabellen wie bei Open. Carry = 1: bereit.
+// Carry = 0: kein 32-Bit-Grafikmodus eingeschaltet oder der Bildspeicher ist nicht erreichbar. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+prepare $base@Space
+public asm methode Init(solid base, solid counter){
+%define DISK_NEEDS_THUNK 1
+    mov  rax, [Vbe_CurFb]
+    test rax, rax
+    jz   .Gfx_Init_fail
+    cmp  qword [Vbe_CurBpp], 32
+    jne  .Gfx_Init_fail
+    mov  rcx, [Vbe_CurH]
+    imul rcx, [Vbe_CurPitch]
+    add  rcx, rax                       ; Ende des Bildspeichers
+    cmp  rcx, [0x4C18]                  ; so weit ist der Speicher abgebildet
+    jbe  .Gfx_Init_mapped
+    call Paging_MapAll                  ; $base = Platz
+    jnc  .Gfx_Init_fail
+    mov  rax, [Vbe_CurFb]
+    mov  rcx, [Vbe_CurH]
+    imul rcx, [Vbe_CurPitch]
+    add  rcx, rax
+    cmp  rcx, [0x4C18]
+    ja   .Gfx_Init_fail
+.Gfx_Init_mapped:
+    push r14
+    mov  [Gfx_SFb], rax
+    mov  [Gfx_ScrFb], rax
+    mov  rax, [Vbe_CurPitch]
+    mov  [Gfx_SPitch], rax
+    mov  [Gfx_ScrPitch], rax
+    mov  qword [Gfx_BackAddr], 0
+    mov  qword [Gfx_SScale], 1
+    mov  qword [Gfx_SBack], -1
+    mov  qword [Gfx_SKey], -1
+    mov  qword [Gfx_SSrcW], 0
+    mov  rax, [Vbe_CurW]
+    mov  [Gfx_SW], rax
+    mov  rax, [Vbe_CurH]
+    mov  [Gfx_SH], rax
+    call Vbe_Font
+    mov  [Gfx_SFont], r12
+    mov  qword [Gfx_SCol], 0
+    mov  rax, 0xFFFFFF
+    mov  r14, rax
+    call Gfx_Color
+    pop  r14
+    stc
+    ret
+.Gfx_Init_fail:
+    clc
+    ret
+}
+
+// Open: $base = Breite, $work = Hoehe, $temp = Platz fuer Seitentabellen → Grafikmodus an. Carry = 1: fertig (Farbe weiss).
+// Carry = 0: nichts geaendert oder zurueck im Textmodus. Verändert: rax, rcx, rdx, rsi, rdi, r11, r8, r9, r12.
+prepare $base@Width, $work@Height, $temp@Space
+public methode Open(base, temp, solid work, counter, solid value, solid unit){
+    OpenW: $base
+    OpenH: $work
+    OpenArea: $temp
+    call Vbe.Detect(solid work, focus counter)
+    goto_flag not_carry Fail
+    prepare $base: OpenW, $work: OpenH, $temp: 32 call Vbe.FindMode(solid base, solid work, solid temp, solid value, solid unit, focus counter)
+    goto_flag not_carry Fail
+    prepare $base: $counter call Vbe.SetMode(solid base, solid work)
+    goto_flag not_carry Fail
+    prepare $base: OpenArea call Init(solid base, solid counter)
+    goto_flag not_carry Back
+    return
+
+    ->Back
+        call Vbe.TextMode(solid work)
+
+    ->Fail
+        unset_carry
+}
+
+// Close: zurueck in den Textmodus 80x25. Der Bildschirm wird geloescht. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+public asm methode Close(_){
+    call Vbe_TextMode
+    mov  qword [Gfx_SFb], 0
+    ret
+}
+
+// Rgb: $base = 0xRRGGBB → $counter (r12) = Pixelwert fuer diesen Modus. Setzt die Farbe nicht. Verändert: rax, rcx, r12.
+prepare $base@Rgb
+public asm methode Rgb(solid base, focus counter){
+    movzx eax, byte [Vbe_CurBlue]
+    mov  ecx, eax
+    mov  eax, r14d
+    and  eax, 255                       ; Blau
+    shl  eax, cl
+    mov  r12d, eax
+    mov  ecx, [Vbe_CurGreen]
+    mov  eax, r14d
+    shr  eax, 8
+    and  eax, 255                       ; Gruen
+    shl  eax, cl
+    or   r12d, eax
+    mov  ecx, [Vbe_CurRed]
+    mov  eax, r14d
+    shr  eax, 16
+    and  eax, 255                       ; Rot
+    shl  eax, cl
+    or   r12d, eax
+    ret
+}
+
+// Color: $base = 0xRRGGBB → aktuelle Zeichenfarbe. Verändert: rax, rcx, rdx, rsi, rdi, r11 (und r12 bleibt erhalten).
+prepare $base@Rgb
+public asm methode Color(solid counter){
+    push r12
+    call Gfx_Rgb
+    mov  [Gfx_SCol], r12
+    pop  r12
+    ret
+}
+
+// ColorRaw: $base = fertiger Pixelwert → aktuelle Zeichenfarbe. Verändert: nichts.
+prepare $base@Pixel
+public asm methode ColorRaw(solid base){
+    mov  [Gfx_SCol], r14
+    ret
+}
+
+// Pixel: $base = x, $work = y → ein Pixel in der aktuellen Farbe. Ausserhalb des Bildschirms: nichts. Verändert: rax, rdi.
+prepare $base@X, $work@Y
+public asm methode Pixel(solid base, solid work){
+    cmp  r14, [Gfx_SW]
+    jae  .Gfx_Pixel_end
+    cmp  rbx, [Gfx_SH]
+    jae  .Gfx_Pixel_end
+    mov  rdi, rbx
+    imul rdi, [Gfx_SPitch]
+    lea  rdi, [rdi + r14*4]
+    add  rdi, [Gfx_SFb]
+    mov  eax, [Gfx_SCol]
+    mov  [rdi], eax
+.Gfx_Pixel_end:
+    ret
+}
+
+// Fill: $base = x, $work = y, $temp = Breite, $value = Hoehe → gefuelltes Rechteck in der aktuellen Farbe, am Rand abgeschnitten.
+// Verändert: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@X, $work@Y, $temp@Width, $value@Height
+public asm methode Fill(solid base, solid work, solid temp, solid value, solid unit, solid counter){
+    push r8
+    push r9
+    push r10
+    push r12
+    mov  rax, r14                       ; x
+    mov  rdx, rbx                       ; y
+    lea  r10, [rax + r15]               ; x1
+    lea  r12, [rdx + r8]                ; y1
+    test rax, rax
+    jns  .Gfx_Fill_xok
+    xor  eax, eax
+.Gfx_Fill_xok:
+    cmp  r10, [Gfx_SW]
+    jle  .Gfx_Fill_x1ok
+    mov  r10, [Gfx_SW]
+.Gfx_Fill_x1ok:
+    sub  r10, rax                       ; Pixel je Zeile
+    jle  .Gfx_Fill_done
+    test rdx, rdx
+    jns  .Gfx_Fill_yok
+    xor  edx, edx
+.Gfx_Fill_yok:
+    cmp  r12, [Gfx_SH]
+    jle  .Gfx_Fill_y1ok
+    mov  r12, [Gfx_SH]
+.Gfx_Fill_y1ok:
+    sub  r12, rdx                       ; Zeilen
+    jle  .Gfx_Fill_done
+    mov  rdi, rdx
+    imul rdi, [Gfx_SPitch]
+    add  rdi, [Gfx_SFb]
+    lea  rdi, [rdi + rax*4]
+    mov  rsi, [Gfx_SPitch]
+    mov  eax, [Gfx_SCol]
+    cld
+.Gfx_Fill_row:
+    mov  rcx, r10
+    mov  rdx, rdi
+    rep  stosd
+    lea  rdi, [rdx + rsi]
+    dec  r12
+    jnz  .Gfx_Fill_row
+.Gfx_Fill_done:
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    ret
+}
+
+// Clear: fuellt den ganzen Bildschirm mit der aktuellen Farbe. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+public asm methode Clear(solid base, solid work, solid temp, solid value){
+    push r8
+    push r14
+    push r15
+    push rbx
+    xor  r14d, r14d
+    xor  ebx, ebx
+    mov  r15, [Gfx_SW]
+    mov  r8, [Gfx_SH]
+    call Gfx_Fill
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r8
+    ret
+}
+
+// Line: $base = x0, $work = y0, $temp = x1, $value = y1 → Linie (Bresenham) in der aktuellen Farbe, am Rand abgeschnitten.
+// Verändert: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@X0, $work@Y0, $temp@X1, $value@Y1
+public asm methode Line(solid base, solid work, solid temp, solid value, solid unit, solid counter){
+    push r8
+    push r9
+    push r10
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbx
+    mov  rax, r15
+    sub  rax, r14
+    mov  r12, 1                         ; sx
+    test rax, rax
+    jns  .Gfx_Line_a
+    neg  rax
+    mov  r12, -1
+.Gfx_Line_a:
+    mov  r9, rax                        ; dx = |x1 - x0|
+    mov  rax, r8
+    sub  rax, rbx
+    mov  r13, 1                         ; sy
+    test rax, rax
+    jns  .Gfx_Line_b
+    neg  rax
+    mov  r13, -1
+.Gfx_Line_b:
+    neg  rax
+    mov  r10, rax                       ; dy = -|y1 - y0|
+    lea  rsi, [r9 + r10]                ; Fehlerwert
+.Gfx_Line_loop:
+    cmp  r14, [Gfx_SW]
+    jae  .Gfx_Line_np
+    cmp  rbx, [Gfx_SH]
+    jae  .Gfx_Line_np
+    mov  rdi, rbx
+    imul rdi, [Gfx_SPitch]
+    lea  rdi, [rdi + r14*4]
+    add  rdi, [Gfx_SFb]
+    mov  eax, [Gfx_SCol]
+    mov  [rdi], eax
+.Gfx_Line_np:
+    cmp  r14, r15
+    jne  .Gfx_Line_go
+    cmp  rbx, r8
+    je   .Gfx_Line_done
+.Gfx_Line_go:
+    lea  rdx, [rsi + rsi]               ; 2 * Fehler
+    cmp  rdx, r10
+    jl   .Gfx_Line_s1
+    add  rsi, r10
+    add  r14, r12
+.Gfx_Line_s1:
+    cmp  rdx, r9
+    jg   .Gfx_Line_loop
+    add  rsi, r9
+    add  rbx, r13
+    jmp  .Gfx_Line_loop
+.Gfx_Line_done:
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    ret
+}
+
+// Char: $base = x, $work = y, $value = Zeichen (0..255) → ein Zeichen 8x16 (mal TextScale) in der aktuellen Farbe; mit TextBack auch der Hintergrund.
+// Verändert: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@X, $work@Y, $value@Char
+public asm methode Char(solid base, solid work, solid value, solid unit){
+    push r8
+    push r9
+    push r10
+    push r12
+    push r13
+    push r15
+    mov  rsi, [Gfx_SFont]
+    test rsi, rsi
+    jz   .Gfx_Char_end
+    movzx eax, r8b
+    shl  eax, 4
+    add  rsi, rax                       ; Zeiger auf die 16 Zeilen des Zeichens
+    mov  r13, [Gfx_SScale]
+    mov  r15, [Gfx_SBack]               ; Hintergrund (-1 = durchsichtig)
+    mov  r9, rbx                        ; y der aktuellen Zeile
+    mov  r10d, 16
+.Gfx_Char_row:
+    movzx eax, byte [rsi]
+    inc  rsi
+    mov  r12, r13                       ; Zeile Scale-mal wiederholen
+.Gfx_Char_rep:
+    cmp  r9, [Gfx_SH]
+    jae  .Gfx_Char_next
+    test eax, eax
+    jnz  .Gfx_Char_draw
+    test r15, r15                       ; leere Zeile ohne Hintergrund: nichts zu tun
+    js   .Gfx_Char_next
+.Gfx_Char_draw:
+    mov  rdi, r9
+    imul rdi, [Gfx_SPitch]
+    add  rdi, [Gfx_SFb]
+    xor  edx, edx                       ; Spalte
+.Gfx_Char_col:
+    mov  ecx, 7
+    sub  ecx, edx
+    bt   eax, ecx
+    jnc  .Gfx_Char_bg
+    mov  ecx, [Gfx_SCol]
+    jmp  .Gfx_Char_put
+.Gfx_Char_bg:
+    test r15, r15
+    js   .Gfx_Char_nx
+    mov  rcx, r15
+.Gfx_Char_put:
+    mov  r11, rdx
+    imul r11, r13
+    add  r11, r14                       ; x des ersten Pixels dieser Spalte
+    mov  r8, r13
+.Gfx_Char_px:
+    cmp  r11, [Gfx_SW]
+    jae  .Gfx_Char_pxs
+    mov  [rdi + r11*4], ecx
+.Gfx_Char_pxs:
+    inc  r11
+    dec  r8
+    jnz  .Gfx_Char_px
+.Gfx_Char_nx:
+    inc  edx
+    cmp  edx, 8
+    jb   .Gfx_Char_col
+.Gfx_Char_next:
+    inc  r9
+    dec  r12
+    jnz  .Gfx_Char_rep
+    dec  r10d
+    jnz  .Gfx_Char_row
+.Gfx_Char_end:
+    pop  r15
+    pop  r13
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    ret
+}
+
+// Text: $base = x, $work = y, $pTemp = Text (0-terminiert) → Text in der aktuellen Farbe, 8*Scale Pixel je Zeichen, 16*Scale je Zeile.
+// Zeichen 10 beginnt eine neue Zeile bei x. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@X, $work@Y, $temp@Text
+public asm methode Text(solid base, solid work, solid temp, solid value, solid unit){
+    push r8
+    push r9
+    push r14
+    push r15
+    push rbx
+    mov  r9, r14                        ; Anfangs-x fuer Zeilenumbruch
+.Gfx_Text_loop:
+    movzx r8d, byte [r15]
+    test r8d, r8d
+    jz   .Gfx_Text_end
+    inc  r15
+    cmp  r8d, 10
+    jne  .Gfx_Text_draw
+    mov  r14, r9
+    mov  rax, [Gfx_SScale]
+    shl  rax, 4
+    add  rbx, rax
+    jmp  .Gfx_Text_loop
+.Gfx_Text_draw:
+    call Gfx_Char
+    mov  rax, [Gfx_SScale]
+    shl  rax, 3
+    add  r14, rax
+    jmp  .Gfx_Text_loop
+.Gfx_Text_end:
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r9
+    pop  r8
+    ret
+}
+
+// TextScale: $base = Vergroesserung 1..16 (Char und Text zeichnen jedes Pixel des Zeichensatzes als Quadrat). Verändert: nichts.
+prepare $base@Scale
+public asm methode TextScale(solid base){
+    mov  rax, r14
+    cmp  rax, 1
+    jge  .Gfx_TextScale_lo
+    mov  eax, 1
+.Gfx_TextScale_lo:
+    cmp  rax, 16
+    jle  .Gfx_TextScale_ok
+    mov  eax, 16
+.Gfx_TextScale_ok:
+    mov  [Gfx_SScale], rax
+    ret
+}
+
+// TextBack: $base = 0xRRGGBB → Hintergrundfarbe der Zeichen (Char, Text, Number). Mit TextBackOff wieder durchsichtig.
+// Verändert: rax, rcx, rdx, rsi, rdi, r11 (und r12 bleibt erhalten).
+prepare $base@Rgb
+public asm methode TextBack(solid counter){
+    push r12
+    call Gfx_Rgb
+    mov  [Gfx_SBack], r12
+    pop  r12
+    ret
+}
+
+// TextBackOff: Zeichen stehen wieder auf durchsichtigem Grund. Verändert: nichts.
+public asm methode TextBackOff(_){
+    mov  qword [Gfx_SBack], -1
+    ret
+}
+
+// Number: $base = x, $work = y, $value = Zahl (vorzeichenbehaftet) → Dezimalzahl als Text, wie Text. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@X, $work@Y, $value@Number
+public asm methode Number(solid base, solid work, solid value, solid unit){
+    push r15
+    push rdi
+    lea  rdi, [Gfx_NumBuf + 31]
+    mov  byte [rdi], 0
+    mov  rax, r8
+    mov  r11, rax                       ; Vorzeichen merken
+    test rax, rax
+    jns  .Gfx_Number_pos
+    neg  rax
+.Gfx_Number_pos:
+    mov  ecx, 10
+.Gfx_Number_dig:
+    xor  edx, edx
+    div  rcx
+    add  dl, '0'
+    dec  rdi
+    mov  [rdi], dl
+    test rax, rax
+    jnz  .Gfx_Number_dig
+    test r11, r11
+    jns  .Gfx_Number_go
+    dec  rdi
+    mov  byte [rdi], '-'
+.Gfx_Number_go:
+    mov  r15, rdi
+    pop  rdi
+    call Gfx_Text
+    pop  r15
+    ret
+}
+
+// BackSize: $counter = Bytes, die ein Rueckpuffer braucht (Breite * Hoehe * 4). Verändert: nichts weiter.
+public asm methode BackSize(focus counter){
+    mov  r12, [Gfx_SW]
+    imul r12, [Gfx_SH]
+    shl  r12, 2
+    ret
+}
+
+// BackOn: $base = Adresse eines Puffers mit BackSize Bytes (im abgebildeten Speicher, frei). Ab jetzt zeichnen alle Methoden dorthin,
+// der Bildschirm aendert sich erst mit Present. Carry = 1: ok, Carry = 0: kein Grafikmodus offen. Verändert: rax.
+prepare $base@Buffer
+public asm methode BackOn(solid base){
+    cmp  qword [Gfx_ScrFb], 0
+    je   .Gfx_BackOn_fail
+    mov  [Gfx_BackAddr], r14
+    mov  [Gfx_SFb], r14
+    mov  rax, [Gfx_SW]
+    shl  rax, 2
+    mov  [Gfx_SPitch], rax
+    stc
+    ret
+.Gfx_BackOn_fail:
+    clc
+    ret
+}
+
+// BackOff: zeichnet wieder direkt auf den Bildschirm. Verändert: rax.
+public asm methode BackOff(_){
+    mov  rax, [Gfx_ScrFb]
+    test rax, rax
+    jz   .Gfx_BackOff_end
+    mov  [Gfx_SFb], rax
+    mov  rax, [Gfx_ScrPitch]
+    mov  [Gfx_SPitch], rax
+.Gfx_BackOff_end:
+    mov  qword [Gfx_BackAddr], 0
+    ret
+}
+
+// Present: kopiert den Rueckpuffer auf den Bildschirm. Carry = 0, wenn kein Rueckpuffer an ist. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+public asm methode Present(_){
+    mov  rsi, [Gfx_BackAddr]
+    test rsi, rsi
+    jz   .Gfx_Present_none
+    push r9
+    mov  rdi, [Gfx_ScrFb]
+    mov  rdx, [Gfx_SH]
+    mov  r11, [Gfx_ScrPitch]
+    mov  rax, [Gfx_SW]
+    cld
+.Gfx_Present_row:
+    mov  r9, rdi
+    mov  rcx, rax
+    rep  movsd
+    lea  rdi, [r9 + r11]
+    dec  rdx
+    jnz  .Gfx_Present_row
+    pop  r9
+    stc
+    ret
+.Gfx_Present_none:
+    clc
+    ret
+}
+
+// GetPixel: $base = x, $work = y → $counter = Pixelwert (0 ausserhalb). Verändert: rax, rdi.
+prepare $base@X, $work@Y
+public asm methode GetPixel(solid base, solid work, focus counter){
+    xor  r12d, r12d
+    cmp  r14, [Gfx_SW]
+    jae  .Gfx_GetPixel_end
+    cmp  rbx, [Gfx_SH]
+    jae  .Gfx_GetPixel_end
+    mov  rdi, rbx
+    imul rdi, [Gfx_SPitch]
+    lea  rdi, [rdi + r14*4]
+    add  rdi, [Gfx_SFb]
+    mov  r12d, [rdi]
+.Gfx_GetPixel_end:
+    ret
+}
+
+// Rect: $base = x, $work = y, $temp = Breite, $value = Hoehe → Rahmen (1 Pixel) in der aktuellen Farbe. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@X, $work@Y, $temp@Width, $value@Height
+public asm methode Rect(solid base, solid work, solid temp, solid value, solid unit, solid counter){
+    test r15, r15
+    jle  .Gfx_Rect_end
+    test r8, r8
+    jle  .Gfx_Rect_end
+    push r8                             ; [rsp+16] = Hoehe
+    push r15                            ; [rsp+8]  = Breite
+    push rbx                            ; [rsp]    = y
+    mov  r8, 1
+    call Gfx_Fill                       ; oben
+    mov  rax, [rsp + 16]
+    dec  rax
+    add  rbx, rax
+    call Gfx_Fill                       ; unten
+    mov  rbx, [rsp]
+    mov  r8, [rsp + 16]
+    mov  r15, 1
+    call Gfx_Fill                       ; links
+    mov  rax, [rsp + 8]
+    dec  rax
+    add  r14, rax
+    call Gfx_Fill                       ; rechts
+    mov  rax, [rsp + 8]
+    dec  rax
+    sub  r14, rax
+    pop  rbx
+    pop  r15
+    pop  r8
+.Gfx_Rect_end:
+    ret
+}
+
+// Circle: $base = Mittelpunkt x, $work = y, $temp = Radius → Kreislinie (Mittelpunkt-Verfahren). Verändert: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@X, $work@Y, $temp@Radius
+public asm methode Circle(solid base, solid work, solid temp, solid value, solid unit, solid counter){
+    test r15, r15
+    js   .Gfx_Circle_end
+    push r8
+    push r9
+    push r10
+    push r12
+    push r13
+    push r14
+    push rbx
+    mov  r12, r14                       ; Mittelpunkt
+    mov  r13, rbx
+    mov  r8, r15                        ; x
+    xor  r9d, r9d                       ; y
+    mov  r10, 1
+    sub  r10, r15                       ; Fehlerwert
+.Gfx_Circle_loop:
+    cmp  r8, r9
+    jl   .Gfx_Circle_done
+    call .Gfx_Circle_plot
+    inc  r9
+    test r10, r10
+    js   .Gfx_Circle_e1
+    dec  r8
+    mov  rax, r9
+    sub  rax, r8
+    lea  r10, [r10 + rax*2 + 1]
+    jmp  .Gfx_Circle_loop
+.Gfx_Circle_e1:
+    lea  r10, [r10 + r9*2 + 1]
+    jmp  .Gfx_Circle_loop
+.Gfx_Circle_plot:
+    lea  r14, [r12 + r8]
+    lea  rbx, [r13 + r9]
+    call Gfx_Pixel
+    mov  r14, r12
+    sub  r14, r8
+    call Gfx_Pixel
+    mov  rbx, r13
+    sub  rbx, r9
+    call Gfx_Pixel
+    lea  r14, [r12 + r8]
+    call Gfx_Pixel
+    lea  r14, [r12 + r9]
+    lea  rbx, [r13 + r8]
+    call Gfx_Pixel
+    mov  r14, r12
+    sub  r14, r9
+    call Gfx_Pixel
+    mov  rbx, r13
+    sub  rbx, r8
+    call Gfx_Pixel
+    lea  r14, [r12 + r9]
+    call Gfx_Pixel
+    ret
+.Gfx_Circle_done:
+    pop  rbx
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+.Gfx_Circle_end:
+    ret
+}
+
+// Disc: wie Circle, aber gefuellter Kreis. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@X, $work@Y, $temp@Radius
+public asm methode Disc(solid base, solid work, solid temp, solid value, solid unit, solid counter){
+    test r15, r15
+    js   .Gfx_Disc_end
+    push r8
+    push r9
+    push r10
+    push r12
+    push r14
+    push r15
+    push rbx
+    mov  [Gfx_TmpA], r14
+    mov  [Gfx_TmpB], rbx
+    mov  r9, r15                        ; x
+    xor  r10d, r10d                     ; y
+    mov  r12, 1
+    sub  r12, r15                       ; Fehlerwert
+.Gfx_Disc_loop:
+    cmp  r9, r10
+    jl   .Gfx_Disc_done
+    call .Gfx_Disc_span
+    inc  r10
+    test r12, r12
+    js   .Gfx_Disc_e1
+    dec  r9
+    mov  rax, r10
+    sub  rax, r9
+    lea  r12, [r12 + rax*2 + 1]
+    jmp  .Gfx_Disc_loop
+.Gfx_Disc_e1:
+    lea  r12, [r12 + r10*2 + 1]
+    jmp  .Gfx_Disc_loop
+.Gfx_Disc_span:
+    mov  r8, 1
+    lea  r15, [r9*2 + 1]
+    mov  r14, [Gfx_TmpA]
+    sub  r14, r9
+    mov  rbx, [Gfx_TmpB]
+    add  rbx, r10
+    call Gfx_Fill
+    mov  rbx, [Gfx_TmpB]
+    sub  rbx, r10
+    call Gfx_Fill
+    lea  r15, [r10*2 + 1]
+    mov  r14, [Gfx_TmpA]
+    sub  r14, r10
+    mov  rbx, [Gfx_TmpB]
+    add  rbx, r9
+    call Gfx_Fill
+    mov  rbx, [Gfx_TmpB]
+    sub  rbx, r9
+    call Gfx_Fill
+    ret
+.Gfx_Disc_done:
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+.Gfx_Disc_end:
+    ret
+}
+
+// TriFill: $base = x0, $work = y0, $temp = x1, $value = y1, $unit = x2, $counter = y2 → gefuelltes Dreieck. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@X0, $work@Y0, $temp@X1, $value@Y1, $unit@X2, $counter@Y2
+public asm methode TriFill(solid base, solid work, solid temp, solid value, solid unit, solid counter){
+    push r8
+    push r9
+    push r10
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbx
+    lea  rdi, [Gfx_Tri]
+    mov  [rdi], r14                     ; x0
+    mov  [rdi + 8], rbx                 ; y0
+    mov  [rdi + 16], r15                ; x1
+    mov  [rdi + 24], r8                 ; y1
+    mov  [rdi + 32], r9                 ; x2
+    mov  [rdi + 40], r12                ; y2
+    call .Gfx_TriFill_cmp               ; nach y ordnen
+    lea  rdi, [Gfx_Tri + 16]
+    call .Gfx_TriFill_cmp
+    lea  rdi, [Gfx_Tri]
+    call .Gfx_TriFill_cmp
+    mov  r9, [Gfx_Tri + 8]              ; y
+    mov  r10, [Gfx_Tri + 40]            ; Ende
+    test r10, r10
+    js   .Gfx_TriFill_done
+    cmp  r9, [Gfx_SH]
+    jge  .Gfx_TriFill_done
+    test r9, r9
+    jns  .Gfx_TriFill_y0
+    xor  r9d, r9d
+.Gfx_TriFill_y0:
+    mov  rax, [Gfx_SH]
+    dec  rax
+    cmp  r10, rax
+    jle  .Gfx_TriFill_loop
+    mov  r10, rax
+.Gfx_TriFill_loop:
+    cmp  r9, r10
+    jg   .Gfx_TriFill_done
+    lea  rsi, [Gfx_Tri]                 ; lange Kante 0 -> 2
+    lea  rdi, [Gfx_Tri + 32]
+    call .Gfx_TriFill_interp
+    mov  r13, rax
+    cmp  r9, [Gfx_Tri + 24]
+    jge  .Gfx_TriFill_lower
+    lea  rsi, [Gfx_Tri]                 ; obere kurze Kante 0 -> 1
+    lea  rdi, [Gfx_Tri + 16]
+    jmp  .Gfx_TriFill_short
+.Gfx_TriFill_lower:
+    lea  rsi, [Gfx_Tri + 16]            ; untere kurze Kante 1 -> 2
+    lea  rdi, [Gfx_Tri + 32]
+.Gfx_TriFill_short:
+    call .Gfx_TriFill_interp
+    mov  r14, r13                       ; links = min, Breite = Abstand + 1
+    mov  r15, rax
+    cmp  r14, r15
+    jle  .Gfx_TriFill_ord
+    xchg r14, r15
+.Gfx_TriFill_ord:
+    sub  r15, r14
+    inc  r15
+    mov  rbx, r9
+    mov  r8, 1
+    call Gfx_Fill
+    inc  r9
+    jmp  .Gfx_TriFill_loop
+.Gfx_TriFill_cmp:                       ; rdi = Punkt A; B = A + 16; tauschen, wenn A.y > B.y
+    mov  rax, [rdi + 8]
+    cmp  rax, [rdi + 24]
+    jle  .Gfx_TriFill_nosw
+    mov  rax, [rdi]
+    xchg rax, [rdi + 16]
+    mov  [rdi], rax
+    mov  rax, [rdi + 8]
+    xchg rax, [rdi + 24]
+    mov  [rdi + 8], rax
+.Gfx_TriFill_nosw:
+    ret
+.Gfx_TriFill_interp:                    ; rsi = A, rdi = B, r9 = y -> rax = x auf der Kante A-B
+    mov  rcx, [rdi + 8]
+    sub  rcx, [rsi + 8]
+    jz   .Gfx_TriFill_flat
+    mov  rax, r9
+    sub  rax, [rsi + 8]
+    mov  r11, [rdi]
+    sub  r11, [rsi]
+    imul rax, r11
+    cqo
+    idiv rcx
+    add  rax, [rsi]
+    ret
+.Gfx_TriFill_flat:
+    mov  rax, [rsi]
+    ret
+.Gfx_TriFill_done:
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    ret
+}
+
+// Key: $base = 0xRRGGBB → Transparenzfarbe fuer Blit (Pixel dieser Farbe werden nicht gezeichnet). KeyOff: keine Transparenz.
+// Verändert: nichts.
+prepare $base@Rgb
+public asm methode Key(solid base){
+    mov  rax, r14
+    and  eax, 0xFFFFFF
+    mov  [Gfx_SKey], rax
+    ret
+}
+
+public asm methode KeyOff(_){
+    mov  qword [Gfx_SKey], -1
+    ret
+}
+
+// SrcWidth: $base = Pixel je Zeile der Bilddatei fuer Blit (0 = Breite des Ausschnitts). Fuer Ausschnitte aus einem Sprite-Blatt.
+// Verändert: nichts.
+prepare $base@Pixels
+public asm methode SrcWidth(solid base){
+    mov  [Gfx_SSrcW], r14
+    ret
+}
+
+// Blit: $base = x, $work = y, $temp = Bild (32 Bit je Pixel als 0x00RRGGBB, Zeile fuer Zeile), $value = Breite, $unit = Hoehe
+// → Bild an (x, y), am Rand abgeschnitten; Pixel in der Key-Farbe bleiben durchsichtig. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@X, $work@Y, $temp@Image, $value@Width, $unit@Height
+public asm methode Blit(solid base, solid work, solid temp, solid value, solid unit){
+    test r8, r8
+    jle  .Gfx_Blit_none
+    test r9, r9
+    jle  .Gfx_Blit_none
+    push r8
+    push r9
+    push r10
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbx
+    mov  r10, [Gfx_SSrcW]               ; Zeilenabstand der Quelle in Pixeln
+    test r10, r10
+    jnz  .Gfx_Blit_stride
+    mov  r10, r8
+.Gfx_Blit_stride:
+    mov  rax, r14                       ; links abschneiden
+    test rax, rax
+    jns  .Gfx_Blit_l
+    neg  rax
+    cmp  rax, r8
+    jge  .Gfx_Blit_done
+    sub  r8, rax
+    lea  r15, [r15 + rax*4]
+    xor  r14d, r14d
+.Gfx_Blit_l:
+    test rbx, rbx                       ; oben abschneiden
+    jns  .Gfx_Blit_t
+    mov  rax, rbx
+    neg  rax
+    cmp  rax, r9
+    jge  .Gfx_Blit_done
+    sub  r9, rax
+    imul rax, r10
+    lea  r15, [r15 + rax*4]
+    xor  ebx, ebx
+.Gfx_Blit_t:
+    mov  rax, [Gfx_SW]                  ; rechts
+    sub  rax, r14
+    jle  .Gfx_Blit_done
+    cmp  r8, rax
+    jle  .Gfx_Blit_r
+    mov  r8, rax
+.Gfx_Blit_r:
+    mov  rax, [Gfx_SH]                  ; unten
+    sub  rax, rbx
+    jle  .Gfx_Blit_done
+    cmp  r9, rax
+    jle  .Gfx_Blit_b
+    mov  r9, rax
+.Gfx_Blit_b:
+    mov  rdi, rbx
+    imul rdi, [Gfx_SPitch]
+    lea  rdi, [rdi + r14*4]
+    add  rdi, [Gfx_SFb]
+    mov  rsi, r15
+    mov  r12, [Gfx_SKey]
+    mov  r13, [Gfx_SPitch]
+    xor  r15d, r15d                     ; r15 = 1: Pixel einzeln (Key oder anderes Farbformat)
+    test r12, r12
+    jns  .Gfx_Blit_slowset
+    cmp  qword [Vbe_CurRed], 16
+    jne  .Gfx_Blit_slowset
+    cmp  qword [Vbe_CurGreen], 8
+    jne  .Gfx_Blit_slowset
+    cmp  qword [Vbe_CurBlue], 0
+    je   .Gfx_Blit_row
+.Gfx_Blit_slowset:
+    mov  r15d, 1
+.Gfx_Blit_row:
+    push rdi
+    push rsi
+    mov  rcx, r8
+    test r15d, r15d
+    jnz  .Gfx_Blit_px
+    rep  movsd
+    jmp  .Gfx_Blit_rowend
+.Gfx_Blit_px:
+    lodsd
+    and  eax, 0xFFFFFF
+    test r12, r12
+    js   .Gfx_Blit_nokey
+    cmp  rax, r12
+    je   .Gfx_Blit_skip
+.Gfx_Blit_nokey:
+    cmp  qword [Vbe_CurBlue], 0
+    jne  .Gfx_Blit_conv
+    cmp  qword [Vbe_CurGreen], 8
+    jne  .Gfx_Blit_conv
+    cmp  qword [Vbe_CurRed], 16
+    je   .Gfx_Blit_store
+.Gfx_Blit_conv:
+    push rcx
+    mov  edx, eax
+    movzx eax, dl
+    mov  ecx, [Vbe_CurBlue]
+    shl  eax, cl
+    mov  r11d, eax
+    movzx eax, dh
+    mov  ecx, [Vbe_CurGreen]
+    shl  eax, cl
+    or   r11d, eax
+    shr  edx, 16
+    movzx eax, dl
+    mov  ecx, [Vbe_CurRed]
+    shl  eax, cl
+    or   r11d, eax
+    mov  eax, r11d
+    pop  rcx
+.Gfx_Blit_store:
+    mov  [rdi], eax
+.Gfx_Blit_skip:
+    add  rdi, 4
+    dec  rcx
+    jnz  .Gfx_Blit_px
+.Gfx_Blit_rowend:
+    pop  rsi
+    pop  rdi
+    mov  rax, r10
+    shl  rax, 2
+    add  rsi, rax
+    add  rdi, r13
+    dec  r9
+    jnz  .Gfx_Blit_row
+.Gfx_Blit_done:
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+.Gfx_Blit_none:
+    ret
+}
+
+// OpenBest: probiert 1024x768, dann 800x600, dann 640x480 (jeweils 32 Bit je Pixel). $temp = Platz fuer Seitentabellen wie bei Open.
+// Carry = 1: Grafikmodus an (Breite und Hoehe bei Vbe.Width / Vbe.Height). Carry = 0: kein Modus. Verändert wie Open.
+prepare $temp@Space
+public methode OpenBest(base, temp, work, counter, value, unit){
+    OpenArea: $temp
+    prepare $base: 1024, $work: 768, $temp: OpenArea
+    call Open(base, temp, solid work, counter, solid value, solid unit)
+    goto_flag carry Ok
+    prepare $base: 800, $work: 600, $temp: OpenArea
+    call Open(base, temp, solid work, counter, solid value, solid unit)
+    goto_flag carry Ok
+    prepare $base: 640, $work: 480, $temp: OpenArea
+    call Open(base, temp, solid work, counter, solid value, solid unit)
+
+    ->Ok
+}

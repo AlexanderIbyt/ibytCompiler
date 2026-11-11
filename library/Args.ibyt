@@ -1,0 +1,68 @@
+// Args — Kommandozeile lesen. ibyt übergibt argc/argv noch nicht an das Programm,
+// deshalb liest Load die Datei /proc/self/cmdline (Linux): alle Argumente, durch 0-Bytes getrennt.
+//
+// Benutzung:   call Args.Load(_, base, temp, work, index, counter, slot)  goto_flag not_carry Fehler
+//              Args.Count = Anzahl (Argument 0 ist der Programmname), höchstens 128; weitere Argumente werden ignoriert
+//              prepare $base: 1 call Args.Get(_, base)     // $base = Zeiger auf Argument 1 (0 = nicht vorhanden)
+
+needs not ibyt_bare
+
+public byte Buf[4097]        // Rohtext der Kommandozeile (der Rest wird abgeschnitten)
+public int64 Ptr[128]        // Zeiger auf die einzelnen Argumente (höchstens 128, weitere werden ignoriert)
+public int64 Count: 0
+
+// Load: liest die Kommandozeile ein und zerlegt sie. carry = 1: ok.
+public methode Load(_, base, temp, work, index, counter, slot){
+    Count: 0
+    
+    prepare 0, 0, "/proc/self/cmdline"
+    call Sys.Open(_, focus counter)
+    goto_flag not_carry Fail
+    
+    $base: $counter                      // fd
+    $pTemp: Buf
+    prepare 4096, $base, $temp
+    call Sys.Read(_, focus counter)
+    
+    $work: $counter                      // gelesene Bytes
+    prepare $base
+    call Sys.Close(_, focus counter)
+    
+    $pTemp: Buf
+    $index: 0
+    $slot: 0
+
+    ->NextArg
+        compare($index >= $work) goto_true Done
+        compare($slot >= 128) goto_true Done
+        $base: $temp
+        $base +: $index
+        Ptr[$slot]: $base
+        $slot++
+
+        ->Scan
+    _: $pTemp[$index]
+    $index++
+    compare(_ != 0) goto_true Scan↑
+    goto NextArg↑
+
+        ->Done
+    Count: $slot
+    set_carry
+    return
+
+        ->Fail
+    unset_carry
+}
+
+// Get: $base = Index → $base = Zeiger auf das Argument (0, wenn es das Argument nicht gibt).
+prepare $base@Index
+public methode Get(_, base){
+    compare($base >= Count) goto_true None
+    _: Ptr[$base]
+    $base: _
+    return
+
+        ->None
+    $base: 0
+}

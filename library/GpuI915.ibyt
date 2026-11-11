@@ -1,0 +1,1174 @@
+// GpuI915 — Intel-Grafik (Treiber i915) direkt ueber den Kernel, ohne libc, ohne Mesa, ohne Bibliothek.
+//
+// Verfahren:  Der Kernel bietet unter /dev/dri/renderD128 eine ioctl-Schnittstelle. ibyt spricht sie mit den
+//             Systemaufrufen open/ioctl an (ueber Sys). Es gibt kein C und kein dynamisches Linken.
+// Stand:      Entwurf fuer Haswell (Gen 7.5, zum Beispiel HD Graphics 4600). Stufe 1 bis 3 von ibyt-62:
+//             Karte erkennen, Speicher auf der Karte anlegen, einen Befehl von der GPU ausfuehren lassen.
+// Kein Test auf echter GPU im Entwicklungssystem: der Hardwaretest steht aus (apps/gpuhello).
+//
+// Konventionen wie Sys:  carry = 1 Erfolg, $counter = Ergebnis.  carry = 0 Fehler, $counter = Fehlernummer (errno).
+// Speicher auf der Karte heisst "Objekt" und wird ueber eine Nummer (handle) angesprochen. Handles sind nie 0.
+// Alle Methoden haben die volle Registerliste; die Register ausser den angegebenen Ergebnissen sind danach unbestimmt.
+//
+// Benutzen:   call GpuI915.Open(_, base, temp, work, index, counter, slot, value, unit)                              -> $counter = fd
+//             prepare $base: Nr call GpuI915.Param(_, base, temp, work, index, counter, slot, value, unit)                   -> $counter = Wert (0x04 Chip-Kennung, 0x1C Version des Befehlspruefers)
+//             prepare $base: Bytes call GpuI915.Alloc(_, base, temp, work, index, counter, slot, value, unit)                -> $counter = handle
+//             prepare $base: handle, $work: Wert, $index: Offset call GpuI915.Store(_, base, temp, work, index, counter, slot, value, unit)   -> die GPU schreibt $work an Byte $index im Objekt
+//             prepare $base: handle, $temp: Zeiger, $work: Bytes, $index: Offset call GpuI915.Write(_, base, temp, work, index, counter, slot, value, unit) / Read()
+//             prepare $base: handle call GpuI915.Free(_, base, temp, work, index, counter, slot, value, unit)
+needs not ibyt_bare
+
+// Die ioctl-Nummern stehen in /usr/include/drm/i915_drm.h und drm.h (DRM_IOCTL_*), hier als Dezimalzahl
+public define IOCTL_GETPARAM:   3222299718   // 0xC0106446
+public define IOCTL_CREATE:     3222299739   // 0xC010645B
+public define IOCTL_PREAD:      1075864668   // 0x4020645C
+public define IOCTL_PWRITE:     1075864669   // 0x4020645D
+public define IOCTL_EXEC2:      1077961833   // 0x40406469
+public define IOCTL_WAIT:       3222299756   // 0xC010646C
+public define IOCTL_CLOSE:      1074291721   // 0x40086409
+
+public define PARAM_CHIPSET_ID:     4
+public define PARAM_CMD_PARSER:     28
+public define PARAM_REVISION:       32
+
+private define BATCH_WORDS:    24          // Laenge des Befehlsstapels in Byte (muss durch 8 teilbar sein)
+
+private int64 Fd: 0
+private int64 IocReq: 0
+private int64 IocArg: 0
+private int64 ParamOut: 0
+
+// Strukturen des Kernels, jedes Feld als Qword (zwei 32-Bit-Felder liegen in einem Qword: unten das erste)
+private int64 ArgParam[2]        // { param, Zeiger auf den Wert }
+private int64 ArgCreate[2]       // { Groesse, handle }
+private int64 ArgRw[4]           // pread/pwrite: { handle, Offset, Groesse, Zeiger }
+private int64 ArgWait[2]         // { handle, Wartezeit in ns }
+private int64 ArgClose[1]        // { handle }
+private int64 ArgExec[8]         // execbuffer2
+private int64 ArgObj[14]         // zwei exec_object2 zu je 7 Qwords
+private int64 ArgReloc[4]        // relocation_entry
+private int32 Batch[8]           // der Befehlsstapel fuer die GPU
+
+private int64 SavedHandle: 0
+private int64 SavedValue: 0
+private int64 SavedOffset: 0
+private int64 SavedBatch: 0
+
+// Baukasten und Blitter (siehe unten)
+public define ROP_COPY:   204       // 0xCC  Ziel = Quelle
+public define ROP_XOR:    102       // 0x66  Ziel = Ziel xor Quelle
+public define ROP_AND:    136       // 0x88  Ziel = Ziel and Quelle
+public define ROP_OR:     238       // 0xEE  Ziel = Ziel or Quelle
+
+public define RING_RENDER:  1
+public define RING_BLITTER: 3
+
+private define CMD_MAX:   60        // Wörter im Stapel (ohne Abschluss)
+private define REL_MAX:   8
+
+private int32 Cmd[64]
+private int64 CmdLen: 0
+private int64 RelCount: 0
+private int64 RelH[8]
+private int64 RelDelta[8]
+private int64 RelW[8]
+private int64 RelOff[8]
+private int64 SubHandles[8]
+private int64 SubWrite[8]
+private int64 SubCount: 0
+private int64 SubObj[63]          // bis zu 8 Ziele plus der Stapel, je 7 Qwords
+private int64 SubReloc[32]
+private int64 SubRing: 0
+private int64 SubBatch: 0
+private int64 SubI: 0
+private int64 SubJ: 0
+private int64 BlitSrc: 0
+private int64 BlitDst: 0
+private int64 BlitW: 0
+private int64 BlitH: 0
+private int64 BlitPitch: 0
+private int64 BlitRop: 0
+private int32 Data[576]
+private int32 MixTail[24]            // Zustandsdaten hinter dem Stapel (Byte 512 bis 927): Kernel, Descriptor, Bindungstabelle, Oberflaeche
+private int64 DataOn: 0
+private int64 DataLen: 416
+private int64 MixIn: 0
+private int64 MixOut: 0
+private int64 MixRounds: 0
+private int64 MixR: 0
+private int64 CompOut: 0
+private int64 CompSize: 0
+private int64 CompGroups: 0
+private int64 CompMode: 0
+
+// Ioc: ruft ioctl auf. $base = Anforderung, $temp = Zeiger auf die Struktur.
+private methode Ioc(_, base, temp, work, index, counter, slot, value, unit){
+    IocReq: $base
+    IocArg: $temp
+    $base: Fd
+    prepare IocReq, $base, IocArg
+    call Sys.Ioctl(_, focus counter)
+}
+
+// Open: oeffnet die Grafikkarte. Versucht renderD128, renderD129 und card0.
+public methode Open(_, base, temp, work, index, counter, slot, value, unit){
+    $pBase: "/dev/dri/renderD128"
+    prepare 2, 0, $base
+    call Sys.Open(_, focus counter)
+    goto_flag carry Found
+
+    $pBase: "/dev/dri/renderD129"
+    prepare 2, 0, $base
+    call Sys.Open(_, focus counter)
+    goto_flag carry Found
+
+    $pBase: "/dev/dri/card0"
+    prepare 2, 0, $base
+    call Sys.Open(_, focus counter)
+    goto_flag not_carry Failed
+
+        ->Found
+    Fd: $counter
+    set_carry
+    return
+
+        ->Failed
+    unset_carry
+}
+
+// Close: schliesst die Karte.
+public methode Close(_, base, temp, work, index, counter, slot, value, unit){
+    $base: Fd
+    prepare $base
+    call Sys.Close(_, focus counter)
+}
+
+// Param: fragt einen Wert des Treibers. $base = Nummer (PARAM_*). Ergebnis: $counter = Wert.
+prepare $base@Param
+public methode Param(_, base, temp, work, index, counter, slot, value, unit){
+    ParamOut: 0
+    ArgParam[0]: $base
+    $pTemp: ParamOut
+    ArgParam[1]: $temp
+    $base: IOCTL_GETPARAM
+    $pTemp: ArgParam
+    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry Failed
+    $counter: ParamOut
+    $counter &: 0xFFFFFFFF
+    set_carry
+    return
+
+        ->Failed
+    unset_carry
+}
+
+// Alloc: legt ein Objekt an. $base = Groesse in Byte (wird auf 4096 aufgerundet). Ergebnis: $counter = handle.
+prepare $base@Size
+public methode Alloc(_, base, temp, work, index, counter, slot, value, unit){
+    ArgCreate[0]: $base
+    ArgCreate[1]: 0
+    $base: IOCTL_CREATE
+    $pTemp: ArgCreate
+    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry Failed
+    $counter: ArgCreate[1]
+    $counter &: 0xFFFFFFFF
+    set_carry
+    return
+
+        ->Failed
+    unset_carry
+}
+
+// Free: gibt ein Objekt frei. $base = handle.
+prepare $base@Handle
+public methode Free(_, base, temp, work, index, counter, slot, value, unit){
+    ArgClose[0]: $base
+    $base: IOCTL_CLOSE
+    $pTemp: ArgClose
+    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// Write: kopiert Bytes von der CPU ins Objekt. $base = handle, $temp = Zeiger auf die Daten, $work = Bytes, $index = Offset im Objekt.
+prepare $base@Handle, $temp@Data, $work@Bytes, $index@Offset
+public methode Write(_, base, temp, work, index, counter, slot, value, unit){
+    ArgRw[0]: $base
+    ArgRw[1]: $index
+    ArgRw[2]: $work
+    ArgRw[3]: $temp
+    $base: IOCTL_PWRITE
+    $pTemp: ArgRw
+    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// Read: kopiert Bytes aus dem Objekt zur CPU. $base = handle, $temp = Zeiger auf den Zielpuffer, $work = Bytes, $index = Offset im Objekt.
+prepare $base@Handle, $temp@Target, $work@Bytes, $index@Offset
+public methode Read(_, base, temp, work, index, counter, slot, value, unit){
+    ArgRw[0]: $base
+    ArgRw[1]: $index
+    ArgRw[2]: $work
+    ArgRw[3]: $temp
+    $base: IOCTL_PREAD
+    $pTemp: ArgRw
+    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// Wait: wartet, bis die GPU mit dem Objekt fertig ist (hoechstens 2 Sekunden). $base = handle. carry = 0 und $counter = 62 (ETIME): Zeit abgelaufen.
+prepare $base@Handle
+public methode Wait(_, base, temp, work, index, counter, slot, value, unit){
+    ArgWait[0]: $base
+    ArgWait[1]: 2000000000
+    $base: IOCTL_WAIT
+    $pTemp: ArgWait
+    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// Store: die GPU schreibt eine 32-Bit-Zahl in ein Objekt.
+// $base = handle des Ziels, $work = Zahl, $index = Byte-Offset im Ziel (durch 4 teilbar).
+// Ablauf: Befehlsstapel bauen (MI_STORE_DATA_IMM, MI_BATCH_BUFFER_END), ihn als zweites Objekt anlegen, abschicken, warten.
+// Die Adresse im Stapel traegt der Kernel selbst ein (Relocation): wir wissen nicht, wo das Ziel in der Karte liegt.
+prepare $base@Handle, $work@Value, $index@Offset
+public methode Store(_, base, temp, work, index, counter, slot, value, unit){
+    SavedHandle: $base
+    SavedValue: $work
+    SavedOffset: $index
+
+    Batch[0]: 268435458            // 0x10000002 = MI_STORE_DATA_IMM, 4 Woerter, Adresse im Prozessadressraum der Karte
+    Batch[1]: 0
+    Batch[2]: 0                    // hier traegt der Kernel die Adresse ein
+    Batch[3]: SavedValue
+    Batch[4]: 83886080             // 0x05000000 = MI_BATCH_BUFFER_END
+    Batch[5]: 0
+
+    prepare $base: 4096 call Alloc(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry Failed
+    SavedBatch: $counter
+
+    $base: SavedBatch
+    $pTemp: Batch
+    prepare $base, $temp, $work: BATCH_WORDS, $index: 0 call Write(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry FailFree
+
+    // Objekt 0 = das Ziel (wird beschrieben), Objekt 1 = der Befehlsstapel (muss das letzte sein)
+    ArgObj[0]: SavedHandle
+    ArgObj[1]: 0
+    ArgObj[2]: 0
+    ArgObj[3]: 0
+    ArgObj[4]: 4                   // EXEC_OBJECT_WRITE
+    ArgObj[5]: 0
+    ArgObj[6]: 0
+    $work: 1
+    $work <<: 32                   // relocation_count = 1 (obere 32 Bit)
+    $work |: SavedBatch
+    ArgObj[7]: $work
+    $pTemp: ArgReloc
+    ArgObj[8]: $temp
+    ArgObj[9]: 0
+    ArgObj[10]: 0
+    ArgObj[11]: 0
+    ArgObj[12]: 0
+    ArgObj[13]: 0
+
+    // Relocation: das Ziel (Objekt SavedHandle), Offset im Ziel, die Adresse steht im Stapel bei Byte 8
+    $work: SavedOffset
+    $work <<: 32                   // delta = Offset im Ziel (obere 32 Bit)
+    $work |: SavedHandle
+    ArgReloc[0]: $work
+    ArgReloc[1]: 8
+    ArgReloc[2]: 0
+    $work: 16                      // read_domains = INSTRUCTION (0x10)
+    $work <<: 32
+    $work |: 16                    // write_domain = INSTRUCTION (0x10), obere 32 Bit
+    ArgReloc[3]: $work
+
+    $pTemp: ArgObj
+    ArgExec[0]: $temp
+    ArgExec[1]: 2                  // zwei Objekte
+    ArgExec[2]: BATCH_WORDS        // batch_len
+    ArgExec[3]: 0
+    ArgExec[4]: 0
+    ArgExec[5]: 1                  // I915_EXEC_RENDER
+    ArgExec[6]: 0
+    ArgExec[7]: 0
+
+    $base: IOCTL_EXEC2
+    $pTemp: ArgExec
+    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry FailFree
+
+    prepare $base: SavedHandle call Wait(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry FailFree
+
+    prepare $base: SavedBatch call Free(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+
+        ->FailFree
+    $index: $counter                // Fehlernummer merken
+    prepare $base: SavedBatch call Free(_, base, temp, work, index, counter, slot, value, unit)
+    $counter: $index
+
+        ->Failed
+    unset_carry
+}
+
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+//  Befehlsstapel-Baukasten und Blitter (Stufe 4)
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+// Der Blitter ist die Kopiereinheit der Karte (eigener Befehlsstrom, Ring 3). Er füllt Rechtecke, kopiert sie und verknüpft
+// Quelle und Ziel bitweise (Raster-Operation, ROP): XOR, AND, OR. Das sind echte Rechenaufgaben der GPU auf ganzen Puffern.
+// Ablauf eines eigenen Stapels:  Begin  →  Emit/Reloc (beliebig oft)  →  Submit.
+// Die Hilfen Fill und Blit bauen den Stapel selbst und schicken ihn ab.
+
+
+// Begin: fängt einen neuen Stapel an.
+public methode Begin(_, base, temp, work, index, counter, slot, value, unit){
+    CmdLen: 0
+    RelCount: 0
+    DataOn: 0
+    set_carry
+}
+
+// Emit: hängt ein 32-Bit-Wort ($base) an den Stapel. carry = 0 und $counter = 7 (E2BIG), wenn der Stapel voll ist.
+prepare $base@Word
+public methode Emit(_, base, temp, work, index, counter, slot, value, unit){
+    $index: CmdLen
+    compare ($index >= CMD_MAX) goto_true Full
+    Cmd[$index]: $base
+    $index++
+    CmdLen: $index
+    set_carry
+    return
+
+        ->Full
+    $counter: 7
+    unset_carry
+}
+
+// Reloc: hängt ein Wort an, das der Kernel mit der Kartenadresse eines Objekts überschreibt.
+// $base = handle, $temp = Byte-Offset im Objekt, $work = 1 wenn die GPU in das Objekt schreibt, sonst 0.
+prepare $base@Handle, $temp@Offset, $work@Write
+public methode Reloc(_, base, temp, work, index, counter, slot, value, unit){
+    $index: RelCount
+    compare ($index >= REL_MAX) goto_true Full
+    $slot: CmdLen
+    compare ($slot >= CMD_MAX) goto_true Full
+    RelH[$index]: $base
+    RelDelta[$index]: $temp
+    RelW[$index]: $work
+    $unit: $slot
+    $unit <<: 2
+    RelOff[$index]: $unit
+    Cmd[$slot]: 0
+    $slot++
+    CmdLen: $slot
+    $index++
+    RelCount: $index
+    set_carry
+    return
+
+        ->Full
+    $counter: 7
+    unset_carry
+}
+
+// Submit: schließt den Stapel ab, schickt ihn an den Ring $base (RING_RENDER oder RING_BLITTER) und wartet auf das Ende.
+// carry = 0: $counter = errno (22 = der Kernel hat den Stapel abgelehnt, 62 = Zeit abgelaufen).
+prepare $base@Ring
+public methode Submit(_, base, temp, work, index, counter, slot, value, unit){
+    SubRing: $base
+
+    // Abschluss: MI_BATCH_BUFFER_END, MI_NOOP, bei ungerader Wortzahl ein weiteres MI_NOOP
+    $index: CmdLen
+    Cmd[$index]: 83886080
+    $index++
+    Cmd[$index]: 0
+    $index++
+    $work: $index
+    $work &: 1
+    compare ($work = 0) goto_true Even
+    Cmd[$index]: 0
+    $index++
+        ->Even
+    CmdLen: $index
+
+    // Ziele aus den Relocations sammeln (jedes Objekt nur einmal; schreibend, wenn eine Relocation schreibt)
+    SubCount: 0
+    SubI: 0
+        ->NextReloc
+    $index: SubI
+    compare ($index >= RelCount) goto_true Collected
+    $base: RelH[$index]
+    compare ($base = 0) goto_true NoWrite
+    SubJ: 0
+        ->Find
+    $index: SubJ
+    compare ($index >= SubCount) goto_true Append
+    $work: SubHandles[$index]
+    compare ($work = $base) goto_true Found
+    $index++
+    SubJ: $index
+    goto Find
+
+        ->Append
+    $index: SubCount
+    SubHandles[$index]: $base
+    SubWrite[$index]: 0
+    SubJ: $index
+    $index++
+    SubCount: $index
+
+        ->Found
+    $index: SubI
+    $work: RelW[$index]
+    compare ($work = 0) goto_true NoWrite
+    $index: SubJ
+    SubWrite[$index]: 1
+        ->NoWrite
+    $index: SubI
+    $index++
+    SubI: $index
+    goto NextReloc
+
+        ->Collected
+    // Objekt für den Stapel selbst
+    prepare $base: 4096 call Alloc(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry Failed
+    SubBatch: $counter
+
+    $base: SubBatch
+    $pTemp: Cmd
+    $work: CmdLen
+    $work <<: 2
+    prepare $base, $temp, $work, $index: 0 call Write(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry FailFree
+
+    // Zustandsdaten (Kernel usw.) ab Byte 512 des Stapelobjekts
+    $work: DataOn
+    compare ($work = 0) goto_true NoData
+    $base: SubBatch
+    $pTemp: Data
+    prepare $base, $temp, $work: DataLen, $index: 512 call Write(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry FailFree
+        ->NoData
+
+    // exec_object2 je Ziel: Qword 0 = handle, Qword 4 = Flags (4 = EXEC_OBJECT_WRITE), Rest 0
+    SubI: 0
+        ->ObjLoop
+    $index: SubI
+    compare ($index >= SubCount) goto_true ObjsDone
+    $unit: $index
+    $unit *: 7
+    $base: SubHandles[$index]
+    SubObj[$unit]: $base
+    $temp: SubWrite[$index]
+    $temp <<: 2
+    $slot: $unit
+    $slot +: 4
+    SubObj[$slot]: $temp
+    $slot: $unit
+    $slot +: 1
+    SubObj[$slot]: 0
+    $slot++
+    SubObj[$slot]: 0
+    $slot++
+    SubObj[$slot]: 0
+    $slot +: 2
+    SubObj[$slot]: 0
+    $slot++
+    SubObj[$slot]: 0
+    $index++
+    SubI: $index
+    goto ObjLoop
+
+        ->ObjsDone
+    // der Stapel ist das letzte Objekt: handle, relocation_count (obere 32 Bit), Zeiger auf die Relocations
+    $unit: SubCount
+    $unit *: 7
+    $work: RelCount
+    $work <<: 32
+    $work |: SubBatch
+    SubObj[$unit]: $work
+    $unit++
+    $pTemp: SubReloc
+    SubObj[$unit]: $temp
+    $unit++
+    SubObj[$unit]: 0
+    $unit++
+    SubObj[$unit]: 0
+    $unit++
+    SubObj[$unit]: 0
+    $unit++
+    SubObj[$unit]: 0
+    $unit++
+    SubObj[$unit]: 0
+
+    // relocation_entry: handle | delta << 32, Offset im Stapel, presumed_offset, read_domains | write_domain << 32
+    SubI: 0
+        ->RelLoop
+    $index: SubI
+    compare ($index >= RelCount) goto_true RelsDone
+    $unit: $index
+    $unit <<: 2
+    $work: RelH[$index]
+    compare ($work = 0) goto_true SelfH
+    goto HOk
+        ->SelfH
+    $work: SubBatch
+        ->HOk
+    $slot: RelDelta[$index]
+    $slot <<: 32
+    $work |: $slot
+    SubReloc[$unit]: $work
+    $unit++
+    $work: RelOff[$index]
+    SubReloc[$unit]: $work
+    $unit++
+    SubReloc[$unit]: 0
+    $unit++
+    $work: RelW[$index]
+    $work *: 2                      // write_domain = RENDER (2), wenn geschrieben wird
+    $work <<: 32
+    $work |: 2                      // read_domains = RENDER (2)
+    SubReloc[$unit]: $work
+    $index++
+    SubI: $index
+    goto RelLoop
+
+        ->RelsDone
+    $pTemp: SubObj
+    ArgExec[0]: $temp
+    $work: SubCount
+    $work++
+    ArgExec[1]: $work               // Ziele plus Stapel
+    $work: CmdLen
+    $work <<: 2
+    ArgExec[2]: $work               // batch_len in Byte
+    ArgExec[3]: 0
+    ArgExec[4]: 0
+    $work: SubRing
+    ArgExec[5]: $work               // Ring
+    ArgExec[6]: 0
+    ArgExec[7]: 0
+    $base: IOCTL_EXEC2
+    $pTemp: ArgExec
+    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry FailFree
+
+    prepare $base: SubBatch call Wait(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry FailFree
+
+    prepare $base: SubBatch call Free(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+
+        ->FailFree
+    $index: $counter
+    prepare $base: SubBatch call Free(_, base, temp, work, index, counter, slot, value, unit)
+    $counter: $index
+
+        ->Failed
+    unset_carry
+}
+
+// Fill: die GPU füllt ein Rechteck aus 32-Bit-Punkten mit einer Farbe (Blitter, XY_COLOR_BLT).
+// $base = handle des Ziels, $work = Breite in Punkten, $index = Höhe, $slot = Zeilenlänge in Byte (mindestens Breite mal 4, unter 32768), $value = Farbe.
+// Das Rechteck beginnt am Anfang des Objekts. Das Objekt muss mindestens Höhe mal Zeilenlänge Byte haben.
+prepare $base@Handle, $work@Width, $index@Height, $slot@Pitch, $value@Color
+public methode Fill(_, base, temp, work, index, counter, slot, value, unit){
+    BlitDst: $base
+    BlitW: $work
+    BlitH: $index
+    BlitPitch: $slot
+    BlitRop: $value
+    call CheckRect(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry Failed
+    call Begin(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 1412431876 call Emit(_, base, temp, work, index, counter, slot, value, unit)
+    $base: BlitPitch
+    $base |: 66060288               // 0x03F00000: 32 Bit je Punkt, ROP 0xF0 (Farbe setzen)
+    prepare $base call Emit(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0 call Emit(_, base, temp, work, index, counter, slot, value, unit)
+    $base: BlitH
+    $base <<: 16
+    $base |: BlitW                  // rechts unten (ausschließlich)
+    prepare $base call Emit(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: BlitDst, $temp: 0, $work: 1 call Reloc(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: BlitRop call Emit(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 3 call Submit(_, base, temp, work, index, counter, slot, value, unit)
+    return
+
+        ->Failed
+    unset_carry
+}
+
+// Blit: die GPU verknüpft eine Fläche des Objekts Quelle mit dem Ziel (Blitter, XY_SRC_COPY_BLT).
+// $base = handle der Quelle, $temp = handle des Ziels, $work = Breite in Punkten, $index = Höhe, $slot = Zeilenlänge in Byte
+// (für beide gleich), $value = ROP_COPY, ROP_XOR, ROP_AND oder ROP_OR. Quelle und Ziel dürfen dasselbe Objekt sein, die Flächen sollten sich dann nicht überdecken.
+prepare $base@Source, $temp@Target, $work@Width, $index@Height, $slot@Pitch, $value@Rop
+public methode Blit(_, base, temp, work, index, counter, slot, value, unit){
+    BlitSrc: $base
+    BlitDst: $temp
+    BlitW: $work
+    BlitH: $index
+    BlitPitch: $slot
+    BlitRop: $value
+    call CheckRect(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry Failed
+    call Begin(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 1425014790 call Emit(_, base, temp, work, index, counter, slot, value, unit)
+    $base: BlitRop
+    $base <<: 16
+    $base |: BlitPitch
+    $base |: 50331648               // 0x03000000: 32 Bit je Punkt
+    prepare $base call Emit(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0 call Emit(_, base, temp, work, index, counter, slot, value, unit)
+    $base: BlitH
+    $base <<: 16
+    $base |: BlitW
+    prepare $base call Emit(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: BlitDst, $temp: 0, $work: 1 call Reloc(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0 call Emit(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: BlitPitch call Emit(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: BlitSrc, $temp: 0, $work: 0 call Reloc(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 3 call Submit(_, base, temp, work, index, counter, slot, value, unit)
+    return
+
+        ->Failed
+    unset_carry
+}
+
+// CheckRect: prüft Breite, Höhe und Zeilenlänge aus BlitW, BlitH, BlitPitch. Bei einem Fehler: carry = 0, $counter = 22.
+private methode CheckRect(_, base, temp, work, index, counter, slot, value, unit){
+    $work: BlitW
+    compare ($work = 0) goto_true Bad
+    compare ($work > 32767) goto_true Bad
+    $index: BlitH
+    compare ($index = 0) goto_true Bad
+    compare ($index > 32767) goto_true Bad
+    $work <<: 2
+    $slot: BlitPitch
+    compare ($slot < $work) goto_true Bad
+    compare ($slot > 32767) goto_true Bad
+    set_carry
+    return
+
+        ->Bad
+    $counter: 22
+    unset_carry
+}
+
+// BuildCmds: die gemeinsame Befehlsfolge der Rechenstufen (45 Woerter, 3 Relocations auf den Stapel selbst). CompGroups = Gruppenzahl.
+private methode BuildCmds(_, base, temp, work, index, counter, slot, value, unit){
+    $value: 2046820355
+    Cmd[0]: $value
+    $value: 1055789
+    Cmd[1]: $value
+    $value: 0
+    Cmd[2]: $value
+    $value: 0
+    Cmd[3]: $value
+    $value: 0
+    Cmd[4]: $value
+    $value: 1761869826
+    Cmd[5]: $value
+    $value: 1627455496
+    Cmd[6]: $value
+    $value: 1
+    Cmd[7]: $value
+    $value: 1
+    Cmd[10]: $value
+    $value: 4294963201
+    Cmd[12]: $value
+    $value: 4294963201
+    Cmd[13]: $value
+    $value: 4294963201
+    Cmd[14]: $value
+    $value: 4294963201
+    Cmd[15]: $value
+    $value: 1879048198
+    Cmd[16]: $value
+    $value: 0
+    Cmd[17]: $value
+    $value: 4522180
+    Cmd[18]: $value
+    $value: 0
+    Cmd[19]: $value
+    $value: 0
+    Cmd[20]: $value
+    $value: 0
+    Cmd[21]: $value
+    $value: 0
+    Cmd[22]: $value
+    $value: 0
+    Cmd[23]: $value
+    $value: 1879179266
+    Cmd[24]: $value
+    $value: 0
+    Cmd[25]: $value
+    $value: 32
+    Cmd[26]: $value
+    $value: 768
+    Cmd[27]: $value
+    $value: 1896153097
+    Cmd[28]: $value
+    $value: 0
+    Cmd[29]: $value
+    $value: 0
+    Cmd[30]: $value
+    $value: 0
+    Cmd[31]: $value
+    $value: CompGroups
+    Cmd[32]: $value
+    $value: 0
+    Cmd[33]: $value
+    $value: 1
+    Cmd[34]: $value
+    $value: 0
+    Cmd[35]: $value
+    $value: 1
+    Cmd[36]: $value
+    $value: 255
+    Cmd[37]: $value
+    $value: 4294967295
+    Cmd[38]: $value
+    $value: 2046820355
+    Cmd[39]: $value
+    $value: 1052705
+    Cmd[40]: $value
+    $value: 0
+    Cmd[41]: $value
+    $value: 0
+    Cmd[42]: $value
+    $value: 0
+    Cmd[43]: $value
+
+    $value: 1761869824
+    Cmd[44]: $value
+    CmdLen: 45
+    // Relocations: Oberflaechenbasis, Dynamikbasis, Instruktionsbasis zeigen auf den Stapel selbst (handle 0), Delta 1 = Aenderungsbit
+    RelH[0]: 0
+    RelDelta[0]: 1
+    RelW[0]: 0
+    $value: 32
+    RelOff[0]: $value
+    RelH[1]: 0
+    RelDelta[1]: 1
+    RelW[1]: 0
+    $value: 36
+    RelOff[1]: $value
+    RelH[2]: 0
+    RelDelta[2]: 1
+    RelW[2]: 0
+    $value: 44
+    RelOff[2]: $value
+    RelCount: 3
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+//  Stufe 6: Rechnen auf den Ausführungseinheiten (EU) der Karte
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+// Compute: startet ein Rechenprogramm (Kernel) auf den Ausführungseinheiten und wartet auf das Ende.
+// $base = handle des Ausgabepuffers, $temp = seine Größe in Byte (Vielfaches von 32), $work = Anzahl der Gruppen,
+// $index = Stufe: 0 voller Kernel, 1 nur Pipeline aufbauen (kein Walker), 2 Walker mit einem Kernel, der nur den Thread beendet.
+// Jede Gruppe ist ein Thread (SIMD8) und schreibt 32 Byte: acht Mal die Zahl (Gruppennummer + 1000) an Byte (32 mal Gruppennummer).
+// Ausgabepuffer: mindestens 32 mal Gruppenzahl Byte. Der Kernel (sechs EU-Befehle) liegt fertig kodiert im Stapelobjekt.
+// carry = 0: $counter = errno (22 = der Kernel hat den Stapel abgelehnt, 62 = Zeit abgelaufen, die Karte haengt oder rechnet falsch).
+prepare $base@Output, $temp@Size, $work@Groups, $index@Stage
+public methode Compute(_, base, temp, work, index, counter, slot, value, unit){
+    CompOut: $base
+    CompSize: $temp
+    CompGroups: $work
+    CompMode: $index
+    CmdLen: 0
+    RelCount: 0
+    DataOn: 1
+    DataLen: 416
+
+    // Kernel, Interface Descriptor, Bindungstabelle, Oberflaechenzustand (Puffer RAW)
+    $value: 6291969
+    Data[0]: $value
+    $value: 771751969
+    Data[1]: $value
+    $value: 9240576
+    Data[2]: $value
+    $value: 0
+    Data[3]: $value
+    $value: 521
+    Data[4]: $value
+    $value: 772279329
+    Data[5]: $value
+    $value: 4
+    Data[6]: $value
+    $value: 1
+    Data[7]: $value
+    $value: 6292032
+    Data[8]: $value
+    $value: 773852193
+    Data[9]: $value
+    $value: 4
+    Data[10]: $value
+    $value: 1000
+    Data[11]: $value
+    $value: 174064177
+    Data[12]: $value
+    $value: 536878120
+    Data[13]: $value
+    $value: 9244160
+    Data[14]: $value
+    $value: 67764736
+    Data[15]: $value
+    $value: 6291969
+    Data[16]: $value
+    $value: 788529185
+    Data[17]: $value
+    $value: 9240576
+    Data[18]: $value
+    $value: 0
+    Data[19]: $value
+    $value: 123732529
+    Data[20]: $value
+    $value: 536878376
+    Data[21]: $value
+    $value: 9244416
+    Data[22]: $value
+    $value: 2181038096
+    Data[23]: $value
+    $value: 512
+    Data[64]: $value
+    $value: 832
+    Data[67]: $value
+    $value: 1
+    Data[69]: $value
+    $value: 896
+    Data[80]: $value
+    $value: 2281439232
+    Data[96]: $value
+    $value: 158793728
+    Data[103]: $value
+    call BuildCmds(_, base, temp, work, index, counter, slot, value, unit)
+
+    // Oberflaechenzustand: Groesse minus 1 verteilt auf Breite (7 Bit), Hoehe (14 Bit), Tiefe (10 Bit)
+    $value: CompSize
+    $value -: 1
+    $index: $value
+    $index &: 127
+    $slot: $value
+    $slot >>: 7
+    $slot &: 16383
+    $slot <<: 16
+    $index |: $slot
+    Data[98]: $index
+    $slot: $value
+    $slot >>: 21
+    $slot &: 1023
+    $slot <<: 21
+    Data[99]: $slot
+
+    // die Adresse des Ausgabepuffers im Oberflaechenzustand (Byte 0x384 im Stapelobjekt)
+    $value: CompOut
+    RelH[3]: $value
+    RelDelta[3]: 0
+    RelW[3]: 1
+    RelOff[3]: 900
+    RelCount: 4
+
+    // Diagnose-Stufen: 1 = nur Pipeline aufbauen (ohne Walker), 2 = Walker mit einem Kernel, der nur den Thread beendet, 0 = voller Kernel
+    // Zusatzbit 4: VFE-Zustand mit URB-Eintraegen (2/2) und CURBE 1
+    $value: CompMode
+    $value &: 4
+    compare ($value = 0) goto_true NoVar
+    $value: 4522692
+    Cmd[18]: $value
+    $value: 131073
+    Cmd[20]: $value
+        ->NoVar
+    $value: CompMode
+    $value &: 3
+    compare ($value = 1) goto_true ModeNoWalk
+    compare ($value = 2) goto_true ModeTerm
+    goto ModeGo
+
+        ->ModeNoWalk
+    $value: 2046820355
+    Cmd[28]: $value
+    $value: 1052705
+    Cmd[29]: $value
+    Cmd[30]: 0
+    Cmd[31]: 0
+    Cmd[32]: 0
+    $value: 1761869824
+    Cmd[33]: $value
+    CmdLen: 34
+    goto ModeGo
+
+        ->ModeTerm
+    $value: 576
+    Data[64]: $value
+
+        ->ModeGo
+    prepare $base: RING_RENDER call Submit(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+//  Stufe 7: Vektorrechnen auf den EU (Lesen, Rechnen, Schreiben)
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+// Mix: die GPU liest $work 32-Bit-Zahlen aus dem Eingabeobjekt, mischt jede Zahl in $index Runden und schreibt sie ins Ausgabeobjekt.
+// $base = handle der Eingabe, $temp = handle der Ausgabe, $work = Zahlen (Vielfaches von 8, mindestens 8), $index = Runden (1 bis 16).
+// Eine Runde: x = x + 0x9E3779B9; x = x xor (x shl 13); x = x xor (x shr 17); x = x xor (x shl 5)  (32 Bit, ohne Vorzeichen).
+// Jede Gruppe ist ein Thread (SIMD8) und bearbeitet acht Zahlen. Lesen und Schreiben ueber den Datenport (OWORD-Block).
+// Beide Objekte muessen mindestens 4 mal $work Byte haben. carry = 0: $counter = 22 bei falschen Werten, sonst errno wie bei Submit.
+prepare $base@Input, $temp@Output, $work@Count, $index@Rounds
+public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
+    MixIn: $base
+    MixOut: $temp
+    MixRounds: $index
+    $value: $work
+    $value &: 7
+    compare ($value != 0) goto_true Bad
+    compare ($work < 8) goto_true Bad
+    compare ($index < 1) goto_true Bad
+    compare ($index > 16) goto_true Bad
+    CompSize: $work
+    $value: CompSize
+    $value *: 4
+    CompSize: $value
+    $value: $work
+    $value >>: 3
+    CompGroups: $value
+    CmdLen: 0
+    RelCount: 0
+    DataOn: 1
+    DataLen: 2304
+
+    // Kopf (Header, Versatz, Lesen) und die erste Runde
+    $value: 6291969
+    Data[0]: $value
+    $value: 553648161
+    Data[1]: $value
+    $value: 9240576
+    Data[2]: $value
+    $value: 0
+    Data[3]: $value
+    $value: 521
+    Data[4]: $value
+    $value: 554175521
+    Data[5]: $value
+    $value: 4
+    Data[6]: $value
+    $value: 1
+    Data[7]: $value
+    $value: 174064177
+    Data[8]: $value
+    $value: 557849641
+    Data[9]: $value
+    $value: 9240832
+    Data[10]: $value
+    $value: 35127808
+    Data[11]: $value
+    $value: 6292032
+    Data[12]: $value
+    $value: 557845537
+    Data[13]: $value
+    $value: 9240896
+    Data[14]: $value
+    $value: 2654435769
+    Data[15]: $value
+    $value: 6291977
+    Data[16]: $value
+    $value: 559942689
+    Data[17]: $value
+    $value: 9240896
+    Data[18]: $value
+    $value: 13
+    Data[19]: $value
+    $value: 6291975
+    Data[20]: $value
+    $value: 557843489
+    Data[21]: $value
+    $value: 9240896
+    Data[22]: $value
+    $value: 9240928
+    Data[23]: $value
+    $value: 6291976
+    Data[24]: $value
+    $value: 559942689
+    Data[25]: $value
+    $value: 9240896
+    Data[26]: $value
+    $value: 17
+    Data[27]: $value
+    $value: 6291975
+    Data[28]: $value
+    $value: 557843489
+    Data[29]: $value
+    $value: 9240896
+    Data[30]: $value
+    $value: 9240928
+    Data[31]: $value
+    $value: 6291977
+    Data[32]: $value
+    $value: 559942689
+    Data[33]: $value
+    $value: 9240896
+    Data[34]: $value
+    $value: 5
+    Data[35]: $value
+    $value: 6291975
+    Data[36]: $value
+    $value: 557843489
+    Data[37]: $value
+    $value: 9240896
+    Data[38]: $value
+    $value: 9240928
+    Data[39]: $value
+
+    // weitere Runden: die erste Runde (Woerter 12 bis 39) wird kopiert
+    MixR: 1
+        ->NextRound
+    $value: MixR
+    compare ($value >= MixRounds) goto_true RoundsDone
+    $unit: $value
+    $unit *: 28
+    $unit +: 12
+    $slot: 0
+        ->CopyRound
+    $index: $slot
+    $index +: 12
+    $value: Data[$index]
+    $index: $unit
+    $index +: $slot
+    Data[$index]: $value
+    $slot++
+    compare ($slot < 28) goto_true CopyRound
+    $value: MixR
+    $value++
+    MixR: $value
+    goto NextRound
+
+        ->RoundsDone
+    // Ende (Schreiben und Thread beenden) hinter die letzte Runde
+    $value: 6291969
+    MixTail[0]: $value
+    $value: 771751969
+    MixTail[1]: $value
+    $value: 9240576
+    MixTail[2]: $value
+    $value: 0
+    MixTail[3]: $value
+    $value: 521
+    MixTail[4]: $value
+    $value: 772279329
+    MixTail[5]: $value
+    $value: 4
+    MixTail[6]: $value
+    $value: 1
+    MixTail[7]: $value
+    $value: 6291969
+    MixTail[8]: $value
+    $value: 773849121
+    MixTail[9]: $value
+    $value: 9240896
+    MixTail[10]: $value
+    $value: 0
+    MixTail[11]: $value
+    $value: 174064177
+    MixTail[12]: $value
+    $value: 536878120
+    MixTail[13]: $value
+    $value: 9244160
+    MixTail[14]: $value
+    $value: 67764737
+    MixTail[15]: $value
+    $value: 6291969
+    MixTail[16]: $value
+    $value: 788529185
+    MixTail[17]: $value
+    $value: 9240576
+    MixTail[18]: $value
+    $value: 0
+    MixTail[19]: $value
+    $value: 123732529
+    MixTail[20]: $value
+    $value: 536878376
+    MixTail[21]: $value
+    $value: 9244416
+    MixTail[22]: $value
+    $value: 2181038096
+    MixTail[23]: $value
+
+    $unit: MixRounds
+    $unit *: 28
+    $unit +: 12
+    $slot: 0
+        ->CopyTail
+    $value: MixTail[$slot]
+    $index: $unit
+    $index +: $slot
+    Data[$index]: $value
+    $slot++
+    compare ($slot < 24) goto_true CopyTail
+
+    // Interface Descriptor (Byte 2560): Kernel 512, Bindungstabelle 2624, ein Thread je Gruppe
+    $value: 512
+    Data[512]: $value
+    $value: 2624
+    Data[515]: $value
+    $value: 1
+    Data[517]: $value
+    // Bindungstabelle (Byte 2624): Eintrag 0 = Eingabe (Oberflaeche bei 2688), Eintrag 1 = Ausgabe (bei 2752)
+    $value: 2688
+    Data[528]: $value
+    $value: 2752
+    Data[529]: $value
+    // zwei Oberflaechenzustaende (RAW-Puffer), gleiche Groesse
+    $value: 2281439232
+    Data[544]: $value
+    Data[560]: $value
+    $value: 158793728
+    Data[551]: $value
+    Data[567]: $value
+    $value: CompSize
+    $value -: 1
+    $index: $value
+    $index &: 127
+    $slot: $value
+    $slot >>: 7
+    $slot &: 16383
+    $slot <<: 16
+    $index |: $slot
+    Data[546]: $index
+    Data[562]: $index
+    $slot: $value
+    $slot >>: 21
+    $slot &: 1023
+    $slot <<: 21
+    Data[547]: $slot
+    Data[563]: $slot
+
+    call BuildCmds(_, base, temp, work, index, counter, slot, value, unit)
+    $value: 2560
+    Cmd[27]: $value
+    $value: MixIn
+    RelH[3]: $value
+    RelDelta[3]: 0
+    RelW[3]: 0
+    $value: 2692
+    RelOff[3]: $value
+    $value: MixOut
+    RelH[4]: $value
+    RelDelta[4]: 0
+    RelW[4]: 1
+    $value: 2756
+    RelOff[4]: $value
+    RelCount: 5
+
+    prepare $base: RING_RENDER call Submit(_, base, temp, work, index, counter, slot, value, unit)
+    return
+
+        ->Bad
+    $counter: 22
+    unset_carry
+}

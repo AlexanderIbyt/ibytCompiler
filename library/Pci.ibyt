@@ -1,0 +1,99 @@
+// Pci — PCI-Geräte finden und ihre Konfiguration lesen und schreiben (nur mit ibyt_bare und ibyt_app).
+//
+// Aufgabe:    Fast alle Geräte eines PCs (USB-Controller, Netzwerk, Grafik, SATA) melden sich über den PCI-Konfigurationsraum.
+//             Pci liest und schreibt ihn und sucht Geräte nach ihrer Klasse. Damit finden Treiber ihre Hardware.
+// Verfahren:  Zugriffsmechanismus 1: Adresse nach Port 0xCF8, Daten über Port 0xCFC. Eine Geräteadresse ist eine Zahl
+//             (Bus << 16) | (Gerät << 11) | (Funktion << 8) | Register; das Register ist ein Vielfaches von 4 (ein dword).
+//             Find geht die Busse 0 bis 255, Geräte 0 bis 31, Funktionen 0 bis 7 durch.
+// Benutzen:   prepare $base: Adresse call Pci.Read(solid base, focus counter)            → $counter = dword aus dem Konfigurationsraum
+//             prepare $base: Adresse, $work: Wert call Pci.Write(solid base, solid work)
+//             prepare $base: Klasse, $work: Nummer call Pci.Find(solid base, solid work, solid value, solid unit, focus counter)   → Carry = 1: $counter = Adresse (Register 0) des Geräts
+//                                                          Carry = 0: es gibt kein Gerät mit dieser Nummer
+//             Klasse: (Klassencode << 16) | (Unterklasse << 8) | Programmierschnittstelle, zum Beispiel 0x0C0330 für xHCI
+//             (USB 3). Nummer 0 ist das erste Gerät, 1 das zweite usw.
+// Hinweise:   Nur Konfigurationsraum, keine Interrupts. Auf echter Hardware noch nicht getestet.
+
+needs ibyt_bare
+
+// Read: $base = Adresse → $counter (r12) = dword. $base bleibt erhalten. Verändert: rax, rdx, r12.
+prepare $base@Address
+public asm methode Read(solid base, focus counter){
+    mov  eax, r14d
+    and  eax, 0x00FFFFFC
+    or   eax, 0x80000000
+    mov  dx, 0xCF8
+    out  dx, eax
+    mov  dx, 0xCFC
+    in   eax, dx
+    mov  r12d, eax
+    ret
+}
+
+// Write: $base = Adresse, $work = Wert (dword). Verändert: rax, rdx.
+prepare $base@Address, $work@Value
+public asm methode Write(solid base, solid work){
+    mov  eax, r14d
+    and  eax, 0x00FFFFFC
+    or   eax, 0x80000000
+    mov  dx, 0xCF8
+    out  dx, eax
+    mov  dx, 0xCFC
+    mov  eax, ebx
+    out  dx, eax
+    ret
+}
+
+// Find: $base = Klasse, $work = Nummer → Carry = 1: $counter (r12) = Adresse des Geräts. Carry = 0: keines.
+// $base und $work bleiben erhalten. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+prepare $base@Class, $work@Number
+public asm methode Find(solid base, solid work, solid value, solid unit, focus counter){
+    push r8
+    push r9
+    mov  r9, rbx                        ; r9 = noch zu überspringende Treffer
+    xor  r8d, r8d                       ; r8 = Bus << 8 | Gerät << 3 | Funktion
+.Pci_Find_next:
+    cmp  r8d, 0x10000
+    jae  .Pci_Find_none
+    mov  esi, r8d
+    shl  esi, 8                         ; Adresse im Konfigurationsraum
+    mov  edi, esi
+    or   edi, 0x80000000
+    mov  eax, edi
+    mov  dx, 0xCF8
+    out  dx, eax
+    mov  dx, 0xCFC
+    in   eax, dx
+    cmp  ax, 0xFFFF                     ; Hersteller 0xFFFF: kein Gerät
+    jne  .Pci_Find_present
+    test r8d, 7
+    jnz  .Pci_Find_inc
+    or   r8d, 7                         ; Funktion 0 fehlt: das ganze Gerät fehlt
+    jmp  .Pci_Find_inc
+.Pci_Find_present:
+    lea  eax, [rdi + 8]                 ; Register 8: Klasse, Unterklasse, Schnittstelle, Revision
+    mov  dx, 0xCF8
+    out  dx, eax
+    mov  dx, 0xCFC
+    in   eax, dx
+    shr  eax, 8
+    cmp  eax, r14d
+    jne  .Pci_Find_inc
+    test r9, r9
+    jz   .Pci_Find_found
+    dec  r9
+.Pci_Find_inc:
+    inc  r8d
+    jmp  .Pci_Find_next
+.Pci_Find_found:
+    mov  r12d, esi
+    pop  r9
+    pop  r8
+    stc
+    ret
+.Pci_Find_none:
+    xor  r12d, r12d
+    pop  r9
+    pop  r8
+    clc
+    ret
+}

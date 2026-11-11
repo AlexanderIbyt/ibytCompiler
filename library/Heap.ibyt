@@ -1,0 +1,79 @@
+// Heap – Speicher zur Laufzeit (Linux, mmap/munmap, ohne libc)
+// Stand 2026-10-24: Entwurf, mit NASM getestet (siehe Testprogramm), noch nicht durch den ibyt-Compiler gelaufen.
+// Alle Blöcke sind seitenweise (4096 Byte aufgerundet) und vom Kernel genullt.
+// Carry = Erfolg. Die Größe beim Freigeben gibt der Programmierer an (kein Header im Block).
+// r8, r9, r10 ($value, $unit, $slot) bleiben in Alloc erhalten.
+
+// in: $base = Bytes   out: $base = Zeiger (0 bei Fehler), Carry = Erfolg
+needs not ibyt_bare
+
+prepare $base@Bytes
+public asm methode Alloc(_, base){
+    mov  rsi, r14
+    call Heap_AllocRsi
+    mov  r14, rax
+    ret
+}
+
+// in: $base = Zeiger, $temp = Bytes   out: Carry = Erfolg, $base = 0 bei Erfolg
+prepare $base@Pointer, $temp@Bytes
+public asm methode Free(_, base, solid temp){
+    mov  rdi, r14
+    mov  rsi, r15
+    call Heap_FreeRdi
+    jnc  .Heap_Free_done
+    xor  r14, r14
+    stc
+.Heap_Free_done:
+    ret
+}
+
+// Kern für vom Compiler erzeugte Anweisungen "heap Typ Name[n]"
+// in: rsi = Bytes   out: rax = Zeiger (0 bei Fehler), Carry = Erfolg
+// verändert nur rax, rcx, rdx, rsi, rdi, r11 (ibyt-intern)
+public asm methode AllocRsi(solid value, solid unit){
+    push r8
+    push r9
+    push r10
+    add  rsi, 4095
+    and  rsi, -4096
+    jz   .Heap_AllocRsi_fail
+    xor  edi, edi
+    mov  edx, 3
+    mov  r10d, 0x22
+    mov  r8, -1
+    xor  r9d, r9d
+    mov  eax, 9
+    syscall
+    cmp  rax, -4096
+    ja   .Heap_AllocRsi_fail
+    pop  r10
+    pop  r9
+    pop  r8
+    stc
+    ret
+.Heap_AllocRsi_fail:
+    xor  eax, eax
+    pop  r10
+    pop  r9
+    pop  r8
+    clc
+    ret
+}
+
+// Kern für "free Name[n]"
+// in: rdi = Zeiger, rsi = Bytes   out: Carry = Erfolg
+public asm methode FreeRdi(_){
+    add  rsi, 4095
+    and  rsi, -4096
+    jz   .Heap_FreeRdi_fail
+    mov  eax, 11
+    syscall
+    test rax, rax
+    jnz  .Heap_FreeRdi_fail
+    stc
+    ret
+.Heap_FreeRdi_fail:
+    clc
+    ret
+}

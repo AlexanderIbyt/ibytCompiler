@@ -1,0 +1,182 @@
+// Acpi — ACPI-Tabellen des BIOS finden und lesen: Zahl der Prozessorkerne (nur mit ibyt_bare und ibyt_app).
+//
+// Aufgabe:    Das BIOS legt Beschreibungstabellen im Speicher ab (ACPI). Die MADT ("APIC") zaehlt alle Prozessorkerne auf.
+//             CPUID kennt nur den Kern, auf dem es gerade laeuft; die MADT kennt alle.
+// Verfahren:  Find sucht den Wurzelzeiger (RSDP, Text "RSD PTR ") im BIOS-Datenbereich (EBDA) und in 0xE0000-0xFFFFF.
+//             Table geht durch XSDT (ab ACPI 2.0) oder RSDT und gibt die Tabelle mit der gesuchten Kennung zurueck.
+//             CpuCount liest die MADT und zaehlt die eingeschalteten Kerne (Local APIC und x2APIC).
+//             Die Tabellen liegen oft im oberen RAM, zum Beispiel bei 3,9 GiB. ibytBMS bildet nur das erste GiB ab, deshalb
+//             vorher Paging.MapAll aufrufen. Acpi prueft jeden Zeiger gegen die Obergrenze bei 0x4C18 (Standard 1 GiB,
+//             Paging.MapAll setzt sie hoeher) und liest nichts, was nicht abgebildet ist. Dann kommt 0 zurueck.
+// Benutzen:   call Acpi.CpuCount(solid base, focus counter)                      → $counter = Zahl der Kerne (0: nicht gefunden oder nicht erreichbar)
+//             call Acpi.Find(focus counter)                          → $counter = Adresse des RSDP (0: nicht gefunden)
+//             prepare $base: 0x43495041   call Acpi.Table(solid base, solid value, solid unit, focus counter)
+//                                         → $counter = Adresse der Tabelle (0: nicht da); Kennung als Zahl, hier "APIC" (MADT)
+// Hinweise:   Nur lesen. Es wird nur geprueft, dass die Tabelle im abgebildeten Speicher liegt und ihre Summe 0 ergibt (bei der
+//             MADT). Auf echter Hardware noch nicht getestet.
+
+// Find: sucht den RSDP → $counter (r12) = Adresse, 0 wenn keiner gefunden. Verändert: rax, rcx, rdx, rsi, r11, r12.
+needs ibyt_bare
+
+public asm methode Find(focus counter){
+    mov  rsi, 0x2052545020445352        ; "RSD PTR "
+    xor  edx, edx                       ; Phase 0: EBDA, Phase 1: 0xE0000 bis 0xFFFFF
+    movzx r11d, word [0x40E]
+    shl  r11d, 4
+    mov  ecx, 64                        ; 1 KiB in 16-Byte-Schritten
+    cmp  r11d, 0x400
+    jb   .Acpi_Find_bios
+    cmp  r11d, 0xA0000
+    jb   .Acpi_Find_scan
+.Acpi_Find_bios:
+    mov  edx, 1
+    mov  r11d, 0xE0000
+    mov  ecx, 0x2000
+.Acpi_Find_scan:
+    cmp  [r11], rsi
+    jne  .Acpi_Find_next
+    xor  eax, eax
+    mov  r12d, 20
+.Acpi_Find_sum:
+    add  al, [r11 + r12 - 1]
+    dec  r12d
+    jnz  .Acpi_Find_sum
+    test al, al
+    jz   .Acpi_Find_found
+.Acpi_Find_next:
+    add  r11d, 16
+    dec  ecx
+    jnz  .Acpi_Find_scan
+    test edx, edx
+    jnz  .Acpi_Find_none
+    mov  edx, 1
+    mov  r11d, 0xE0000
+    mov  ecx, 0x2000
+    jmp  .Acpi_Find_scan
+.Acpi_Find_found:
+    mov  r12d, r11d
+    ret
+.Acpi_Find_none:
+    xor  r12d, r12d
+    ret
+}
+
+// Table: $base = Kennung (4 Zeichen als Zahl) → $counter (r12) = Adresse der Tabelle, 0 wenn es sie nicht gibt oder sie nicht
+// abgebildet ist. $base bleibt erhalten. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+prepare $base@Kennung
+public asm methode Table(solid base, solid value, solid unit, focus counter){
+    push r8
+    push r9
+    mov  r9d, r14d
+    call Acpi_Find
+    test r12, r12
+    jz   .Acpi_Table_none
+    mov  rsi, r12
+    cmp  byte [rsi + 15], 2             ; Revision: ab 2 gibt es die XSDT
+    jb   .Acpi_Table_rsdt
+    mov  rdx, [rsi + 24]
+    test rdx, rdx
+    jz   .Acpi_Table_rsdt
+    mov  r8d, 8
+    jmp  .Acpi_Table_have
+.Acpi_Table_rsdt:
+    mov  edx, [rsi + 16]
+    mov  r8d, 4
+.Acpi_Table_have:
+    mov  rax, [0x4C18]                  ; Obergrenze des abgebildeten Speichers
+    lea  rcx, [rdx + 36]
+    cmp  rcx, rax
+    ja   .Acpi_Table_none
+    mov  ecx, [rdx + 4]                 ; Laenge der Wurzeltabelle
+    cmp  ecx, 36
+    jb   .Acpi_Table_none
+    cmp  ecx, 0x100000
+    ja   .Acpi_Table_none
+    lea  rsi, [rdx + rcx]
+    cmp  rsi, rax
+    ja   .Acpi_Table_none
+    lea  rdi, [rdx + 36]
+.Acpi_Table_loop:
+    lea  rax, [rdi + r8]
+    cmp  rax, rsi
+    ja   .Acpi_Table_none
+    cmp  r8d, 4
+    je   .Acpi_Table_e4
+    mov  rax, [rdi]
+    jmp  .Acpi_Table_e
+.Acpi_Table_e4:
+    mov  eax, [rdi]
+.Acpi_Table_e:
+    add  rdi, r8
+    test rax, rax
+    jz   .Acpi_Table_loop
+    mov  rcx, [0x4C18]
+    lea  rdx, [rax + 36]
+    cmp  rdx, rcx
+    ja   .Acpi_Table_loop               ; Tabelle nicht erreichbar
+    cmp  [rax], r9d
+    jne  .Acpi_Table_loop
+    mov  edx, [rax + 4]
+    add  rdx, rax
+    cmp  rdx, rcx
+    ja   .Acpi_Table_loop
+    mov  r12, rax
+    pop  r9
+    pop  r8
+    ret
+.Acpi_Table_none:
+    xor  r12d, r12d
+    pop  r9
+    pop  r8
+    ret
+}
+
+// CpuCount: Zahl der eingeschalteten Prozessorkerne laut MADT → $counter (r12). 0, wenn keine MADT da ist, sie nicht erreichbar
+// ist oder ihre Summe nicht stimmt. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+public asm methode CpuCount(solid base, focus counter){
+    push r14
+    mov  r14d, 0x43495041               ; "APIC"
+    call Acpi_Table
+    pop  r14
+    mov  rsi, r12
+    xor  r12d, r12d
+    test rsi, rsi
+    jz   .Acpi_CpuCount_end
+    mov  ecx, [rsi + 4]
+    xor  eax, eax
+    xor  edx, edx
+.Acpi_CpuCount_sum:
+    add  al, [rsi + rdx]
+    inc  edx
+    cmp  edx, ecx
+    jb   .Acpi_CpuCount_sum
+    test al, al
+    jnz  .Acpi_CpuCount_end
+    lea  rdi, [rsi + 44]                ; erster Eintrag
+    add  rcx, rsi                       ; Ende der Tabelle
+.Acpi_CpuCount_ent:
+    lea  rax, [rdi + 2]
+    cmp  rax, rcx
+    ja   .Acpi_CpuCount_end
+    movzx eax, byte [rdi]               ; Art
+    movzx edx, byte [rdi + 1]           ; Laenge
+    test edx, edx
+    jz   .Acpi_CpuCount_end
+    test eax, eax
+    jnz  .Acpi_CpuCount_t9
+    test byte [rdi + 4], 1              ; Local APIC: Flags Bit 0 = eingeschaltet
+    jz   .Acpi_CpuCount_nx
+    inc  r12d
+    jmp  .Acpi_CpuCount_nx
+.Acpi_CpuCount_t9:
+    cmp  eax, 9                         ; x2APIC
+    jne  .Acpi_CpuCount_nx
+    test byte [rdi + 8], 1
+    jz   .Acpi_CpuCount_nx
+    inc  r12d
+.Acpi_CpuCount_nx:
+    add  rdi, rdx
+    jmp  .Acpi_CpuCount_ent
+.Acpi_CpuCount_end:
+    ret
+}

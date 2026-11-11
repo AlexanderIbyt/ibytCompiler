@@ -1,0 +1,409 @@
+// Keyboard — PS/2- und USB-Tastatur ohne Betriebssystem (nur mit ibyt_bare, zusammen mit BasicBare benutzen).
+// Liest den Tastaturcontroller direkt (Ports 0x60 Daten, 0x64 Status), ohne Interrupts (Polling).
+// Wandelt Scancodes (Set 1, so liefern es BIOS und QEMU) in Zeichen um: Shift, Caps Lock, AltGr, Ziffernblock.
+// Layouts: 0 = US (Standard), 1 = Deutsch. Zeichensatz wie der VGA-Textmodus (CP437): ä ö ü ß stehen auf 0x84, 0x94, 0x81, 0xE1.
+// Zeichen sind 1..255. Sondertasten (Pfeile, Pos1, Ende, Entf, Bild, F1..F12) liefern Codes ab 256, damit kein druckbares Zeichen
+// verloren geht (zum Beispiel § auf Code 21). Enter, Rückschritt, Tab und Esc sind die normalen Steuerzeichen 10, 8, 9, 27.
+// USB-Tastatur: Usb.KeyStart (Bibliothek Usb) wandelt die Tastenberichte in Scancodes um und legt sie in einen Ring bei 0x4C60;
+// TryKey liest sie vor dem PS/2-Port und ruft dabei die USB-Abfrage auf (Zeiger bei 0x4CA0). Layouts, Shift und AltGr gelten gleich.
+// Benutzen:  import <BasicBare.ibyt>  import <Keyboard.ibyt>   call Keyboard.Init(_)   call Keyboard.GetKey(_, focus base)
+
+needs ibyt_bare
+
+public define KB_BACKSPACE: 8
+public define KB_TAB:       9
+public define KB_ENTER:     10
+public define KB_ESC:       27
+public define KB_UP:        256
+public define KB_DOWN:      257
+public define KB_LEFT:      258
+public define KB_RIGHT:     259
+public define KB_HOME:      260
+public define KB_END:       261
+public define KB_PGUP:      262
+public define KB_PGDOWN:    263
+public define KB_DELETE:    264
+public define KB_F1:        265      // F1..F10 = 265..274, F11 = 275, F12 = 276
+public define KB_F2:        266
+public define KB_F3:        267
+public define KB_F4:        268
+public define KB_F5:        269
+public define KB_F6:        270
+public define KB_F7:        271
+public define KB_F8:        272
+public define KB_F9:        273
+public define KB_F10:       274
+public define KB_F11:       275
+public define KB_F12:       276
+
+private byte Layout: 0          // 0 = US (Standard), 1 = Deutsch
+private byte Shift: 0           // Shift gedrueckt
+private byte Ctrl: 0
+private byte AltGr: 0
+private byte Caps: 0            // Caps Lock an
+private byte Ext: 0             // das vorige Byte war 0xE0 (erweiterte Taste)
+private byte Down[256]          // Tastenzustand je Scancode: 1 = gedrueckt (erweiterte Tasten ab 128), von TryKey nachgefuehrt
+private byte Skip: 0            // noch zu ueberspringende Bytes (Pause-Taste)
+
+// Leert den Tastaturpuffer, schaltet die Tastatur ein und uebernimmt das Layout, das ibytBMS (layout us|de) bei 0x4C11 hinterlassen
+// hat (Standard US). Einmal am Programmanfang aufrufen.
+public asm methode Init(_){
+    mov  al, 0xAE
+    out  0x64, al                   ; Tastaturschnittstelle freigeben
+    mov  ecx, 64                    ; hoechstens 64 Bytes verwerfen (ohne PS/2-Controller liest man dauernd 0xFF)
+.Keyboard_Init_flush:
+    in   al, 0x64
+    cmp  al, 0xFF
+    je   .Keyboard_Init_done        ; kein Controller
+    test al, 1
+    jz   .Keyboard_Init_done
+    in   al, 0x60                   ; Rest verwerfen
+    dec  ecx
+    jnz  .Keyboard_Init_flush
+.Keyboard_Init_done:
+    movzx eax, byte [0x4C11]        ; Layout, das ibytBMS (Befehl layout) hinterlassen hat
+    cmp  al, 1
+    ja   .Keyboard_Init_end
+    mov  [Keyboard_Layout], al
+.Keyboard_Init_end:
+    lea  rdi, [Keyboard_Down]
+    mov  ecx, 32
+    xor  eax, eax
+    rep  stosq                      ; alle Tasten als losgelassen
+
+    ret
+}
+
+// $base = 0 (US) oder 1 (Deutsch): stellt das Tastaturlayout um. Andere Werte werden ignoriert.
+prepare $base@Layout
+public asm methode SetLayout(solid base){
+    cmp  r14, 1
+    ja   .Keyboard_SetLayout_done
+    mov  [Keyboard_Layout], r14b
+    mov  [0x4C11], r14b             ; merken: ein danach gestartetes Programm (ibyt_app) uebernimmt es in Init
+.Keyboard_SetLayout_done:
+    ret
+}
+
+// Neustart des Rechners. Kehrt nicht zurueck. Es werden nacheinander drei Wege versucht, weil nicht jeder Rechner auf alle hoert:
+// 1. Reset-Leitung ueber den Tastaturcontroller (Port 0x64, Befehl 0xFE; vorher warten, bis der Controller bereit ist),
+// 2. Reset-Register des Chipsatzes (Port 0xCF9: 0x02, dann 0x06; moderne Notebooks und Mainboards),
+// 3. Dreifachfehler der CPU (leere IDT laden und einen Interrupt ausloesen): das erzwingt einen Reset.
+public asm methode Reboot(_){
+    cli
+    mov  ecx, 100000
+.Keyboard_Reboot_ready:
+    in   al, 0x64
+    test al, 2
+    jz   .Keyboard_Reboot_kbc
+    dec  ecx
+    jnz  .Keyboard_Reboot_ready
+.Keyboard_Reboot_kbc:
+    mov  al, 0xFE
+    out  0x64, al
+    mov  ecx, 2000000                   ; dem Controller Zeit lassen
+.Keyboard_Reboot_w1:
+    pause
+    dec  ecx
+    jnz  .Keyboard_Reboot_w1
+    mov  dx, 0xCF9
+    mov  al, 0x02
+    out  dx, al
+    mov  al, 0x06
+    out  dx, al
+    mov  ecx, 2000000
+.Keyboard_Reboot_w2:
+    pause
+    dec  ecx
+    jnz  .Keyboard_Reboot_w2
+    push qword 0                        ; IDT mit Laenge 0: der naechste Interrupt endet im Dreifachfehler
+    push qword 0
+    lidt [rsp]
+    int3
+.Keyboard_Reboot_wait:
+    hlt
+    jmp  .Keyboard_Reboot_wait
+}
+
+// Holt eine Taste, ohne zu warten.
+// Carry = 1: $base = Zeichen (1..255, CP437) oder Sondertaste (ab 256, KB_...). Carry = 0: nichts gedrueckt.
+// Loslassen, Shift, Strg, Alt und unbekannte Tasten liefern kein Zeichen (die Methode liest dann weiter).
+// Verändert: rax, rcx, rdx, rsi, rdi, r11.
+public asm methode TryKey(_, focus base){
+.Keyboard_TryKey_next:
+    mov  eax, [0x4C58]              ; USB-Tastatur (Usb.KeyStart): Scancodes im Ring bei 0x4C60 (Kopf 0x4C58, Ende 0x4C5C)
+    cmp  eax, [0x4C5C]
+    jne  .Keyboard_TryKey_usbbyte
+    mov  rax, [0x4CA0]              ; Zeiger auf die USB-Abfrage (0 = keine USB-Tastatur)
+    test rax, rax
+    jz   .Keyboard_TryKey_ps2
+    call rax                        ; fragt den USB-Controller ab und fuellt den Ring; sichert alle Register ausser rax
+    mov  eax, [0x4C58]
+    cmp  eax, [0x4C5C]
+    jne  .Keyboard_TryKey_usbbyte
+.Keyboard_TryKey_ps2:
+    in   al, 0x64
+    cmp  al, 0xFF                   ; kein PS/2-Controller (Rechner nur mit USB)
+    je   .Keyboard_TryKey_none
+    test al, 1
+    jz   .Keyboard_TryKey_none
+    test al, 0x20                   ; Bit 5: Byte kommt von der Maus
+    jz   .Keyboard_TryKey_keyboard
+    in   al, 0x60
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_keyboard:
+    in   al, 0x60
+.Keyboard_TryKey_gotbyte:
+    movzx eax, al
+    cmp  byte [Keyboard_Skip], 0
+    je   .Keyboard_TryKey_noskip
+    dec  byte [Keyboard_Skip]
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_noskip:
+    cmp  eax, 0xE0
+    je   .Keyboard_TryKey_prefix
+    cmp  eax, 0xE1                  ; Pause-Taste: 5 weitere Bytes ueberspringen
+    je   .Keyboard_TryKey_pause
+    mov  ecx, eax
+    and  ecx, 0x7F                  ; ecx = Taste
+    mov  edx, eax
+    shr  edx, 7                     ; edx = 1 beim Loslassen
+    movzx esi, byte [Keyboard_Ext]
+    mov  byte [Keyboard_Ext], 0
+    mov  edi, ecx                   ; Tastenzustand merken (edx = 1 beim Loslassen)
+    test esi, esi
+    jz   .Keyboard_TryKey_dn
+    or   edi, 128
+.Keyboard_TryKey_dn:
+    mov  r11d, 1
+    sub  r11d, edx
+    mov  [Keyboard_Down + rdi], r11b
+    test esi, esi
+    jnz  .Keyboard_TryKey_extended
+    cmp  ecx, 0x2A
+    je   .Keyboard_TryKey_shift
+    cmp  ecx, 0x36
+    je   .Keyboard_TryKey_shift
+    cmp  ecx, 0x1D
+    je   .Keyboard_TryKey_ctrl
+    cmp  ecx, 0x38
+    je   .Keyboard_TryKey_next      ; Alt links: kein Zeichen
+    cmp  ecx, 0x3A
+    je   .Keyboard_TryKey_caps
+    test edx, edx
+    jnz  .Keyboard_TryKey_next      ; Loslassen anderer Tasten
+    cmp  ecx, 0x58
+    ja   .Keyboard_TryKey_next
+    lea  eax, [rcx - 0x3B]          ; Funktionstasten F1..F10 (Scancode 0x3B..0x44) -> 265..274, F11 -> 275, F12 -> 276
+    cmp  eax, 9
+    ja   .Keyboard_TryKey_nofn
+    add  eax, 265
+    mov  r14d, eax
+    stc
+    ret
+.Keyboard_TryKey_nofn:
+    cmp  ecx, 0x57
+    jb   .Keyboard_TryKey_table
+    lea  eax, [rcx + 275 - 0x57]
+    mov  r14d, eax
+    stc
+    ret
+.Keyboard_TryKey_table:
+
+    ; ── Zeichen aus der Tabelle: Layout * 384 + (0 normal | 128 Shift | 256 AltGr) ──
+    movzx eax, byte [Keyboard_Layout]
+    imul eax, eax, 384
+    mov  esi, .Keyboard_TryKey_tables
+    add  esi, eax
+    movzx eax, byte [rsi + rcx]     ; Zeichen ohne Umschalten
+    movzx r11d, byte [Keyboard_Shift]
+    cmp  byte [Keyboard_Caps], 0
+    je   .Keyboard_TryKey_nocaps
+    lea  edi, [rax - 'a']
+    cmp  edi, 25
+    ja   .Keyboard_TryKey_nocaps    ; Caps Lock wirkt nur auf a..z
+    xor  r11d, 1
+.Keyboard_TryKey_nocaps:
+    cmp  byte [Keyboard_AltGr], 0
+    jne  .Keyboard_TryKey_altgr
+    test r11d, r11d
+    jz   .Keyboard_TryKey_have
+    movzx eax, byte [rsi + rcx + 128]
+    jmp  .Keyboard_TryKey_have
+.Keyboard_TryKey_altgr:
+    movzx eax, byte [rsi + rcx + 256]
+.Keyboard_TryKey_have:
+    test eax, eax
+    jz   .Keyboard_TryKey_next      ; Taste ohne Zeichen
+    mov  r14d, eax
+    stc
+    ret
+
+.Keyboard_TryKey_usbbyte:
+    mov  eax, [0x4C58]
+    movzx ecx, byte [rax + 0x4C60]
+    inc  eax
+    and  eax, 63
+    mov  [0x4C58], eax
+    mov  eax, ecx
+    jmp  .Keyboard_TryKey_gotbyte
+.Keyboard_TryKey_shift:
+    mov  [Keyboard_Shift], dl       ; edx = 1 beim Loslassen: Shift aus = 1 -> umdrehen
+    xor  byte [Keyboard_Shift], 1
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_ctrl:
+    mov  [Keyboard_Ctrl], dl
+    xor  byte [Keyboard_Ctrl], 1
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_caps:
+    test edx, edx
+    jnz  .Keyboard_TryKey_next
+    xor  byte [Keyboard_Caps], 1    ; Umschalten beim Druecken
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_prefix:
+    mov  byte [Keyboard_Ext], 1
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_pause:
+    mov  byte [Keyboard_Skip], 5
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_none:
+    clc
+    ret
+
+    ; ── erweiterte Tasten (Byte 0xE0 davor): Pfeile, Pos1, Ende, Entf, Bild, rechtes Strg, AltGr ──
+.Keyboard_TryKey_extended:
+    cmp  ecx, 0x2A                  ; falsche Shift-Codes, die manche Tastaturen vor Einfg/Pos1... schicken
+    je   .Keyboard_TryKey_next
+    cmp  ecx, 0x36
+    je   .Keyboard_TryKey_next
+    cmp  ecx, 0x1D
+    je   .Keyboard_TryKey_ctrl      ; rechtes Strg
+    cmp  ecx, 0x38
+    je   .Keyboard_TryKey_altgrkey
+    test edx, edx
+    jnz  .Keyboard_TryKey_next
+    mov  eax, 256                   ; KB_UP
+    cmp  ecx, 0x48
+    je   .Keyboard_TryKey_have
+    mov  eax, 257                   ; KB_DOWN
+    cmp  ecx, 0x50
+    je   .Keyboard_TryKey_have
+    mov  eax, 259                   ; KB_RIGHT
+    cmp  ecx, 0x4D
+    je   .Keyboard_TryKey_have
+    mov  eax, 258                   ; KB_LEFT
+    cmp  ecx, 0x4B
+    je   .Keyboard_TryKey_have
+    mov  eax, 264                   ; KB_DELETE
+    cmp  ecx, 0x53
+    je   .Keyboard_TryKey_have
+    mov  eax, 260                   ; KB_HOME
+    cmp  ecx, 0x47
+    je   .Keyboard_TryKey_have
+    mov  eax, 261                   ; KB_END
+    cmp  ecx, 0x4F
+    je   .Keyboard_TryKey_have
+    mov  eax, 262                   ; KB_PGUP
+    cmp  ecx, 0x49
+    je   .Keyboard_TryKey_have
+    mov  eax, 263                   ; KB_PGDOWN
+    cmp  ecx, 0x51
+    je   .Keyboard_TryKey_have
+    mov  eax, 10                    ; Enter auf dem Ziffernblock
+    cmp  ecx, 0x1C
+    je   .Keyboard_TryKey_have
+    mov  eax, '/'                   ; Geteilt auf dem Ziffernblock
+    cmp  ecx, 0x35
+    je   .Keyboard_TryKey_have
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_altgrkey:
+    mov  [Keyboard_AltGr], dl
+    xor  byte [Keyboard_AltGr], 1
+    jmp  .Keyboard_TryKey_next
+
+    ; ── Tabellen: je Layout 3 x 128 Byte (ohne Umschalten, Shift, AltGr); erzeugt mit tools/gen_keytab.py ──
+.Keyboard_TryKey_tables:
+    ; US, ohne Umschalten
+    db   0,  27,  49,  50,  51,  52,  53,  54,  55,  56,  57,  48,  45,  61,   8,   9    ; 00
+    db 113, 119, 101, 114, 116, 121, 117, 105, 111, 112,  91,  93,  10,   0,  97, 115    ; 10
+    db 100, 102, 103, 104, 106, 107, 108,  59,  39,  96,   0,  92, 122, 120,  99, 118    ; 20
+    db  98, 110, 109,  44,  46,  47,   0,  42,   0,  32,   0,   0,   0,   0,   0,   0    ; 30
+    db   0,   0,   0,   0,   0,   0,   0,  55,  56,  57,  45,  52,  53,  54,  43,  49    ; 40
+    db  50,  51,  48,  46,   0,   0,  92,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
+    ; US, mit Shift
+    db   0,  27,  33,  64,  35,  36,  37,  94,  38,  42,  40,  41,  95,  43,   8,   9    ; 00
+    db  81,  87,  69,  82,  84,  89,  85,  73,  79,  80, 123, 125,  10,   0,  65,  83    ; 10
+    db  68,  70,  71,  72,  74,  75,  76,  58,  34, 126,   0, 124,  90,  88,  67,  86    ; 20
+    db  66,  78,  77,  60,  62,  63,   0,  42,   0,  32,   0,   0,   0,   0,   0,   0    ; 30
+    db   0,   0,   0,   0,   0,   0,   0,  55,  56,  57,  45,  52,  53,  54,  43,  49    ; 40
+    db  50,  51,  48,  46,   0,   0, 124,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
+    ; US, mit AltGr
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 00
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 10
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 20
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 30
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 40
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
+    ; DE, ohne Umschalten
+    db   0,  27,  49,  50,  51,  52,  53,  54,  55,  56,  57,  48, 225,  39,   8,   9    ; 00
+    db 113, 119, 101, 114, 116, 122, 117, 105, 111, 112, 129,  43,  10,   0,  97, 115    ; 10
+    db 100, 102, 103, 104, 106, 107, 108, 148, 132,  94,   0,  35, 121, 120,  99, 118    ; 20
+    db  98, 110, 109,  44,  46,  45,   0,  42,   0,  32,   0,   0,   0,   0,   0,   0    ; 30
+    db   0,   0,   0,   0,   0,   0,   0,  55,  56,  57,  45,  52,  53,  54,  43,  49    ; 40
+    db  50,  51,  48,  46,   0,   0,  60,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
+    ; DE, mit Shift
+    db   0,  27,  33,  34,  21,  36,  37,  38,  47,  40,  41,  61,  63,  96,   8,   9    ; 00
+    db  81,  87,  69,  82,  84,  90,  85,  73,  79,  80, 154,  42,  10,   0,  65,  83    ; 10
+    db  68,  70,  71,  72,  74,  75,  76, 153, 142, 248,   0,  39,  89,  88,  67,  86    ; 20
+    db  66,  78,  77,  59,  58,  95,   0,  42,   0,  32,   0,   0,   0,   0,   0,   0    ; 30
+    db   0,   0,   0,   0,   0,   0,   0,  55,  56,  57,  45,  52,  53,  54,  43,  49    ; 40
+    db  50,  51,  48,  46,   0,   0,  62,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
+    ; DE, mit AltGr
+    db   0,   0,   0, 253,   0,   0,   0,   0, 123,  91,  93, 125,  92,   0,   0,   0    ; 00
+    db  64,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 126,   0,   0,   0,   0    ; 10
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 20
+    db   0,   0, 230,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 30
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 40
+    db   0,   0,   0,   0,   0,   0, 124,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
+}
+
+// IsDown: $base = Scancode der Taste (erweiterte Tasten + 128: Pfeil links 203, rechts 205, hoch 200, runter 208; Leertaste 57, Esc 1, Enter 28)
+// -> Carry = 1: die Taste ist gedrueckt. Der Zustand wird nur nachgefuehrt, wenn TryKey (oder GetKey) laeuft: Schleife ruft TryKey auf.
+// Verändert: rax.
+prepare $base@Scancode
+public asm methode IsDown(solid base){
+    cmp  r14, 255
+    ja   .Keyboard_IsDown_no
+    lea  rax, [Keyboard_Down]
+    cmp  byte [rax + r14], 0
+    je   .Keyboard_IsDown_no
+    stc
+    ret
+.Keyboard_IsDown_no:
+    clc
+    ret
+}
+
+// Wartet auf eine Taste. $base = Zeichen (1..255) oder Sondertaste (ab 256, KB_...), Carry immer 1.
+// Verändert: rax, rcx, rdx, rsi, rdi, r11.
+public asm methode GetKey(_, focus base){
+.Keyboard_GetKey_again:
+    call Keyboard_TryKey
+    jc   .Keyboard_GetKey_done
+    pause
+    jmp  .Keyboard_GetKey_again
+.Keyboard_GetKey_done:
+    ret
+}

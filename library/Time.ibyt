@@ -1,0 +1,607 @@
+// Time — Unix-Zeit, Datum, Uhrzeit, Wochentag und Formatierung. Alles UTC, ohne Zeitzone.
+// Ein Datum liegt in einem int16-Feld mit 8 Eintraegen (z. B.  public int16 Datum[8]):
+//   [0] Jahr   [1] Monat 1..12   [2] Tag 1..31   [3] Stunde   [4] Minute   [5] Sekunde
+//   [6] Wochentag 0 = Montag .. 6 = Sonntag      [7] Tag im Jahr, 0 = 1. Januar
+// Gueltig fuer Jahr 1 bis 9999. Sekunden vor 1970 (negative Werte) sind nicht vorgesehen.
+
+needs not ibyt_bare
+
+public enum Fmt{
+    Date,           // 2026-10-28
+    DateDE,         // 28.10.2026
+    Time,           // 14:05:09
+    TimeShort,      // 14:05
+    DateTime,       // 2026-10-28 14:05:09
+    DateTimeDE      // 28.10.2026 14:05:09
+}
+
+// Now: Sekunden seit 1970-01-01 UTC. out: _ = Sekunden.
+public asm methode Now(_){
+    sub     rsp, 16
+    mov     eax, 228                ; clock_gettime
+    xor     edi, edi                ; CLOCK_REALTIME
+    mov     rsi, rsp
+    syscall
+    mov     rax, [rsp]
+    add     rsp, 16
+    ret
+}
+
+// NowMs: Millisekunden seit 1970-01-01 UTC. out: _ = ms.
+public asm methode NowMs(_){
+    sub     rsp, 16
+    mov     eax, 228
+    xor     edi, edi
+    mov     rsi, rsp
+    syscall
+    mov     rax, [rsp]
+    imul    rax, rax, 1000
+    mov     r11, rax
+    mov     rax, [rsp+8]
+    xor     edx, edx
+    mov     ecx, 1000000
+    div     rcx
+    add     rax, r11
+    add     rsp, 16
+    ret
+}
+
+// Monotonic: Millisekunden einer Uhr, die nie zurueckspringt (Zeitmessung, Frames). out: _ = ms seit einem festen Punkt.
+public asm methode Monotonic(_){
+    sub     rsp, 16
+    mov     eax, 228
+    mov     edi, 1                  ; CLOCK_MONOTONIC
+    mov     rsi, rsp
+    syscall
+    mov     rax, [rsp]
+    imul    rax, rax, 1000
+    mov     r11, rax
+    mov     rax, [rsp+8]
+    xor     edx, edx
+    mov     ecx, 1000000
+    div     rcx
+    add     rax, r11
+    add     rsp, 16
+    ret
+}
+
+// SleepMs: wartet $value Millisekunden.
+prepare $value@Milliseconds
+public asm methode SleepMs(_, solid value){
+    sub     rsp, 16
+    mov     rax, r8
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx
+    mov     [rsp], rax              ; Sekunden
+    imul    rdx, rdx, 1000000
+    mov     [rsp+8], rdx            ; Nanosekunden
+    mov     eax, 35                 ; nanosleep
+    mov     rdi, rsp
+    xor     esi, esi
+    syscall
+    add     rsp, 16
+    ret
+}
+
+// ToDate: zerlegt Unix-Sekunden. in: $value = Sekunden, $pBase = int16-Feld[8]. Fuellt alle 8 Eintraege.
+prepare $base@Fields, $value@Seconds
+public asm methode ToDate(_, solid base, solid value){
+    push    rbx
+    push    r9
+    push    r10
+    push    r12
+    push    r13
+    mov     rax, r8
+    xor     edx, edx
+    mov     ecx, 86400
+    div     rcx                     ; rax = Tage, rdx = Sekunden des Tages
+    mov     r9, rax
+    mov     rax, rdx
+    xor     edx, edx
+    mov     ecx, 3600
+    div     rcx
+    mov     [r14+6], ax             ; Stunde
+    mov     rax, rdx
+    xor     edx, edx
+    mov     ecx, 60
+    div     rcx
+    mov     [r14+8], ax             ; Minute
+    mov     [r14+10], dx            ; Sekunde
+    lea     rax, [r9+3]             ; 1970-01-01 war ein Donnerstag (3)
+    xor     edx, edx
+    mov     ecx, 7
+    div     rcx
+    mov     [r14+12], dx            ; Wochentag
+    lea     rax, [r9+719468]        ; Tage ab 0000-03-01
+    xor     edx, edx
+    mov     ecx, 146097
+    div     rcx
+    mov     r10, rax                ; Zyklus (400 Jahre)
+    mov     rbx, rdx                ; Tag im Zyklus
+    mov     rax, rbx
+    xor     edx, edx
+    mov     ecx, 1460
+    div     rcx
+    mov     r12, rax
+    mov     rax, rbx
+    xor     edx, edx
+    mov     ecx, 36524
+    div     rcx
+    mov     r13, rax
+    mov     rax, rbx
+    xor     edx, edx
+    mov     ecx, 146096
+    div     rcx
+    mov     rcx, rbx
+    sub     rcx, r12
+    add     rcx, r13
+    sub     rcx, rax
+    mov     rax, rcx
+    xor     edx, edx
+    mov     ecx, 365
+    div     rcx
+    mov     r12, rax                ; Jahr im Zyklus
+    imul    r10, r10, 400
+    add     r10, r12                ; Jahr (Maerz-Jahr)
+    mov     rax, r12
+    xor     edx, edx
+    mov     ecx, 100
+    div     rcx
+    mov     r13, rax
+    mov     rax, r12
+    imul    rax, rax, 365
+    mov     rcx, r12
+    shr     rcx, 2
+    add     rax, rcx
+    sub     rax, r13
+    sub     rbx, rax                ; Tag im Maerz-Jahr
+    lea     rax, [rbx+rbx*4+2]
+    xor     edx, edx
+    mov     ecx, 153
+    div     rcx
+    mov     r12, rax                ; Monat ab Maerz 0..11
+    imul    rax, r12, 153
+    add     rax, 2
+    xor     edx, edx
+    mov     ecx, 5
+    div     rcx
+    sub     rbx, rax
+    inc     rbx                     ; Tag
+    lea     rax, [r12+3]
+    lea     rcx, [r12-9]
+    cmp     r12, 10
+    cmovae  rax, rcx                ; Monat 1..12
+    cmp     rax, 2
+    ja      .Time_ToDate_year
+    inc     r10                     ; Januar/Februar gehoeren zum Folgejahr
+.Time_ToDate_year:
+    mov     [r14], r10w
+    mov     [r14+2], ax
+    mov     [r14+4], bx
+    mov     rax, r10                ; Tag im Jahr = Tage - Tage bis 1. Januar
+    dec     rax
+    xor     edx, edx
+    mov     ecx, 400
+    div     rcx
+    imul    rax, rax, 146097
+    mov     rbx, rax
+    mov     r12, rdx
+    mov     rax, r12
+    imul    rax, rax, 365
+    mov     rcx, r12
+    shr     rcx, 2
+    add     rax, rcx
+    mov     r13, rax
+    mov     rax, r12
+    xor     edx, edx
+    mov     ecx, 100
+    div     rcx
+    sub     r13, rax
+    add     r13, 306
+    add     rbx, r13
+    sub     rbx, 719468
+    mov     rax, r9
+    sub     rax, rbx
+    mov     [r14+14], ax
+    pop     r13
+    pop     r12
+    pop     r10
+    pop     r9
+    pop     rbx
+    ret
+}
+
+// FromDate: Gegenstueck zu ToDate. in: $pBase = int16-Feld[8] (Jahr, Monat, Tag, Stunde, Minute, Sekunde). out: _ = Unix-Sekunden.
+prepare $base@Fields
+public asm methode FromDate(_, solid base){
+    push    rbx
+    push    r9
+    push    r10
+    push    r12
+    push    r13
+    movzx   r10d, word [r14]        ; Jahr
+    movzx   ebx, word [r14+2]       ; Monat
+    movzx   r9d, word [r14+4]       ; Tag
+    cmp     ebx, 2
+    ja      .Time_FromDate_late
+    dec     r10
+    lea     r12d, [rbx+9]
+    jmp     .Time_FromDate_month
+.Time_FromDate_late:
+    lea     r12d, [rbx-3]
+.Time_FromDate_month:
+    mov     rax, r10
+    xor     edx, edx
+    mov     ecx, 400
+    div     rcx
+    imul    rax, rax, 146097
+    mov     r13, rax
+    mov     r10, rdx                ; Jahr im Zyklus
+    imul    rax, r12, 153
+    add     rax, 2
+    xor     edx, edx
+    mov     ecx, 5
+    div     rcx
+    lea     rax, [rax+r9-1]
+    add     r13, rax
+    mov     rax, r10
+    imul    rax, rax, 365
+    add     r13, rax
+    mov     rax, r10
+    shr     rax, 2
+    add     r13, rax
+    mov     rax, r10
+    xor     edx, edx
+    mov     ecx, 100
+    div     rcx
+    sub     r13, rax
+    sub     r13, 719468
+    imul    rax, r13, 86400
+    movzx   ecx, word [r14+6]
+    imul    rcx, rcx, 3600
+    add     rax, rcx
+    movzx   ecx, word [r14+8]
+    imul    rcx, rcx, 60
+    add     rax, rcx
+    movzx   ecx, word [r14+10]
+    add     rax, rcx
+    pop     r13
+    pop     r12
+    pop     r10
+    pop     r9
+    pop     rbx
+    ret
+}
+
+// IsLeap: Carry = $work (Jahr) ist ein Schaltjahr.
+prepare $work@Year
+public asm methode IsLeap(_, solid work){
+    test    bl, 3
+    jnz     .Time_IsLeap_no
+    mov     rax, rbx
+    xor     edx, edx
+    mov     ecx, 100
+    div     rcx
+    test    rdx, rdx
+    jnz     .Time_IsLeap_yes
+    mov     rax, rbx
+    xor     edx, edx
+    mov     ecx, 400
+    div     rcx
+    test    rdx, rdx
+    jz      .Time_IsLeap_yes
+.Time_IsLeap_no:
+    clc
+    ret
+.Time_IsLeap_yes:
+    stc
+    ret
+}
+
+// DaysInMonth: in: $work = Jahr, $index = Monat 1..12. out: _ = Anzahl Tage (0 bei ungueltigem Monat).
+prepare $work@Year, $index@Month
+public asm methode DaysInMonth(_, solid work, solid index){
+    lea     rcx, [r13-1]
+    cmp     rcx, 11
+    ja      .Time_DaysInMonth_bad
+    lea     rdx, [.Time_DaysInMonth_tab]
+    movzx   eax, byte [rdx+rcx]
+    cmp     r13, 2
+    jne     .Time_DaysInMonth_done
+    test    bl, 3
+    jnz     .Time_DaysInMonth_done
+    mov     rax, rbx
+    xor     edx, edx
+    mov     ecx, 100
+    div     rcx
+    test    rdx, rdx
+    jnz     .Time_DaysInMonth_leap
+    mov     rax, rbx
+    xor     edx, edx
+    mov     ecx, 400
+    div     rcx
+    mov     eax, 28
+    test    rdx, rdx
+    jnz     .Time_DaysInMonth_done
+.Time_DaysInMonth_leap:
+    mov     eax, 29
+.Time_DaysInMonth_done:
+    ret
+.Time_DaysInMonth_bad:
+    xor     eax, eax
+    ret
+.Time_DaysInMonth_tab:
+    db 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+}
+
+// DayName: in: $work = Wochentag 0 (Montag) .. 6. out: _ = Zeiger auf den Namen (0-terminiert, "?" bei ungueltig).
+prepare $work@Day
+public asm methode DayName(_, solid work){
+    mov     rax, rbx
+    cmp     rax, 6
+    jbe     .Time_DayName_ok
+    mov     eax, 7
+.Time_DayName_ok:
+    shl     rax, 4
+    lea     rcx, [.Time_DayName_tab]
+    add     rax, rcx
+    ret
+    align 16
+.Time_DayName_tab:
+    db "Montag", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Dienstag", 0, 0, 0, 0, 0, 0, 0, 0
+    db "Mittwoch", 0, 0, 0, 0, 0, 0, 0, 0
+    db "Donnerstag", 0, 0, 0, 0, 0, 0
+    db "Freitag", 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Samstag", 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Sonntag", 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "?", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+}
+
+// DayNameShort: wie DayName, zweistellig (Mo, Di, ...).
+prepare $work@Day
+public asm methode DayNameShort(_, solid work){
+    mov     rax, rbx
+    cmp     rax, 6
+    jbe     .Time_DayNameShort_ok
+    mov     eax, 7
+.Time_DayNameShort_ok:
+    shl     rax, 4
+    lea     rcx, [.Time_DayNameShort_tab]
+    add     rax, rcx
+    ret
+    align 16
+.Time_DayNameShort_tab:
+    db "Mo", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Di", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Mi", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Do", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Fr", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Sa", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "So", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "?", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+}
+
+// MonthName: in: $work = Monat 1..12. out: _ = Zeiger auf den Namen ("?" bei ungueltig).
+prepare $work@Month
+public asm methode MonthName(_, solid work){
+    mov     rax, rbx
+    cmp     rax, 12
+    jbe     .Time_MonthName_ok
+    xor     eax, eax
+.Time_MonthName_ok:
+    shl     rax, 4
+    lea     rcx, [.Time_MonthName_tab]
+    add     rax, rcx
+    ret
+    align 16
+.Time_MonthName_tab:
+    db "?", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Januar", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Februar", 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "März", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "April", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Mai", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Juni", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Juli", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "August", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "September", 0, 0, 0, 0, 0, 0, 0
+    db "Oktober", 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "November", 0, 0, 0, 0, 0, 0, 0, 0
+    db "Dezember", 0, 0, 0, 0, 0, 0, 0, 0
+}
+
+// MonthNameShort: wie MonthName, dreistellig (Jan, Feb, Mär, ...).
+prepare $work@Month
+public asm methode MonthNameShort(_, solid work){
+    mov     rax, rbx
+    cmp     rax, 12
+    jbe     .Time_MonthNameShort_ok
+    xor     eax, eax
+.Time_MonthNameShort_ok:
+    shl     rax, 4
+    lea     rcx, [.Time_MonthNameShort_tab]
+    add     rax, rcx
+    ret
+    align 16
+.Time_MonthNameShort_tab:
+    db "?", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Jan", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Feb", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Mär", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Apr", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Mai", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Jun", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Jul", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Aug", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Sep", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Okt", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Nov", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db "Dez", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+}
+
+// Format: schreibt ein Datum als Text. in: $pBase = Zielpuffer (mind. 20 Byte), $pTemp = int16-Feld[8], $work = Time.Fmt.xxx.
+// out: _ = Laenge ohne die abschliessende 0. Bei ungueltigem Format: leerer Text.
+prepare $base@Buffer, $temp@Fields, $work@Format
+public asm methode Format(_, solid base, solid temp, solid work){
+    mov     rdi, r14
+    cmp     rbx, 5
+    ja      .Time_Format_none
+    cmp     rbx, 0
+    je      .Time_Format_date
+    cmp     rbx, 1
+    je      .Time_Format_dateDE
+    cmp     rbx, 2
+    je      .Time_Format_time
+    cmp     rbx, 3
+    je      .Time_Format_timeShort
+    cmp     rbx, 4
+    je      .Time_Format_dateTime
+    call    .Time_Format_putDateDE         ; 5: DateTimeDE
+    mov     byte [rdi], ' '
+    inc     rdi
+    call    .Time_Format_putTime
+    jmp     .Time_Format_end
+.Time_Format_date:
+    call    .Time_Format_putDate
+    jmp     .Time_Format_end
+.Time_Format_dateDE:
+    call    .Time_Format_putDateDE
+    jmp     .Time_Format_end
+.Time_Format_time:
+    call    .Time_Format_putTime
+    jmp     .Time_Format_end
+.Time_Format_timeShort:
+    movzx   eax, word [r15+6]
+    call    .Time_Format_put2
+    mov     byte [rdi], ':'
+    inc     rdi
+    movzx   eax, word [r15+8]
+    call    .Time_Format_put2
+    jmp     .Time_Format_end
+.Time_Format_dateTime:
+    call    .Time_Format_putDate
+    mov     byte [rdi], ' '
+    inc     rdi
+    call    .Time_Format_putTime
+    jmp     .Time_Format_end
+.Time_Format_none:
+.Time_Format_end:
+    mov     byte [rdi], 0
+    mov     rax, rdi
+    sub     rax, r14
+    ret
+
+.Time_Format_put2:                      ; eax (0..99) als zwei Ziffern
+    xor     edx, edx
+    mov     ecx, 10
+    div     ecx
+    add     al, '0'
+    add     dl, '0'
+    mov     [rdi], al
+    mov     [rdi+1], dl
+    add     rdi, 2
+    ret
+.Time_Format_put4:                      ; eax (0..9999) als vier Ziffern
+    xor     edx, edx
+    mov     ecx, 100
+    div     ecx
+    mov     r11d, edx
+    call    .Time_Format_put2
+    mov     eax, r11d
+    jmp     .Time_Format_put2
+.Time_Format_putDate:                   ; JJJJ-MM-TT
+    movzx   eax, word [r15]
+    call    .Time_Format_put4
+    mov     byte [rdi], '-'
+    inc     rdi
+    movzx   eax, word [r15+2]
+    call    .Time_Format_put2
+    mov     byte [rdi], '-'
+    inc     rdi
+    movzx   eax, word [r15+4]
+    jmp     .Time_Format_put2
+.Time_Format_putDateDE:                 ; TT.MM.JJJJ
+    movzx   eax, word [r15+4]
+    call    .Time_Format_put2
+    mov     byte [rdi], '.'
+    inc     rdi
+    movzx   eax, word [r15+2]
+    call    .Time_Format_put2
+    mov     byte [rdi], '.'
+    inc     rdi
+    movzx   eax, word [r15]
+    jmp     .Time_Format_put4
+.Time_Format_putTime:                   ; HH:MM:SS
+    movzx   eax, word [r15+6]
+    call    .Time_Format_put2
+    mov     byte [rdi], ':'
+    inc     rdi
+    movzx   eax, word [r15+8]
+    call    .Time_Format_put2
+    mov     byte [rdi], ':'
+    inc     rdi
+    movzx   eax, word [r15+10]
+    jmp     .Time_Format_put2
+}
+
+// FormatDuration: Dauer als H:MM:SS (Stunden ohne Obergrenze). in: $pBase = Zielpuffer (mind. 28 Byte), $value = Sekunden.
+// out: _ = Laenge ohne die abschliessende 0.
+prepare $base@Buffer, $value@Seconds
+public asm methode FormatDuration(_, solid base, solid value){
+    mov     rdi, r14
+    mov     rax, r8
+    xor     edx, edx
+    mov     ecx, 3600
+    div     rcx
+    mov     rsi, rdx                ; Rest in Sekunden
+    mov     r11, rdi                ; Anfang der Stundenziffern
+    mov     ecx, 10
+.Time_FormatDuration_digit:
+    xor     edx, edx
+    div     rcx
+    add     dl, '0'
+    mov     [rdi], dl
+    inc     rdi
+    test    rax, rax
+    jnz     .Time_FormatDuration_digit
+    lea     rcx, [rdi-1]
+.Time_FormatDuration_rev:
+    cmp     r11, rcx
+    jae     .Time_FormatDuration_rest
+    mov     al, [r11]
+    mov     dl, [rcx]
+    mov     [r11], dl
+    mov     [rcx], al
+    inc     r11
+    dec     rcx
+    jmp     .Time_FormatDuration_rev
+.Time_FormatDuration_rest:
+    mov     byte [rdi], ':'
+    inc     rdi
+    mov     rax, rsi
+    xor     edx, edx
+    mov     ecx, 60
+    div     rcx
+    mov     rsi, rdx
+    call    .Time_FormatDuration_put2
+    mov     byte [rdi], ':'
+    inc     rdi
+    mov     eax, esi
+    call    .Time_FormatDuration_put2
+    mov     byte [rdi], 0
+    mov     rax, rdi
+    sub     rax, r14
+    ret
+.Time_FormatDuration_put2:
+    xor     edx, edx
+    mov     ecx, 10
+    div     ecx
+    add     al, '0'
+    add     dl, '0'
+    mov     [rdi], al
+    mov     [rdi+1], dl
+    add     rdi, 2
+    ret
+}

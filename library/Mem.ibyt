@@ -1,0 +1,44 @@
+// Mem — Speicherblöcke (Binärdaten, 0-Bytes gehören dazu; für Strings gibt es String).
+
+// Compare: vergleicht $work Byte ab $base mit $work Byte ab $temp. SSE2, 16 Byte pro Schritt.
+// carry = 1: gleich, $counter = $work.  carry = 0: ungleich, $counter = Index des ersten abweichenden Bytes.
+// Beispiel:  prepare $pBase: A, $pTemp: B, $work: 4096 call Mem.Compare(solid base, solid temp, solid work, focus counter) goto_flag not_carry Anders
+prepare $base@First, $temp@Second, $work@Length
+public asm methode Compare(solid base, solid temp, solid work, focus counter){
+    xor    ecx, ecx
+.Mem_Compare_loop:
+    lea    rsi, [rcx + 16]
+    cmp    rsi, rbx
+    ja     .Mem_Compare_tail
+    movdqu xmm0, [r14 + rcx]
+    movdqu xmm1, [r15 + rcx]
+    pcmpeqb xmm0, xmm1
+    pmovmskb edx, xmm0
+    cmp    edx, 0xFFFF
+    jne    .Mem_Compare_wide
+    add    rcx, 16
+    jmp    .Mem_Compare_loop
+.Mem_Compare_wide:
+    not    edx
+    bsf    edx, edx
+    add    rcx, rdx
+    mov    r12, rcx
+    clc
+    ret
+.Mem_Compare_tail:
+    cmp    rcx, rbx
+    jae    .Mem_Compare_equal
+    movzx  edx, byte [r14 + rcx]
+    cmp    dl, [r15 + rcx]
+    jne    .Mem_Compare_diff
+    inc    rcx
+    jmp    .Mem_Compare_tail
+.Mem_Compare_diff:
+    mov    r12, rcx
+    clc
+    ret
+.Mem_Compare_equal:
+    mov    r12, rcx
+    stc
+    ret
+}

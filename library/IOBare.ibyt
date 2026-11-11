@@ -1,0 +1,193 @@
+// IOBare — Ausgabe für ibyt_bare (ohne Betriebssystem)
+//
+// Wie IO, aber ohne Dateien und Syscalls. Es bleibt die Ausgabe: FPrint, FPrintInt, FPrintChar
+// schreiben direkt auf den Bildschirm (und COM1), AddBuf / AddBufInt / AddBufChar sammeln Text
+// in einem Puffer, SetBuf gibt den Puffer aus. Die Ausgabe selbst macht BasicBare.WriteBuf,
+// also zusammen benutzen:   import <BasicBare.ibyt>   import <IOBare.ibyt>
+// Nicht dabei (brauchen ein Betriebssystem): Open, Close, Read, MakeDir, GetLength, GetFileName, Source.
+// ══════════════════════════════════════════════════════
+
+// Interne Puffer
+needs ibyt_bare
+
+private byte CharBuffer[1]
+private byte NumBuffer[24]   // FPrintInt: bis 20 Ziffern (int64) + Null-Byte
+private byte FileBuffer[8192]
+public int64 Position: 0
+public int64 InversePosition: 8192
+
+// r14 = Pointer auf Text (nullterminiert)
+prepare $base@Text
+public asm methode FPrint(solid base){
+    xor rcx, rcx
+    .FPrint_len:
+    cmp byte [r14 + rcx], 0
+    je .FPrint_write
+    inc rcx
+    jmp .FPrint_len
+    .FPrint_write:
+    test rcx, rcx
+    jz .FPrint_done
+    mov rsi, r14
+    mov rdx, rcx
+    call BasicBare_WriteBuf
+    .FPrint_done:
+    ret
+}
+
+// r14 = Zahl (int64, ohne Vorzeichen), wird als Dezimalzahl geschrieben
+prepare $base@Number
+public asm methode FPrintInt(solid base, focus value, focus unit){
+    mov rax, r14
+    lea r8, [IOBare_NumBuffer]
+    mov r11, 10
+    xor rcx, rcx
+    test rax, rax
+    jne .FPrintInt_divide
+    mov byte [r8], '0'
+    mov byte [r8+1], 0
+    mov rcx, 1
+    jmp .FPrintInt_write
+    .FPrintInt_divide:
+    xor rdx, rdx
+    div r11
+    add dl, '0'
+    push rdx
+    inc rcx
+    test rax, rax
+    jnz .FPrintInt_divide
+    xor r9, r9
+    .FPrintInt_reverse:
+    pop rdx
+    mov byte [r8 + r9], dl
+    inc r9
+    dec rcx
+    jnz .FPrintInt_reverse
+    mov byte [r8 + r9], 0
+    mov rcx, r9
+    .FPrintInt_write:
+    test rcx, rcx
+    jz .FPrintInt_done
+    mov rsi, r8
+    mov rdx, rcx
+    call BasicBare_WriteBuf
+    .FPrintInt_done:
+    ret
+}
+
+// r14b = Zeichen
+prepare $base@Char
+public asm methode FPrintChar(_){
+    jmp    BasicBare_PutChar
+}
+
+
+// r14 = Pointer auf Text (nullterminiert)
+// Kopiert nach FileBuffer+Position, bis 0-Byte.
+// Schutz: sind weniger als 1024 Byte frei, wird der Puffer vorher geschrieben (SetBuf).
+// Dadurch läuft der Puffer nie über; ein SetBuf am Schluss vor Close bleibt Pflicht.
+prepare $base@Text
+public asm methode AddBuf(solid base){
+    cmp qword [IOBare_InversePosition], 1024
+    jae .AddBuf_room
+    call SetBuf
+.AddBuf_room:
+    lea rdi, [IOBare_FileBuffer]
+    mov rsi, [IOBare_Position]
+    add rdi, rsi
+    mov rsi, r14
+    xor rcx, rcx
+.CopyLoop:
+    mov al, byte [rsi + rcx]
+    test al, al
+    jz .CopyDone
+    mov byte [rdi + rcx], al
+    inc rcx
+    jmp .CopyLoop
+.CopyDone:
+    add qword [IOBare_Position], rcx
+    mov rax, [IOBare_InversePosition]
+    sub rax, rcx
+    mov [IOBare_InversePosition], rax
+    ret
+}
+
+
+// r14 = Zahl (int64), wird als Dezimalstring in FileBuffer geschrieben
+prepare $base@Number
+public asm methode AddBufInt(solid base, focus unit){
+    cmp qword [IOBare_InversePosition], 1024
+    jae .AddBufInt_room
+    call SetBuf
+.AddBufInt_room:
+    mov rax, r14
+    mov r11, 10
+    xor rcx, rcx
+    test rax, rax
+    jne .AddBufInt_divide
+
+    lea rdi, [IOBare_FileBuffer]
+    mov rdx, [IOBare_Position]
+    add rdi, rdx
+    mov byte [rdi], '0'
+    mov rcx, 1
+    jmp .AddBufInt_advance
+
+.AddBufInt_divide:
+    xor rdx, rdx
+    div r11
+    add dl, '0'
+    push rdx
+    inc rcx
+    test rax, rax
+    jnz .AddBufInt_divide
+
+    lea rdi, [IOBare_FileBuffer]
+    mov rdx, [IOBare_Position]
+    add rdi, rdx
+    xor r9, r9
+
+.AddBufInt_reverse:
+    pop rdx
+    mov byte [rdi + r9], dl
+    inc r9
+    dec rcx
+    jnz .AddBufInt_reverse
+    mov rcx, r9
+
+.AddBufInt_advance:
+    add qword [IOBare_Position], rcx
+    mov rax, [IOBare_InversePosition]
+    sub rax, rcx
+    mov [IOBare_InversePosition], rax
+    ret
+}
+
+prepare $base@Char
+public asm methode AddBufChar(solid base){
+    cmp qword [IOBare_InversePosition], 1024
+    jae .AddBufChar_room
+    call SetBuf
+.AddBufChar_room:
+    lea rdi, [IOBare_FileBuffer]
+    mov rsi, [IOBare_Position]
+    add rdi, rsi
+    mov al, r14b
+    mov byte [rdi], al
+    inc qword [IOBare_Position]
+    dec qword [IOBare_InversePosition]
+    ret
+}
+
+
+public asm methode SetBuf(_){
+    cmp qword [IOBare_Position], 0
+    je .SetBuf_done
+    lea rsi, [IOBare_FileBuffer]
+    mov rdx, [IOBare_Position]
+    call BasicBare_WriteBuf
+    mov qword [IOBare_Position], 0
+    mov qword [IOBare_InversePosition], 8192
+.SetBuf_done:
+    ret
+}

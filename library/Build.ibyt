@@ -1,0 +1,568 @@
+// ══════════════════════════════════════════════════════════════
+// Build.ibyt — startet nasm und ld automatisch
+// ══════════════════════════════════════════════════════════════
+// Aufruf, nachdem die .asm-Datei fertig geschrieben und GESCHLOSSEN ist
+// (Puffer leeren, Datei schließen — sonst sieht nasm eine halbe Datei):
+//
+//   prepare $pBase: <Zeiger auf "name.asm">     // nullterminiert
+//   prepare $pTemp: <Zeiger auf "name">         // nullterminiert, Name des Programms
+//   call Build.Run(solid base, solid work, solid temp, solid value, solid unit, solid counter)
+//   if_flag carry{ ... }       // carry = Programm wurde erzeugt
+//   if_flag not_carry{ ... }   // Fehler, ausführliche Meldung steht schon auf stderr
+//
+// Ablauf:   PATH lesen (/proc/self/environ) -> nasm und ld suchen ->
+//           nasm -f elf64 -o name.o name.asm -> ld -n -s -o name name.o -> name.o löschen
+// Fehlt nasm oder ld, erklärt die Meldung, was fehlt und wie man es installiert.
+// Die .asm-Datei bleibt immer erhalten.
+// Alle ibyt-Register bleiben erhalten (verändert werden nur rax, rcx, rdx, rsi, rdi, r11).
+// Die Texte "asm_only" in den Meldungen an den echten Namen der Direktive anpassen.
+// ══════════════════════════════════════════════════════════════
+// 1 = ibyt_bare: nasm -f bin statt elf64, kein ld, Ergebnis <name>.img;  2 = ibyt_app: wie 1, Ergebnis <name>.app
+needs not ibyt_bare
+
+public byte Bare: 0
+// extern "lib": Zeiger auf die Namen (je 0-terminiert hintereinander) und ihre Anzahl; Anzahl > 0 = dynamisch binden
+public pointer byte pLibs: 0
+public byte LibCount: 0
+
+// Build.Fail — beendet den Compiler sofort mit Exit-Code 1 (Aufruf, wenn Build.Run einen Fehler meldet)
+public asm methode Fail(_){
+    mov eax, 231
+    mov edi, 1
+    syscall
+}
+
+prepare $base@AsmName, $temp@Name
+public asm methode Run(solid base, solid work, solid temp, solid value, solid unit, solid counter){
+    ; ══════════════════════════════════════════════════════════════
+    ; Build.Run — startet nasm und ld
+    ;
+    ; Eingabe:  r14 ($pBase) = Zeiger auf Dateiname der .asm (nullterminiert), z. B. "hello.asm"
+    ;           r15 ($pTemp) = Zeiger auf Name des Programms (nullterminiert), z. B. "hello"
+    ; Ausgabe:  carry gesetzt     = Programm wurde erzeugt
+    ;           carry nicht gesetzt = Fehler (ausführliche Meldung steht schon auf stderr)
+    ; Alle ibyt-Register bleiben erhalten (rax, rcx, rdx, rsi, rdi, r11 werden verändert).
+    ; Voraussetzung: die .asm-Datei ist vollständig geschrieben und geschlossen.
+    ; ══════════════════════════════════════════════════════════════
+    push rbx
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov [Build_asmptr], r14
+    mov [Build_baseptr], r15
+    xor r12d, r12d                      ; r12 = Anzahl fehlender Werkzeuge
+
+    ; ── 1. PATH aus /proc/self/environ lesen (Standard, falls nicht vorhanden)
+    lea rax, [Build_s_defpath]
+    mov [Build_pathptr], rax
+    mov eax, 2                          ; open
+    lea rdi, [Build_s_environ]
+    xor esi, esi
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .env_done
+    mov r13, rax                        ; fd
+    xor eax, eax                        ; read
+    mov rdi, r13
+    lea rsi, [Build_environ]
+    mov edx, 32768
+    syscall
+    mov r8, rax                         ; gelesene Länge
+    mov eax, 3                          ; close
+    mov rdi, r13
+    syscall
+    test r8, r8
+    jle .env_done
+    lea rbx, [Build_environ]
+    lea r9, [rbx + r8]                  ; Ende der Daten
+.env_scan:
+    cmp rbx, r9
+    jae .env_done
+    cmp dword [rbx], 'PATH'
+    jne .env_skip
+    cmp byte [rbx + 4], '='
+    jne .env_skip
+    lea rax, [rbx + 5]
+    mov [Build_pathptr], rax
+    jmp .env_done
+.env_skip:
+    cmp byte [rbx], 0
+    je .env_next
+    inc rbx
+    jmp .env_skip
+.env_next:
+    inc rbx
+    jmp .env_scan
+.env_done:
+
+    ; ── 2. nasm und ld suchen
+    lea rdi, [Build_s_nasm]
+    lea rsi, [Build_nasm_exe]
+    call .find
+    test eax, eax
+    jnz .nasm_found
+    lea rsi, [Build_m_nasm_missing]
+    call .puts
+    call .puts_pathinfo
+    inc r12d
+.nasm_found:
+    cmp byte [Build_Bare], 0
+    jne .ld_found                       ; flaches Image: ld wird nicht gebraucht
+    lea rdi, [Build_s_ld]
+    lea rsi, [Build_ld_exe]
+    call .find
+    test eax, eax
+    jnz .ld_found
+    lea rsi, [Build_m_ld_missing]
+    call .puts
+    call .puts_pathinfo
+    inc r12d
+.ld_found:
+    test r12d, r12d
+    jnz .fail
+
+    ; ── 3. Name der Objektdatei bilden: <name>.o
+    mov rsi, [Build_baseptr]
+    lea rdi, [Build_objname]
+    lea r8, [Build_objname + 1000]
+.obj_copy:
+    mov al, [rsi]
+    test al, al
+    jz .obj_end
+    cmp rdi, r8
+    jae .name_too_long
+    mov [rdi], al
+    inc rsi
+    inc rdi
+    jmp .obj_copy
+.obj_end:
+    mov byte [rdi], '.'
+    mov byte [rdi + 1], 'o'
+    mov byte [rdi + 2], 0
+    cmp byte [Build_Bare], 0
+    je .obj_named
+    mov byte [rdi + 1], 'i'             ; <name>.img
+    mov byte [rdi + 2], 'm'
+    mov byte [rdi + 3], 'g'
+    mov byte [rdi + 4], 0
+    cmp byte [Build_Bare], 2
+    jne .obj_named
+    mov byte [rdi + 1], 'a'             ; ibyt_app: <name>.app
+    mov byte [rdi + 2], 'p'
+    mov byte [rdi + 3], 'p'
+.obj_named:
+
+    ; ── 4. nasm -f elf64 -o <name>.o <datei>.asm
+    lea rax, [Build_nasm_exe]
+    mov [Build_argv], rax
+    lea rax, [Build_s_f]
+    mov [Build_argv + 8], rax
+    lea rax, [Build_s_elf64]
+    cmp byte [Build_Bare], 0
+    je .fmt_set
+    lea rax, [Build_s_bin]
+.fmt_set:
+    mov [Build_argv + 16], rax
+    lea rax, [Build_s_o]
+    mov [Build_argv + 24], rax
+    lea rax, [Build_objname]
+    mov [Build_argv + 32], rax
+    mov rax, [Build_asmptr]
+    mov [Build_argv + 40], rax
+    mov qword [Build_argv + 48], 0
+    lea rdi, [Build_nasm_exe]
+    lea rsi, [Build_argv]
+    call .run
+    test eax, eax
+    jz .nasm_ok
+    mov r12d, eax
+    lea rsi, [Build_m_nasm_failed]
+    call .puts
+    call .puts_status
+    lea rsi, [Build_m_nasm_failed2]
+    call .puts
+    mov rsi, [Build_asmptr]
+    call .puts
+    lea rsi, [Build_m_nl]
+    call .puts
+    jmp .fail
+.nasm_ok:
+    cmp byte [Build_Bare], 0
+    jne .ok                             ; flaches Image ist fertig
+
+    cmp byte [Build_LibCount], 0
+    jne .ld_dynamic
+
+    ; ── 5. ld -n -s -o <name> <name>.o
+    ;    -n = keine Seitenausrichtung der Abschnitte, -s = Symbole entfernen (kleine Datei)
+    lea rax, [Build_ld_exe]
+    mov [Build_argv], rax
+    lea rax, [Build_s_n]
+    mov [Build_argv + 8], rax
+    lea rax, [Build_s_s]
+    mov [Build_argv + 16], rax
+    lea rax, [Build_s_o]
+    mov [Build_argv + 24], rax
+    mov rax, [Build_baseptr]
+    mov [Build_argv + 32], rax
+    lea rax, [Build_objname]
+    mov [Build_argv + 40], rax
+    mov qword [Build_argv + 48], 0
+    jmp .ld_start
+
+    ; ── 5b. extern: ld -s -o <name> <name>.o -dynamic-linker <Lader> -L<Ordner>... -l:<Bibliothek>...
+    ;    ohne -n (mit -n bindet ld keine gemeinsamen Bibliotheken); die Bibliothek wird mit ihrem genauen Dateinamen gesucht
+.ld_dynamic:
+    lea rax, [Build_ld_exe]
+    mov [Build_argv], rax
+    lea rax, [Build_s_s]
+    mov [Build_argv + 8], rax
+    lea rax, [Build_s_o]
+    mov [Build_argv + 16], rax
+    mov rax, [Build_baseptr]
+    mov [Build_argv + 24], rax
+    lea rax, [Build_objname]
+    mov [Build_argv + 32], rax
+    lea rax, [Build_s_dynlinker]
+    mov [Build_argv + 40], rax
+    lea rax, [Build_s_loader]
+    mov [Build_argv + 48], rax
+    lea rax, [Build_s_L1]
+    mov [Build_argv + 56], rax
+    lea rax, [Build_s_L2]
+    mov [Build_argv + 64], rax
+    lea rax, [Build_s_L3]
+    mov [Build_argv + 72], rax
+    lea rax, [Build_s_L4]
+    mov [Build_argv + 80], rax
+    lea rax, [Build_s_L5]
+    mov [Build_argv + 88], rax
+    lea r8, [Build_argv + 96]           ; ab hier ein "-l:<Name>" je Bibliothek
+    lea r9, [Build_libargs]
+    mov rsi, [Build_pLibs]
+    movzx ecx, byte [Build_LibCount]
+.lib_loop:
+    test ecx, ecx
+    jz .lib_done
+    mov [r8], r9
+    add r8, 8
+    mov byte [r9], '-'
+    mov byte [r9 + 1], 'l'
+    mov byte [r9 + 2], ':'
+    add r9, 3
+.lib_copy:
+    mov al, [rsi]
+    mov [r9], al
+    inc rsi
+    inc r9
+    test al, al
+    jnz .lib_copy
+    dec ecx
+    jmp .lib_loop
+.lib_done:
+    mov qword [r8], 0
+
+.ld_start:
+    lea rdi, [Build_ld_exe]
+    lea rsi, [Build_argv]
+    call .run
+    mov r12d, eax
+    mov eax, 87                         ; unlink: Objektdatei aufräumen
+    lea rdi, [Build_objname]
+    syscall
+    test r12d, r12d
+    jz .ok
+    lea rsi, [Build_m_ld_failed]
+    call .puts
+    mov eax, r12d
+    call .puts_status_eax
+    lea rsi, [Build_m_ld_failed2]
+    call .puts
+    jmp .fail
+
+.name_too_long:
+    lea rsi, [Build_m_name_long]
+    call .puts
+.fail:
+    xor eax, eax
+    jmp .leave
+.ok:
+    mov eax, 1
+.leave:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbx
+    neg eax                             ; eax=1 -> carry gesetzt, eax=0 -> carry gelöscht
+    ret
+
+    ; ── .find: rdi = Programmname, rsi = Ausgabepuffer (4096 Byte)
+    ;    eax = 1 gefunden (voller Pfad im Puffer), 0 nicht gefunden
+.find:
+    mov r13, rdi
+    mov r8, rsi
+    mov rbx, [Build_pathptr]
+.f_next:
+    mov r9, r8
+.f_copy:
+    mov al, [rbx]
+    test al, al
+    jz .f_dir_end
+    cmp al, ':'
+    je .f_dir_end
+    mov rdx, r9
+    sub rdx, r8
+    cmp rdx, 3800
+    ja .f_notfound                      ; PATH-Eintrag unsinnig lang
+    mov [r9], al
+    inc r9
+    inc rbx
+    jmp .f_copy
+.f_dir_end:
+    cmp r9, r8
+    jne .f_slash
+    mov byte [r9], '.'                  ; leerer PATH-Eintrag = aktuelles Verzeichnis
+    inc r9
+.f_slash:
+    mov byte [r9], '/'
+    inc r9
+    mov rsi, r13
+.f_name:
+    mov al, [rsi]
+    mov [r9], al
+    inc rsi
+    inc r9
+    test al, al
+    jnz .f_name
+    mov eax, 21                         ; access(pfad, X_OK)
+    mov rdi, r8
+    mov esi, 1
+    syscall
+    test rax, rax
+    jz .f_found
+    cmp byte [rbx], 0
+    je .f_notfound
+    inc rbx                             ; ':' überspringen
+    jmp .f_next
+.f_found:
+    mov eax, 1
+    ret
+.f_notfound:
+    xor eax, eax
+    ret
+
+    ; ── .run: rdi = Pfad der Datei, rsi = argv -> eax = 0 ok, sonst Fehlercode
+    ;    1..255 = Exit-Code des Programms, 256+n = durch Signal n beendet,
+    ;    1000 = fork fehlgeschlagen, 1001 = wait fehlgeschlagen
+.run:
+    push rdi
+    push rsi
+    mov eax, 57                         ; fork
+    syscall
+    test rax, rax
+    js .run_forkfail
+    jnz .run_parent
+    pop rsi                             ; Kind: execve(pfad, argv, envp)
+    pop rdi
+    lea rdx, [Build_envp]
+    mov eax, 59
+    syscall
+    mov eax, 60                         ; execve gescheitert -> Exit-Code 127
+    mov edi, 127
+    syscall
+.run_parent:
+    add rsp, 16
+    mov rdi, rax                        ; pid
+.run_wait:
+    lea rsi, [Build_status]
+    mov dword [rsi], 0
+    xor edx, edx
+    xor r10d, r10d
+    mov eax, 61                         ; wait4
+    syscall
+    cmp rax, -4                         ; EINTR -> nochmal
+    je .run_wait
+    test rax, rax
+    js .run_waitfail
+    mov eax, [Build_status]
+    mov edx, eax
+    and edx, 0x7f
+    jnz .run_signal
+    shr eax, 8
+    and eax, 0xff
+    ret
+.run_signal:
+    lea eax, [rdx + 256]
+    ret
+.run_forkfail:
+    add rsp, 16
+    mov eax, 1000
+    ret
+.run_waitfail:
+    mov eax, 1001
+    ret
+
+    ; ── Ausgabehilfen (stderr) ──
+.puts:                                  ; rsi = nullterminierter Text
+    xor edx, edx
+.pl:
+    cmp byte [rsi + rdx], 0
+    je .pw
+    inc rdx
+    jmp .pl
+.pw:
+    mov eax, 1
+    mov edi, 2
+    syscall
+    ret
+
+.puts_pathinfo:                         ; "Gesucht in: <PATH>"
+    lea rsi, [Build_m_searched]
+    call .puts
+    mov rsi, [Build_pathptr]
+    call .puts
+    lea rsi, [Build_m_nl]
+    jmp .puts
+
+.puts_status:                           ; r12d = Ergebnis von .run
+    mov eax, r12d
+.puts_status_eax:
+    cmp eax, 1000
+    jae .st_internal
+    cmp eax, 256
+    jae .st_signal
+    cmp eax, 127
+    je .st_exec
+    push rax
+    lea rsi, [Build_m_exitcode]
+    call .puts
+    pop rax
+    call .putnum
+    lea rsi, [Build_m_close]
+    jmp .puts
+.st_exec:
+    lea rsi, [Build_m_exec]
+    jmp .puts
+.st_signal:
+    sub eax, 256
+    push rax
+    lea rsi, [Build_m_signal]
+    call .puts
+    pop rax
+    call .putnum
+    lea rsi, [Build_m_close]
+    jmp .puts
+.st_internal:
+    lea rsi, [Build_m_internal]
+    jmp .puts
+
+.putnum:                                ; eax = Zahl
+    lea rdi, [Build_numbuf + 31]
+    mov byte [rdi], 0
+    mov ecx, 10
+.pn:
+    xor edx, edx
+    div ecx
+    add dl, '0'
+    dec rdi
+    mov [rdi], dl
+    test eax, eax
+    jnz .pn
+    mov rsi, rdi
+    jmp .puts
+
+    ; ── Daten (Texte und Puffer) ──
+    section .rodata
+Build_s_nasm:   db "nasm", 0
+Build_s_ld:     db "ld", 0
+Build_s_f:      db "-f", 0
+Build_s_elf64:  db "elf64", 0
+Build_s_bin:    db "bin", 0
+Build_s_o:      db "-o", 0
+Build_s_n:      db "-n", 0
+Build_s_s:      db "-s", 0
+Build_s_dynlinker: db "-dynamic-linker", 0
+Build_s_loader: db "/lib64/ld-linux-x86-64.so.2", 0
+Build_s_L1:     db "-L/usr/lib/x86_64-linux-gnu", 0
+Build_s_L2:     db "-L/lib/x86_64-linux-gnu", 0
+Build_s_L3:     db "-L/usr/lib64", 0
+Build_s_L4:     db "-L/lib64", 0
+Build_s_L5:     db "-L/usr/lib", 0
+Build_s_environ: db "/proc/self/environ", 0
+Build_s_defpath: db "/usr/local/bin:/usr/bin:/bin", 0
+Build_m_nl:     db 10, 0
+Build_m_close:  db ")", 0
+Build_m_searched: db "       Gesucht wurde in: ", 0
+Build_m_exitcode: db " (Exit-Code ", 0
+Build_m_exec:   db " (das Programm konnte nicht gestartet werden - Ausführungsrecht prüfen)", 0
+Build_m_signal: db " (vom System beendet, Signal ", 0
+Build_m_internal: db " (Prozess konnte nicht gestartet oder abgewartet werden)", 0
+Build_m_name_long: db 10, "[ibyt] FEHLER: Der Name des Programms ist zu lang (maximal 1000 Zeichen).", 10, 0
+Build_m_nasm_missing:
+    db 10
+    db "[ibyt] FEHLER: Der Assembler 'nasm' wurde nicht gefunden.", 10
+    db "       ibyt erzeugt Assembler-Code. Damit daraus ein Programm wird, braucht", 10
+    db "       ibyt den Assembler nasm. Installiere ihn so:", 10
+    db "         Debian / Ubuntu / Linux Mint :  sudo apt install nasm", 10
+    db "         Fedora / RHEL                :  sudo dnf install nasm", 10
+    db "         Arch / Manjaro               :  sudo pacman -S nasm", 10
+    db "         openSUSE                     :  sudo zypper install nasm", 10
+    db "       Danach den ibyt-Compiler einfach noch einmal starten.", 10
+    db "       Wenn du nur den Assembler-Code haben willst, nutze die Direktive", 10
+    db "       asm_only - dann wird nasm nicht gebraucht.", 10, 0
+Build_m_ld_missing:
+    db 10
+    db "[ibyt] FEHLER: Der Linker 'ld' wurde nicht gefunden.", 10
+    db "       ld gehört zu den GNU binutils und macht aus dem Objekt-Code das", 10
+    db "       fertige Programm. Installiere die binutils so:", 10
+    db "         Debian / Ubuntu / Linux Mint :  sudo apt install binutils", 10
+    db "         Fedora / RHEL                :  sudo dnf install binutils", 10
+    db "         Arch / Manjaro               :  sudo pacman -S binutils", 10
+    db "         openSUSE                     :  sudo zypper install binutils", 10
+    db "       Danach den ibyt-Compiler einfach noch einmal starten.", 10
+    db "       Wenn du nur den Assembler-Code haben willst, nutze die Direktive", 10
+    db "       asm_only - dann wird ld nicht gebraucht.", 10, 0
+Build_m_nasm_failed:
+    db 10, "[ibyt] FEHLER: nasm konnte den erzeugten Assembler-Code nicht übersetzen", 0
+Build_m_nasm_failed2:
+    db ".", 10
+    db "       Die Meldungen von nasm stehen oben. Das deutet auf einen Fehler im", 10
+    db "       eigenen Assembler-Block (asm) oder auf einen Compilerfehler hin.", 10
+    db "       Die erzeugte Datei bleibt zur Prüfung erhalten: ", 0
+Build_m_ld_failed:
+    db 10, "[ibyt] FEHLER: ld konnte das Programm nicht binden", 0
+Build_m_ld_failed2:
+    db ".", 10
+    db "       Die Meldungen von ld stehen oben. Häufige Ursachen: keine Start-Methode", 10
+    db "       (Einstiegspunkt _start fehlt) oder ein Name wird benutzt, der nirgends", 10
+    db "       definiert ist. Mit extern kommt dazu: die Bibliothek muss auf diesem Rechner", 10
+    db "       zum Übersetzen vorhanden sein (zum Beispiel libvulkan.so.1: Paket libvulkan1).", 10
+    db "       Der Assembler-Code ist vorhanden, nur das Binden schlug fehl.", 10, 0
+
+    section .bss
+    alignb 8
+Build_asmptr:   resq 1
+Build_baseptr:  resq 1
+Build_pathptr:  resq 1
+Build_envp:     resq 1
+Build_argv:     resq 32
+Build_libargs:  resb 1200
+Build_status:   resd 1
+Build_numbuf:   resb 32
+Build_objname:  resb 1024
+Build_nasm_exe: resb 4096
+Build_ld_exe:   resb 4096
+Build_environ:  resb 32768 + 16
+    section .text
+}

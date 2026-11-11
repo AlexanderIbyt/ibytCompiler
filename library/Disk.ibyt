@@ -1,0 +1,299 @@
+// Disk — Sektoren lesen und schreiben, Laufwerke finden (mit ibyt_bare und ibyt_app).
+//
+// Aufgabe:    liest und schreibt Sektoren (LBA) auf Laufwerken, die das BIOS kennt: Festplatten, SSDs, USB-Sticks. Standard ist das
+//             Laufwerk, von dem das System gestartet wurde; SetDrive wählt ein anderes. Info fragt Größe und Sektorgröße ab.
+// Verfahren:  Das BIOS kann das schon, aber nur im 16-Bit-Modus. Read springt dafür kurz zurück in den Real Mode,
+//             ruft INT 13h (erweitertes Lesen) auf und kehrt in den 64-Bit-Modus zurück (_bare_bios_call in BootBare.inc).
+//             Das ist langsam (jeder Aufruf schaltet die CPU zweimal um), aber es läuft mit jedem Laufwerk, das das BIOS kennt.
+//             In einer ibyt_app bringt das Programm den Umschaltcode selbst mit (library/AppBios.inc, Compiler bindet ihn ein).
+// Benutzen:   $base: 0   $work: 1   $pTemp: Puffer   call Disk.Read(_, solid base, solid temp, solid work, focus counter)
+//             goto_flag not_carry Fehler        (Write genauso; prepare $base: 0x80 call Disk.SetDrive(solid base); $base: 0x80 call Disk.Info(solid base, focus value, focus counter))
+//             prepare $base: 0x81 call Disk.Boot(solid base, focus counter)        (startet von einem anderen Laufwerk; kehrt bei Erfolg nicht zurueck)
+//             Laufwerke ab Nummer 0xE0 sind USB-Laufwerke (Bibliothek Usb, Usb.Mount): 0xE0 ist das erste, 0xE1 das zweite usw.
+//             Read, Write und Info reichen sie an den USB-Treiber weiter (Redirect leitet BIOS-Laufwerke auf USB-Laufwerke um) (nur 512-Byte-Sektoren). Ohne Usb.Mount: Fehler 0xAA.
+// Hinweise:   Sektor 0 ist der Bootsektor. ACHTUNG: Write überschreibt Daten ohne Rückfrage; Sicherheitsabfragen sind Sache des Programms. Während des Aufrufs sind Interrupts aus (außer
+//             kurz im BIOS); die Tastatur wird dabei gesperrt, ein gedrückter Tastenanschlag bleibt im Controller liegen.
+
+// Read: liest $work Sektoren ab Sektornummer $base (LBA) nach $pTemp. Ziel muss unter 1 GiB liegen (Identity-Mapping).
+// Carry = 1: gelesen, $counter = 0.  Carry = 0: Fehler, $counter = Fehlercode des BIOS (zum Beispiel 0x01 ungültiger Aufruf,
+// 0x04 Sektor nicht gefunden, 0xAA Laufwerk nicht bereit).
+// Intern wird in Stücken zu 64 Sektoren über einen Puffer bei 0x70000 gelesen. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+needs ibyt_bare
+
+prepare $base@Sector, $temp@Target, $work@Count
+public asm methode Read(_, solid base, solid temp, solid work, focus counter){
+%define DISK_NEEDS_THUNK 1              ; ibyt_app: der Compiler bindet dann library/AppBios.inc ein
+    movzx eax, byte [_bare_drive]
+    cmp  eax, 0xE0                      ; Laufwerke ab 0xE0: USB-Treiber (Usb.Mount)
+    jae  .Disk_Read_usb
+    lea  ecx, [rax - 0x80]              ; BIOS-Laufwerk, das Redirect auf ein USB-Laufwerk umgeleitet hat?
+    cmp  ecx, 15
+    ja   .Disk_Read_bios
+    movzx ecx, byte [rcx + 0x4CA8]
+    test ecx, ecx
+    jz   .Disk_Read_bios
+    mov  eax, ecx
+.Disk_Read_usb:
+    mov  rcx, [0x4C40]
+    test rcx, rcx
+    jz   .Disk_Read_nodrv
+    jmp  rcx
+.Disk_Read_nodrv:
+    mov  r12d, 0xAA
+    clc
+    ret
+.Disk_Read_bios:
+    push r14
+    push r15
+    push rbx
+
+.Disk_Read_next:
+    test rbx, rbx
+    jz   .Disk_Read_ok
+    mov  ecx, 64
+    cmp  rbx, rcx
+    jae  .Disk_Read_chunk
+    mov  ecx, ebx                       ; weniger als 64 übrig: nur den Rest
+
+.Disk_Read_chunk:                       ; ecx = Sektoren in diesem Schritt
+    mov  [_bare_dap + 2], cx            ; Anzahl
+    mov  word [_bare_dap_off], 0
+    mov  word [_bare_dap_seg], 0x7000   ; Ziel 0x7000:0000 = 0x70000
+    mov  [_bare_dap_lba], r14
+    push rcx
+    call _bare_bios_call
+    pop  rcx
+    cmp  byte [_bare_bios_cf], 0
+    jne  .Disk_Read_fail
+
+    mov  rsi, 0x70000
+    mov  rdi, r15
+    mov  rdx, rcx
+    shl  rdx, 6                         ; Sektoren * 512 / 8 = Qwords
+    mov  rcx, rdx
+    cld
+    rep  movsq
+    mov  r15, rdi                       ; Ziel rückt weiter
+    mov  rax, rdx
+    shr  rax, 6                         ; wieder Sektoren
+    add  r14, rax
+    sub  rbx, rax
+    jmp  .Disk_Read_next
+
+.Disk_Read_ok:
+    pop  rbx
+    pop  r15
+    pop  r14
+    xor  r12d, r12d
+    stc
+    ret
+
+.Disk_Read_fail:
+    movzx r12d, byte [_bare_bios_status]
+    pop  rbx
+    pop  r15
+    pop  r14
+    clc
+    ret
+}
+
+// SetDrive: $base = BIOS-Laufwerksnummer (0x00 Diskette, 0x80 erste Platte, 0x81 zweite ...). Read und Write benutzen danach dieses
+// Laufwerk. Verändert: nichts.
+prepare $base@Drive
+public asm methode SetDrive(solid base){
+%define DISK_NEEDS_THUNK 1
+    mov  [_bare_drive], r14b
+    ret
+}
+
+// Redirect: $base = BIOS-Laufwerk (0x80..0x8F), $work = USB-Laufwerk (0xE0..0xE3) oder 0: Read, Write und Info benutzen für dieses BIOS-
+// Laufwerk dann das USB-Laufwerk. Nötig, wenn das System von einem USB-Stick läuft: nach Usb.Init gehört der Controller dem
+// Treiber, und das BIOS kann den Stick nicht mehr lesen. 0 hebt die Umleitung auf. Verändert: rax.
+prepare $base@BiosDrive, $work@UsbDrive
+public asm methode Redirect(solid base, solid work){
+    lea  eax, [r14 - 0x80]
+    cmp  eax, 15
+    ja   .Disk_Redirect_out
+    mov  [rax + 0x4CA8], bl
+.Disk_Redirect_out:
+    ret
+}
+
+// BootDrive: → $counter (r12) = Nummer des Laufwerks, von dem ibytBMS gestartet wurde (steht bei 0x4C10). Verändert: nur r12.
+public asm methode BootDrive(focus counter){
+    movzx r12d, byte [0x4C10]
+    ret
+}
+
+// Info: $base = Laufwerksnummer → Carry = 1: $counter (r12) = Zahl der Sektoren, $value (r8) = Bytes je Sektor.
+// Carry = 0: das BIOS kennt dieses Laufwerk nicht. Fragt das BIOS (INT 13h, AH=48h). Verändert: rax, rcx, rdx, rsi, rdi, r11, r8, r12.
+prepare $base@Drive
+public asm methode Info(solid base, focus value, focus counter){
+%define DISK_NEEDS_THUNK 1
+    mov  eax, r14d
+    cmp  eax, 0xE0
+    jae  .Disk_Info_usb
+    lea  ecx, [rax - 0x80]
+    cmp  ecx, 15
+    ja   .Disk_Info_bios
+    movzx ecx, byte [rcx + 0x4CA8]
+    test ecx, ecx
+    jz   .Disk_Info_bios
+    mov  eax, ecx
+.Disk_Info_usb:
+    mov  rcx, [0x4C50]
+    test rcx, rcx
+    jz   .Disk_Info_fail
+    jmp  rcx
+.Disk_Info_bios:
+    mov  dword [_bare_regs], 0x4800
+    xor  eax, eax
+    mov  [_bare_regs + 4], eax
+    mov  [_bare_regs + 8], eax
+    mov  [_bare_regs + 16], eax         ; si = 0 (Puffer 0x7000:0000)
+    mov  [_bare_regs + 20], eax
+    mov  [_bare_regs + 24], eax
+    mov  [_bare_regs + 28], ax          ; es = 0
+    mov  word [_bare_regs + 30], 0x7000 ; ds = 0x7000
+    mov  [_bare_regs + 12], r14d        ; dl = Laufwerk
+    mov  byte [_bare_regs + 36], 0x13
+    mov  rdi, 0x70000
+    mov  ecx, 128
+    rep  stosq                          ; Puffer loeschen
+    mov  word [0x70000], 0x1E           ; Groesse des Antwortblocks
+    call _bare_bios_int
+    test byte [_bare_regs + 32], 1      ; Carry = Fehler
+    jnz  .Disk_Info_fail
+    mov  r12, [0x70010]                 ; Sektoren gesamt
+    movzx r8d, word [0x70018]           ; Bytes je Sektor
+    test r12, r12
+    jz   .Disk_Info_fail
+    test r8d, r8d
+    jz   .Disk_Info_fail
+    stc
+    ret
+.Disk_Info_fail:
+    xor  r12d, r12d
+    xor  r8d, r8d
+    clc
+    ret
+}
+
+// Write: schreibt $work Sektoren ab Sektornummer $base (LBA) aus $pTemp auf das Laufwerk (SetDrive). Sonst wie Read.
+// ACHTUNG: überschreibt Daten. Carry = 1: geschrieben, $counter = 0. Carry = 0: Fehler, $counter = Fehlercode des BIOS
+// (0x03 schreibgeschützt, 0x04 Sektor nicht gefunden, 0xAA Laufwerk nicht bereit).
+prepare $base@Sector, $temp@Source, $work@Count
+public asm methode Write(_, solid base, solid temp, solid work, focus counter){
+%define DISK_NEEDS_THUNK 1
+    movzx eax, byte [_bare_drive]
+    cmp  eax, 0xE0
+    jae  .Disk_Write_usb
+    lea  ecx, [rax - 0x80]
+    cmp  ecx, 15
+    ja   .Disk_Write_bios
+    movzx ecx, byte [rcx + 0x4CA8]
+    test ecx, ecx
+    jz   .Disk_Write_bios
+    mov  eax, ecx
+.Disk_Write_usb:
+    mov  rcx, [0x4C48]
+    test rcx, rcx
+    jz   .Disk_Write_nodrv
+    jmp  rcx
+.Disk_Write_nodrv:
+    mov  r12d, 0xAA
+    clc
+    ret
+.Disk_Write_bios:
+    push r14
+    push r15
+    push rbx
+
+.Disk_Write_next:
+    test rbx, rbx
+    jz   .Disk_Write_ok
+    mov  ecx, 64
+    cmp  rbx, rcx
+    jae  .Disk_Write_chunk
+    mov  ecx, ebx
+
+.Disk_Write_chunk:
+    mov  rsi, r15                       ; Daten erst in den Puffer bei 0x70000 (unter 1 MiB) kopieren
+    mov  rdi, 0x70000
+    mov  rdx, rcx
+    shl  rdx, 6
+    push rcx
+    mov  rcx, rdx
+    cld
+    rep  movsq
+    pop  rcx
+    mov  r15, rsi
+    mov  [_bare_dap + 2], cx
+    mov  word [_bare_dap_off], 0
+    mov  word [_bare_dap_seg], 0x7000
+    mov  [_bare_dap_lba], r14
+    push rcx
+    call _bare_bios_write
+    pop  rcx
+    cmp  byte [_bare_bios_cf], 0
+    jne  .Disk_Write_fail
+    add  r14, rcx
+    sub  rbx, rcx
+    jmp  .Disk_Write_next
+
+.Disk_Write_ok:
+    pop  rbx
+    pop  r15
+    pop  r14
+    xor  r12d, r12d
+    stc
+    ret
+
+.Disk_Write_fail:
+    movzx r12d, byte [_bare_bios_status]
+    pop  rbx
+    pop  r15
+    pop  r14
+    clc
+    ret
+}
+
+// Boot: $base = BIOS-Laufwerksnummer → startet den Bootsektor dieses Laufwerks (wie ein Bootmanager: Sektor 0 nach 0x7C00, dl = Laufwerk,
+// Sprung im Real Mode). Bei Erfolg kehrt die Methode NICHT zurueck: der Rechner startet von diesem Laufwerk (zum Beispiel ein
+// installiertes ibytBMS, Linux, Windows). Carry = 0: nichts gestartet, $counter = Fehlercode des BIOS oder 0x100 = Sektor 0 hat
+// keine Kennung 0x55AA (kein Bootsektor, zum Beispiel eine leere oder reine Datenplatte). Verändert: alle Register.
+prepare $base@Drive
+public asm methode Boot(solid base, focus counter){
+%define DISK_NEEDS_THUNK 1
+    mov  [_bare_drive], r14b
+    mov  word [_bare_dap + 2], 1
+    mov  word [_bare_dap_off], 0
+    mov  word [_bare_dap_seg], 0x7000
+    mov  qword [_bare_dap_lba], 0
+    call _bare_bios_call
+    cmp  byte [_bare_bios_cf], 0
+    jne  .Disk_Boot_fail
+    cmp  word [0x701FE], 0xAA55
+    jne  .Disk_Boot_nosig
+    mov  rsi, 0x70000
+    mov  edi, 0x7C00
+    mov  ecx, 64
+    cld
+    rep  movsq                          ; Bootsektor nach 0x7C00
+    lea  rdi, [_bare_regs]
+    xor  eax, eax
+    mov  ecx, 9
+    rep  stosd                          ; alle Register 0
+    mov  [_bare_regs + 12], r14d        ; dl = Laufwerk
+    mov  byte [_bare_boot_flag], 1
+    call _bare_bios_int                 ; kehrt nicht zurueck
+    ret
+.Disk_Boot_fail:
+    movzx r12d, byte [_bare_bios_status]
+    clc
+    ret
+.Disk_Boot_nosig:
+    mov  r12d, 0x100
+    clc
+    ret
+}

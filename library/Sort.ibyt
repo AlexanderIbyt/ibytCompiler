@@ -1,0 +1,282 @@
+// Sort — Sortieren und Suchen (Heapsort: immer O(n log n), braucht keinen Zusatzspeicher).
+//
+// Zahlen:   int64-Felder, vorzeichenbehaftet, aufsteigend.      $base = Feld, $work = Anzahl
+// Texte:    Felder fester Satzlänge, jeder Satz ein 0-terminierter String (zum Beispiel 32 Byte pro Name).
+//           $base = Feld, $work = Anzahl, $value = Satzlänge in Byte. Sortiert nach Bytewerten (wie String.StrCompare).
+// Suchen:   nur in schon sortierten Feldern (binäre Suche). carry = 1: gefunden, $counter = Index.
+//           carry = 0: nicht gefunden, $counter = Stelle, an der der Wert einzusortieren wäre.
+// Alle Methoden lassen die Registerwerte außer den gelisteten (und den Scratch-Registern) unverändert.
+
+// Sort64: sortiert $work Zahlen ab $base aufsteigend (vorzeichenbehaftet).
+// Beispiel:  prepare $pBase: Zahlen, $work: 100 call Sort.Sort64(solid base, solid work, focus _)
+prepare $base@Numbers, $work@Count
+public asm methode Sort64(solid base, solid work, focus _){
+    cmp    rbx, 2
+    jb     .Sort_Sort64_ret
+    push   r8
+    push   r9
+    push   r10
+    mov    rsi, r14
+    mov    r9, rbx                  ; r9 = Größe des Heaps
+    mov    rdi, rbx
+    shr    rdi, 1                   ; rdi = n/2: Heap von der Mitte nach vorn aufbauen
+.Sort_Sort64_build:
+    test   rdi, rdi
+    jz     .Sort_Sort64_extract
+    dec    rdi
+    mov    r8, rdi
+    call   .Sort_Sort64_sift
+    jmp    .Sort_Sort64_build
+.Sort_Sort64_extract:
+    dec    r9                       ; Wurzel (Größtes) ans Ende, Heap um 1 kleiner
+    jz     .Sort_Sort64_end
+    mov    rax, [rsi]
+    mov    rdx, [rsi + r9*8]
+    mov    [rsi], rdx
+    mov    [rsi + r9*8], rax
+    xor    r8d, r8d
+    call   .Sort_Sort64_sift
+    jmp    .Sort_Sort64_extract
+.Sort_Sort64_end:
+    pop    r10
+    pop    r9
+    pop    r8
+.Sort_Sort64_ret:
+    ret
+.Sort_Sort64_sift:                  ; r8 = Wurzel, r9 = Heapgröße, rsi = Feld
+    lea    r10, [r8*2 + 1]
+    cmp    r10, r9
+    jge    .Sort_Sort64_siftdone
+    lea    r11, [r10 + 1]
+    cmp    r11, r9
+    jge    .Sort_Sort64_one
+    mov    rax, [rsi + r10*8]
+    cmp    rax, [rsi + r11*8]
+    jge    .Sort_Sort64_one
+    mov    r10, r11
+.Sort_Sort64_one:
+    mov    rax, [rsi + r8*8]
+    mov    rdx, [rsi + r10*8]
+    cmp    rax, rdx
+    jge    .Sort_Sort64_siftdone
+    mov    [rsi + r8*8], rdx
+    mov    [rsi + r10*8], rax
+    mov    r8, r10
+    jmp    .Sort_Sort64_sift
+.Sort_Sort64_siftdone:
+    ret
+}
+
+// Reverse64: dreht die Reihenfolge von $work Zahlen ab $base um (zusammen mit Sort64 ergibt das absteigend).
+prepare $base@Numbers, $work@Count
+public asm methode Reverse64(solid base, solid work, focus _){
+    cmp    rbx, 2
+    jb     .Sort_Reverse64_ret
+    mov    rsi, r14
+    lea    rdx, [r14 + rbx*8 - 8]
+.Sort_Reverse64_loop:
+    cmp    rsi, rdx
+    jae    .Sort_Reverse64_ret
+    mov    rax, [rsi]
+    mov    rcx, [rdx]
+    mov    [rsi], rcx
+    mov    [rdx], rax
+    add    rsi, 8
+    sub    rdx, 8
+    jmp    .Sort_Reverse64_loop
+.Sort_Reverse64_ret:
+    ret
+}
+
+// Search64: binäre Suche nach der Zahl $value in $work sortierten Zahlen ab $base.
+// carry = 1: gefunden, $counter = Index. carry = 0: nicht da, $counter = Index, an dem sie einzusortieren wäre (0 bis $work).
+prepare $base@Numbers, $work@Count, $value@Key
+public asm methode Search64(solid base, solid work, solid value, focus counter, focus _){
+    xor    ecx, ecx                 ; unten (inklusive)
+    mov    rdx, rbx                 ; oben (exklusive)
+.Sort_Search64_loop:
+    cmp    rcx, rdx
+    jae    .Sort_Search64_no
+    lea    rsi, [rcx + rdx]
+    shr    rsi, 1
+    mov    rax, [r14 + rsi*8]
+    cmp    rax, r8
+    je     .Sort_Search64_yes
+    jl     .Sort_Search64_right
+    mov    rdx, rsi
+    jmp    .Sort_Search64_loop
+.Sort_Search64_right:
+    lea    rcx, [rsi + 1]
+    jmp    .Sort_Search64_loop
+.Sort_Search64_yes:
+    mov    r12, rsi
+    stc
+    ret
+.Sort_Search64_no:
+    mov    r12, rcx
+    clc
+    ret
+}
+
+// SortRecords: sortiert $work Sätze zu je $value Byte ab $base nach dem Text am Satzanfang (0-terminiert, nach Bytewerten).
+// Der Satz darf hinter dem Text beliebige Daten tragen; sie wandern mit. Der Text muss in die Satzlänge passen (samt 0-Byte).
+// Beispiel:  prepare $pBase: Namen, $work: 12, $value: 32 call Sort.SortRecords(solid base, solid work, solid value, focus _)
+prepare $base@Records, $work@Count, $value@Size
+public asm methode SortRecords(solid base, solid work, solid value, focus _){
+    cmp    rbx, 2
+    jb     .Sort_SortRecords_ret
+    push   r8
+    push   r9
+    push   r10
+    push   r12
+    push   r13
+    push   r15
+    mov    rsi, r14
+    mov    r13, r8                  ; r13 = Satzlänge
+    mov    r9, rbx                  ; r9 = Größe des Heaps
+    mov    r15, rbx
+    shr    r15, 1
+.Sort_SortRecords_build:
+    test   r15, r15
+    jz     .Sort_SortRecords_extract
+    dec    r15
+    mov    r8, r15
+    call   .Sort_SortRecords_sift
+    jmp    .Sort_SortRecords_build
+.Sort_SortRecords_extract:
+    dec    r9
+    jz     .Sort_SortRecords_end
+    mov    rdi, rsi
+    mov    rdx, r9
+    imul   rdx, r13
+    add    rdx, rsi
+    call   .Sort_SortRecords_swap
+    xor    r8d, r8d
+    call   .Sort_SortRecords_sift
+    jmp    .Sort_SortRecords_extract
+.Sort_SortRecords_end:
+    pop    r15
+    pop    r13
+    pop    r12
+    pop    r10
+    pop    r9
+    pop    r8
+.Sort_SortRecords_ret:
+    ret
+.Sort_SortRecords_sift:             ; r8 = Wurzel, r9 = Heapgröße
+    lea    r10, [r8*2 + 1]
+    cmp    r10, r9
+    jae    .Sort_SortRecords_siftdone
+    lea    r12, [r10 + 1]
+    cmp    r12, r9
+    jae    .Sort_SortRecords_one
+    mov    rdi, r10
+    imul   rdi, r13
+    add    rdi, rsi
+    mov    rdx, r12
+    imul   rdx, r13
+    add    rdx, rsi
+    call   .Sort_SortRecords_cmp
+    jae    .Sort_SortRecords_one    ; links >= rechts: links bleibt
+    mov    r10, r12
+.Sort_SortRecords_one:
+    mov    rdi, r8
+    imul   rdi, r13
+    add    rdi, rsi
+    mov    rdx, r10
+    imul   rdx, r13
+    add    rdx, rsi
+    call   .Sort_SortRecords_cmp
+    jae    .Sort_SortRecords_siftdone
+    call   .Sort_SortRecords_swap
+    mov    r8, r10
+    jmp    .Sort_SortRecords_sift
+.Sort_SortRecords_siftdone:
+    ret
+.Sort_SortRecords_cmp:              ; vergleicht Text bei rdi mit Text bei rdx; Flags wie cmp (ohne Vorzeichen), gleich: ZF=1, CF=0
+    push   rdi
+    push   rdx
+.Sort_SortRecords_cmploop:
+    mov    al, [rdi]
+    mov    cl, [rdx]
+    cmp    al, cl
+    jne    .Sort_SortRecords_cmpend
+    test   al, al
+    jz     .Sort_SortRecords_cmpend
+    inc    rdi
+    inc    rdx
+    jmp    .Sort_SortRecords_cmploop
+.Sort_SortRecords_cmpend:
+    pop    rdx
+    pop    rdi
+    ret
+.Sort_SortRecords_swap:             ; vertauscht die Sätze bei rdi und rdx (r13 Byte); Flags gehen verloren
+    mov    r11, r13
+.Sort_SortRecords_swaploop:
+    mov    al, [rdi]
+    mov    cl, [rdx]
+    mov    [rdi], cl
+    mov    [rdx], al
+    inc    rdi
+    inc    rdx
+    dec    r11
+    jnz    .Sort_SortRecords_swaploop
+    sub    rdi, r13
+    sub    rdx, r13
+    ret
+}
+
+// SearchRecords: binäre Suche nach dem Text $temp in $work nach SortRecords sortierten Sätzen zu je $value Byte ab $base.
+// carry = 1: gefunden, $counter = Index des Satzes. carry = 0: nicht da, $counter = Stelle zum Einsortieren.
+prepare $base@Records, $temp@Key, $work@Count, $value@Size
+public asm methode SearchRecords(solid base, solid temp, solid work, solid value, focus counter, focus _){
+    push   r8
+    push   r9
+    push   r10
+    push   r13
+    mov    r13, r8                  ; r13 = Satzlänge
+    xor    r8d, r8d                 ; unten
+    mov    r9, rbx                  ; oben (exklusive)
+.Sort_SearchRecords_loop:
+    cmp    r8, r9
+    jae    .Sort_SearchRecords_no
+    lea    r10, [r8 + r9]
+    shr    r10, 1
+    mov    rdi, r10
+    imul   rdi, r13
+    add    rdi, r14
+    mov    rdx, r15
+.Sort_SearchRecords_cmp:
+    mov    al, [rdi]
+    mov    cl, [rdx]
+    cmp    al, cl
+    jne    .Sort_SearchRecords_diff
+    test   al, al
+    jz     .Sort_SearchRecords_yes
+    inc    rdi
+    inc    rdx
+    jmp    .Sort_SearchRecords_cmp
+.Sort_SearchRecords_diff:
+    jb     .Sort_SearchRecords_right
+    mov    r9, r10
+    jmp    .Sort_SearchRecords_loop
+.Sort_SearchRecords_right:
+    lea    r8, [r10 + 1]
+    jmp    .Sort_SearchRecords_loop
+.Sort_SearchRecords_yes:
+    mov    r12, r10
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    stc
+    ret
+.Sort_SearchRecords_no:
+    mov    r12, r8
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    clc
+    ret
+}
