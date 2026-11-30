@@ -1,6 +1,6 @@
 # ibyt – compiler for Linux (x86-64), Version 1.37
 
-ibyt is a low level systems programming language between assembler and C. It is built for tight code in bits and bytes, for speed and for a simple syntax. The compiler is written in ibyt itself and rebuilds itself in under a second.
+ibyt is a small systems programming language between assembler and C. It is built for tight code in bits and bytes, for speed and for a simple syntax. The compiler is written in ibyt itself and rebuilds itself in under a second.
 
 A Hello World program is **253 bytes**.
 
@@ -8,8 +8,8 @@ A Hello World program is **253 bytes**.
 
 | Path | What it is |
 |---|---|
-| `ibytCompiler` | The compiler. One static Linux x86-64 program, about 390 KB. |
-| `library/` | The standard library: 89 files (modules `*.ibyt`, descriptions `*.md`, include files `*.inc`). Start with `library/README.md`. |
+| `ibytCompiler` | The compiler. One static Linux x86-64 program |
+| `library/` | The standard library (modules `*.ibyt`, descriptions `*.md`, include files `*.inc`). Start with `library/README.md`. |
 | `README.md`, `LICENSE` | This file and the MIT licence. |
 
 ## Requirements
@@ -26,7 +26,7 @@ A Hello World program is **253 bytes**.
 import <Basic.ibyt>
 
 Start{
-    prepare $pBase: "Hello World\n" call Basic.Print(solid base)
+    prepare $pBase: "Hello World\n" call Basic.Print(=)
 }
 ```
 
@@ -54,7 +54,7 @@ The compiler needs no arguments. It reads `Main.ibyt` in the current folder and 
 - The language is described in the Quickstart and the Syntax Reference at https://www.ibyt.tech
 - Every library module has its own description in `library/Name.md`.
 - Compiler messages are in English and name the module, the line and the region of the mistake. They also carry a hint.
-- Useful directives, one per line at the very top of `Main.ibyt`: `ibyt_regcheck` (checks register lists, always switch it on), `ibyt_debug` (the `§` probe), `ibyt_print` (compiler tables).
+- Useful directives, one per line at the very top of `Main.ibyt`: `ibyt_regcheck` (checks register lists, always switch it on), `ibyt_debug` (the `§` probe), `ibyt_bounds` (before every array or `$pReg[$index]` access with a register index the program writes a record to `Debug/Bound.txt`: module, line, name, size, index; after a crash the newest record shows where), `ibyt_print` (compiler tables).
 
 ## Licence
 
