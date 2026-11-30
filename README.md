@@ -26,7 +26,7 @@ A Hello World program is **253 bytes**.
 import <Basic.ibyt>
 
 Start{
-    prepare $pBase: "Hello World\n" call Basic.Print(=)
+    prepare "Hello World\n" call Basic.Print(=)
 }
 ```
 
