@@ -28,11 +28,7 @@ cp MyProgram ibytCompiler
 ./ibytCompiler          # build again with the new compiler
 ```
 
-A change is sound when the second and third build are **byte-identical** (self-build fixpoint, compare with `md5sum`). Then run the tests:
 
-```
-tests/run.sh ./MyProgram     # expect: 23 ok, 0 failed
-```
 
 ## Conventions
 
