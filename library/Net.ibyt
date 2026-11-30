@@ -15,10 +15,9 @@ needs not ibyt_bare
 public define AF_INET:  2
 public define AF_INET6: 10
 
-public int64 Timeout: 10000
+public int64 netPub64{ Timeout: 10000 }
 private byte TvBuf[16]
-private int64 OptOne: 1
-private int64 OptZero: 0
+private int64 netPri64{ OptOne: 1, OptZero: 0 }
 private byte Hex[]: "0123456789abcdef"
 
 // ============================================================
@@ -29,7 +28,7 @@ private byte Hex[]: "0123456789abcdef"
 // und füllt den Addr-Puffer $temp (32 Byte, wird erst gelöscht). Der Port ist 0.
 // Ergebnis: carry = 1: $counter = 2 (IPv4) oder 10 (IPv6). carry = 0: kein gültiger Text (zum Beispiel ein Hostname), $counter = 0.
 prepare $base@Text, $temp@Address
-public asm methode ParseIP(_, solid base, solid temp, focus counter){
+public asm methode ParseIP(_, keep base, keep temp, focus counter, item, admin){
     push   r8
     push   r9
     push   r10
@@ -274,7 +273,7 @@ public asm methode ParseIP(_, solid base, solid temp, focus counter){
 // IPv6 wird nach RFC 5952 gekürzt (kleinste Schreibweise: die längste Folge von Nullgruppen wird zu "::").
 // Ergebnis: carry = 1: $counter = Länge des Textes. carry = 0: unbekannte Familie.
 prepare $base@Address, $temp@Text
-public asm methode FormatIP(_, solid base, solid temp, focus counter){
+public asm methode FormatIP(_, keep base, keep temp, focus counter, item, admin){
     push   rbx
     push   r8
     push   r9
@@ -468,7 +467,7 @@ public asm methode FormatIP(_, solid base, solid temp, focus counter){
 
 // SetPort: schreibt den Port $value (0..65535) in den Addr-Puffer $base.
 prepare $base@Address, $value@Port
-public asm methode SetPort(_, solid base, solid value){
+public asm methode SetPort(_, keep base, keep value){
     mov    eax, r8d
     xchg   al, ah
     mov    [r14+2], ax
@@ -478,7 +477,7 @@ public asm methode SetPort(_, solid base, solid value){
 
 // GetPort: liest den Port aus dem Addr-Puffer $base. Ergebnis: $counter.
 prepare $base@Address
-public asm methode GetPort(_, solid base, focus counter){
+public asm methode GetPort(_, keep base, focus counter){
     movzx  eax, word [r14+2]
     xchg   al, ah
     movzx  r12d, ax
@@ -489,7 +488,7 @@ public asm methode GetPort(_, solid base, focus counter){
 // AddrLen: Länge der Adresse im Puffer $base, wie der Kernel sie braucht. Ergebnis: $counter = 16 (IPv4) oder 28 (IPv6).
 // carry = 0: unbekannte Familie, $counter = 0.
 prepare $base@Address
-public asm methode AddrLen(_, solid base, focus counter){
+public asm methode AddrLen(_, keep base, focus counter){
     movzx  eax, word [r14]
     cmp    eax, 2
     je     .Net_AddrLen_4
@@ -514,11 +513,11 @@ public asm methode AddrLen(_, solid base, focus counter){
 
 // intern: setzt Zeitgrenzen (Timeout) und TCP_NODELAY für den Socket in r13. Fehler werden ignoriert (bei UDP gibt es kein NODELAY).
 // verändert rax, rcx, rdx, rsi, rdi, r11, r12
-private asm methode ApplyTimeout(solid base, solid temp){
+private asm methode ApplyTimeout(keep base, keep temp, item){
     push   r14
     push   r15
     mov    r14, r13
-    mov    rax, [Net_Timeout]
+    mov    rax, [Net_netPub64+0]
     test   rax, rax
     jz     .Net_ApplyTimeout_nodelay
     xor    edx, edx
@@ -530,15 +529,27 @@ private asm methode ApplyTimeout(solid base, solid temp){
     lea    r15, [Net_TvBuf]
     mov    esi, 1
     mov    edx, 20                    ; SO_RCVTIMEO
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
     call   Sys_SetSockOpt
+    pop    r14
     mov    esi, 1
     mov    edx, 21                    ; SO_SNDTIMEO
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
     call   Sys_SetSockOpt
+    pop    r14
 .Net_ApplyTimeout_nodelay:
-    lea    r15, [Net_OptOne]
+    lea    r15, [Net_netPri64+0]
     mov    esi, 6
     mov    edx, 1                     ; TCP_NODELAY
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
     call   Sys_SetSockOpt
+    pop    r14
     pop    r15
     pop    r14
     ret
@@ -546,13 +557,13 @@ private asm methode ApplyTimeout(solid base, solid temp){
 
 // SetTimeout: stellt die Zeitgrenze des Sockets $base (fd) auf $value Millisekunden (0 = unbegrenzt).
 prepare $base@Fd, $value@Milliseconds
-public asm methode SetTimeout(_, solid base, solid value, focus counter){
+public asm methode SetTimeout(_, keep base, keep value, focus counter, item){
     push   r13
     push   r14
     push   r15
-    mov    rax, [Net_Timeout]
+    mov    rax, [Net_netPub64+0]
     push   rax
-    mov    [Net_Timeout], r8
+    mov    [Net_netPub64+0], r8
     mov    r13, r14
     test   r8, r8
     jnz    .Net_SetTimeout_go
@@ -563,17 +574,25 @@ public asm methode SetTimeout(_, solid base, solid value, focus counter){
     lea    r15, [Net_TvBuf]
     mov    esi, 1
     mov    edx, 20
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
     call   Sys_SetSockOpt
+    pop    r14
     mov    esi, 1
     mov    edx, 21
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
     call   Sys_SetSockOpt
+    pop    r14
     jmp    .Net_SetTimeout_done
 .Net_SetTimeout_go:
     call   Net_ApplyTimeout
     stc
 .Net_SetTimeout_done:
     pop    rax
-    mov    [Net_Timeout], rax
+    mov    [Net_netPub64+0], rax
     xor    r12d, r12d
     stc
     pop    r15
@@ -584,7 +603,7 @@ public asm methode SetTimeout(_, solid base, solid value, focus counter){
 
 // TcpConnect: verbindet sich mit der Adresse im Addr-Puffer $base (Port gesetzt, IPv4 oder IPv6). Ergebnis: $counter = fd.
 prepare $base@Address
-public asm methode TcpConnect(_, solid base, focus counter){
+public asm methode TcpConnect(_, keep base, focus counter, item, admin){
     push   r13
     push   r14
     push   r15
@@ -615,6 +634,8 @@ public asm methode TcpConnect(_, solid base, focus counter){
     jne    .Net_TcpConnect_len
     mov    edx, 28
 .Net_TcpConnect_len:
+    mov    rdi, r14
+    mov    rsi, r15
     call   Sys_Connect
     jnc    .Net_TcpConnect_fail
     pop    r14                        ; $base zurück
@@ -627,6 +648,7 @@ public asm methode TcpConnect(_, solid base, focus counter){
 .Net_TcpConnect_fail:
     push   r12                        ; Fehlernummer retten, Socket schließen
     mov    r14, r13
+    mov    rdi, r14
     call   Sys_Close
     pop    r12
     add    rsp, 8                     ; gemerkte Adresse
@@ -648,7 +670,7 @@ public asm methode TcpConnect(_, solid base, focus counter){
 // Der Port darf sofort wieder benutzt werden (SO_REUSEADDR). Bei IPv6 nimmt der Socket auch IPv4 an (V6ONLY aus).
 // Ergebnis: $counter = fd.
 prepare $base@Address
-public asm methode TcpListen(_, solid base, focus counter){
+public asm methode TcpListen(_, keep base, focus counter, item, admin){
     push   r13
     push   r14
     push   r15
@@ -671,20 +693,28 @@ public asm methode TcpListen(_, solid base, focus counter){
     jnc    .Net_TcpListen_sockfail
     mov    r13, r12
     mov    r14, r13
-    lea    r15, [Net_OptOne]
+    lea    r15, [Net_netPri64+0]
     mov    esi, 1
     mov    edx, 2                     ; SO_REUSEADDR
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
     call   Sys_SetSockOpt
+    pop    r14
     pop    r15
     push   r15
     cmp    word [r15], 10
     jne    .Net_TcpListen_bind
     mov    r14, r13
     push   r15
-    lea    r15, [Net_OptZero]
+    lea    r15, [Net_netPri64+8]
     mov    esi, 41
     mov    edx, 26                    ; IPV6_V6ONLY = 0
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
     call   Sys_SetSockOpt
+    pop    r14
     pop    r15
 .Net_TcpListen_bind:
     mov    r14, r13
@@ -693,10 +723,13 @@ public asm methode TcpListen(_, solid base, focus counter){
     jne    .Net_TcpListen_len
     mov    edx, 28
 .Net_TcpListen_len:
+    mov    rdi, r14
+    mov    rsi, r15
     call   Sys_Bind
     jnc    .Net_TcpListen_fail
     mov    r14, r13
     mov    esi, 128
+    mov    rdi, r14
     call   Sys_Listen
     jnc    .Net_TcpListen_fail
     pop    r14
@@ -709,6 +742,7 @@ public asm methode TcpListen(_, solid base, focus counter){
 .Net_TcpListen_fail:
     push   r12
     mov    r14, r13
+    mov    rdi, r14
     call   Sys_Close
     pop    r12
     add    rsp, 8
@@ -729,8 +763,10 @@ public asm methode TcpListen(_, solid base, focus counter){
 // Accept: wartet auf eine Verbindung am Server-Socket $base. Ergebnis: $counter = fd der neuen Verbindung (mit Zeitgrenze und NODELAY).
 // $temp = Addr-Puffer (mindestens 28 Byte) für die Adresse des Gegenübers, oder 0.
 prepare $base@Server, $temp@Address
-public asm methode Accept(_, solid base, solid temp, focus counter){
+public asm methode Accept(_, keep base, keep temp, focus counter){
     push   r13
+    mov    rdi, r14
+    mov    rsi, r15
     call   Sys_Accept
     jnc    .Net_Accept_fail
     mov    r13, r12
@@ -748,7 +784,7 @@ public asm methode Accept(_, solid base, solid temp, focus counter){
 // Send: sendet genau $work Byte aus $temp über $base (fd), wiederholt bei Teilsendungen.
 // Ergebnis: $counter = $work. Fehler: zum Beispiel 32 EPIPE (Gegenüber hat geschlossen), 11 Zeit abgelaufen.
 prepare $base@Fd, $temp@Data, $work@Count
-public asm methode Send(_, solid base, solid temp, solid work, focus counter){
+public asm methode Send(_, keep base, keep temp, keep work, focus counter){
     push   r13
     push   r15
     xor    r13d, r13d                 ; schon gesendet
@@ -757,6 +793,8 @@ public asm methode Send(_, solid base, solid temp, solid work, focus counter){
     jae    .Net_Send_done
     mov    rdx, rbx
     sub    rdx, r13
+    mov    rdi, r14
+    mov    rsi, r15
     call   Sys_Send
     jnc    .Net_Send_err
     test   r12, r12
@@ -791,9 +829,11 @@ public asm methode Send(_, solid base, solid temp, solid work, focus counter){
 // Recv: empfängt höchstens $work Byte von $base (fd) nach $temp. Ergebnis: $counter = empfangene Bytes (0 = Gegenüber hat geschlossen).
 // Bei Zeitüberschreitung: carry = 0, $counter = 11.
 prepare $base@Fd, $temp@Buffer, $work@Count
-public asm methode Recv(_, solid base, solid temp, solid work, focus counter){
+public asm methode Recv(_, keep base, keep temp, keep work, focus counter){
 .Net_Recv_again:
     mov    rdx, rbx
+    mov    rdi, r14
+    mov    rsi, r15
     call   Sys_Recv
     jc     .Net_Recv_ok
     cmp    r12, 4
@@ -808,7 +848,7 @@ public asm methode Recv(_, solid base, solid temp, solid work, focus counter){
 // RecvFull: empfängt genau $work Byte (wartet auf den Rest), bricht ab, wenn das Gegenüber vorher schließt.
 // Ergebnis: carry = 1: $counter = $work. carry = 0: $counter = Fehlernummer, oder 0, wenn das Gegenüber zu früh geschlossen hat (die bis dahin empfangenen Daten liegen im Puffer, wie viele, weiß der Aufrufer nicht: dafür Recv benutzen).
 prepare $base@Fd, $temp@Buffer, $work@Count
-public asm methode RecvFull(_, solid base, solid temp, solid work, focus counter){
+public asm methode RecvFull(_, keep base, keep temp, keep work, focus counter){
     push   r13
     push   r15
     xor    r13d, r13d
@@ -817,6 +857,8 @@ public asm methode RecvFull(_, solid base, solid temp, solid work, focus counter
     jae    .Net_RecvFull_done
     mov    rdx, rbx
     sub    rdx, r13
+    mov    rdi, r14
+    mov    rsi, r15
     call   Sys_Recv
     jnc    .Net_RecvFull_err
     test   r12, r12
@@ -850,15 +892,17 @@ public asm methode RecvFull(_, solid base, solid temp, solid work, focus counter
 
 // Close: schließt den Socket $base (fd).
 prepare $base@Fd
-public asm methode Close(_, solid base, focus counter){
+public asm methode Close(_, keep base, focus counter){
+    mov    rdi, r14
     call   Sys_Close
     ret
 }
 
 // Shutdown: beendet das Senden ($value = 1) oder Empfangen (0) oder beides (2) auf dem Socket $base; das Gegenüber sieht "Ende der Daten".
 prepare $base@Fd, $value@How
-public asm methode Shutdown(_, solid base, solid value, focus counter){
+public asm methode Shutdown(_, keep base, keep value, focus counter, item){
     mov    rsi, r8
+    mov    rdi, r14
     call   Sys_Shutdown
     ret
 }
@@ -869,7 +913,7 @@ public asm methode Shutdown(_, solid base, solid value, focus counter){
 
 // UdpSocket: legt einen UDP-Socket an. $base = Familie (2 = IPv4, 10 = IPv6). Ergebnis: $counter = fd (mit Zeitgrenze).
 prepare $base@Family
-public asm methode UdpSocket(_, solid base, focus counter){
+public asm methode UdpSocket(_, keep base, focus counter, item, admin){
     push   r13
     mov    edi, r14d
     mov    esi, 2
@@ -890,32 +934,38 @@ public asm methode UdpSocket(_, solid base, focus counter){
 
 // Bind: bindet den Socket $base (UDP oder TCP) an die Adresse im Addr-Puffer $temp (Port gesetzt).
 prepare $base@Fd, $temp@Address
-public asm methode Bind(_, solid base, solid temp, focus counter){
+public asm methode Bind(_, keep base, keep temp, focus counter){
     mov    edx, 16
     cmp    word [r15], 10
     jne    .Net_Bind_go
     mov    edx, 28
 .Net_Bind_go:
+    mov    rdi, r14
+    mov    rsi, r15
     call   Sys_Bind
     ret
 }
 
 // Connect: verbindet den Socket $base mit der Adresse $temp. Bei UDP legt das nur den Standard-Empfänger fest (danach reichen Send und Recv).
 prepare $base@Fd, $temp@Address
-public asm methode Connect(_, solid base, solid temp, focus counter){
+public asm methode Connect(_, keep base, keep temp, focus counter){
     mov    edx, 16
     cmp    word [r15], 10
     jne    .Net_Connect_go
     mov    edx, 28
 .Net_Connect_go:
+    mov    rdi, r14
+    mov    rsi, r15
     call   Sys_Connect
     ret
 }
 
 // SendTo: sendet $work Byte aus $temp über den UDP-Socket $base an die Adresse im Addr-Puffer $value. Ergebnis: $counter = gesendete Bytes.
 prepare $base@Fd, $temp@Data, $work@Count, $value@Address
-public asm methode SendTo(_, solid base, solid temp, solid work, solid value, focus counter){
+public asm methode SendTo(_, keep base, keep temp, keep work, keep value, focus counter){
     mov    rdx, rbx
+    mov    rdi, r14
+    mov    rsi, r15
     call   Sys_SendTo
     ret
 }
@@ -923,8 +973,10 @@ public asm methode SendTo(_, solid base, solid temp, solid work, solid value, fo
 // RecvFrom: empfängt höchstens $work Byte vom UDP-Socket $base nach $temp; die Adresse des Absenders kommt in den Addr-Puffer $value (mindestens 28 Byte, oder 0).
 // Ergebnis: $counter = empfangene Bytes.
 prepare $base@Fd, $temp@Buffer, $work@Count, $value@Address
-public asm methode RecvFrom(_, solid base, solid temp, solid work, solid value, focus counter){
+public asm methode RecvFrom(_, keep base, keep temp, keep work, keep value, focus counter){
     mov    rdx, rbx
+    mov    rdi, r14
+    mov    rsi, r15
     call   Sys_RecvFrom
     ret
 }
@@ -932,7 +984,7 @@ public asm methode RecvFrom(_, solid base, solid temp, solid work, solid value, 
 // Wait: wartet bis zu $value Millisekunden, ob am Socket $base etwas zu lesen da ist (neue Verbindung, Daten oder Ende).
 // carry = 1: ja. carry = 0: nein ($counter = 0: Zeit abgelaufen).
 prepare $base@Fd, $value@Milliseconds
-public asm methode Wait(_, solid base, solid value, focus counter){
+public asm methode Wait(_, keep base, keep value, focus counter, item){
     push   r15
     sub    rsp, 16
     mov    [rsp], r14d                ; fd
@@ -940,8 +992,9 @@ public asm methode Wait(_, solid base, solid value, focus counter){
     mov    r15, rsp
     mov    esi, 1
     mov    rdx, r8
+    mov    rdi, r15
     call   Sys_Poll
-    add    rsp, 16
+    lea    rsp, [rsp+16]              ; lea statt add: add wuerde das Carry-Flag des Aufrufs loeschen
     jnc    .Net_Wait_no
     test   r12, r12
     jz     .Net_Wait_no

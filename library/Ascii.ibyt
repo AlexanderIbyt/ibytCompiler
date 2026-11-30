@@ -7,7 +7,7 @@
 //
 // Beispiel:
 //   import <Ascii.ibyt>
-//   prepare $base: NEWLINE call IO.AddBufChar(solid base)
+//   prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
 //
 // Bewusst als DEFINE, nicht enum8 — ASCII-Codes sind feste,
 // historisch vorgegebene Zahlen ohne fortlaufende Zähl-Semantik,

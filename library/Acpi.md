@@ -21,9 +21,9 @@ Verfahren:  Find sucht den Wurzelzeiger (RSDP, Text "RSD PTR ") im BIOS-Datenber
             Die Tabellen liegen oft im oberen RAM, zum Beispiel bei 3,9 GiB. ibytBMS bildet nur das erste GiB ab, deshalb
             vorher Paging.MapAll aufrufen. Acpi prueft jeden Zeiger gegen die Obergrenze bei 0x4C18 (Standard 1 GiB,
             Paging.MapAll setzt sie hoeher) und liest nichts, was nicht abgebildet ist. Dann kommt 0 zurueck.
-Benutzen:   call Acpi.CpuCount(solid base, focus counter)                      → $counter = Zahl der Kerne (0: nicht gefunden oder nicht erreichbar)
-            call Acpi.Find(focus counter)                          → $counter = Adresse des RSDP (0: nicht gefunden)
-            prepare $base: Kennung   call Acpi.Table(solid base, solid value, solid unit, focus counter)
+Benutzen:   call Acpi.CpuCount(keep base, focus counter, item, admin)                      → $counter = Zahl der Kerne (0: nicht gefunden oder nicht erreichbar)
+            call Acpi.Find(focus counter, item)                          → $counter = Adresse des RSDP (0: nicht gefunden)
+            prepare $base: Kennung   call Acpi.Table(keep base, keep value, keep unit, focus counter, item, admin)
                                               → $counter = Adresse der Tabelle (0: nicht da); Kennung als Zahl,
                                                         zum Beispiel 0x43495041 fuer "APIC" (MADT)
 Hinweise:   Nur lesen. Es wird nur geprueft, dass die Tabelle im abgebildeten Speicher liegt und ihre Summe 0 ergibt (bei der
@@ -32,7 +32,7 @@ Hinweise:   Nur lesen. Es wird nur geprueft, dass die Tabelle im abgebildeten Sp
 
 ## Methoden
 
-### `Acpi.Find`
+### `Acpi.Find(focus counter, item)`
 
 *asm-Methode*
 
@@ -40,7 +40,7 @@ Hinweise:   Nur lesen. Es wird nur geprueft, dass die Tabelle im abgebildeten Sp
 Find: sucht den RSDP → $counter (r12) = Adresse, 0 wenn keiner gefunden. Verändert: rax, rcx, rdx, rsi, r11, r12.
 ```
 
-### `Acpi.Table`
+### `Acpi.Table(keep base, keep value, keep unit, focus counter, item, admin)`
 
 *asm-Methode*
 
@@ -49,7 +49,7 @@ Table: $base = Kennung (4 Zeichen als Zahl) → $counter (r12) = Adresse der Tab
 abgebildet ist. $base bleibt erhalten. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
-### `Acpi.CpuCount`
+### `Acpi.CpuCount(keep base, focus counter, item, admin)`
 
 *asm-Methode*
 
@@ -58,3 +58,23 @@ CpuCount: Zahl der eingeschalteten Prozessorkerne laut MADT → $counter (r12). 
 ist oder ihre Summe nicht stimmt. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
+## Beispiel
+
+```
+ibyt_bare
+import <BasicBare.ibyt>
+import <Paging.ibyt>
+import <Acpi.ibyt>
+
+Start{
+    // Die ACPI-Tabellen liegen oft über 1 GiB: erst den ganzen Speicher abbilden
+    $base@Space: 0x800000
+    prepare $base@Space
+    call Paging.MapAll(keep base, focus counter, item, admin)
+
+    call Acpi.CpuCount(keep base, focus counter, item, admin)
+    $base@Number: $counter@Cores
+    prepare $base@Number
+    call BasicBare.PrintInt(keep base, item)          // Zahl der Prozessorkerne (0 = nicht gefunden)
+}
+```

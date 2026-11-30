@@ -30,37 +30,15 @@ public byte BufB[65536]               // chunk read back from the target (verify
 public byte Line[256]                 // one line typed by the user
 public byte Nl[2]                     // the newline character (set in Start)
 
-public int64 ImagePath: 0             // path of the image file (command line)
-public int64 TargetPath: 0            // drive name or file name given on the command line (0 = none)
-public int64 TargetOpen: 0            // path that is really opened: /dev/<name> or the file
-public int64 FYes: 0                  // switch --yes
-public int64 FAll: 0                  // switch --all
-public int64 FList: 0                 // switch --list
-public int64 FFixed: 0                // switch --allow-fixed
-public int64 FRaw: 0                  // switch --raw
-public int64 FHelp: 0                 // switch --help
-public int64 TargetIsDev: 0           // 1 = the target is a drive, 0 = a file
-public int64 ImageFd: 0               // file descriptor of the image
-public int64 TargetFd: 0              // file descriptor of the target
-public int64 ImageSize: 0             // size of the image in bytes
-public int64 Total: 0                 // bytes written / compared so far
-public int64 Chunk: 0                 // bytes in the current chunk
-public int64 Padded: 0                // Chunk rounded up to full 512-byte sectors
-public int64 DieMsg: 0                // message text kept by Die
-public int64 ArgNo: 0                 // index of the argument being parsed
-public int64 ArgPtr: 0                // pointer to the current argument / to the expected answer
-public int64 MountNo: 0               // counter while unmounting
-public int64 UmountErr: 0             // error code of the last unmount
-public int64 FNoWipe: 0               // switch --no-wipe
-public int64 WipeNo: 0                // 64 KiB blocks written so far by WipeMiB
+public int64 mainPub64{ ImagePath: 0, TargetPath: 0, TargetOpen: 0, FYes: 0, FAll: 0, FList: 0, FFixed: 0, FRaw: 0, FHelp: 0, TargetIsDev: 0, ImageFd: 0, TargetFd: 0, ImageSize: 0, Total: 0, Chunk: 0, Padded: 0, DieMsg: 0, ArgNo: 0, ArgPtr: 0, MountNo: 0, UmountErr: 0, FNoWipe: 0, WipeNo: 0 }
 
 // ErrText: writes the text in $base to the error output (stderr).
 public methode ErrText(_, base@Text, temp, work, counter){
     // length of the text first, then write(2, text, length)
     $temp: $base
-    call String.StrLen(solid base, focus _)
+    call String.StrLen(keep base, focus counter, admin)
 
-    $work: _
+    $work: $counter
     $base@Stderr: 2
     prepare $work, $base, $temp
     call Sys.Write(_, focus counter)
@@ -68,118 +46,118 @@ public methode ErrText(_, base@Text, temp, work, counter){
 
 // Die: prints "ibytwriter: error: <text>" and ends the program with exit code 1. $base = text.
 public methode Die(_, base@Message, temp, work, counter){
-    DieMsg: $base
+    mainPub64.DieMsg: $base
     $pBase: "ibytwriter: error: "
     call ErrText(_, base, temp, work, counter)
 
-    $base: DieMsg
+    $base: mainPub64.DieMsg
     call ErrText(_, base, temp, work, counter)
 
     $pBase: Nl
     call ErrText(_, base, temp, work, counter)
 
     $base: 1
-    call Sys.Exit(solid base)
+    call Sys.Exit(keep base, admin)
 }
 
 // Usage: prints the help text (also shown when the image argument is missing).
 public methode Usage(base){
     $pBase: "ibytWriter "
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: VERSION
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: " - writes an ibyt boot image (MyProgram.img) to a USB stick\n\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "  ibytwriter <image>\n\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "ibytWriter lists the USB drives, you choose one by number and confirm with y.\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "Start it as root (sudo) so it may write to the drive. Everything on the chosen drive is overwritten:\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "the first and last MiB are cleared first (old partition tables, file system leftovers), then the image is written.\n\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "More options (for scripts and tests):\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "  ibytwriter <image> <drive|file> [--yes] [--allow-fixed] [--raw] [--no-wipe]\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "  ibytwriter --list [--all]\n\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "  <drive>        a whole removable drive, e.g. sdb or /dev/sdb (not a partition like sdb1)\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "  <file>         anything else is treated as a file; the image is written to its beginning\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "  --yes          do not ask for confirmation\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "  --allow-fixed  also allow drives that are not marked removable (never a mounted one)\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "  --raw          do not require the boot signature (55 AA) at byte 510\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "  --no-wipe      do not clear the first and last MiB of the drive before writing\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "  --list         show the removable drives (--all: all real drives)\n\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 }
 
 // ParseArgs: splits the command line into the switches and the two paths (image, target).
 public methode ParseArgs(_, base, temp, work, counter, value){
-    ArgNo: 1
+    mainPub64.ArgNo: 1
 
-    ->Next
-        $base: ArgNo
-        compare($base >= Args.Count) goto_true Done
+    ->Next->
+        $base: mainPub64.ArgNo
+        compare($base >= Args.argsPub64.Count) goto_true Done
 
         // $base = pointer to the argument with the number ArgNo
         call Args.Get(_, base)
 
-        ArgPtr: $base@Arg
+        mainPub64.ArgPtr: $base@Arg
         // arguments that do not start with -- are positional (first the image, then the target)
         $pTemp: "--"
-        call String.StrStarts(solid base, solid temp, focus counter)
+        call String.StrStarts(keep base, keep temp, focus counter)
         goto_flag not_carry Positional
 
-        $base: ArgPtr
+        $base: mainPub64.ArgPtr
         $pTemp: "--yes"
-        call String.StrEqual(solid base, solid temp, focus counter)
+        call String.StrEqual(keep base, keep temp, focus counter, item)
         goto_flag carry IsYes
 
         $pTemp: "--all"
-        call String.StrEqual(solid base, solid temp, focus counter)
+        call String.StrEqual(keep base, keep temp, focus counter, item)
         goto_flag carry IsAll
 
         $pTemp: "--list"
-        call String.StrEqual(solid base, solid temp, focus counter)
+        call String.StrEqual(keep base, keep temp, focus counter, item)
         goto_flag carry IsList
 
         $pTemp: "--allow-fixed"
-        call String.StrEqual(solid base, solid temp, focus counter)
+        call String.StrEqual(keep base, keep temp, focus counter, item)
         goto_flag carry IsFixed
 
         $pTemp: "--raw"
-        call String.StrEqual(solid base, solid temp, focus counter)
+        call String.StrEqual(keep base, keep temp, focus counter, item)
         goto_flag carry IsRaw
 
         $pTemp: "--no-wipe"
-        call String.StrEqual(solid base, solid temp, focus counter)
+        call String.StrEqual(keep base, keep temp, focus counter, item)
         goto_flag carry IsNoWipe
 
         $pTemp: "--help"
-        call String.StrEqual(solid base, solid temp, focus counter)
+        call String.StrEqual(keep base, keep temp, focus counter, item)
         goto_flag carry IsHelp
 
         // anything else starting with -- is unknown
@@ -187,46 +165,46 @@ public methode ParseArgs(_, base, temp, work, counter, value){
         call Die(=)
 
     ->IsYes
-        FYes: 1
+        mainPub64.FYes: 1
         goto Advance
 
     ->IsAll
-        FAll: 1
+        mainPub64.FAll: 1
         goto Advance
 
     ->IsList
-        FList: 1
+        mainPub64.FList: 1
         goto Advance
 
     ->IsFixed
-        FFixed: 1
+        mainPub64.FFixed: 1
         goto Advance
 
     ->IsRaw
-        FRaw: 1
+        mainPub64.FRaw: 1
         goto Advance
 
     ->IsNoWipe
-        FNoWipe: 1
+        mainPub64.FNoWipe: 1
         goto Advance
 
     ->IsHelp
-        FHelp: 1
+        mainPub64.FHelp: 1
         goto Advance
 
     ->Positional
         // positional argument: the first is the image, the second the target
-        $value: ImagePath
+        $value: mainPub64.ImagePath
         compare($value != 0) goto_true Second
 
-        ImagePath: $base@Arg
+        mainPub64.ImagePath: $base@Arg
         goto Advance
 
     ->Second
-        $value: TargetPath
+        $value: mainPub64.TargetPath
         compare($value != 0) goto_true Third
 
-        TargetPath: $base@Arg
+        mainPub64.TargetPath: $base@Arg
         goto Advance
 
     ->Third
@@ -234,9 +212,9 @@ public methode ParseArgs(_, base, temp, work, counter, value){
         call Die(=)
 
     ->Advance
-        $base: ArgNo
+        $base: mainPub64.ArgNo
         $base++
-        ArgNo: $base
+        mainPub64.ArgNo: $base
         goto Next↑
 
     ->Done
@@ -245,42 +223,42 @@ public methode ParseArgs(_, base, temp, work, counter, value){
 // OpenImage: opens the image, checks that it is not empty and carries the boot signature (55 AA at byte 510).
 public methode OpenImage(_, base, temp, work, index, counter, value){
 
-    $base: ImagePath
+    $base: mainPub64.ImagePath
     prepare 0, 0
-    call Sys.Open(_, solid base, focus counter)
+    call Sys.Open(_, keep base, focus counter)
     goto_flag carry Opened
 
     already $pBase: "cannot open the image file"
     call Die(=)
 
     ->Opened
-        ImageFd: $counter@Fd
-        $base: ImageFd
+        mainPub64.ImageFd: $counter@Fd
+        $base: mainPub64.ImageFd
 
         // seek to the end: the position is the file size
         prepare 0, 2, $base
         call Sys.Seek(_, focus counter)
 
-        ImageSize: $counter@Size
-        $value: ImageSize
+        mainPub64.ImageSize: $counter@Size
+        $value: mainPub64.ImageSize
         compare($value != 0) goto_true NotEmpty
 
         already $pBase: "the image file is empty"
         call Die(=)
 
     ->NotEmpty
-        $base: ImageFd
+        $base: mainPub64.ImageFd
         prepare 0, 0, $base
         call Sys.Seek(_, focus counter)
 
         // read the first sector: the boot signature is checked in it
-        $base: ImageFd
+        $base: mainPub64.ImageFd
         $pTemp: BufA
         $work: 512
-        call Sys.ReadFull(_, base, temp, work, index, counter)
+        call Sys.ReadFull(_, base, temp, work, index, focus counter)
 
         // --raw: no signature check
-        $value: FRaw
+        $value: mainPub64.FRaw
         compare($value = 1) goto_true Rewind
 
         compare($counter@Got = 512) goto_true Sized
@@ -303,42 +281,42 @@ public methode OpenImage(_, base, temp, work, index, counter, value){
         call Die(=)
 
     ->Rewind
-        $base: ImageFd
+        $base: mainPub64.ImageFd
         prepare 0, 0, $base
         call Sys.Seek(_, focus counter)
 }
 
 // CheckTarget: decides drive or file and checks every safety condition.
 public methode CheckTarget(_, base, temp, work, index, counter, value){
-    TargetIsDev: 0
+    mainPub64.TargetIsDev: 0
     // a name with /dev/ in front is certainly meant as a drive
-    already $base: TargetPath
+    already $base: mainPub64.TargetPath
     already $pTemp: "/dev/"
-    call String.StrStarts(solid base, solid temp, focus counter)
+    call String.StrStarts(keep base, keep temp, focus counter)
     goto_flag carry DevPath
 
     // without /dev/: a drive name only if there is no '/' in it and /sys/block/<Name> exists
-    $base: TargetPath // ??? del
+    $base: mainPub64.TargetPath // ??? del
     prepare 47
-    call String.StrFindChar(solid base, focus counter)
+    call String.StrFindChar(keep base, focus counter, item, admin)
     goto_flag carry IsFile
 
-    $base: TargetPath // ??? del
+    $base: mainPub64.TargetPath // ??? del
     goto TryName
 
     ->DevPath
-        TargetIsDev: 1
-        $base: TargetPath
+        mainPub64.TargetIsDev: 1
+        $base: mainPub64.TargetPath
         $base +: 5
 
     ->TryName
         already $temp: $base@Name
         already $pBase: Disk.Name
         prepare 32
-        call String.StrCopyN(solid base, solid temp, focus counter)
+        call String.StrCopyN(keep base, keep temp, focus counter, item, admin)
         goto_flag carry NameCopied
 
-        $value: TargetIsDev
+        $value: mainPub64.TargetIsDev
         compare($value = 1) goto_true BadName
         goto NoDrive
 
@@ -347,21 +325,21 @@ public methode CheckTarget(_, base, temp, work, index, counter, value){
         call Disk.CheckName(_, base, work)
         goto_flag carry NameOk
 
-        $value: TargetIsDev
+        $value: mainPub64.TargetIsDev
         compare($value = 1) goto_true BadName
         goto NoDrive
 
     ->NameOk
-        call Disk.Exists(_, base, temp, counter)
+        call Disk.Exists(_, base, temp, counter, item, admin)
         goto_flag carry ItsADrive
 
-        $value: TargetIsDev
+        $value: mainPub64.TargetIsDev
         compare($value = 1) goto_true NotWhole
         goto NoDrive
 
     ->ItsADrive
-        TargetIsDev: 1
-        call Disk.Load(_, base, temp, work, counter)
+        mainPub64.TargetIsDev: 1
+        call Disk.Load(_, base, temp, work, counter, item, admin)
         goto_flag carry Loaded
 
         already $pBase: "cannot read the properties of the drive from /sys/block"
@@ -379,7 +357,7 @@ public methode CheckTarget(_, base, temp, work, index, counter, value){
         $value: Disk.IsRemovable
         compare($value = 1) goto_true RemovableOk
 
-        $value: FFixed
+        $value: mainPub64.FFixed
         compare($value = 1) goto_true RemovableOk
 
         already $pBase: "this drive is not marked as removable - refusing (if you are sure it is the right one, add --allow-fixed)"
@@ -389,11 +367,11 @@ public methode CheckTarget(_, base, temp, work, index, counter, value){
         // writing and unmounting need root; build /dev/<Name>; if mounted: offer to unmount it
         call NeedRoot(_, base, temp, work, counter)
 
-        call Disk.Prefixes(_, base, temp, work, counter)
+        call Disk.Prefixes(_, base, temp, work, counter, item, admin)
 
         $pBase: Disk.Prefix
-        TargetOpen: $base                    // opened is "/dev/<Name>", even if only the name was given
-        call Disk.IsMounted(_, base, temp, work, index, value, counter)
+        mainPub64.TargetOpen: $base                    // opened is "/dev/<Name>", even if only the name was given
+        call Disk.IsMounted(_, base, temp, work, index, value, counter, item, admin)
         goto_flag not_carry NotMounted
 
         call HandleMounted(_, base, temp, work, index, counter, value)
@@ -401,7 +379,7 @@ public methode CheckTarget(_, base, temp, work, index, counter, value){
     ->NotMounted
         $work: Disk.Sectors
         $work <<: 9                          // sectors * 512 = bytes
-        $value: ImageSize
+        $value: mainPub64.ImageSize
         compare($work >= $value) goto_true Fits
 
         $pBase: "the image is larger than the drive"
@@ -412,9 +390,9 @@ public methode CheckTarget(_, base, temp, work, index, counter, value){
 
     ->NoDrive
         // No drive: allowed as a file only if the name contains a dot (a mistyped drive name never becomes a file)
-        $base: TargetPath
+        $base: mainPub64.TargetPath
         prepare 46
-        call String.StrFindChar(solid base, focus counter)
+        call String.StrFindChar(keep base, focus counter, item, admin)
         goto_flag carry IsFile
 
         already $pBase: "unknown drive (no such drive under /sys/block; a file name needs a '/' or a '.')"
@@ -429,9 +407,9 @@ public methode CheckTarget(_, base, temp, work, index, counter, value){
         call Die(=)
 
     ->IsFile
-        TargetIsDev: 0
-        $base: TargetPath
-        TargetOpen: $base
+        mainPub64.TargetIsDev: 0
+        $base: mainPub64.TargetPath
+        mainPub64.TargetOpen: $base
 }
 
 // NeedRoot: writing to a drive and unmounting need root. Without root the program ends at once with a clear message.
@@ -447,14 +425,14 @@ public methode NeedRoot(_, base, temp, work, counter){
 
 // WipeMiB: writes 1 MiB of zeros (16 blocks of 64 KiB from BufB) at the current position of TargetFd.
 public methode WipeMiB(_, base, temp, work, index, counter, value){
-    WipeNo: 0
+    mainPub64.WipeNo: 0
 
-    ->Next
-        $value: WipeNo
+    ->Next->
+        $value: mainPub64.WipeNo
         compare($value >= 16) goto_true Done
 
         // write one 64 KiB block of zeros
-        $base: TargetFd
+        $base: mainPub64.TargetFd
         $pTemp: BufB
         $work: 65536
         call Sys.WriteFull(_, base, temp, work, index, counter)
@@ -464,9 +442,9 @@ public methode WipeMiB(_, base, temp, work, index, counter, value){
         call Die(=)
 
     ->Written
-        $value: WipeNo
+        $value: mainPub64.WipeNo
         $value++
-        WipeNo: $value
+        mainPub64.WipeNo: $value
 
         goto Next↑
 
@@ -477,10 +455,10 @@ public methode WipeMiB(_, base, temp, work, index, counter, value){
 // Removes old partition tables, file system signatures and the GPT backup at the end (leftovers of live sticks),
 // which confuse some BIOS versions. Drives under 4 MiB are not cleared. Skipped with --no-wipe.
 public methode WipeEnds(_, base, temp, work, index, counter, value){
-    $value: TargetIsDev
+    $value: mainPub64.TargetIsDev
     compare($value = 0) goto_true Done
 
-    $value: FNoWipe
+    $value: mainPub64.FNoWipe
     compare($value = 1) goto_true Done
 
     $work: Disk.Sectors
@@ -488,26 +466,26 @@ public methode WipeEnds(_, base, temp, work, index, counter, value){
     compare($work < 4194304) goto_true Done
 
     $pBase: "Clearing the first and last MiB of the drive ...\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     // fill BufB with zeros
     already $pBase: BufB
     already $work: 65536
     already $value: 0
-    call Basic.FillByte(solid base, solid work, solid value, solid _)
+    call Basic.FillByte(keep base, keep work, keep value, keep _, admin)
 
     // open the drive for writing (O_WRONLY)
-    $base: TargetOpen
+    $base: mainPub64.TargetOpen
     $work@Flags: 1
     prepare $work, 0
-    call Sys.Open(_, solid base, focus counter)
+    call Sys.Open(_, keep base, focus counter)
     goto_flag carry Opened
 
     $pBase: "cannot open the target for clearing (permission? try sudo)"
     call Die(=)
 
     ->Opened
-        TargetFd: $counter@Fd
+        mainPub64.TargetFd: $counter@Fd
         call WipeMiB(_, base, temp, work, index, counter, value)
 
         // second MiB: seek to 1 MiB before the end of the drive
@@ -515,17 +493,17 @@ public methode WipeEnds(_, base, temp, work, index, counter, value){
         $work <<: 9
         $work -: 1048576
 
-        $base: TargetFd
+        $base: mainPub64.TargetFd
         prepare $work, 0, $base
         call Sys.Seek(_, focus counter)
 
         call WipeMiB(_, base, temp, work, index, counter, value)
 
-        $base: TargetFd
+        $base: mainPub64.TargetFd
         prepare $base
         call Sys.Fsync(_, focus counter)
 
-        $base: TargetFd
+        $base: mainPub64.TargetFd
         prepare $base
         call Sys.Close(_, focus counter)
 
@@ -535,13 +513,13 @@ public methode WipeEnds(_, base, temp, work, index, counter, value){
 // HandleMounted: the drive (or one of its partitions) is mounted. Shows the mount points, asks whether to unmount,
 // unmounts them (last mounted first) and checks again. With --yes nothing is ever unmounted.
 public methode HandleMounted(_, base, temp, work, index, counter, value){
-    $value: FYes
+    $value: mainPub64.FYes
     compare($value = 1) goto_true Refuse
 
-    call Disk.Collect(_, base, temp, work, index, value, counter)
+    call Disk.Collect(_, base, temp, work, index, value, counter, item, admin)
     goto_flag carry Collected
 
-    ->Refuse
+    ->Refuse->
         $pBase: "the drive (or one of its partitions) is mounted or cannot be checked - unmount it first"
         call Die(=)
 
@@ -553,17 +531,17 @@ public methode HandleMounted(_, base, temp, work, index, counter, value){
         compare($value = 1) goto_true Refuse
 
         $pBase: "\nThe drive "
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
-        $base: TargetOpen
-        call Basic.Print(solid base)
+        $base: mainPub64.TargetOpen
+        call Basic.Print(keep base, item, admin)
 
         $pBase: " is in use (mounted):\n\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $index: 0
 
-    ->Show
+    ->Show->
         $value: Disk.MntCount
         compare($index@Row >= $value) goto_true Shown
 
@@ -575,23 +553,23 @@ public methode HandleMounted(_, base, temp, work, index, counter, value){
         call Disk.Pad(_, base, work)
 
         $pBase: " ->  "
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $work: $index
         $work <<: 8
         $pBase: Disk.MntPt
         $pBase +: $work
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $pBase: "\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $index++
         goto Show↑
 
     ->Shown
         $pBase: "\nibytWriter cannot write to a drive that is in use. Unmount it now? (y/n): "
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         call ReadAnswer(_, base, temp, work, counter)
 
@@ -609,27 +587,27 @@ public methode HandleMounted(_, base, temp, work, index, counter, value){
     ->Yes
     // unmount the entry mounted last first
         $value: Disk.MntCount
-        MountNo: $value
+        mainPub64.MountNo: $value
 
-    ->Unmount
-        $value: MountNo
+    ->Unmount->
+        $value: mainPub64.MountNo
         compare($value = 0) goto_true Unmounted
 
         $value--
-        MountNo: $value
+        mainPub64.MountNo: $value
 
         $pBase: "Unmounting "
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
-        $work: MountNo
+        $work: mainPub64.MountNo
         $work <<: 8
         $pBase: Disk.MntPt
 
-        $pBase +: $work call Basic.Print(solid base)
+        $pBase +: $work call Basic.Print(keep base, item, admin)
 
-        $pBase: " ... " call Basic.Print(solid base)
+        $pBase: " ... " call Basic.Print(keep base, item, admin)
 
-        $work: MountNo
+        $work: mainPub64.MountNo
         $work <<: 8
         $pBase: Disk.MntPt
         $pBase +: $work
@@ -637,11 +615,11 @@ public methode HandleMounted(_, base, temp, work, index, counter, value){
         call Sys.Umount(_, focus counter)
         goto_flag carry Gone
 
-        UmountErr: $counter@Error
+        mainPub64.UmountErr: $counter@Error
 
-        $pBase: "\n" call Basic.Print(solid base)
+        $pBase: "\n" call Basic.Print(keep base, item, admin)
 
-        $value: UmountErr
+        $value: mainPub64.UmountErr
         compare($value = 1) goto_true NeedRoot
 
         compare($value = 13) goto_true NeedRoot
@@ -654,11 +632,11 @@ public methode HandleMounted(_, base, temp, work, index, counter, value){
         call Die(=)
 
     ->Gone
-        $pBase: "done\n" call Basic.Print(solid base)
+        $pBase: "done\n" call Basic.Print(keep base, item, admin)
         goto Unmount↑
 
     ->Unmounted
-        call Disk.IsMounted(_, base, temp, work, index, value, counter)
+        call Disk.IsMounted(_, base, temp, work, index, value, counter, item, admin)
         goto_flag not_carry Free
 
         $pBase: "the drive is still mounted after unmounting - nothing was written"
@@ -668,85 +646,85 @@ public methode HandleMounted(_, base, temp, work, index, counter, value){
 }
 
 // Confirm: shows the summary and asks for the confirmation (unless --yes).
-public methode Confirm(_, base, solid temp, work, counter, value){
-        $pBase: "Image : " call Basic.Print(solid base)
+public methode Confirm(_, base, keep temp, work, counter, value){
+        $pBase: "Image : " call Basic.Print(keep base, item, admin)
 
-        $base: ImagePath call Basic.Print(solid base)
+        $base: mainPub64.ImagePath call Basic.Print(keep base, item, admin)
 
-        $pBase: "  (" call Basic.Print(solid base)
+        $pBase: "  (" call Basic.Print(keep base, item, admin)
 
-        $base: ImageSize call Basic.PrintInt(solid base)
+        $base: mainPub64.ImageSize call Basic.PrintInt(keep base, item, admin)
 
-        $pBase: " bytes)\n" call Basic.Print(solid base)
+        $pBase: " bytes)\n" call Basic.Print(keep base, item, admin)
 
-        $pBase: "Target: " call Basic.Print(solid base)
+        $pBase: "Target: " call Basic.Print(keep base, item, admin)
 
-        $base: TargetOpen call Basic.Print(solid base)
+        $base: mainPub64.TargetOpen call Basic.Print(keep base, item, admin)
 
-        $value: TargetIsDev
+        $value: mainPub64.TargetIsDev
         compare($value = 1) goto_true ShowDrive
 
         $pBase: "  (file)\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
         goto Ask
 
     ->ShowDrive
         $pBase: "  ("
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $base: Disk.Sectors
         $base /: 2048
-        call Basic.PrintInt(solid base)
+        call Basic.PrintInt(keep base, item, admin)
 
         $pBase: " MiB"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
-        call Disk.Model(_, base, temp, work, counter)
+        call Disk.Model(_, base, temp, work, counter, item, admin)
 
         $pBase: Disk.Text
         _: $pBase[0]
         compare(_ = 0) goto_true NoModel
 
         $pBase: ", "
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $pBase: Disk.Text
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
     ->NoModel
         $pBase: ")\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
     ->Ask
-        $value: FYes
+        $value: mainPub64.FYes
         compare($value = 1) goto_true Done
 
         $pBase: "\nEverything on the target at the beginning of the image will be overwritten.\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
-        $value: TargetIsDev
+        $value: mainPub64.TargetIsDev
         compare($value = 1) goto_true AskName
 
         $pBase: "Type yes to continue: "
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $pTemp: "yes"
         goto Read
 
     ->AskName
         $pBase: "Type the drive name ("
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $pBase: Disk.Name
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $pBase: ") to continue: "
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $pTemp: Disk.Name
 
     ->Read
-        ArgPtr: $temp@Expected
+        mainPub64.ArgPtr: $temp@Expected
         $base@Stdin: 0
         $pTemp: Line
         prepare 255, $base, $temp@Line
@@ -758,11 +736,11 @@ public methode Confirm(_, base, solid temp, work, counter, value){
         $work: $counter
         $pTemp[$work]: 0
         $pBase: Line
-        call String.StrTrimEnd(solid base, focus counter)
+        call String.StrTrimEnd(keep base, focus counter, item, admin)
 
         $pBase: Line
-        $temp: ArgPtr
-        call String.StrEqual(solid base, solid temp, focus counter)
+        $temp: mainPub64.ArgPtr
+        call String.StrEqual(keep base, keep temp, focus counter, item)
         goto_flag carry Done
 
         $pBase: "aborted - nothing was written"
@@ -776,10 +754,10 @@ public methode Confirm(_, base, solid temp, work, counter, value){
 }
 
 // WriteImage: copies the image in 64 KiB chunks to the target (padded to full sectors) and secures it with fsync.
-public methode WriteImage(_, base, temp, solid work, index, counter, value){
-    $base: TargetOpen
+public methode WriteImage(_, base, temp, keep work, index, counter, value){
+    $base: mainPub64.TargetOpen
     $work@Flags: 1                             // O_WRONLY
-    $value: TargetIsDev
+    $value: mainPub64.TargetIsDev
     compare($value = 1) goto_true OpenIt
 
     $work@Flags: 65                            // Datei: O_WRONLY | O_CREAT
@@ -787,22 +765,22 @@ public methode WriteImage(_, base, temp, solid work, index, counter, value){
     ->OpenIt
         // access rights 420 = 0644 octal
         prepare $work@Flags, 420
-        call Sys.Open(_, solid base, focus counter)
+        call Sys.Open(_, keep base, focus counter)
         goto_flag carry Opened
 
         $pBase: "cannot open the target for writing (permission? try sudo)"
         call Die(=)
 
     ->Opened
-        TargetFd: $counter@Fd
-        Total: 0
+        mainPub64.TargetFd: $counter@Fd
+        mainPub64.Total: 0
 
-    ->Next
+    ->Next->
         // read the next 64 KiB of the image
-        $base: ImageFd
+        $base: mainPub64.ImageFd
         $pTemp: BufA
         $work: 65536
-        call Sys.ReadFull(_, base, temp, work, index, counter)
+        call Sys.ReadFull(_, base, temp, work, index, focus counter)
         goto_flag carry Got
 
         $pBase: "cannot read the image file"
@@ -813,23 +791,23 @@ public methode WriteImage(_, base, temp, solid work, index, counter, value){
         compare($counter@Got = 0) goto_true Finished
 
         // round the chunk up to full 512-byte sectors
-        Chunk: $counter
+        mainPub64.Chunk: $counter
         $work: $counter
         $work +: 511
         $work >>: 9
         $work <<: 9
-        Padded: $work
+        mainPub64.Padded: $work
         $pBase: BufA
 
-        already $pBase +: Chunk                      // fill the rest up to the full sector with 0
-        already $work -: Chunk
+        already $pBase +: mainPub64.Chunk                      // fill the rest up to the full sector with 0
+        already $work -: mainPub64.Chunk
         already $value: 0
-        call Basic.FillByte(solid base, solid work, solid value, solid _)
+        call Basic.FillByte(keep base, keep work, keep value, keep _, admin)
 
         // write the padded chunk
-        $base: TargetFd
+        $base: mainPub64.TargetFd
         $pTemp: BufA
-        $work: Padded
+        $work: mainPub64.Padded
         call Sys.WriteFull(_, base, temp, work, index, counter)
         goto_flag carry Written
 
@@ -837,57 +815,57 @@ public methode WriteImage(_, base, temp, solid work, index, counter, value){
         call Die(=)
 
     ->Written
-        $value: Total
-        $value +: Chunk
-        Total: $value
+        $value: mainPub64.Total
+        $value +: mainPub64.Chunk
+        mainPub64.Total: $value
         goto Next↑
 
     ->Finished
-        $base: TargetFd
+        $base: mainPub64.TargetFd
         prepare $base
         call Sys.Fsync(_, focus counter)
 
-        $base: TargetFd
+        $base: mainPub64.TargetFd
         prepare $base
         call Sys.Close(_, focus counter)
 }
 
 // VerifyImage: reads the target back and compares it byte by byte with the image.
 public methode VerifyImage(_, base, temp, work, index, counter, value){
-    $base: TargetOpen
+    $base: mainPub64.TargetOpen
     prepare 0, 0
-    call Sys.Open(_, solid base, focus counter)
+    call Sys.Open(_, keep base, focus counter)
     goto_flag carry Opened
 
     $pBase: "cannot reopen the target for verification"
     call Die(=)
 
     ->Opened
-        TargetFd: $counter@Fd
-        $base: ImageFd
+        mainPub64.TargetFd: $counter@Fd
+        $base: mainPub64.ImageFd
         prepare 0, 0, $base
         call Sys.Seek(_, focus counter)
 
-        Total: 0
+        mainPub64.Total: 0
 
-    ->Next
+    ->Next->
         // read the next chunk of the image
-        $base: ImageFd
+        $base: mainPub64.ImageFd
         $pTemp: BufA
         $work: 65536
         call Sys.ReadFull(_, base, temp, work, index, focus counter)
 
         compare($counter@Got = 0) goto_true Done
 
-        Chunk: $counter
+        mainPub64.Chunk: $counter
 
         // read the same amount from the target
-        $base: TargetFd
+        $base: mainPub64.TargetFd
         $pTemp: BufB
-        $work: Chunk
+        $work: mainPub64.Chunk
         call Sys.ReadFull(_, base, temp, work, index, focus counter)
 
-        compare($counter@Got = Chunk) goto_true SameLength
+        compare($counter@Got = mainPub64.Chunk) goto_true SameLength
 
         $pBase: "verification failed: the target is shorter than the image"
         call Die(=)
@@ -896,21 +874,21 @@ public methode VerifyImage(_, base, temp, work, index, counter, value){
         // compare both chunks
         $pBase: BufA
         $pTemp: BufB
-        $work: Chunk
-        call Mem.Compare(solid base, solid temp, solid work, focus counter)
+        $work: mainPub64.Chunk
+        call Mem.Compare(keep base, keep temp, keep work, focus counter, item)
         goto_flag carry Same
 
         $pBase: "verification failed: the target differs from the image"
         call Die(=)
 
     ->Same
-        $value: Total
-        $value +: Chunk
-        Total: $value
+        $value: mainPub64.Total
+        $value +: mainPub64.Chunk
+        mainPub64.Total: $value
         goto Next↑
 
     ->Done
-        $base: TargetFd
+        $base: mainPub64.TargetFd
         prepare $base
         call Sys.Close(_, focus counter)
 }
@@ -918,46 +896,44 @@ public methode VerifyImage(_, base, temp, work, index, counter, value){
 // ReadAnswer: reads a line from the keyboard (Console.ReadLine) and trims spaces at both ends.
 // Result: $base = text, $counter = length. Without input (Ctrl+D, input closed) the program ends.
 public methode ReadAnswer(_, base, temp, work, counter){
-    call Console.ReadLine(focus base, focus counter)
+    call Console.ReadLine(focus base, focus counter, item, admin)
     goto_flag carry Got
 
     $pBase: "\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: "no input received - nothing was written"
     call Die(=)
 
     ->Got
-        call String.StrTrimEnd(solid base, focus counter)
+        call String.StrTrimEnd(keep base, focus counter, item, admin)
 
-        call String.StrSkipSpace(focus base, focus counter)
+        call String.StrSkipSpace(focus base, focus counter, item)
 
         // StrSkipSpace returns the number of skipped characters in $counter: determine the length again
-        call String.StrLen(solid base, focus _)
-
-        $counter: _
+        call String.StrLen(keep base, focus counter, admin)
 }
 
 // Aborted: prints "nothing was written" and ends the program without error.
 public methode Aborted(base){
     $pBase: "Aborted - nothing was written.\n"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $base: 0
-    call Sys.Exit(solid base)
+    call Sys.Exit(keep base, admin)
 }
 
 // SelectDrive: asks for the number of the drive. Result: TargetPath = name of the chosen drive (e.g. "sdb").
 public methode SelectDrive(_, base, temp, work, index, counter, value){
-    ->Ask
+    ->Ask->
         $pBase: "\nWhich drive? Enter a number (1-"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $base: Disk.ListCount
-        call Basic.PrintInt(solid base)
+        call Basic.PrintInt(keep base, item, admin)
 
         $pBase: ") or q to quit: "
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         call ReadAnswer(_, base, temp, work, counter)
 
@@ -971,7 +947,7 @@ public methode SelectDrive(_, base, temp, work, index, counter, value){
     // digits only
         $index@Pos: 0
 
-    ->Digits
+    ->Digits->
         _: $pBase@Answer[$index@Pos]
         compare(_ = 0) goto_true Number
 
@@ -986,7 +962,7 @@ public methode SelectDrive(_, base, temp, work, index, counter, value){
         compare($counter@Len > 3) goto_true Bad
 
         // convert the text to a number and check it against the number of listed drives (1..count)
-        call Basic.AtoI(_, solid base, focus work)
+        call Basic.AtoI(_, keep base, focus work)
 
         compare($work@Number = 0) goto_true Bad
 
@@ -998,12 +974,12 @@ public methode SelectDrive(_, base, temp, work, index, counter, value){
         $work <<: 5
         $pBase: Disk.Names
         $pBase +: $work
-        TargetPath: $base
+        mainPub64.TargetPath: $base
         return
 
     ->Bad
         $pBase: "That is not one of the listed numbers.\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         goto Ask↑
 
@@ -1014,51 +990,51 @@ public methode SelectDrive(_, base, temp, work, index, counter, value){
 // ConfirmWrite: "Write <image> on <drive> ... y/n". Anything except y/Y aborts.
 public methode ConfirmWrite(_, base, temp, work, counter){
     $pBase: "\nWrite "
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
-    $base: ImagePath
-    call Basic.Print(solid base)
+    $base: mainPub64.ImagePath
+    call Basic.Print(keep base, item, admin)
 
     $pBase: " ("
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
-    $base: ImageSize
-    call Basic.PrintInt(solid base)
+    $base: mainPub64.ImageSize
+    call Basic.PrintInt(keep base, item, admin)
 
     $pBase: " bytes) on "
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
-    $base: TargetOpen
-    call Basic.Print(solid base)
+    $base: mainPub64.TargetOpen
+    call Basic.Print(keep base, item, admin)
 
     $pBase: " ("
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $base: Disk.Sectors
     $base /: 2048
-    call Basic.PrintInt(solid base)
+    call Basic.PrintInt(keep base, item, admin)
 
     $pBase: " MiB"
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
-    call Disk.Model(_, base, temp, work, counter)
+    call Disk.Model(_, base, temp, work, counter, item, admin)
 
     $pBase: Disk.Text
     _: $pBase[0]
     compare(_ = 0) goto_true NoModel
 
     $pBase: ", "
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     $pBase: Disk.Text
-    call Basic.Print(solid base)
+    call Basic.Print(keep base, item, admin)
 
     ->NoModel
         $pBase: ")\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $pBase: "Everything on this drive will be erased. Continue? (y/n): "
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         call ReadAnswer(_, base, temp, work, counter)
 
@@ -1091,40 +1067,40 @@ Start{
         call ParseArgs(=)
 
         // --help: print the usage and end
-        $value: FHelp
+        $value: mainPub64.FHelp
         compare($value = 0) goto_true NoHelp
 
         call Usage(=)
 
         $base: 0
-        call Sys.Exit(solid base)
+        call Sys.Exit(keep base, admin)
 
     ->NoHelp
         // --list: show the drives and end
-        $value: FList
+        $value: mainPub64.FList
         compare($value = 0) goto_true NoList
 
-        Disk.ListAll: FAll
-        call Disk.List(_, base, temp, work, index, value, counter)
+        Disk.ListAll: mainPub64.FAll
+        call Disk.List(_, base, temp, work, index, value, counter, item, admin)
 
         $base: 0
-        call Sys.Exit(solid base)
+        call Sys.Exit(keep base, admin)
 
     ->NoList
         // no image given: show the usage and the drive list, exit code 1
-        $value: ImagePath
+        $value: mainPub64.ImagePath
         compare($value != 0) goto_true HaveImage
 
         call Usage(=)
 
         Disk.ListAll: 0
-        call Disk.List(_, base, temp, work, index, value, counter)
+        call Disk.List(_, base, temp, work, index, value, counter, item, admin)
 
         $base: 1
-        call Sys.Exit(solid base)
+        call Sys.Exit(keep base, admin)
 
     ->HaveImage
-        $value: TargetPath
+        $value: mainPub64.TargetPath
         compare($value != 0) goto_true HaveTarget
 
         // Without a target: list the drives, choose a number, confirm
@@ -1133,26 +1109,26 @@ Start{
         call OpenImage(=)
 
         $pBase: "ibytWriter - image: "
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
-        $base: ImagePath
-        call Basic.Print(solid base)
+        $base: mainPub64.ImagePath
+        call Basic.Print(keep base, item, admin)
 
         $pBase: " ("
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
-        $base: ImageSize
-        call Basic.PrintInt(solid base)
+        $base: mainPub64.ImageSize
+        call Basic.PrintInt(keep base, item, admin)
 
         $pBase: " bytes)\n\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $pBase: "USB drives:\n\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         Disk.Numbered: 1
-        Disk.ListAll: FAll
-        call Disk.List(_, base, temp, work, index, value, counter)
+        Disk.ListAll: mainPub64.FAll
+        call Disk.List(_, base, temp, work, index, value, counter, item, admin)
         goto_flag carry Listed
 
         $pBase: "cannot read /sys/block"
@@ -1164,10 +1140,10 @@ Start{
         compare($value != 0) goto_true HaveDrives
 
         $pBase: "\nNo USB drive found. Plug in the stick and start ibytWriter again.\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $base: 1
-        call Sys.Exit(solid base)
+        call Sys.Exit(keep base, admin)
 
     ->HaveDrives
         // choose a drive, check it, confirm, clear the ends, write, verify
@@ -1180,23 +1156,23 @@ Start{
         call WipeEnds(=)
 
         $pBase: "Writing ...\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         call WriteImage(=)
 
         call VerifyImage(=)
 
         $pBase: "Done: "
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
-        $base: Total
-        call Basic.PrintInt(solid base)
+        $base: mainPub64.Total
+        call Basic.PrintInt(keep base, item, admin)
 
         $pBase: " bytes written and verified.\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         $pBase: "The stick is bootable now. Remove it safely, plug it into the PC and choose it in the boot menu.\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         exit
 
@@ -1211,19 +1187,19 @@ Start{
         call WipeEnds(=)
 
         $pBase: "Writing ...\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
         call WriteImage(=)
 
         call VerifyImage(=)
 
         $pBase: "Done: "
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
-        $base: Total
-        call Basic.PrintInt(solid base)
+        $base: mainPub64.Total
+        call Basic.PrintInt(keep base, item, admin)
 
         $pBase: " bytes written and verified.\n"
-        call Basic.Print(solid base)
+        call Basic.Print(keep base, item, admin)
 
 }

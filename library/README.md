@@ -34,6 +34,7 @@ Jedes Modul hat hier eine eigene Beschreibung (`Name.md`) mit allen öffentliche
 | [Sound](Sound.md) | einfache Töne und Melodien (Linux, über den Player aplay) | 4 |
 | [String](String.md) | Funktionen für 0-terminierte Byte-Strings (ASCII). | 25 |
 | [Sys](Sys.md) | dünne Schicht über den Linux-Systemaufrufen (nur Linux, nicht für ibyt_bare). | 33 |
+| [Table](Table.md) | Kleine Schlüssel-Wert-Tabelle im Speicher: aufbauen, sortieren, suchen (Heapsort + binäre Suche). | 8 |
 | [Time](Time.md) | Unix-Zeit, Datum, Uhrzeit, Wochentag und Formatierung. | 14 |
 | [Timer](Timer.md) | Zeitmessung: CPU-Ticks und Nanosekunden | 3 |
 | [Usb](Usb.md) | USB-3-Controller (xHCI) finden, starten, Geräte erkennen, USB-Speicher als Laufwerke und USB-Tastatur benutzen (nur mit ibyt_bare und ibyt_app). | 11 |

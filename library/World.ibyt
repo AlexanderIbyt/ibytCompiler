@@ -19,158 +19,136 @@
 
 needs ibyt_bare
 
-private int64 WMap: 0
-private int64 Cols: 0
-private int64 Rows: 0
-private int64 TS: 24
-private int64 WW: 0
-private int64 WH: 0
-private int64 CamXv: 0
-private int64 CamYv: 0
-private int64 GroundRgb: 0x2E7D32
-private int64 DecTile: 0
-private int64 DecMask: 7
-private int64 ScrWv: 0
-private int64 ScrHv: 0
-private int64 QX: 0
-private int64 QY: 0
-private int64 Half: 0
-private int64 C0: 0
-private int64 R0: 0
-private int64 C1: 0
-private int64 R1: 0
-private int64 CC: 0
-private int64 RR: 0
-private int64 VV: 0
+private int64 worldPri64{ WMap: 0, Cols: 0, Rows: 0, TS: 24, WW: 0, WH: 0, CamXv: 0, CamYv: 0, GroundRgb: 3046706, DecTile: 0, DecMask: 7, ScrWv: 0, ScrHv: 0, QX: 0, QY: 0, Half: 0, C0: 0, R0: 0, C1: 0, R1: 0, CC: 0, RR: 0, VV: 0 }
 
 // Setup: $base = Karte, $work = Spalten, $temp = Zeilen.
 prepare $base@Map, $work@Cols, $temp@Rows
 public asm methode Setup(_, base, temp, work, index, counter, slot, value, unit){
-    mov  [World_WMap], r14
-    mov  [World_Cols], rbx
-    mov  [World_Rows], r15
-    mov  qword [World_DecTile], -1
+    mov  [World_worldPri64+0], r14
+    mov  [World_worldPri64+8], rbx
+    mov  [World_worldPri64+16], r15
+    mov  qword [World_worldPri64+72], -1
     ret
 }
 
 // MapAt: $base = Feldnummer → $counter = Kartenwert
 private asm methode MapAt(_, base, temp, work, index, counter, slot, value, unit){
-    mov  rax, [World_WMap]
+    mov  rax, [World_worldPri64+0]
     movzx r12d, byte [rax + r14]
     ret
 }
 
 // Screen: ScrWv, ScrHv = Bildschirmgroesse
 private asm methode Screen(_, base, temp, work, index, counter, slot, value, unit){
-    mov  rax, [Gfx_SW]
-    mov  [World_ScrWv], rax
-    mov  rax, [Gfx_SH]
-    mov  [World_ScrHv], rax
+    mov  rax, [Gfx_gfxPri64+16]
+    mov  [World_worldPri64+88], rax
+    mov  rax, [Gfx_gfxPri64+24]
+    mov  [World_worldPri64+96], rax
     ret
 }
 
 // TileSize: $base = Kantenlaenge eines Feldes in Pixeln.
 prepare $base@Pixels
 public methode TileSize(_, base, temp, work, index, counter, slot, value, unit){
-    TS: $base
-    $base *: Cols
-    WW: $base
-    $base: TS
-    $base *: Rows
-    WH: $base
+    worldPri64.TS: $base
+    $base *: worldPri64.Cols
+    worldPri64.WW: $base
+    $base: worldPri64.TS
+    $base *: worldPri64.Rows
+    worldPri64.WH: $base
 }
 
 // Ground: $base = Bodenfarbe 0xRRGGBB.
 prepare $base@Rgb
 public methode Ground(_, base, temp, work, index, counter, slot, value, unit){
-    GroundRgb: $base
+    worldPri64.GroundRgb: $base
 }
 
 // Decor: $base = Kachel fuer Bodenschmuck (-1 = keiner), $work = Maske (1, 3, 7, 15 ...): je kleiner, desto mehr Schmuck.
 prepare $base@Tile, $work@Mask
 public methode Decor(_, base, temp, work, index, counter, slot, value, unit){
-    DecTile: $base
-    DecMask: $work
+    worldPri64.DecTile: $base
+    worldPri64.DecMask: $work
 }
 
 // Camera: $base = x, $work = y (Weltpunkt, der in der Bildschirmmitte liegen soll). Am Kartenrand bleibt die Kamera stehen.
 prepare $base@X, $work@Y
 public methode Camera(_, base, temp, work, index, counter, slot, value, unit){
-    QX: $base
-    QY: $work
+    worldPri64.QX: $base
+    worldPri64.QY: $work
     call Screen(_, base, temp, work, index, counter, slot, value, unit)
-    $base: ScrWv
-    $work: WW
+    $base: worldPri64.ScrWv
+    $work: worldPri64.WW
     compare($work > $base) goto_true WideX
     $temp: $base
     $temp -: $work
     $temp /: 2
     $base: 0
     $base -: $temp
-    CamXv: $base
+    worldPri64.CamXv: $base
     goto DoY
     ->WideX
-    $temp: ScrWv
+    $temp: worldPri64.ScrWv
     $temp /: 2
-    $base: QX
+    $base: worldPri64.QX
     compare($base > $temp) goto_true XOk1
     $base: $temp
     ->XOk1
     $base -: $temp
-    $work: WW
-    $work -: ScrWv
+    $work: worldPri64.WW
+    $work -: worldPri64.ScrWv
     compare($base <= $work) goto_true XOk2
     $base: $work
     ->XOk2
-    CamXv: $base
+    worldPri64.CamXv: $base
     ->DoY
-    $base: ScrHv
-    $work: WH
+    $base: worldPri64.ScrHv
+    $work: worldPri64.WH
     compare($work > $base) goto_true WideY
     $temp: $base
     $temp -: $work
     $temp /: 2
     $base: 0
     $base -: $temp
-    CamYv: $base
+    worldPri64.CamYv: $base
     goto Done
     ->WideY
-    $temp: ScrHv
+    $temp: worldPri64.ScrHv
     $temp /: 2
-    $base: QY
+    $base: worldPri64.QY
     compare($base > $temp) goto_true YOk1
     $base: $temp
     ->YOk1
     $base -: $temp
-    $work: WH
-    $work -: ScrHv
+    $work: worldPri64.WH
+    $work -: worldPri64.ScrHv
     compare($base <= $work) goto_true YOk2
     $base: $work
     ->YOk2
-    CamYv: $base
+    worldPri64.CamYv: $base
     ->Done
 }
 
 // GetX / GetY: → $counter = linke obere Ecke des Bildschirms in Weltpixeln (negativ, wenn die Karte kleiner als der Bildschirm ist).
-public methode GetX(_, base, temp, work, index, counter, slot, value, unit){
-    $counter: CamXv
+public methode GetX(_, base, temp, work, index, focus counter, slot, value, unit){
+    $counter: worldPri64.CamXv
 }
 
-public methode GetY(_, base, temp, work, index, counter, slot, value, unit){
-    $counter: CamYv
+public methode GetY(_, base, temp, work, index, focus counter, slot, value, unit){
+    $counter: worldPri64.CamYv
 }
 
 // Value: $base = x, $work = y (Weltpixel) → $counter = Kartenwert, 255 ausserhalb der Karte.
 prepare $base@X, $work@Y
-public methode Value(_, base, temp, work, index, counter, slot, value, unit){
+public methode Value(_, base, temp, work, index, focus counter, slot, value, unit){
     $counter: 255
     compare(signed $base < 0) goto_true Done
     compare(signed $work < 0) goto_true Done
-    compare($base >= WW) goto_true Done
-    compare($work >= WH) goto_true Done
-    $base /: TS
-    $work /: TS
-    $work *: Cols
+    compare($base >= worldPri64.WW) goto_true Done
+    compare($work >= worldPri64.WH) goto_true Done
+    $base /: worldPri64.TS
+    $work /: worldPri64.TS
+    $work *: worldPri64.Cols
     $base +: $work
     call MapAt(_, base, temp, work, index, counter, slot, value, unit)
     ->Done
@@ -178,8 +156,8 @@ public methode Value(_, base, temp, work, index, counter, slot, value, unit){
 
 // Solid: $base = x, $work = y (Weltpixel) → $counter = 1, wenn dort etwas steht (oder ausserhalb der Karte).
 prepare $base@X, $work@Y
-public methode Solid(_, base, temp, work, index, counter, slot, value, unit){
-    prepare $base, $work call Value(_, base, temp, work, index, counter, slot, value, unit)
+public methode Solid(_, base, temp, work, index, focus counter, slot, value, unit){
+    prepare $base, $work call Value(_, base, temp, work, index, focus counter, slot, value, unit)
     compare($counter = 0) goto_true Free
     $counter: 1
     goto Done
@@ -190,31 +168,31 @@ public methode Solid(_, base, temp, work, index, counter, slot, value, unit){
 
 // Free: $base = x, $work = y (Mitte), $temp = halbe Kantenlaenge → $counter = 1, wenn alle vier Ecken des Quadrats frei sind.
 prepare $base@X, $work@Y, $temp@Half
-public methode Free(_, base, temp, work, index, counter, slot, value, unit){
-    QX: $base
-    QY: $work
-    Half: $temp
+public methode Free(_, base, temp, work, index, focus counter, slot, value, unit){
+    worldPri64.QX: $base
+    worldPri64.QY: $work
+    worldPri64.Half: $temp
     $base -: $temp
     $work -: $temp
-    prepare $base, $work call Solid(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base, $work call Solid(_, base, temp, work, index, focus counter, slot, value, unit)
     compare($counter != 0) goto_true Blocked
-    $base: QX
-    $base +: Half
-    $work: QY
-    $work -: Half
-    prepare $base, $work call Solid(_, base, temp, work, index, counter, slot, value, unit)
+    $base: worldPri64.QX
+    $base +: worldPri64.Half
+    $work: worldPri64.QY
+    $work -: worldPri64.Half
+    prepare $base, $work call Solid(_, base, temp, work, index, focus counter, slot, value, unit)
     compare($counter != 0) goto_true Blocked
-    $base: QX
-    $base -: Half
-    $work: QY
-    $work +: Half
-    prepare $base, $work call Solid(_, base, temp, work, index, counter, slot, value, unit)
+    $base: worldPri64.QX
+    $base -: worldPri64.Half
+    $work: worldPri64.QY
+    $work +: worldPri64.Half
+    prepare $base, $work call Solid(_, base, temp, work, index, focus counter, slot, value, unit)
     compare($counter != 0) goto_true Blocked
-    $base: QX
-    $base +: Half
-    $work: QY
-    $work +: Half
-    prepare $base, $work call Solid(_, base, temp, work, index, counter, slot, value, unit)
+    $base: worldPri64.QX
+    $base +: worldPri64.Half
+    $work: worldPri64.QY
+    $work +: worldPri64.Half
+    prepare $base, $work call Solid(_, base, temp, work, index, focus counter, slot, value, unit)
     compare($counter != 0) goto_true Blocked
     $counter: 1
     goto Done
@@ -227,116 +205,116 @@ public methode Free(_, base, temp, work, index, counter, slot, value, unit){
 prepare $base@X, $work@Y, $temp@Margin
 public methode Visible(_, base, temp, work, index, counter, slot, value, unit){
     $counter: 0
-    $base -: CamXv
-    $work -: CamYv
+    $base -: worldPri64.CamXv
+    $work -: worldPri64.CamYv
     $base +: $temp
     $work +: $temp
     compare(signed $base < 0) goto_true Done
     compare(signed $work < 0) goto_true Done
     $temp *: 2
     $unit: $temp
-    $temp +: ScrWv
+    $temp +: worldPri64.ScrWv
     compare($base >= $temp) goto_true Done
-    $unit +: ScrHv
+    $unit +: worldPri64.ScrHv
     compare($work >= $unit) goto_true Done
     $counter: 1
     ->Done
 }
 
 // Draw: zeichnet Boden, Bodenschmuck und Hindernisse des sichtbaren Ausschnitts. Game.Sheet muss das Kachelblatt sein.
-public methode Draw(_, base, temp, work, index, counter, slot, value, unit){
+public methode Draw(base, temp, work, index, counter, slot, value, unit, item, admin){
     call Screen(_, base, temp, work, index, counter, slot, value, unit)
-    prepare $base: GroundRgb call Gfx.Color(solid counter)
-    prepare $base: 0, $work: 0, $temp: ScrWv, $value: ScrHv call Gfx.Fill(solid base, solid work, solid temp, solid value, solid unit, solid counter)
+    prepare $base: worldPri64.GroundRgb call Gfx.Color(keep counter)
+    prepare $base: 0, $work: 0, $temp: worldPri64.ScrWv, $value: worldPri64.ScrHv call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
     // sichtbare Felder
-    $base: CamXv
+    $base: worldPri64.CamXv
     compare(signed $base >= 0) goto_true C0Ok
     $base: 0
     ->C0Ok
-    $base /: TS
-    C0: $base
-    $base: CamYv
+    $base /: worldPri64.TS
+    worldPri64.C0: $base
+    $base: worldPri64.CamYv
     compare(signed $base >= 0) goto_true R0Ok
     $base: 0
     ->R0Ok
-    $base /: TS
-    R0: $base
-    $base: CamXv
-    $base +: ScrWv
-    $base /: TS
+    $base /: worldPri64.TS
+    worldPri64.R0: $base
+    $base: worldPri64.CamXv
+    $base +: worldPri64.ScrWv
+    $base /: worldPri64.TS
     $base +: 1
-    compare($base <= Cols) goto_true C1Ok
-    $base: Cols
+    compare($base <= worldPri64.Cols) goto_true C1Ok
+    $base: worldPri64.Cols
     ->C1Ok
-    C1: $base
-    $base: CamYv
-    $base +: ScrHv
-    $base /: TS
+    worldPri64.C1: $base
+    $base: worldPri64.CamYv
+    $base +: worldPri64.ScrHv
+    $base /: worldPri64.TS
     $base +: 1
-    compare($base <= Rows) goto_true R1Ok
-    $base: Rows
+    compare($base <= worldPri64.Rows) goto_true R1Ok
+    $base: worldPri64.Rows
     ->R1Ok
-    R1: $base
-    $base: R0
-    RR: $base
-    ->RowLoop
-        $base: RR
-        compare($base >= R1) goto_true Done
-        $base: C0
-        CC: $base
-        ->ColLoop
-            $base: CC
-            compare($base >= C1) goto_true NextRow
-            $work: RR
-            $work *: Cols
+    worldPri64.R1: $base
+    $base: worldPri64.R0
+    worldPri64.RR: $base
+    ->RowLoop->
+        $base: worldPri64.RR
+        compare($base >= worldPri64.R1) goto_true Done
+        $base: worldPri64.C0
+        worldPri64.CC: $base
+        ->ColLoop->
+            $base: worldPri64.CC
+            compare($base >= worldPri64.C1) goto_true NextRow
+            $work: worldPri64.RR
+            $work *: worldPri64.Cols
             $base +: $work
             call MapAt(_, base, temp, work, index, counter, slot, value, unit)
-            VV: $counter
+            worldPri64.VV: $counter
             compare($counter != 0) goto_true Thing
             // Bodenschmuck?
-            $base: DecTile
+            $base: worldPri64.DecTile
             compare(signed $base < 0) goto_true NextCol
-            $base: CC
+            $base: worldPri64.CC
             $base *: 73
-            $work: RR
+            $work: worldPri64.RR
             $work *: 151
             $base +: $work
-            $work: CC
-            $work *: RR
+            $work: worldPri64.CC
+            $work *: worldPri64.RR
             $work *: 37
             $base +: $work
             $base >>: 3
-            $work: DecMask
+            $work: worldPri64.DecMask
             $base &: $work
             compare($base != 0) goto_true NextCol
-            VV: DecTile
+            worldPri64.VV: worldPri64.DecTile
             $unit: 1
             goto Put
             ->Thing
             $unit: 0
             ->Put
-            $base: CC
-            $base *: TS
-            $base -: CamXv
-            $work: RR
-            $work *: TS
-            $work -: CamYv
-            $temp: VV
+            $base: worldPri64.CC
+            $base *: worldPri64.TS
+            $base -: worldPri64.CamXv
+            $work: worldPri64.RR
+            $work *: worldPri64.TS
+            $work -: worldPri64.CamYv
+            $temp: worldPri64.VV
             compare($unit = 0) goto_true Sub1
             goto Show
             ->Sub1
             $temp -: 1
             ->Show
-            prepare $base, $work, $temp call Game.Tile(solid base, solid work, solid temp)
+            prepare $base, $work, $temp call Game.Tile(keep base, keep work, keep temp)
             ->NextCol
-            $base: CC
+            $base: worldPri64.CC
             $base +: 1
-            CC: $base
+            worldPri64.CC: $base
             goto ColLoop↑
         ->NextRow
-        $base: RR
+        $base: worldPri64.RR
         $base +: 1
-        RR: $base
+        worldPri64.RR: $base
         goto RowLoop↑
     ->Done
 }

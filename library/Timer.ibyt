@@ -2,23 +2,20 @@
 //
 // Aufgabe:    Ticks liefert den CPU-Takt-Zähler (kein Systemaufruf). Start und Stop messen die Zeit in CPU-Takt-Ticks (TSC, rdtsc; nicht in Nanosekunden - durch die Takt-Frequenz in GHz geteilt ergibt es Nanosekunden):
 //             Stop schreibt die Dauer seit Start nach Timer.Result.
-// Benutzung:  call Timer.Start(_)   ...   call Timer.Stop(_)   prepare $base: Timer.Result call Basic.PrintInt(solid base)
+// Benutzung:  call Timer.Start(_)   ...   call Timer.Stop(_)   prepare $base: Timer.Result call Basic.PrintInt(keep base, item, admin)
 
 // Timer.ibyt - CPU-Tick und Nanosekunden Zeitmessung
 
 needs not ibyt_bare
 
-private int64 timer_start_ticks
-private int64 _timer_start_nano
-private int64 _timespec_sec
-private int64 _timespec_nsec
-public int64 Result
+private int64 timerPri64{ timer_start_ticks, _timer_start_nano, _timespec_sec, _timespec_nsec }
+public int64 timerPub64{ Result }
 
 /*
 // ============================================================
 //  Ticks — CPU-Takt-Zähler (kein Syscall, extrem schnell)
 // ============================================================
-public asm methode Ticks(_){
+public asm methode Ticks(_, peta){
     rdtsc
     shl rdx, 32
     or  rax, rdx
@@ -47,7 +44,7 @@ public asm methode Start(_){
     rdtsc
     shl rdx, 32
     or  rax, rdx
-    mov qword [Timer_timer_start_ticks], rax
+    mov qword [Timer_timerPri64+0], rax
     ret
 }
 /*
@@ -73,8 +70,8 @@ public asm methode Stop(_){
     rdtsc
     shl rdx, 32
     or  rax, rdx
-    sub rax, qword [Timer_timer_start_ticks]
-    mov qword [Timer_Result], rax
+    sub rax, qword [Timer_timerPri64+0]
+    mov qword [Timer_timerPub64+0], rax
     ret
 }
 /*
@@ -99,7 +96,7 @@ public func StopNano() -> int64 result {
 //  Nano — Nanosekunden seit einem festen Zeitpunkt (CLOCK_MONOTONIC, Systemaufruf).
 //  Ergebnis: _ (rax). Für Zeitmessungen: zweimal aufrufen und die Differenz bilden.
 // ============================================================
-public asm methode Nano(_){
+public asm methode Nano(_, item, admin){
     sub     rsp, 16
     mov     eax, 228                ; clock_gettime
     mov     edi, 1                  ; CLOCK_MONOTONIC

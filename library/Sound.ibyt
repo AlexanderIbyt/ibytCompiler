@@ -2,13 +2,14 @@
 //
 // Aufgabe:    Rechteckton und Melodien auf der Soundkarte, 8000 Hz, 8 Bit, mono. Der Ton geht über eine Pipe an den
 //             Player-Prozess aplay, den die Methode Start startet.
-// Benutzung:  call Sound.Start(_)   ...   call Sound.Beep(_, solid base, solid temp) oder call Sound.Play(solid base, solid _)   ...   call Sound.Stop(_)
+// Benutzung:  call Sound.Start(_, item, admin)   ...   call Sound.Beep(_, keep base, keep temp, item, admin) oder call Sound.Play(keep base, keep _, item, admin)   ...   call Sound.Stop(_, item, admin)
 //             Play spielt Paare (Ton, Länge) ab, Tempo steht in Sound.Tempo. Näheres bei den Methoden unten.
 // Hinweise:   Ob aplay vorhanden ist, merkt man erst beim Hören (Start meldet nur, ob der Prozess lief).
 
 needs not ibyt_bare
 
-private int64 Fd: -1                     // Schreibende der Pipe, -1 = kein Player
+// Fd: Schreibende der Pipe, -1 = kein Player
+private int64 SoundPri64{ Fd: -1 }
 private int64 SigIgn[]: {1, 0, 0, 0}     // sigaction fuer SIGPIPE: SIG_IGN, flags, restorer, mask
 
 // Der Player wird ueber die Shell gestartet: execve("/bin/sh", {"sh", "-c", Cmd, 0}, {0})
@@ -97,8 +98,8 @@ public enum Length{
     Whole_Dotted: 96
 }
 
-public int32 Tempo: 120                  // Viertelnoten pro Minute
-public byte  Halt                        // ungleich 0: Play hoert nach der laufenden Note auf
+public int32 soundPub32{ Tempo: 120 }
+public byte soundPub8{ Halt }
 
 // Phasenschritt pro Sample (8000 Hz) = Frequenz * 2^32 / 8000 fuer die 12 Toene der kleinen Oktave (c..h).
 // Jede Oktave darueber ist genau eine Verdopplung: Schritt = Step[Ton mod 12] << (Ton / 12).
@@ -108,7 +109,7 @@ private int32 Step[]: {70229578, 74405646, 78830036, 83517514, 88483724, 9374524
 // Rechteckton ueber einen Player-Prozess (aplay), 8000 Hz, 8 Bit, mono.
 
 // Startet den Player. Carry = Prozess gestartet (ob aplay existiert, merkt man erst beim Hoeren).
-public asm methode Start(_){
+public asm methode Start(_, item, admin){
     push    r10
     mov     eax, 13                 ; rt_sigaction
     mov     edi, 13                 ; SIGPIPE
@@ -156,7 +157,7 @@ public asm methode Start(_){
     mov     eax, 3
     syscall
     mov     eax, [Sound_Pipe+4]
-    mov     [Sound_Fd], rax
+    mov     [Sound_SoundPri64], rax
     stc
     ret
 .fail:
@@ -167,7 +168,7 @@ public asm methode Start(_){
 // Rechteckton. in: $base = Frequenz in Hz (0 = Pause), $temp = Dauer in ms (max. 1000).
 // Kehrt sofort zurueck, der Ton laeuft im Player weiter.
 prepare $base@Hz, $temp@Ms
-public asm methode Beep(_, solid base, solid temp){
+public asm methode Beep(_, keep base, keep temp, item, admin){
     mov     rax, r15
     cmp     rax, 1000
     jbe     .ms
@@ -209,7 +210,7 @@ public asm methode Beep(_, solid base, solid temp){
 .send:
     mov     rdx, r11
     lea     rsi, [Sound_Buf]
-    mov     rdi, [Sound_Fd]
+    mov     rdi, [Sound_SoundPri64]
     mov     eax, 1                  ; write
     syscall
 .done:
@@ -217,10 +218,10 @@ public asm methode Beep(_, solid base, solid temp){
 }
 
 // Beendet den Player und wartet, bis alles gespielt ist.
-public asm methode Stop(_){
+public asm methode Stop(_, item, admin){
     push    r10
-    mov     rdi, [Sound_Fd]
-    mov     qword [Sound_Fd], -1
+    mov     rdi, [Sound_SoundPri64]
+    mov     qword [Sound_SoundPri64], -1
     mov     eax, 3                  ; close
     syscall
     mov     edi, -1
@@ -240,7 +241,7 @@ public asm methode Stop(_){
 // Play kehrt erst zurueck, wenn alles in die Pipe geschrieben ist (die Pipe fasst etwa 8 Sekunden). Fuer Hintergrundmusik
 // in einem eigenen Thread als core-Methode aufrufen. Alle Register bleiben erhalten.
 prepare $base@Melody
-public asm methode Play(solid base, solid _){
+public asm methode Play(keep base, keep _, item, admin){
     push    rax
     push    rbx
     push    r8
@@ -252,7 +253,7 @@ public asm methode Play(solid base, solid _){
     mov     r12, r14                ; Anfang fuer Repeat
     xor     r8d, r8d                ; Phase
 .next:
-    cmp     byte [Sound_Halt], 0
+    cmp     byte [Sound_soundPub8+0], 0
     jne     .end
     movzx   edi, byte [r15]         ; Ton
     movzx   eax, byte [r15+1]       ; Notenwert
@@ -262,7 +263,7 @@ public asm methode Play(solid base, solid _){
     cmp     eax, 1
     je      .repeat
     imul    eax, eax, 30000         ; Samples = Wert * 30000 / Tempo  (Wert in 1/64, 8000 Hz)
-    mov     ecx, [Sound_Tempo]
+    mov     ecx, [Sound_soundPub32+0]
     test    ecx, ecx
     jnz     .tempo
     mov     ecx, 120
@@ -309,7 +310,7 @@ public asm methode Play(solid base, solid _){
     dec     ecx
     jnz     .gen
     lea     rsi, [Sound_Buf]
-    mov     rdi, [Sound_Fd]
+    mov     rdi, [Sound_SoundPri64]
     mov     eax, 1                  ; write
     syscall
     test    rax, rax
@@ -329,7 +330,7 @@ public asm methode Play(solid base, solid _){
     mov     al, 128
     rep stosb
     lea     rsi, [Sound_Buf]
-    mov     rdi, [Sound_Fd]
+    mov     rdi, [Sound_SoundPri64]
     mov     eax, 1
     syscall
     test    rax, rax

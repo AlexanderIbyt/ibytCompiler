@@ -21,25 +21,33 @@ Zufall:   xorshift, Startwert aus dem TSC.
 ## Methoden
 
 ```text
-call Clock.Init()                         Zeit auf 0, Zufall mischen, Lautsprecher aus. Einmal am Anfang.
+call Clock.Init(_)                         Zeit auf 0, Zufall mischen, Lautsprecher aus. Einmal am Anfang.
 call Clock.Ms(_)                          _ = Millisekunden seit Init.
-call Clock.Rand(solid base, focus counter) $base = n  →  $counter = Zahl 0 .. n-1 (n = 0 liefert 0).
-call Clock.Tone(solid base, solid work)   $base = Frequenz in Hz (0 = Pause), $work = Dauer in ms. Voll → Ton wird verworfen.
-call Clock.Pump()                         Jede Runde aufrufen: beendet abgelaufene Toene, startet den naechsten.
-call Clock.Silence()                      Lautsprecher aus, Warteschlange leeren. Vor dem Beenden aufrufen.
+call Clock.Rand(keep base, focus counter) $base = n  →  $counter = Zahl 0 .. n-1 (n = 0 liefert 0).
+call Clock.Tone(keep base, keep work)   $base = Frequenz in Hz (0 = Pause), $work = Dauer in ms. Voll → Ton wird verworfen.
+call Clock.Pump(keep base)                         Jede Runde aufrufen: beendet abgelaufene Toene, startet den naechsten.
+call Clock.Silence(_)                      Lautsprecher aus, Warteschlange leeren. Vor dem Beenden aufrufen.
 ```
 
 ## Beispiel
 
 ```
-call Clock.Init()
-->Loop
-    call Clock.Pump()
-    call Clock.Ms(_)
-    // ... Spiel ...
-    $base: 7
-    call Clock.Rand(solid base, focus counter)   // $counter = 0..6
-    goto Loop↑
+ibyt_bare
+import <BasicBare.ibyt>
+import <Clock.ibyt>
+
+Start{
+    call Clock.Init(_)
+
+    ->Loop->
+        call Clock.Pump(keep base)
+        call Clock.Ms(_)
+        // ... Spiel ...
+        $base@Limit: 7
+        prepare $base@Limit
+        call Clock.Rand(keep base, focus counter)   // $counter = 0..6
+        goto Loop↑
+}
 ```
 
 Beispiel in der Praxis: `apps_bare/tetris`.

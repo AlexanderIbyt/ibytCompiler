@@ -6,24 +6,24 @@
 //             Adressen und liest die Beschreibungen (Deskriptoren) der Geräte: Hersteller, Produkt, Klasse, Endpunkte.
 //             Stufe 3: USB-Speicher (Mass Storage, Bulk-Only, SCSI) als zusätzliche Laufwerke 0xE0 bis 0xE3 für Disk (und damit Fat, Fs).
 //             Stufe 4: USB-Tastatur (HID Boot-Protokoll) über Usb.KeyStart; Keyboard.TryKey liefert ihre Tasten (kein Wiederholen der Tasten).
-//             call Usb.KeyStart(solid work, solid value, solid unit, focus counter)                                → Carry = 1: Tastatur läuft; Carry = 0: $counter = 6, 10 (keine Tastatur) oder 11
+//             call Usb.KeyStart(keep work, keep value, keep unit, focus counter)                                → Carry = 1: Tastatur läuft; Carry = 0: $counter = 6, 10 (keine Tastatur) oder 11
 // Verfahren:  Der Controller wird über seinen Registerblock im Speicher (MMIO, Basisadresse = PCI-BAR0) bedient. Init
 //             schaltet im PCI-Befehlsregister Speicherzugriff und Bus-Master ein, liest die Fähigkeitsregister (Version,
 //             Zahl der Slots und Ports), übernimmt den Controller vom BIOS (USB Legacy Support: BIOS-Semaphore weg, SMI aus),
 //             hält ihn an, setzt ihn zurück (HCRST) und schaltet die Spannung der Anschlüsse ein. Kein Interrupt, alles Polling.
 //             Warten geschieht mit Zählschleifen über Registerlesen und mit der TSC (rund 20 ms bis 80 ms für das Einschalten).
 // Benutzen:   import <Pci.ibyt>  import <Paging.ibyt>  import <Usb.ibyt>      (Bibliotheken binden sich nicht gegenseitig ein)
-//             prepare $base: Platz call Paging.MapAll(solid base, focus counter)                  vorher einmal: der Registerblock liegt im oberen Adressraum
-//             call Usb.Init(solid base, solid work, solid value, solid unit, focus counter)                                    → Carry = 1: $counter = Zahl der Anschlüsse
+//             prepare $base: Platz call Paging.MapAll(keep base, focus counter, item, admin)                  vorher einmal: der Registerblock liegt im oberen Adressraum
+//             call Usb.Init(keep base, keep work, keep value, keep unit, focus counter, item, admin)                                    → Carry = 1: $counter = Zahl der Anschlüsse
 //                                                                  Carry = 0: $counter = Fehlercode (siehe unten)
-//             prepare $base: Nummer call Usb.Info(solid base, focus counter)                      → Carry = 1: $counter = Wert (Nummern siehe unten)
-//             prepare $base: Anschluss call Usb.PortStatus(solid base, focus counter)             → Carry = 1: $counter = PORTSC (Anschluss 1 bis Zahl der Ports)
+//             prepare $base: Nummer call Usb.Info(keep base, focus counter)                      → Carry = 1: $counter = Wert (Nummern siehe unten)
+//             prepare $base: Anschluss call Usb.PortStatus(keep base, focus counter)             → Carry = 1: $counter = PORTSC (Anschluss 1 bis Zahl der Ports)
 //             call Usb.Need(focus counter)                                    → $counter = Bytes, die der Arbeitsbereich für Start haben muss
-//             prepare $base: Platz call Usb.Start(solid base, solid work, solid temp, solid value, solid unit, focus counter)                      → Carry = 1: Controller läuft; Carry = 0: $counter = Fehlercode
-//             call Usb.Scan(solid work, solid temp, solid value, solid unit, focus counter)                                    → Carry = 1: $counter = Zahl der erkannten Geräte (höchstens 4)
-//             prepare $base: Gerät, $work: Feld call Usb.DevInfo(solid base, solid work, focus counter)        → Carry = 1: $counter = Wert (Felder siehe unten)
-//             call Usb.Mount(solid work, solid temp, solid value, solid unit, focus counter)                                   → Carry = 1: $counter = Zahl der USB-Laufwerke (0xE0, 0xE1, ...); trägt den Treiber für Disk ein
-//             prepare $base: 0xE0 call Disk.SetDrive(solid base)  danach Disk.Read, Disk.Write, Disk.Info wie bei jedem Laufwerk (Disk importieren)
+//             prepare $base: Platz call Usb.Start(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin)                      → Carry = 1: Controller läuft; Carry = 0: $counter = Fehlercode
+//             call Usb.Scan(keep work, keep temp, keep value, keep unit, focus counter, admin)                                    → Carry = 1: $counter = Zahl der erkannten Geräte (höchstens 4)
+//             prepare $base: Gerät, $work: Feld call Usb.DevInfo(keep base, keep work, focus counter)        → Carry = 1: $counter = Wert (Felder siehe unten)
+//             call Usb.Mount(keep work, keep temp, keep value, keep unit, focus counter)                                   → Carry = 1: $counter = Zahl der USB-Laufwerke (0xE0, 0xE1, ...); trägt den Treiber für Disk ein
+//             prepare $base: 0xE0 call Disk.SetDrive(keep base)  danach Disk.Read, Disk.Write, Disk.Info wie bei jedem Laufwerk (Disk importieren)
 //             prepare $index: Nummer, $base: Sektor, $pTemp: Ziel, $work: Zahl call Usb.Read(_) / Usb.Write()    $index: Nummer call Usb.DiskSize(_)
 //             Platz: 4096-ausgerichtete Adresse unter 4 GiB in abgebildetem Speicher, Need() Bytes frei und danach dem
 //             Treiber vorbehalten (Beispiel: 0x1400000, wenn Paging.MapAll bei 0x1000000 liegt).
@@ -57,32 +57,10 @@
 
 needs ibyt_bare
 
-private int64 MmioBase: 0
-private int64 OpBase: 0
-private int64 PciAddr: 0
-private int64 VenDev: 0
-private int64 CapVer: 0
-private int64 Slots: 0
-private int64 Ports: 0
-private int64 Hccp: 0
-private int64 Work: 0           // Arbeitsbereich (Platz)
-private int64 Cs: 32            // Größe eines Kontexts
-private int64 DbBase: 0         // Doorbell-Register
-private int64 RtBase: 0         // Runtime-Register (Interrupter 0 ab +0x20)
-private int64 EvIdx: 0          // nächster Eintrag im Ereignisring
-private int64 EvCyc: 1          // erwartetes Zyklusbit
-private int64 Started: 0
-private int64 DevCount: 0
+private int64 usbPri64{ MmioBase: 0, OpBase: 0, PciAddr: 0, VenDev: 0, CapVer: 0, Slots: 0, Ports: 0, Hccp: 0, Work: 0, Cs: 32, DbBase: 0, RtBase: 0, EvIdx: 0, EvCyc: 1, Started: 0, DevCount: 0, CdbLen: 6, Mounted: 0, KbSlot: 0, KbDci: 0, KbDev: 0 }
 private byte EvBuf[16]          // zuletzt gelesenes Ereignis
 private byte Cdb[16]            // SCSI-Befehl fuer Bot
-private int64 CdbLen: 6
-private int64 Mounted: 0        // Zahl der USB-Laufwerke (nach Mount)
-private int64 KbSlot: 0         // Tastatur: Slot (0 = keine), Endpunkt-Nummer (DCI), Gerät
-private int64 KbDci: 0
-private int64 KbDev: 0
-private byte KbDone: 0          // ein Tastenbericht ist angekommen (Event setzt es)
-private byte KbCC: 0            // dessen Completion Code
-private byte EvNoWait: 0        // 1: Event wartet nicht, sondern prüft nur einmal
+private byte usbPri8{ KbDone: 0, KbCC: 0, EvNoWait: 0 }
 private byte KbPrev[8]          // voriger Tastenbericht
 private byte DiskMap[4]         // Laufwerk k -> Nummer des Geraets
 private byte RingTab[256]       // 16 Byte je Ring: Basis (8), Index (4), Zyklusbit (4); 0 = Befehle, 1 + 3 * Gerät + k = Transfer
@@ -93,7 +71,7 @@ private byte DevTab[512]        // 128 Byte je Gerät: +0 Slot, +4 Anschluss, +8
 
 // Wait (intern): wartet, bis dword [rsi] & ecx == edx. edi = höchstens so viele Lesungen. Carry = 1: erreicht, 0: Zeit um.
 // Verändert: rax, edi.
-private asm methode Wait(_){
+private asm methode Wait(_, item, admin){
 .Usb_Wait_loop:
     mov  eax, [rsi]
     and  eax, ecx
@@ -110,7 +88,7 @@ private asm methode Wait(_){
 }
 
 // Delay (intern): wartet rdi TSC-Takte. Verändert: rax, rdx, rdi.
-private asm methode Delay(_){
+private asm methode Delay(_, admin){
     rdtsc
     shl  rdx, 32
     or   rax, rdx
@@ -126,7 +104,7 @@ private asm methode Delay(_){
 
 // Init: findet den ersten xHCI-Controller, übernimmt, resettet ihn und schaltet die Anschlüsse ein.
 // Carry = 1: $counter (r12) = Zahl der Anschlüsse. Carry = 0: $counter = Fehlercode. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
-public asm methode Init(solid base, solid work, solid value, solid unit, focus counter){
+public asm methode Init(keep base, keep work, keep value, keep unit, focus counter, item, admin){
     push rbx
     push r8
     push r9
@@ -135,16 +113,16 @@ public asm methode Init(solid base, solid work, solid value, solid unit, focus c
     xor  ebx, ebx
     call Pci_Find
     jnc  .Usb_Init_e1
-    mov  [Usb_PciAddr], r12
+    mov  [Usb_usbPri64+16], r12
     mov  r14d, r12d
     call Pci_Read
-    mov  [Usb_VenDev], r12
+    mov  [Usb_usbPri64+24], r12
     add  r14d, 4
     call Pci_Read                       ; Befehlsregister (unten) und Status (oben, Bits zum Löschen: nicht schreiben)
     movzx ebx, r12w
     or   ebx, 6                         ; Speicherzugriff und Bus-Master
     call Pci_Write
-    mov  r14d, [Usb_PciAddr]
+    mov  r14d, [Usb_usbPri64+16]
     add  r14d, 0x10
     call Pci_Read                       ; BAR0
     mov  eax, r12d
@@ -173,22 +151,22 @@ public asm methode Init(solid base, solid work, solid value, solid unit, focus c
     je   .Usb_Init_e5
     test eax, eax
     jz   .Usb_Init_e5
-    mov  [Usb_CapVer], rax
+    mov  [Usb_usbPri64+32], rax
     movzx eax, dl                       ; CAPLENGTH
     lea  r9, [r8 + rax]                 ; r9 = Operational-Register
     mov  eax, [r8 + 4]                  ; HCSPARAMS1
     movzx ecx, al
-    mov  [Usb_Slots], rcx
+    mov  [Usb_usbPri64+40], rcx
     shr  eax, 24
-    mov  [Usb_Ports], rax
+    mov  [Usb_usbPri64+48], rax
     shl  eax, 4
     lea  rcx, [r9 + rax + 0x400]        ; Ende der Anschlussregister
     cmp  rcx, [0x4C18]
     ja   .Usb_Init_e2
     mov  eax, [r8 + 0x10]               ; HCCPARAMS1
-    mov  [Usb_Hccp], rax
-    mov  [Usb_MmioBase], r8
-    mov  [Usb_OpBase], r9
+    mov  [Usb_usbPri64+56], rax
+    mov  [Usb_usbPri64+0], r8
+    mov  [Usb_usbPri64+8], r9
     shr  eax, 16                        ; xECP: Zeiger auf die erweiterten Fähigkeiten (in dwords)
     jz   .Usb_Init_stop
     lea  rsi, [r8 + rax*4]
@@ -242,27 +220,27 @@ public asm methode Init(solid base, solid work, solid value, solid unit, focus c
     xor  edx, edx
     call Usb_Wait
     jnc  .Usb_Init_e4
-    mov  eax, [Usb_VenDev]              ; Intel: USB-2-Anschlüsse und SuperSpeed vom EHCI auf den xHCI umschalten
+    mov  eax, [Usb_usbPri64+24]              ; Intel: USB-2-Anschlüsse und SuperSpeed vom EHCI auf den xHCI umschalten
     cmp  ax, 0x8086                     ; (wie Linux: USB3PRM -> USB3_PSSEN, XUSB2PRM -> XUSB2PR). Ohne das bleiben die Anschlüsse
     jne  .Usb_Init_nosw                 ; beim EHCI und ein Stick erscheint nie. Wo die Register fehlen, liest man 0.
-    mov  r14d, [Usb_PciAddr]
+    mov  r14d, [Usb_usbPri64+16]
     add  r14d, 0xDC
     call Pci_Read
     mov  ebx, r12d
-    mov  r14d, [Usb_PciAddr]
+    mov  r14d, [Usb_usbPri64+16]
     add  r14d, 0xD8
     call Pci_Write
-    mov  r14d, [Usb_PciAddr]
+    mov  r14d, [Usb_usbPri64+16]
     add  r14d, 0xD4
     call Pci_Read
     mov  ebx, r12d
-    mov  r14d, [Usb_PciAddr]
+    mov  r14d, [Usb_usbPri64+16]
     add  r14d, 0xD0
     call Pci_Write
     mov  rdi, 240000000                 ; die Geräte melden sich am xHCI neu an
     call Usb_Delay
 .Usb_Init_nosw:
-    mov  rcx, [Usb_Ports]               ; Spannung der Anschlüsse einschalten
+    mov  rcx, [Usb_usbPri64+48]               ; Spannung der Anschlüsse einschalten
     test rcx, rcx
     jz   .Usb_Init_done
     lea  rsi, [r9 + 0x400]
@@ -280,7 +258,7 @@ public asm methode Init(solid base, solid work, solid value, solid unit, focus c
     mov  rdi, 80000000                  ; Spannung stabil werden lassen (20 ms bis 80 ms)
     call Usb_Delay
 .Usb_Init_done:
-    mov  r12, [Usb_Ports]
+    mov  r12, [Usb_usbPri64+48]
     stc
     jmp  .Usb_Init_out
 .Usb_Init_e1:
@@ -310,8 +288,8 @@ public asm methode Init(solid base, solid work, solid value, solid unit, focus c
 // Info: $base = Nummer (0 bis 7, siehe oben) → Carry = 1: $counter (r12) = Wert. Carry = 0: kein Controller (Init lief nicht)
 // oder falsche Nummer. Verändert: rax, r12.
 prepare $base@Number
-public asm methode Info(solid base, focus counter){
-    cmp  qword [Usb_MmioBase], 0
+public asm methode Info(keep base, focus counter){
+    cmp  qword [Usb_usbPri64+0], 0
     je   .Usb_Info_fail
     cmp  r14, 8
     je   .Usb_Info_8
@@ -328,44 +306,44 @@ public asm methode Info(solid base, focus counter){
     je   .Usb_Info_5
     cmp  r14d, 6
     je   .Usb_Info_6
-    mov  r12, [Usb_Hccp]                ; 7: HCCPARAMS1 Bit 0 (AC64)
+    mov  r12, [Usb_usbPri64+56]                ; 7: HCCPARAMS1 Bit 0 (AC64)
     and  r12d, 1
     stc
     ret
 .Usb_Info_0:
-    mov  r12, [Usb_CapVer]
+    mov  r12, [Usb_usbPri64+32]
     stc
     ret
 .Usb_Info_1:
-    mov  r12, [Usb_Slots]
+    mov  r12, [Usb_usbPri64+40]
     stc
     ret
 .Usb_Info_2:
-    mov  r12, [Usb_Ports]
+    mov  r12, [Usb_usbPri64+48]
     stc
     ret
 .Usb_Info_3:
-    mov  r12, [Usb_VenDev]
+    mov  r12, [Usb_usbPri64+24]
     stc
     ret
 .Usb_Info_4:
-    mov  r12, [Usb_MmioBase]
+    mov  r12, [Usb_usbPri64+0]
     stc
     ret
 .Usb_Info_5:
     mov  r12d, 32                       ; HCCPARAMS1 Bit 2 (CSZ): 64-Byte-Kontexte
-    test dword [Usb_Hccp], 4
+    test dword [Usb_usbPri64+56], 4
     jz   .Usb_Info_5b
     mov  r12d, 64
 .Usb_Info_5b:
     stc
     ret
 .Usb_Info_6:
-    mov  r12, [Usb_PciAddr]
+    mov  r12, [Usb_usbPri64+16]
     stc
     ret
 .Usb_Info_8:
-    mov  r12, [Usb_DevCount]
+    mov  r12, [Usb_usbPri64+120]
     stc
     ret
 .Usb_Info_fail:
@@ -377,12 +355,12 @@ public asm methode Info(solid base, focus counter){
 // PortStatus: $base = Anschluss (1 bis Zahl der Ports) → Carry = 1: $counter (r12) = PORTSC. Carry = 0: falsche Nummer
 // oder Init lief nicht. Verändert: rax, rcx, r12.
 prepare $base@Port
-public asm methode PortStatus(solid base, focus counter){
-    mov  rcx, [Usb_OpBase]
+public asm methode PortStatus(keep base, focus counter){
+    mov  rcx, [Usb_usbPri64+8]
     test rcx, rcx
     jz   .Usb_PortStatus_fail
     lea  rax, [r14 - 1]
-    cmp  rax, [Usb_Ports]
+    cmp  rax, [Usb_usbPri64+48]
     jae  .Usb_PortStatus_fail
     shl  rax, 4
     mov  r12d, [rcx + rax + 0x400]
@@ -398,7 +376,7 @@ public asm methode PortStatus(solid base, focus counter){
 
 // Put (intern): schreibt ein TRB in den Ring rsi (Basis, Index, Zyklusbit): rax = Parameter, edx = Status, ecx = Steuerung ohne
 // Zyklusbit. Am Ringende wird das Link-TRB gesetzt und der Zyklus gewechselt. Verändert: rdi, r11, ecx.
-private asm methode Put(_){
+private asm methode Put(_, item, admin){
     mov  rdi, [rsi]
     mov  r11d, [rsi + 8]
     shl  r11, 4
@@ -426,23 +404,23 @@ private asm methode Put(_){
 
 // Event (intern): wartet auf das nächste Ereignis, kopiert es nach EvBuf und meldet den neuen Lesezeiger. Carry = 0: Zeit um.
 // Verändert: rax, rcx, rdx, rsi, r11.
-private asm methode Event(_){
+private asm methode Event(_, item){
     rdtsc
     shl  rdx, 32
     or   rax, rdx
     mov  r11, 2500000000                ; rund 1 s bis 2,5 s
     add  r11, rax
-    cmp  byte [Usb_EvNoWait], 0
+    cmp  byte [Usb_usbPri8+2], 0
     je   .Usb_Event_poll
     xor  r11d, r11d                     ; ohne Warten: die Frist ist schon um
 .Usb_Event_poll:
-    mov  rsi, [Usb_Work]
-    mov  eax, [Usb_EvIdx]
+    mov  rsi, [Usb_usbPri64+64]
+    mov  eax, [Usb_usbPri64+96]
     shl  eax, 4
     lea  rsi, [rsi + rax + 0x2000]
     mov  ecx, [rsi + 12]
     and  ecx, 1
-    cmp  ecx, [Usb_EvCyc]
+    cmp  ecx, [Usb_usbPri64+104]
     je   .Usb_Event_got
     pause
     rdtsc
@@ -457,19 +435,19 @@ private asm methode Event(_){
     mov  [Usb_EvBuf], rax
     mov  rax, [rsi + 8]
     mov  [Usb_EvBuf + 8], rax
-    mov  eax, [Usb_EvIdx]
+    mov  eax, [Usb_usbPri64+96]
     inc  eax
     cmp  eax, 256
     jb   .Usb_Event_nowrap
     xor  eax, eax
-    xor  dword [Usb_EvCyc], 1
+    xor  dword [Usb_usbPri64+104], 1
 .Usb_Event_nowrap:
-    mov  [Usb_EvIdx], eax
+    mov  [Usb_usbPri64+96], eax
     shl  eax, 4
-    mov  rcx, [Usb_Work]
+    mov  rcx, [Usb_usbPri64+64]
     lea  rcx, [rcx + rax + 0x2000]
     or   rcx, 8                         ; Bit 3: Event Handler Busy löschen
-    mov  rdx, [Usb_RtBase]
+    mov  rdx, [Usb_usbPri64+88]
     mov  [rdx + 0x38], ecx              ; ERDP
     shr  rcx, 32
     mov  [rdx + 0x3C], ecx
@@ -479,7 +457,7 @@ private asm methode Event(_){
     and  ecx, 63
     cmp  ecx, 32
     jne  .Usb_Event_mine
-    mov  rcx, [Usb_KbSlot]
+    mov  rcx, [Usb_usbPri64+144]
     test rcx, rcx
     jz   .Usb_Event_mine
     mov  edx, eax
@@ -489,11 +467,11 @@ private asm methode Event(_){
     mov  edx, eax
     shr  edx, 16
     and  edx, 31
-    cmp  rdx, [Usb_KbDci]
+    cmp  rdx, [Usb_usbPri64+152]
     jne  .Usb_Event_mine
-    mov  byte [Usb_KbDone], 1
+    mov  byte [Usb_usbPri8+0], 1
     movzx eax, byte [Usb_EvBuf + 11]
-    mov  [Usb_KbCC], al
+    mov  [Usb_usbPri8+1], al
     jmp  .Usb_Event_poll
 .Usb_Event_mine:
     stc
@@ -517,11 +495,11 @@ private asm methode WaitType(_){
 
 // Cmd (intern): schickt einen Befehl: rax = Parameter, ecx = Steuerung (Typ << 10 | Slot << 24). Carry = 1: eax = Completion
 // Code (1 = Erfolg), edx = Slot-Nummer aus der Antwort.
-private asm methode Cmd(_){
+private asm methode Cmd(_, item, admin){
     lea  rsi, [Usb_RingTab]
     xor  edx, edx
     call Usb_Put
-    mov  rdi, [Usb_DbBase]
+    mov  rdi, [Usb_usbPri64+80]
     mov  dword [rdi], 0                 ; Doorbell 0: Befehlsring
     mov  r10d, 33                       ; Command Completion Event
     call Usb_WaitType
@@ -536,7 +514,7 @@ private asm methode Cmd(_){
 
 // Ctrl (intern): Steuerübertragung auf Endpunkt 0 des Geräts r9: rax = Setup-Paket (8 Byte). Daten gehen über den Puffer des Geräts.
 // Carry = 1: fertig (Completion Code 1 oder 13). Carry = 0: eax = Completion Code, 0 bei Zeitüberschreitung.
-private asm methode Ctrl(solid temp, solid unit){
+private asm methode Ctrl(keep temp, keep unit, item, admin){
     push r13
     push r15
     mov  r15, rax
@@ -576,9 +554,9 @@ private asm methode Ctrl(solid temp, solid unit){
     xor  eax, eax
     xor  edx, edx
     call Usb_Put
-    mov  rdi, [Usb_DbBase]
+    mov  rdi, [Usb_usbPri64+80]
     mov  eax, [r9]
-    mov  dword [rdi + rax * 4], 1       ; Doorbell des Slots, Ziel 1 = Endpunkt 0
+    mov  dword [rdi + rax * 4], 1       ; Doorbell des usbPri64.Slots, Ziel 1 = Endpunkt 0
     mov  r10d, 32                       ; Transfer Event
     call Usb_WaitType
     jc   .Usb_Ctrl_check
@@ -603,7 +581,7 @@ private asm methode Ctrl(solid temp, solid unit){
 
 // ParseCfg (intern): liest die Konfigurationsbeschreibung im Puffer des Geräts r9 und merkt die wichtigste Schnittstelle und ihre
 // Endpunkte. Rang: Speicher (08 06 50) und Tastatur (03 01 01) 3, andere Boot-Schnittstellen (03 01 xx) 2, sonst die erste 1.
-private asm methode ParseCfg(focus value, solid unit){
+private asm methode ParseCfg(focus value, keep unit, item, admin){
     mov  rsi, [r9 + 48]
     movzx ecx, word [rsi + 2]
     cmp  ecx, 4096
@@ -716,7 +694,7 @@ private asm methode ParseCfg(focus value, solid unit){
 
 // EnumPort (intern): r8d = Anschluss (1..), r13d = Nummer des Geräts (0..3). Setzt den Anschluss zurück (falls nötig), holt einen
 // Slot, vergibt die Adresse und liest die Beschreibungen. Carry = 1: Gerät erkannt.
-private asm methode EnumPort(solid work, solid temp, focus value, focus unit){
+private asm methode EnumPort(keep work, keep temp, focus value, focus unit, item, admin){
     push rbx
     push r15
     mov  eax, r13d
@@ -728,7 +706,7 @@ private asm methode EnumPort(solid work, solid temp, focus value, focus unit){
     mov  ecx, 16
     rep  stosq
     mov  [r9 + 4], r8d
-    mov  rsi, [Usb_OpBase]
+    mov  rsi, [Usb_usbPri64+8]
     lea  eax, [r8 - 1]
     shl  eax, 4
     lea  r8, [rsi + rax + 0x400]        ; r8 = PORTSC des Anschlusses
@@ -779,7 +757,7 @@ private asm methode EnumPort(solid work, solid temp, focus value, focus unit){
     test edx, edx
     jz   .Usb_Enum_fail
     mov  [r9], edx
-    mov  rax, [Usb_Work]
+    mov  rax, [Usb_usbPri64+64]
     mov  ecx, r13d
     imul ecx, ecx, 0x6000
     lea  rbx, [rax + rcx + 0x5000]      ; rbx = Gerätebereich: Output +0, Input +0x1000, Ring +0x2000, Puffer +0x5000
@@ -803,7 +781,7 @@ private asm methode EnumPort(solid work, solid temp, focus value, focus unit){
     rep  stosq                          ; Output- und Input-Kontext leeren
     lea  rdi, [rbx + 0x1000]
     mov  dword [rdi + 4], 3             ; Add: Slot- und EP0-Kontext
-    mov  rcx, [Usb_Cs]
+    mov  rcx, [Usb_usbPri64+72]
     lea  rsi, [rdi + rcx]               ; Slot-Kontext
     mov  eax, [r9 + 8]
     shl  eax, 20
@@ -846,7 +824,7 @@ private asm methode EnumPort(solid work, solid temp, focus value, focus unit){
     lea  rdi, [rbx + 0x1000]
     mov  dword [rdi], 0
     mov  dword [rdi + 4], 2             ; Add: nur EP0
-    mov  rcx, [Usb_Cs]
+    mov  rcx, [Usb_usbPri64+72]
     lea  rsi, [rdi + rcx * 2]
     mov  eax, r15d
     shl  eax, 16
@@ -905,7 +883,7 @@ private asm methode EnumPort(solid work, solid temp, focus value, focus unit){
 // Need: Größe des Arbeitsbereichs für Start → Carry = 1: $counter (r12) = Bytes. Carry = 0: Init lief nicht.
 // Verändert: rax, rcx, r12.
 public asm methode Need(focus counter){
-    mov  rcx, [Usb_MmioBase]
+    mov  rcx, [Usb_usbPri64+0]
     test rcx, rcx
     jz   .Usb_Need_fail
     mov  eax, [rcx + 8]                 ; HCSPARAMS2: Scratchpad-Puffer
@@ -929,17 +907,17 @@ public asm methode Need(focus counter){
 // Start: $base = Platz (siehe oben) → Carry = 1: Controller läuft. Carry = 0: $counter (r12) = Fehlercode (2, 6, 7, 8, 9).
 // Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
 prepare $base@Space
-public asm methode Start(solid base, solid work, solid temp, solid value, solid unit, focus counter){
+public asm methode Start(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin){
     push rbx
     push r8
     push r9
     push r10
     push r13
     push r15
-    cmp  qword [Usb_Started], 0
+    cmp  qword [Usb_usbPri64+112], 0
     jne  .Usb_Start_ok
-    mov  r8, [Usb_MmioBase]
-    mov  r9, [Usb_OpBase]
+    mov  r8, [Usb_usbPri64+0]
+    mov  r9, [Usb_usbPri64+8]
     test r9, r9
     jz   .Usb_Start_e6
     test r14, 0xFFF
@@ -971,23 +949,23 @@ public asm methode Start(solid base, solid work, solid temp, solid value, solid 
     mov  ecx, r15d
     shr  ecx, 3
     rep  stosq
-    mov  [Usb_Work], r14
+    mov  [Usb_usbPri64+64], r14
     mov  eax, 32
-    test dword [Usb_Hccp], 4            ; CSZ: 64-Byte-Kontexte
+    test dword [Usb_usbPri64+56], 4            ; CSZ: 64-Byte-Kontexte
     jz   .Usb_Start_cs
     mov  eax, 64
 .Usb_Start_cs:
-    mov  [Usb_Cs], rax
+    mov  [Usb_usbPri64+72], rax
     mov  eax, [r8 + 0x14]               ; DBOFF
     and  eax, 0xFFFFFFFC
     add  rax, r8
-    mov  [Usb_DbBase], rax
+    mov  [Usb_usbPri64+80], rax
     mov  eax, [r8 + 0x18]               ; RTSOFF
     and  eax, 0xFFFFFFE0
     add  rax, r8
-    mov  [Usb_RtBase], rax
-    mov  eax, [Usb_Slots]
-    mov  [r9 + 0x38], eax               ; CONFIG: alle Slots
+    mov  [Usb_usbPri64+88], rax
+    mov  eax, [Usb_usbPri64+40]
+    mov  [r9 + 0x38], eax               ; CONFIG: alle usbPri64.Slots
     mov  [r9 + 0x30], r14d              ; DCBAAP
     mov  dword [r9 + 0x34], 0
     test r13d, r13d
@@ -1015,7 +993,7 @@ public asm methode Start(solid base, solid work, solid temp, solid value, solid 
     lea  rax, [r14 + 0x2000]            ; ERST[0]: Ereignisring mit 256 TRBs
     mov  [r14 + 0x3000], rax
     mov  dword [r14 + 0x3008], 256
-    mov  rdx, [Usb_RtBase]
+    mov  rdx, [Usb_usbPri64+88]
     mov  dword [rdx + 0x28], 1          ; ERSTSZ
     lea  eax, [r14 + 0x2000]
     mov  [rdx + 0x38], eax              ; ERDP
@@ -1023,8 +1001,8 @@ public asm methode Start(solid base, solid work, solid temp, solid value, solid 
     lea  eax, [r14 + 0x3000]
     mov  [rdx + 0x30], eax              ; ERSTBA zuletzt
     mov  dword [rdx + 0x34], 0
-    mov  qword [Usb_EvIdx], 0
-    mov  qword [Usb_EvCyc], 1
+    mov  qword [Usb_usbPri64+96], 0
+    mov  qword [Usb_usbPri64+104], 1
     mov  eax, [r9]
     or   eax, 1                         ; Run
     mov  [r9], eax
@@ -1040,7 +1018,7 @@ public asm methode Start(solid base, solid work, solid temp, solid value, solid 
     jnc  .Usb_Start_e9
     cmp  eax, 1
     jne  .Usb_Start_e9
-    mov  qword [Usb_Started], 1
+    mov  qword [Usb_usbPri64+112], 1
 .Usb_Start_ok:
     xor  r12d, r12d
     stc
@@ -1074,21 +1052,21 @@ public asm methode Start(solid base, solid work, solid temp, solid value, solid 
 // Scan: geht alle Anschlüsse mit Gerät durch und erkennt die Geräte. Carry = 1: $counter (r12) = Zahl der Geräte (0 bis 4).
 // Carry = 0: $counter = 6 (Start lief nicht). Ruft man Scan erneut auf, beginnt es von vorn (Slots werden neu vergeben).
 // Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
-public asm methode Scan(solid work, solid temp, solid value, solid unit, focus counter){
+public asm methode Scan(keep work, keep temp, keep value, keep unit, focus counter, admin){
     push rbx
     push r8
     push r9
     push r10
     push r13
     push r15
-    cmp  qword [Usb_Started], 0
+    cmp  qword [Usb_usbPri64+112], 0
     je   .Usb_Scan_e6
     mov  rdi, 400000000                 ; Geräte erkennen sich erst nach rund 100 ms
     call Usb_Delay
     xor  r13d, r13d
     mov  ebx, 1
 .Usb_Scan_loop:
-    cmp  ebx, [Usb_Ports]
+    cmp  ebx, [Usb_usbPri64+48]
     ja   .Usb_Scan_done
     cmp  r13d, 4
     jae  .Usb_Scan_done
@@ -1100,7 +1078,7 @@ public asm methode Scan(solid work, solid temp, solid value, solid unit, focus c
     inc  ebx
     jmp  .Usb_Scan_loop
 .Usb_Scan_done:
-    mov  [Usb_DevCount], r13
+    mov  [Usb_usbPri64+120], r13
     mov  r12d, r13d
     stc
     jmp  .Usb_Scan_out
@@ -1120,8 +1098,8 @@ public asm methode Scan(solid work, solid temp, solid value, solid unit, focus c
 // DevInfo: $base = Gerät (0 bis Zahl-1), $work = Feld (0 bis 10, siehe oben) → Carry = 1: $counter (r12) = Wert.
 // Carry = 0: falsches Gerät oder Feld. Verändert: rax, rcx, r12.
 prepare $base@Device, $work@Field
-public asm methode DevInfo(solid base, solid work, focus counter){
-    cmp  r14, [Usb_DevCount]
+public asm methode DevInfo(keep base, keep work, focus counter){
+    cmp  r14, [Usb_usbPri64+120]
     jae  .Usb_DevInfo_fail
     mov  rax, r14
     shl  rax, 7
@@ -1209,8 +1187,8 @@ public asm methode DevInfo(solid base, solid work, focus counter){
 
 // Kick (intern): klingelt Endpunkt eax (DCI) des Geräts r9 und wartet auf das Transferereignis.
 // Carry = 1: Completion Code 1 oder 13. Carry = 0: eax = Completion Code (0 bei Zeitüberschreitung).
-private asm methode Kick(solid unit){
-    mov  rdi, [Usb_DbBase]
+private asm methode Kick(keep unit, admin){
+    mov  rdi, [Usb_usbPri64+80]
     mov  ecx, [r9]
     mov  [rdi + rcx * 4], eax
     mov  r10d, 32
@@ -1235,7 +1213,7 @@ private asm methode Kick(solid unit){
 // Bot (intern): ein Bulk-Only-Befehl an das Speichergerät r9: SCSI-Befehl in Cdb/CdbLen, rsi = Daten, edi = Länge (0 = keine),
 // r8b = Richtung (0x80 Gerät → Rechner, 0 Rechner → Gerät). Carry = 1: Befehl erfolgreich. Carry = 0: eax = Completion Code des
 // Transfers oder 0x100 + Status des CSW (1 Fehler, 2 Phasenfehler) oder 0x200 (CSW ungültig).
-private asm methode Bot(solid temp, solid value, solid unit){
+private asm methode Bot(keep temp, keep value, keep unit, item, admin){
     push r13
     push r15
     mov  r13, rsi
@@ -1253,7 +1231,7 @@ private asm methode Bot(solid temp, solid value, solid unit){
     mov  [rdx + 4], eax
     mov  [rdx + 8], r15d                ; Länge der Daten
     mov  [rdx + 12], r8b                ; Richtung
-    mov  eax, [Usb_CdbLen]
+    mov  eax, [Usb_usbPri64+128]
     mov  [rdx + 14], al
     mov  rax, [Usb_Cdb]
     mov  [rdx + 15], rax
@@ -1357,7 +1335,7 @@ private asm methode Bot(solid temp, solid value, solid unit){
 
 // Mount1 (intern): macht das Speichergerät r9 benutzbar: Endpunkte einrichten, Konfiguration setzen, warten bis es bereit ist,
 // Größe lesen. Carry = 1: Laufwerk bereit (Sektorgröße 512).
-private asm methode Mount1(solid work, solid temp, focus value, solid unit){
+private asm methode Mount1(keep work, keep temp, focus value, keep unit, item, admin){
     push rbx
     push r15
     mov  rbx, [r9 + 40]
@@ -1409,7 +1387,7 @@ private asm methode Mount1(solid work, solid temp, focus value, solid unit){
     shl  edx, cl
     or   eax, edx
     mov  [rdi + 4], eax                 ; Add: Slot, Bulk-In, Bulk-Out
-    mov  rsi, [Usb_Cs]
+    mov  rsi, [Usb_usbPri64+72]
     mov  eax, [r9 + 96]
     cmp  eax, [r9 + 100]
     jae  .Usb_Mount1_max
@@ -1474,7 +1452,7 @@ private asm methode Mount1(solid work, solid temp, focus value, solid unit){
     xor  eax, eax                       ; TEST UNIT READY
     mov  [Usb_Cdb], rax
     mov  [Usb_Cdb + 8], rax
-    mov  qword [Usb_CdbLen], 6
+    mov  qword [Usb_usbPri64+128], 6
     xor  esi, esi
     xor  edi, edi
     xor  r8d, r8d
@@ -1500,7 +1478,7 @@ private asm methode Mount1(solid work, solid temp, focus value, solid unit){
     mov  [Usb_Cdb], rax
     mov  [Usb_Cdb + 8], rax
     mov  byte [Usb_Cdb], 0x25
-    mov  qword [Usb_CdbLen], 10
+    mov  qword [Usb_usbPri64+128], 10
     mov  rsi, [r9 + 48]
     add  rsi, 0x100
     mov  edi, 8
@@ -1532,19 +1510,19 @@ private asm methode Mount1(solid work, solid temp, focus value, solid unit){
 // Carry = 1: $counter (r12) = Zahl der Laufwerke (0 bis 4). Carry = 0: $counter = 6 (Scan lief nicht).
 // Danach gehen Disk.SetDrive(0xE0), Disk.Read, Disk.Write und Disk.Info auf den Stick (Bibliothek Disk importieren), oder man
 // ruft Usb.Read, Usb.Write und Usb.DiskInfo direkt auf. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
-public asm methode Mount(solid work, solid temp, solid value, solid unit, focus counter){
+public asm methode Mount(keep work, keep temp, keep value, keep unit, focus counter){
     push rbx
     push r8
     push r9
     push r10
     push r13
     push r15
-    cmp  qword [Usb_Started], 0
+    cmp  qword [Usb_usbPri64+112], 0
     je   .Usb_Mount_e6
     xor  r13d, r13d
     xor  ebx, ebx
 .Usb_Mount_loop:
-    cmp  ebx, [Usb_DevCount]
+    cmp  ebx, [Usb_usbPri64+120]
     jae  .Usb_Mount_done
     cmp  r13d, 4
     jae  .Usb_Mount_done
@@ -1571,7 +1549,7 @@ public asm methode Mount(solid work, solid temp, solid value, solid unit, focus 
     inc  ebx
     jmp  .Usb_Mount_loop
 .Usb_Mount_done:
-    mov  [Usb_Mounted], r13
+    mov  [Usb_usbPri64+136], r13
     test r13d, r13d
     jz   .Usb_Mount_ok
     lea  rax, [Usb_DiskRead]
@@ -1603,7 +1581,7 @@ public asm methode Mount(solid work, solid temp, solid value, solid unit, focus 
 
 // Rw (intern): eax = Laufwerk (0xE0 ...), ecx = 0x28 (lesen) oder 0x2A (schreiben); r14 = Sektor, r15 = Puffer, rbx = Zahl der Sektoren.
 // Carry = 1: fertig, r12 = 0. Carry = 0: r12 = Fehlercode. Rettet alle Register außer rax, rcx, rdx, rsi, rdi, r11, r12.
-private asm methode Rw(solid base, solid work, solid temp, solid value, solid unit, focus counter){
+private asm methode Rw(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin){
     push r8
     push r9
     push r10
@@ -1612,7 +1590,7 @@ private asm methode Rw(solid base, solid work, solid temp, solid value, solid un
     push r15
     push rbx
     sub  eax, 0xE0
-    cmp  eax, [Usb_Mounted]
+    cmp  eax, [Usb_usbPri64+136]
     jae  .Usb_Rw_nodrv
     lea  rdx, [Usb_DiskMap]
     movzx eax, byte [rdx + rax]
@@ -1640,7 +1618,7 @@ private asm methode Rw(solid base, solid work, solid temp, solid value, solid un
     mov  [Usb_Cdb + 2], eax             ; Sektor, Big Endian
     mov  [Usb_Cdb + 7], ch
     mov  [Usb_Cdb + 8], cl              ; Anzahl, Big Endian
-    mov  qword [Usb_CdbLen], 10
+    mov  qword [Usb_usbPri64+128], 10
     mov  rsi, r15
     mov  edi, ecx
     shl  edi, 9
@@ -1694,7 +1672,7 @@ private asm methode DiskWrite(_){
 }
 private asm methode DiskInfo(focus value, focus counter){
     sub  eax, 0xE0
-    cmp  eax, [Usb_Mounted]
+    cmp  eax, [Usb_usbPri64+136]
     jae  .Usb_DiskInfo_fail
     lea  rdx, [Usb_DiskMap]
     movzx eax, byte [rdx + rax]
@@ -1784,8 +1762,8 @@ private asm methode KbEmit(_){
 
 // KbHook (intern): wird von Keyboard.TryKey über den Zeiger bei 0x4CA0 aufgerufen. Holt fertige Tastenberichte, wandelt die
 // Änderungen in Scancodes um und gibt dem Controller das nächste Transfer-TRB. Sichert alle Register außer rax.
-private asm methode KbHook(solid work, solid value, solid unit, solid counter){
-    cmp  qword [Usb_KbSlot], 0
+private asm methode KbHook(keep work, keep value, keep unit, keep counter, keep item, keep admin){
+    cmp  qword [Usb_usbPri64+144], 0
     je   .Usb_KbHook_quit
     push rbx
     push rcx
@@ -1798,17 +1776,17 @@ private asm methode KbHook(solid work, solid value, solid unit, solid counter){
     push r11
     push r12
     push r13
-    mov  byte [Usb_EvNoWait], 1
+    mov  byte [Usb_usbPri8+2], 1
     call Usb_Event
-    mov  byte [Usb_EvNoWait], 0
-    cmp  byte [Usb_KbDone], 0
+    mov  byte [Usb_usbPri8+2], 0
+    cmp  byte [Usb_usbPri8+0], 0
     je   .Usb_KbHook_out
-    mov  byte [Usb_KbDone], 0
-    mov  r9, [Usb_KbDev]
+    mov  byte [Usb_usbPri8+0], 0
+    mov  r9, [Usb_usbPri64+160]
     mov  r8, [r9 + 48]
     add  r8, 0x200                      ; aktueller Bericht
     lea  rdi, [Usb_KbPrev]
-    movzx eax, byte [Usb_KbCC]
+    movzx eax, byte [Usb_usbPri8+1]
     cmp  eax, 1
     je   .Usb_KbHook_good
     cmp  eax, 13
@@ -1885,7 +1863,7 @@ private asm methode KbHook(solid work, solid value, solid unit, solid counter){
     mov  edx, 8
     mov  ecx, 0x424                     ; Normal-TRB, IOC und ISP
     call Usb_Put
-    mov  rdi, [Usb_DbBase]
+    mov  rdi, [Usb_usbPri64+80]
     mov  ecx, [r9]
     mov  eax, [r9 + 96]
     mov  [rdi + rcx * 4], eax
@@ -1907,7 +1885,7 @@ private asm methode KbHook(solid work, solid value, solid unit, solid counter){
 
 // Kb1 (intern): richtet die Tastatur r9 ein: Interrupt-Endpunkt anlegen, Konfiguration setzen, Boot-Protokoll wählen, ersten Transfer
 // anstoßen. Carry = 1: läuft.
-private asm methode Kb1(solid work, solid unit){
+private asm methode Kb1(keep work, keep unit, item, admin){
     push rbx
     mov  rbx, [r9 + 40]
     movzx eax, byte [r9 + 31]
@@ -1941,7 +1919,7 @@ private asm methode Kb1(solid work, solid unit){
     shl  eax, cl
     or   eax, 1
     mov  [rdi + 4], eax                 ; Add: Slot und Interrupt-In
-    mov  rsi, [Usb_Cs]
+    mov  rsi, [Usb_usbPri64+72]
     mov  eax, [r9 + 96]
     shl  eax, 27
     mov  edx, [r9 + 8]
@@ -2025,18 +2003,18 @@ private asm methode Kb1(solid work, solid unit){
     add  rdx, 0x200
     mov  qword [rdx], 0
     mov  qword [Usb_KbPrev], 0
-    mov  byte [Usb_KbDone], 0
+    mov  byte [Usb_usbPri8+0], 0
     mov  eax, [r9]
-    mov  [Usb_KbSlot], rax
+    mov  [Usb_usbPri64+144], rax
     mov  eax, [r9 + 96]
-    mov  [Usb_KbDci], rax
-    mov  [Usb_KbDev], r9
+    mov  [Usb_usbPri64+152], rax
+    mov  [Usb_usbPri64+160], r9
     mov  rsi, [r9 + 80]
     mov  rax, rdx
     mov  edx, 8
     mov  ecx, 0x424
     call Usb_Put
-    mov  rdi, [Usb_DbBase]
+    mov  rdi, [Usb_usbPri64+80]
     mov  ecx, [r9]
     mov  eax, [r9 + 96]
     mov  [rdi + rcx * 4], eax
@@ -2053,18 +2031,18 @@ private asm methode Kb1(solid work, solid unit){
 // (Bibliothek Keyboard importieren; Layout, Shift und AltGr wie bei PS/2). Aufrufen nach Scan.
 // Carry = 1: $counter (r12) = Nummer des Geräts. Carry = 0: $counter = 6 (Scan lief nicht), 10 (keine Tastatur), 11 (Einrichten schlug fehl).
 // Es gibt keine Tastenwiederholung, und eine zweite Tastatur wird nicht bedient. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
-public asm methode KeyStart(solid work, solid value, solid unit, focus counter){
+public asm methode KeyStart(keep work, keep value, keep unit, focus counter){
     push rbx
     push r8
     push r9
     push r10
-    cmp  qword [Usb_Started], 0
+    cmp  qword [Usb_usbPri64+112], 0
     je   .Usb_KeyStart_e6
-    cmp  qword [Usb_KbSlot], 0
+    cmp  qword [Usb_usbPri64+144], 0
     jne  .Usb_KeyStart_again
     xor  ebx, ebx
 .Usb_KeyStart_loop:
-    cmp  ebx, [Usb_DevCount]
+    cmp  ebx, [Usb_usbPri64+120]
     jae  .Usb_KeyStart_e10
     mov  eax, ebx
     shl  eax, 7

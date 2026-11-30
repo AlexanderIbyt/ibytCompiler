@@ -21,7 +21,7 @@ Gueltig fuer Jahr 1 bis 9999. Sekunden vor 1970 (negative Werte) sind nicht vorg
 
 ## Methoden
 
-### `Time.Now(_)`
+### `Time.Now(_, item, admin)`
 
 *asm-Methode*
 
@@ -29,7 +29,7 @@ Gueltig fuer Jahr 1 bis 9999. Sekunden vor 1970 (negative Werte) sind nicht vorg
 Now: Sekunden seit 1970-01-01 UTC. out: _ = Sekunden.
 ```
 
-### `Time.NowMs(_)`
+### `Time.NowMs(_, item, admin)`
 
 *asm-Methode*
 
@@ -37,7 +37,7 @@ Now: Sekunden seit 1970-01-01 UTC. out: _ = Sekunden.
 NowMs: Millisekunden seit 1970-01-01 UTC. out: _ = ms.
 ```
 
-### `Time.Monotonic(_)`
+### `Time.Monotonic(_, item, admin)`
 
 *asm-Methode*
 
@@ -45,7 +45,7 @@ NowMs: Millisekunden seit 1970-01-01 UTC. out: _ = ms.
 Monotonic: Millisekunden einer Uhr, die nie zurueckspringt (Zeitmessung, Frames). out: _ = ms seit einem festen Punkt.
 ```
 
-### `Time.SleepMs(_, solid value)`
+### `Time.SleepMs(_, keep value, item, admin)`
 
 *asm-Methode*
 
@@ -53,7 +53,7 @@ Monotonic: Millisekunden einer Uhr, die nie zurueckspringt (Zeitmessung, Frames)
 SleepMs: wartet $value Millisekunden.
 ```
 
-### `Time.ToDate(_, solid base, solid value)`
+### `Time.ToDate(_, keep base, keep value)`
 
 *asm-Methode*
 
@@ -61,7 +61,7 @@ SleepMs: wartet $value Millisekunden.
 ToDate: zerlegt Unix-Sekunden. in: $value = Sekunden, $pBase = int16-Feld[8]. Fuellt alle 8 Eintraege.
 ```
 
-### `Time.FromDate(_, solid base)`
+### `Time.FromDate(_, keep base)`
 
 *asm-Methode*
 
@@ -69,7 +69,7 @@ ToDate: zerlegt Unix-Sekunden. in: $value = Sekunden, $pBase = int16-Feld[8]. Fu
 FromDate: Gegenstueck zu ToDate. in: $pBase = int16-Feld[8] (Jahr, Monat, Tag, Stunde, Minute, Sekunde). out: _ = Unix-Sekunden.
 ```
 
-### `Time.IsLeap(_, solid work)`
+### `Time.IsLeap(_, keep work)`
 
 *asm-Methode*
 
@@ -77,7 +77,7 @@ FromDate: Gegenstueck zu ToDate. in: $pBase = int16-Feld[8] (Jahr, Monat, Tag, S
 IsLeap: Carry = $work (Jahr) ist ein Schaltjahr.
 ```
 
-### `Time.DaysInMonth(_, solid work, solid index)`
+### `Time.DaysInMonth(_, keep work, keep index)`
 
 *asm-Methode*
 
@@ -85,7 +85,7 @@ IsLeap: Carry = $work (Jahr) ist ein Schaltjahr.
 DaysInMonth: in: $work = Jahr, $index = Monat 1..12. out: _ = Anzahl Tage (0 bei ungueltigem Monat).
 ```
 
-### `Time.DayName(_, solid work)`
+### `Time.DayName(_, keep work)`
 
 *asm-Methode*
 
@@ -93,7 +93,7 @@ DaysInMonth: in: $work = Jahr, $index = Monat 1..12. out: _ = Anzahl Tage (0 bei
 DayName: in: $work = Wochentag 0 (Montag) .. 6. out: _ = Zeiger auf den Namen (0-terminiert, "?" bei ungueltig).
 ```
 
-### `Time.DayNameShort(_, solid work)`
+### `Time.DayNameShort(_, keep work)`
 
 *asm-Methode*
 
@@ -101,7 +101,7 @@ DayName: in: $work = Wochentag 0 (Montag) .. 6. out: _ = Zeiger auf den Namen (0
 DayNameShort: wie DayName, zweistellig (Mo, Di, ...).
 ```
 
-### `Time.MonthName(_, solid work)`
+### `Time.MonthName(_, keep work)`
 
 *asm-Methode*
 
@@ -109,7 +109,7 @@ DayNameShort: wie DayName, zweistellig (Mo, Di, ...).
 MonthName: in: $work = Monat 1..12. out: _ = Zeiger auf den Namen ("?" bei ungueltig).
 ```
 
-### `Time.MonthNameShort(_, solid work)`
+### `Time.MonthNameShort(_, keep work)`
 
 *asm-Methode*
 
@@ -117,7 +117,7 @@ MonthName: in: $work = Monat 1..12. out: _ = Zeiger auf den Namen ("?" bei ungue
 MonthNameShort: wie MonthName, dreistellig (Jan, Feb, Mär, ...).
 ```
 
-### `Time.Format(_, solid base, solid temp, solid work)`
+### `Time.Format(_, keep base, keep temp, keep work, admin)`
 
 *asm-Methode*
 
@@ -126,7 +126,7 @@ Format: schreibt ein Datum als Text. in: $pBase = Zielpuffer (mind. 20 Byte), $p
 out: _ = Laenge ohne die abschliessende 0. Bei ungueltigem Format: leerer Text.
 ```
 
-### `Time.FormatDuration(_, solid base, solid value)`
+### `Time.FormatDuration(_, keep base, keep value, item, admin)`
 
 *asm-Methode*
 
@@ -135,3 +135,33 @@ FormatDuration: Dauer als H:MM:SS (Stunden ohne Obergrenze). in: $pBase = Zielpu
 out: _ = Laenge ohne die abschliessende 0.
 ```
 
+## Beispiel
+
+```
+import <Basic.ibyt>
+import <Time.ibyt>
+
+public int16 Date[8]
+
+Start{
+    // 2000-03-01 00:00:00 UTC = 951868800 Sekunden
+    $pBase@Fields: Date
+    $value@Seconds: 951868800
+    prepare $base@Fields, $value@Seconds
+    call Time.ToDate(_, keep base, keep value)
+
+    $base@Number: Date[0]              // Jahr
+    prepare $base@Number
+    call Basic.PrintInt(keep base, item, admin)         // 2000
+
+    $work@Year: 2000
+    prepare $work@Year
+    call Time.IsLeap(_, keep work)
+    goto_flag not_carry KeinSchaltjahr
+    $pBase@Text: " Schaltjahr\n"
+    prepare $base@Text
+    call Basic.Print(keep base, item, admin)
+
+    ->KeinSchaltjahr->
+}
+```

@@ -114,3 +114,38 @@ Wartet auf eine Taste. $base = Zeichen (1..255) oder Sondertaste (ab 256, KB_...
 Verändert: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
+
+
+### `Keyboard.IsDown`
+
+*asm-Methode*
+
+```text
+IsDown: $base = Scancode → Carry = 1: die Taste ist gerade gedrückt. Erweiterte Tasten (Pfeile, Pos1, Ende, ...) haben +128:
+Pfeil links 203, rechts 205, hoch 200, runter 208. Leertaste 57, Esc 1, Enter 28, P 25.
+Der Zustand wird von TryKey nachgeführt (auch bei USB-Tastaturen): Die Spielschleife muss TryKey (oder Game.Poll) jedes Bild aufrufen. Verändert: rax.
+```
+
+### `Keyboard.RawNext(_, focus base, focus counter)`
+
+*asm-Methode*
+
+```text
+Fehlersuche: holt das naechste rohe Byte der Tastatur ohne jede Auswertung (kein Shift, kein Zeichen, keine Prefix-Behandlung).
+Quelle wie TryKey: zuerst der USB-Ring, dann der PS/2-Controller. Carry = 1: $base = Byte, $counter = 1 wenn es vom Maus-Kanal (Touchpad) kam, sonst 0.
+Carry = 0: nichts da. Nicht zusammen mit TryKey benutzen (beide leeren denselben Puffer). Benutzt von apps/keylog.
+```
+
+### `Keyboard.Raw`
+
+*asm-Methode*
+
+```text
+Fehlersuche: $base = 0..7 liefert das n-te letzte rohe Byte, das TryKey gelesen hat (0 = neuestes); $base = 8 die Zahl der verworfenen Maus-Bytes.
+TryKey fuehrt dafuer einen Ring von acht Bytes (Feld RawPos in keyboardPri8, Offset 7). Input.Sample liest diesen Stand, um zu sehen, ob noch Bytes ankommen.
+```
+
+## Erkenntnisse von echter Hardware (Notebook, PS/2)
+
+- Das Loslassen kommt als eigenes Byte an (links: `E0 4B` Druck und Wiederholung, `E0 CB` Loslassen). Es geht nur verloren, wenn der Controller nicht gründlich geleert wird.
+- Der Controller liefert ein Byte etwa je 1 ms. Ein Leseschritt, der nur aufhört, wenn gerade nichts bereitliegt, holt pro Bild nur ein bis zwei Bytes ab; beim Halten (etwa 60 Byte je Sekunde) entsteht ein Rückstau, der nach dem Loslassen nachläuft. Spiele sollten `Input.Sample` benutzen, das nach jedem Byte kurz auf das nächste wartet.

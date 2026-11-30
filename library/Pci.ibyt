@@ -5,9 +5,9 @@
 // Verfahren:  Zugriffsmechanismus 1: Adresse nach Port 0xCF8, Daten über Port 0xCFC. Eine Geräteadresse ist eine Zahl
 //             (Bus << 16) | (Gerät << 11) | (Funktion << 8) | Register; das Register ist ein Vielfaches von 4 (ein dword).
 //             Find geht die Busse 0 bis 255, Geräte 0 bis 31, Funktionen 0 bis 7 durch.
-// Benutzen:   prepare $base: Adresse call Pci.Read(solid base, focus counter)            → $counter = dword aus dem Konfigurationsraum
-//             prepare $base: Adresse, $work: Wert call Pci.Write(solid base, solid work)
-//             prepare $base: Klasse, $work: Nummer call Pci.Find(solid base, solid work, solid value, solid unit, focus counter)   → Carry = 1: $counter = Adresse (Register 0) des Geräts
+// Benutzen:   prepare $base: Adresse call Pci.Read(keep base, focus counter)            → $counter = dword aus dem Konfigurationsraum
+//             prepare $base: Adresse, $work: Wert call Pci.Write(keep base, keep work)
+//             prepare $base: Klasse, $work: Nummer call Pci.Find(keep base, keep work, keep value, keep unit, focus counter, item, admin)   → Carry = 1: $counter = Adresse (Register 0) des Geräts
 //                                                          Carry = 0: es gibt kein Gerät mit dieser Nummer
 //             Klasse: (Klassencode << 16) | (Unterklasse << 8) | Programmierschnittstelle, zum Beispiel 0x0C0330 für xHCI
 //             (USB 3). Nummer 0 ist das erste Gerät, 1 das zweite usw.
@@ -17,7 +17,7 @@ needs ibyt_bare
 
 // Read: $base = Adresse → $counter (r12) = dword. $base bleibt erhalten. Verändert: rax, rdx, r12.
 prepare $base@Address
-public asm methode Read(solid base, focus counter){
+public asm methode Read(keep base, focus counter){
     mov  eax, r14d
     and  eax, 0x00FFFFFC
     or   eax, 0x80000000
@@ -31,7 +31,7 @@ public asm methode Read(solid base, focus counter){
 
 // Write: $base = Adresse, $work = Wert (dword). Verändert: rax, rdx.
 prepare $base@Address, $work@Value
-public asm methode Write(solid base, solid work){
+public asm methode Write(keep base, keep work){
     mov  eax, r14d
     and  eax, 0x00FFFFFC
     or   eax, 0x80000000
@@ -46,7 +46,7 @@ public asm methode Write(solid base, solid work){
 // Find: $base = Klasse, $work = Nummer → Carry = 1: $counter (r12) = Adresse des Geräts. Carry = 0: keines.
 // $base und $work bleiben erhalten. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
 prepare $base@Class, $work@Number
-public asm methode Find(solid base, solid work, solid value, solid unit, focus counter){
+public asm methode Find(keep base, keep work, keep value, keep unit, focus counter, item, admin){
     push r8
     push r9
     mov  r9, rbx                        ; r9 = noch zu überspringende Treffer

@@ -1,0 +1,431 @@
+// Sha256.ibyt - SHA-256 and password hashing (PBKDF2-HMAC-SHA256) (version 0.1).
+//
+// Purpose:    Turn a text into a fixed 32 byte fingerprint that cannot be turned back (Hash), and turn a password into
+//             a key that is expensive to guess (Pbkdf2). Passwords are stored as such a key and never as plain text.
+// Procedure:  SHA-256 as in FIPS 180-4: the data is cut into blocks of 64 bytes, each block is mixed into 8 words of
+//             state in 64 rounds. PBKDF2 (RFC 8018) repeats HMAC-SHA256 many times; the inner and the outer state of the
+//             HMAC are computed only once, so one repetition costs just two blocks.
+// Using:      import <Basic.ibyt>, <Sha256.ibyt>
+//
+//             prepare $base@Data: Text, $temp@Out: Puffer, $work@Length: 11 call Sha256.Hash(=)
+//                 → the 32 bytes of the fingerprint stand in Puffer (data may be any bytes, any length)
+//
+//             sha256Pub64.SaltLen: 16          (the salt: 1 to 51 bytes, best random and different for every user)
+//             sha256Pub64.Iter: 120000         (how many repetitions; more = slower for attackers and for you)
+//             prepare $base@Password: Pw, $temp@Salt: Salt, $work@Length: PwLen call Sha256.Pbkdf2(=)
+//                 → the 32 byte key stands in Sha256.Key
+// Limits:     the salt can have at most 51 bytes; a password of any length is allowed (over 64 bytes it is hashed first).
+
+public int64 sha256Pub64{ SaltLen: 16, Iter: 100000 }
+public byte Key[32]                     // result of Pbkdf2
+
+// Writes the 8 start words of SHA-256 to [rdi]. rdi stays.
+private asm methode InitState(_, item, admin){
+    mov    dword [rdi+0], 0x6a09e667
+    mov    dword [rdi+4], 0xbb67ae85
+    mov    dword [rdi+8], 0x3c6ef372
+    mov    dword [rdi+12], 0xa54ff53a
+    mov    dword [rdi+16], 0x510e527f
+    mov    dword [rdi+20], 0x9b05688c
+    mov    dword [rdi+24], 0x1f83d9ab
+    mov    dword [rdi+28], 0x5be0cd19
+    ret
+}
+
+// One block of 64 bytes at [rsi] is mixed into the 8 state words at [rdi]. rsi and rdi stay.
+private asm methode Compress(_, item, admin){
+    push   rbx
+    push   rbp
+    push   r8
+    push   r9
+    push   r10
+    push   r11
+    push   r12
+    push   r13
+    push   r14
+    push   r15
+    sub    rsp, 280                 ; [rsp+0..255] the 64 words W, [rsp+256] state pointer, [rsp+264] block pointer
+    mov    [rsp+256], rdi
+    mov    [rsp+264], rsi
+    xor    ecx, ecx
+.Sha256_Compress_load:
+    mov    eax, [rsi+rcx*4]
+    bswap  eax
+    mov    [rsp+rcx*4], eax
+    inc    ecx
+    cmp    ecx, 16
+    jb     .Sha256_Compress_load
+.Sha256_Compress_extend:
+    mov    eax, [rsp+rcx*4-8]       ; W[i-2]
+    mov    edx, eax
+    ror    edx, 17
+    mov    ebx, eax
+    ror    ebx, 19
+    xor    edx, ebx
+    shr    eax, 10
+    xor    edx, eax                 ; edx = small sigma 1
+    mov    eax, [rsp+rcx*4-60]      ; W[i-15]
+    mov    ebx, eax
+    ror    ebx, 7
+    mov    esi, eax
+    ror    esi, 18
+    xor    ebx, esi
+    shr    eax, 3
+    xor    ebx, eax                 ; ebx = small sigma 0
+    add    edx, ebx
+    add    edx, [rsp+rcx*4-28]      ; W[i-7]
+    add    edx, [rsp+rcx*4-64]      ; W[i-16]
+    mov    [rsp+rcx*4], edx
+    inc    ecx
+    cmp    ecx, 64
+    jb     .Sha256_Compress_extend
+    mov    rdi, [rsp+256]
+    mov    r8d,  [rdi]
+    mov    r9d,  [rdi+4]
+    mov    r10d, [rdi+8]
+    mov    r11d, [rdi+12]
+    mov    r12d, [rdi+16]
+    mov    r13d, [rdi+20]
+    mov    r14d, [rdi+24]
+    mov    r15d, [rdi+28]
+    lea    rdi, [rel .Sha256_Compress_K]
+    xor    ecx, ecx
+.Sha256_Compress_round:
+    mov    eax, r12d                ; big sigma 1 of e
+    ror    eax, 6
+    mov    edx, r12d
+    ror    edx, 11
+    xor    eax, edx
+    mov    edx, r12d
+    ror    edx, 25
+    xor    eax, edx
+    mov    edx, r12d                ; choose: (e and f) xor (not e and g)
+    and    edx, r13d
+    mov    ebx, r12d
+    not    ebx
+    and    ebx, r14d
+    xor    edx, ebx
+    add    eax, edx
+    add    eax, r15d
+    add    eax, [rdi+rcx*4]
+    add    eax, [rsp+rcx*4]         ; eax = T1
+    mov    ebx, r8d                 ; majority of a, b, c
+    and    ebx, r9d
+    mov    esi, r8d
+    or     esi, r9d
+    and    esi, r10d
+    or     ebx, esi
+    mov    edx, r8d                 ; big sigma 0 of a
+    ror    edx, 2
+    mov    esi, r8d
+    ror    esi, 13
+    xor    edx, esi
+    mov    esi, r8d
+    ror    esi, 22
+    xor    edx, esi
+    add    edx, ebx                 ; edx = T2
+    mov    r15d, r14d
+    mov    r14d, r13d
+    mov    r13d, r12d
+    mov    r12d, r11d
+    add    r12d, eax
+    mov    r11d, r10d
+    mov    r10d, r9d
+    mov    r9d, r8d
+    mov    r8d, eax
+    add    r8d, edx
+    inc    ecx
+    cmp    ecx, 64
+    jb     .Sha256_Compress_round
+    mov    rdi, [rsp+256]
+    add    [rdi],    r8d
+    add    [rdi+4],  r9d
+    add    [rdi+8],  r10d
+    add    [rdi+12], r11d
+    add    [rdi+16], r12d
+    add    [rdi+20], r13d
+    add    [rdi+24], r14d
+    add    [rdi+28], r15d
+    mov    rsi, [rsp+264]
+    add    rsp, 280
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r12
+    pop    r11
+    pop    r10
+    pop    r9
+    pop    r8
+    pop    rbp
+    pop    rbx
+    ret
+align 4
+.Sha256_Compress_K:
+    dd 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5
+    dd 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5
+    dd 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3
+    dd 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174
+    dd 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc
+    dd 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da
+    dd 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7
+    dd 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967
+    dd 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13
+    dd 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85
+    dd 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3
+    dd 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070
+    dd 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5
+    dd 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3
+    dd 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208
+    dd 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+}
+
+// Fingerprint of any data. $base = data, $work = length, $temp = place for the 32 bytes.
+prepare $base@Data, $temp@Out, $work@Length
+public asm methode Hash(_, keep base, keep temp, keep work, item, admin){
+    push   rbx
+    push   rbp
+    push   r8
+    push   r9
+    push   r10
+    push   r11
+    push   r12
+    push   r13
+    push   r14
+    push   r15
+    sub    rsp, 192                 ; [rsp+0] state, [rsp+32] tail of 2 blocks, [rsp+160] out, [rsp+168] remaining, [rsp+176] bits
+    mov    rbp, rsp
+    mov    [rbp+160], r15
+    mov    [rbp+168], rbx
+    lea    rax, [rbx*8]
+    mov    [rbp+176], rax
+    mov    rsi, r14
+    lea    rdi, [rbp]
+    call   Sha256_InitState
+.Sha256_Hash_full:
+    cmp    qword [rbp+168], 64
+    jb     .Sha256_Hash_tail
+    lea    rdi, [rbp]
+    call   Sha256_Compress
+    add    rsi, 64
+    sub    qword [rbp+168], 64
+    jmp    .Sha256_Hash_full
+.Sha256_Hash_tail:
+    lea    rdi, [rbp+32]
+    mov    ecx, 16
+    xor    eax, eax
+    rep stosq
+    lea    rdi, [rbp+32]
+    mov    rcx, [rbp+168]
+    rep movsb
+    mov    byte [rdi], 0x80
+    mov    rax, [rbp+176]
+    bswap  rax
+    cmp    qword [rbp+168], 56
+    jb     .Sha256_Hash_one
+    mov    [rbp+32+120], rax
+    lea    rsi, [rbp+32]
+    lea    rdi, [rbp]
+    call   Sha256_Compress
+    lea    rsi, [rbp+96]
+    lea    rdi, [rbp]
+    call   Sha256_Compress
+    jmp    .Sha256_Hash_out
+.Sha256_Hash_one:
+    mov    [rbp+32+56], rax
+    lea    rsi, [rbp+32]
+    lea    rdi, [rbp]
+    call   Sha256_Compress
+.Sha256_Hash_out:
+    mov    rdi, [rbp+160]
+    xor    ecx, ecx
+.Sha256_Hash_copy:
+    mov    eax, [rbp+rcx*4]
+    bswap  eax
+    mov    [rdi+rcx*4], eax
+    inc    ecx
+    cmp    ecx, 8
+    jb     .Sha256_Hash_copy
+    add    rsp, 192
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r12
+    pop    r11
+    pop    r10
+    pop    r9
+    pop    r8
+    pop    rbp
+    pop    rbx
+    ret
+}
+
+// Password key: PBKDF2-HMAC-SHA256 with 32 bytes of result in Key.
+// $base = password, $work = its length, $temp = salt (length in sha256Pub64.SaltLen), repetitions in sha256Pub64.Iter.
+prepare $base@Password, $temp@Salt, $work@Length
+public asm methode Pbkdf2(_, keep base, keep temp, keep work, item, admin){
+    push   rbx
+    push   rbp
+    push   r8
+    push   r9
+    push   r10
+    push   r11
+    push   r12
+    push   r13
+    push   r14
+    push   r15
+    sub    rsp, 320                 ; IS 0, OS 32, T 64, U 96, S 128, BLK 160, KEYB 224, [288] counter, [296] salt
+    mov    rbp, rsp
+    mov    [rbp+296], r15
+    lea    rdi, [rbp+224]
+    mov    ecx, 8
+    xor    eax, eax
+    rep stosq
+    cmp    rbx, 64
+    ja     .Sha256_Pbkdf2_long
+    mov    rsi, r14
+    lea    rdi, [rbp+224]
+    mov    rcx, rbx
+    rep movsb
+    jmp    .Sha256_Pbkdf2_keyok
+.Sha256_Pbkdf2_long:
+    lea    r15, [rbp+224]
+    call   Sha256_Hash
+.Sha256_Pbkdf2_keyok:
+    lea    rdi, [rbp]
+    call   Sha256_InitState
+    xor    ecx, ecx
+.Sha256_Pbkdf2_ipad:
+    mov    al, [rbp+224+rcx]
+    xor    al, 0x36
+    mov    [rbp+160+rcx], al
+    inc    ecx
+    cmp    ecx, 64
+    jb     .Sha256_Pbkdf2_ipad
+    lea    rsi, [rbp+160]
+    lea    rdi, [rbp]
+    call   Sha256_Compress
+    lea    rdi, [rbp+32]
+    call   Sha256_InitState
+    xor    ecx, ecx
+.Sha256_Pbkdf2_opad:
+    mov    al, [rbp+224+rcx]
+    xor    al, 0x5c
+    mov    [rbp+160+rcx], al
+    inc    ecx
+    cmp    ecx, 64
+    jb     .Sha256_Pbkdf2_opad
+    lea    rsi, [rbp+160]
+    lea    rdi, [rbp+32]
+    call   Sha256_Compress
+    ; first round: block = salt, 00 00 00 01, padding, length (64 + salt + 4) * 8
+    lea    rdi, [rbp+160]
+    mov    ecx, 8
+    xor    eax, eax
+    rep stosq
+    mov    rsi, [rbp+296]
+    lea    rdi, [rbp+160]
+    mov    rcx, [Sha256_sha256Pub64]
+    rep movsb
+    mov    dword [rdi], 0x01000000
+    mov    byte [rdi+4], 0x80
+    mov    rax, [Sha256_sha256Pub64]
+    add    rax, 68
+    shl    rax, 3
+    bswap  rax
+    mov    [rbp+160+56], rax
+    lea    rsi, [rbp]
+    lea    rdi, [rbp+128]
+    mov    ecx, 8
+    rep movsd
+    lea    rsi, [rbp+160]
+    lea    rdi, [rbp+128]
+    call   Sha256_Compress
+    call   .Sha256_Pbkdf2_outer
+    xor    ecx, ecx
+.Sha256_Pbkdf2_first:
+    mov    eax, [rbp+128+rcx*4]
+    mov    [rbp+96+rcx*4], eax
+    mov    [rbp+64+rcx*4], eax
+    inc    ecx
+    cmp    ecx, 8
+    jb     .Sha256_Pbkdf2_first
+    mov    rax, [Sha256_sha256Pub64+8]
+    cmp    rax, 1
+    jbe    .Sha256_Pbkdf2_done
+    dec    rax
+    mov    [rbp+288], rax
+.Sha256_Pbkdf2_iter:
+    lea    rsi, [rbp+96]
+    call   .Sha256_Pbkdf2_pad
+    lea    rsi, [rbp]
+    lea    rdi, [rbp+128]
+    mov    ecx, 8
+    rep movsd
+    lea    rsi, [rbp+160]
+    lea    rdi, [rbp+128]
+    call   Sha256_Compress
+    call   .Sha256_Pbkdf2_outer
+    xor    ecx, ecx
+.Sha256_Pbkdf2_mix:
+    mov    eax, [rbp+128+rcx*4]
+    mov    [rbp+96+rcx*4], eax
+    xor    [rbp+64+rcx*4], eax
+    inc    ecx
+    cmp    ecx, 8
+    jb     .Sha256_Pbkdf2_mix
+    dec    qword [rbp+288]
+    jnz    .Sha256_Pbkdf2_iter
+.Sha256_Pbkdf2_done:
+    lea    rdi, [Sha256_Key]
+    xor    ecx, ecx
+.Sha256_Pbkdf2_result:
+    mov    eax, [rbp+64+rcx*4]
+    bswap  eax
+    mov    [rdi+rcx*4], eax
+    inc    ecx
+    cmp    ecx, 8
+    jb     .Sha256_Pbkdf2_result
+    add    rsp, 320
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r12
+    pop    r11
+    pop    r10
+    pop    r9
+    pop    r8
+    pop    rbp
+    pop    rbx
+    ret
+; block BLK = the 8 words at [rsi] as bytes, then 0x80, zeros, and the length 768 bits (64 + 32 bytes)
+.Sha256_Pbkdf2_pad:
+    lea    rdi, [rbp+160]
+    xor    ecx, ecx
+.Sha256_Pbkdf2_padw:
+    mov    eax, [rsi+rcx*4]
+    bswap  eax
+    mov    [rdi+rcx*4], eax
+    inc    ecx
+    cmp    ecx, 8
+    jb     .Sha256_Pbkdf2_padw
+    xor    eax, eax
+    mov    [rbp+192], rax
+    mov    [rbp+200], rax
+    mov    [rbp+208], rax
+    mov    [rbp+216], rax
+    mov    byte [rbp+192], 0x80
+    mov    byte [rbp+222], 3
+    ret
+; second half of one HMAC: the digest in S goes through the outer state; the result stays in S
+.Sha256_Pbkdf2_outer:
+    lea    rsi, [rbp+128]
+    call   .Sha256_Pbkdf2_pad
+    lea    rsi, [rbp+32]
+    lea    rdi, [rbp+128]
+    mov    ecx, 8
+    rep movsd
+    lea    rsi, [rbp+160]
+    lea    rdi, [rbp+128]
+    call   Sha256_Compress
+    ret
+}

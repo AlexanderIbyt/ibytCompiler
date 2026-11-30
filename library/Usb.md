@@ -24,15 +24,15 @@ Verfahren:  Der Controller wird über seinen Registerblock im Speicher (MMIO, Ba
             hält ihn an, setzt ihn zurück (HCRST) und schaltet die Spannung der Anschlüsse ein. Kein Interrupt, alles Polling.
             Warten geschieht mit Zählschleifen über Registerlesen und mit der TSC (rund 20 ms bis 80 ms für das Einschalten).
 Benutzen:   import <Pci.ibyt>  import <Paging.ibyt>  import <Usb.ibyt>      (Bibliotheken binden sich nicht gegenseitig ein)
-            prepare $base: Platz call Paging.MapAll()                  vorher einmal: der Registerblock liegt im oberen Adressraum
-            call Usb.Init()                                    → Carry = 1: $counter = Zahl der Anschlüsse
+            prepare $base: Platz call Paging.MapAll(keep base, focus counter, item, admin)                  vorher einmal: der Registerblock liegt im oberen Adressraum
+            call Usb.Init(keep base, keep work, keep value, keep unit, focus counter, item, admin)                                    → Carry = 1: $counter = Zahl der Anschlüsse
                                                                  Carry = 0: $counter = Fehlercode (siehe unten)
-            prepare $base: Nummer call Usb.Info()                      → Carry = 1: $counter = Wert (Nummern siehe unten)
-            prepare $base: Anschluss call Usb.PortStatus()             → Carry = 1: $counter = PORTSC (Anschluss 1 bis Zahl der Ports)
-            call Usb.Need()                                    → $counter = Bytes, die der Arbeitsbereich für Start haben muss
-            prepare $base: Platz call Usb.Start()                      → Carry = 1: Controller läuft; Carry = 0: $counter = Fehlercode
-            call Usb.Scan()                                    → Carry = 1: $counter = Zahl der erkannten Geräte (höchstens 4)
-            prepare $base: Gerät, $work: Feld call Usb.DevInfo()        → Carry = 1: $counter = Wert (Felder siehe unten)
+            prepare $base: Nummer call Usb.Info(keep base, focus counter)                      → Carry = 1: $counter = Wert (Nummern siehe unten)
+            prepare $base: Anschluss call Usb.PortStatus(keep base, focus counter)             → Carry = 1: $counter = PORTSC (Anschluss 1 bis Zahl der Ports)
+            call Usb.Need(focus counter)                                    → $counter = Bytes, die der Arbeitsbereich für Start haben muss
+            prepare $base: Platz call Usb.Start(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin)                      → Carry = 1: Controller läuft; Carry = 0: $counter = Fehlercode
+            call Usb.Scan(keep work, keep temp, keep value, keep unit, focus counter, admin)                                    → Carry = 1: $counter = Zahl der erkannten Geräte (höchstens 4)
+            prepare $base: Gerät, $work: Feld call Usb.DevInfo(keep base, keep work, focus counter)        → Carry = 1: $counter = Wert (Felder siehe unten)
             Platz: 4096-ausgerichtete Adresse unter 4 GiB in abgebildetem Speicher, Need() Bytes frei und danach dem
             Treiber vorbehalten (Beispiel: 0x1000000, wenn Paging.MapAll bei 0x800000 liegt).
 Fehlercodes: 1 kein xHCI-Controller gefunden
@@ -65,7 +65,7 @@ Hinweise:   Nach Init ist der Controller angehalten (R/S = 0) und zurückgesetzt
 
 ## Methoden
 
-### `Usb.Init`
+### `Usb.Init(keep base, keep work, keep value, keep unit, focus counter, item, admin)`
 
 *asm-Methode*
 
@@ -74,7 +74,7 @@ Init: findet den ersten xHCI-Controller, übernimmt, resettet ihn und schaltet d
 Carry = 1: $counter (r12) = Zahl der Anschlüsse. Carry = 0: $counter = Fehlercode. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
-### `Usb.Info`
+### `Usb.Info(keep base, focus counter)`
 
 *asm-Methode*
 
@@ -83,7 +83,7 @@ Info: $base = Nummer (0 bis 7, siehe oben) → Carry = 1: $counter (r12) = Wert.
 oder falsche Nummer. Verändert: rax, r12.
 ```
 
-### `Usb.PortStatus`
+### `Usb.PortStatus(keep base, focus counter)`
 
 *asm-Methode*
 
@@ -92,7 +92,7 @@ PortStatus: $base = Anschluss (1 bis Zahl der Ports) → Carry = 1: $counter (r1
 oder Init lief nicht. Verändert: rax, rcx, r12.
 ```
 
-### `Usb.Need`
+### `Usb.Need(focus counter)`
 
 *asm-Methode*
 
@@ -101,7 +101,7 @@ Need: Größe des Arbeitsbereichs für Start → Carry = 1: $counter (r12) = Byt
 Verändert: rax, rcx, r12.
 ```
 
-### `Usb.Start`
+### `Usb.Start(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin)`
 
 *asm-Methode*
 
@@ -110,7 +110,7 @@ Start: $base = Platz (siehe oben) → Carry = 1: Controller läuft. Carry = 0: $
 Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
-### `Usb.Scan`
+### `Usb.Scan(keep work, keep temp, keep value, keep unit, focus counter, admin)`
 
 *asm-Methode*
 
@@ -120,7 +120,7 @@ Carry = 0: $counter = 6 (Start lief nicht). Ruft man Scan erneut auf, beginnt es
 Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
-### `Usb.DevInfo`
+### `Usb.DevInfo(keep base, keep work, focus counter)`
 
 *asm-Methode*
 
@@ -129,18 +129,18 @@ DevInfo: $base = Gerät (0 bis Zahl-1), $work = Feld (0 bis 10, siehe oben) → 
 Carry = 0: falsches Gerät oder Feld. Verändert: rax, rcx, r12.
 ```
 
-### `Usb.Mount`
+### `Usb.Mount(keep work, keep temp, keep value, keep unit, focus counter)`
 
 *asm-Methode*
 
 ```text
 Mount: richtet alle erkannten USB-Speicher (Schnittstelle 08 06 50, Sektorgröße 512) als Laufwerke ein: 0xE0, 0xE1, ...
 Carry = 1: $counter (r12) = Zahl der Laufwerke (0 bis 4). Carry = 0: $counter = 6 (Scan lief nicht).
-Danach gehen Disk.SetDrive(0xE0), Disk.Read, Disk.Write und Disk.Info auf den Stick (Bibliothek Disk importieren).
+Danach gehen Disk.SetDrive(keep base), Disk.Read, Disk.Write und Disk.Info auf den Stick (Bibliothek Disk importieren).
 Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
-### `Usb.Read`, `Usb.Write`
+### `Usb.Read(_)`, `Usb.Write`
 
 *asm-Methoden*
 
@@ -150,7 +150,7 @@ Carry = 1: fertig, $counter = 0. Carry = 0: $counter = 0xAA (kein solches Laufwe
 oder 0x100 + Status beziehungsweise Completion Code des USB-Transfers. Write überschreibt ohne Rückfrage.
 ```
 
-### `Usb.DiskSize`
+### `Usb.DiskSize(_)`
 
 *asm-Methode*
 
@@ -158,7 +158,7 @@ oder 0x100 + Status beziehungsweise Completion Code des USB-Transfers. Write üb
 DiskSize: $index = Laufwerk → Carry = 1: $counter (r12) = Zahl der Sektoren, $value (r8) = 512. Carry = 0: kein solches Laufwerk.
 ```
 
-### `Usb.KeyStart`
+### `Usb.KeyStart(keep work, keep value, keep unit, focus counter)`
 
 *asm-Methode*
 
@@ -183,23 +183,27 @@ import <Pci.ibyt>
 import <Usb.ibyt>
 
 Start{
-    $base: 0x800000
-    call Paging.MapAll()           // der Registerblock des Controllers liegt über 1 GiB
-    call Usb.Init()
+    $base@Space: 0x800000
+    prepare $base@Space
+    call Paging.MapAll(keep base, focus counter, item, admin)    // der Registerblock des Controllers liegt über 1 GiB
+    call Usb.Init(keep base, keep work, keep value, keep unit, focus counter, item, admin)
     goto_flag not_carry Fehler
-    call Usb.Need()
-    $base: 0x1000000               // Arbeitsbereich: Ringe, Kontexte, Puffer
-    call Usb.Start()
+    call Usb.Need(focus counter)
+    $base@Space: 0x1000000                                       // Arbeitsbereich: Ringe, Kontexte, Puffer
+    prepare $base@Space
+    call Usb.Start(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin)
     goto_flag not_carry Fehler
-    call Usb.Scan()
+    call Usb.Scan(keep work, keep temp, keep value, keep unit, focus counter, admin)
     goto_flag not_carry Fehler
-    $base: $counter
-    call BasicBare.PrintInt()      // Zahl der Geräte
+    $base@Number: $counter@Devices
+    prepare $base@Number
+    call BasicBare.PrintInt(keep base, item)                     // Zahl der Geräte
     exit
 
-    ->Fehler
-        $pBase: "kein USB\n"
-        call BasicBare.Print()
+    ->Fehler->
+        $pBase@Text: "kein USB\n"
+        prepare $base@Text
+        call BasicBare.Print(keep base, item)
         exit
 }
 ```

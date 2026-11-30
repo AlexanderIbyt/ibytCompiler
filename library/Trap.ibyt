@@ -4,7 +4,7 @@
 //             Programm dort schreibt (oder liest). Das kostet keine Laufzeit. Der Halt kommt als Ausnahme 1; der ibyt_trap-
 //             Handler zeigt RIP (der Befehl NACH dem Zugriff), DR6, die beobachtete Adresse und alle Register.
 //             Damit findet man in einem Schritt, wer eine Variable zerstoert.
-// Benutzen:   prepare $pBase: Variable, $work: Groesse, $temp: Modus call Trap.Watch(solid base, solid work, solid temp)
+// Benutzen:   prepare $pBase: Variable, $work: Groesse, $temp: Modus call Trap.Watch(keep base, keep work, keep temp, item)
 //                Groesse = 1, 2, 4 oder 8 Byte; die Adresse muss durch die Groesse teilbar sein.
 //                Modus = 1: bei Schreiben halten. Modus = 3: bei Schreiben oder Lesen halten.
 //             → Carry = 1: Watchpoint gesetzt. Carry = 0: Eingabe falsch, alle vier belegt, oder ohne ibyt_trap uebersetzt.
@@ -13,7 +13,7 @@
 // Verändert: rax, rcx, rdx, rsi, r11, DR0 bis DR3, DR6, DR7.
 
 prepare $base@Address, $work@Size, $temp@Mode
-public asm methode Watch(solid base, solid work, solid temp){
+public asm methode Watch(keep base, keep work, keep temp, item){
 %ifdef IBYT_TRAP
 %macro TRAP_WSLOT 1                     ; einen freien Slot suchen und belegen (Slot-Nummer 0 bis 3)
     bt   eax, %1 * 2

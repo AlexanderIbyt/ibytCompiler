@@ -3,33 +3,32 @@
 // Schnittstelle COM1 (Port 0x3F8, 115200 8N1). Gleiche Methodennamen wie Basic:
 // Out, OutLine, Print, PrintChar, PrintInt, PrintFl, PrintFlSigned. Neu: PutChar, WriteBuf, SetColor, Clear.
 // Der Rest (CopyByteMini, CompareByteMini, AtoI, ItoA, ...) ist unveraendert uebernommen.
-// Benutzen:  import <BasicBare.ibyt>   und   call BasicBare.Print(solid base)
+// Benutzen:  import <BasicBare.ibyt>   und   call BasicBare.Print(keep base, item)
 
 needs ibyt_bare
 
 // VGA text colours (4 bit) for SetColor. The attribute is foreground (low nibble) + 16 * background (high nibble).
-// Example: yellow on black =  prepare $work: BasicBare.Vga.Yellow call BasicBare.SetColor(solid work)
+// Example: yellow on black =  prepare $work: BasicBare.Vga.Yellow call BasicBare.SetColor(keep work)
 // For other combinations add the background: white on blue = 0x1F = White + 16 * Blue.
 public enum Vga{
     Black, Blue, Green, Cyan, Red, Magenta, Brown, LightGray,
     DarkGray, LightBlue, LightGreen, LightCyan, LightRed, LightMagenta, Yellow, White
 }
 
-public int32 Cursor: 0          // Zelle 0..1999 im Textbildschirm
-public byte Color: 7            // Attribut (hell grau auf schwarz)
-public byte Inited: 0           // serielle Schnittstelle schon eingerichtet?
+public int32 basicBarePub32{ Cursor: 0 }
+public byte basicBarePub8{ Color: 7, Inited: 0 }
 
 // r14 = Zeichen (unterstes Byte). Schreibt auf Bildschirm und COM1. r14 bleibt erhalten,
 // verändert: rax, rcx, rdx, rsi, rdi, r11. Steuerzeichen: 10 (Zeilenumbruch), 13, 9 (Tab), 8 (Rückschritt: Cursor ein Feld zurück und Zeichen löschen), 7 und 27 werden nicht gezeigt.
 prepare $base@Char
-public asm methode PutChar(solid base){
+public asm methode PutChar(keep base, item, admin){
     mov  r11d, r14d
     and  r11d, 0xFF
 
     ; ── COM1 einmal einrichten: 115200 Baud, 8N1, FIFO an ──
-    cmp  byte [BasicBare_Inited], 0
+    cmp  byte [BasicBare_basicBarePub8+1], 0
     jne  .BasicBare_PutChar_serial
-    mov  byte [BasicBare_Inited], 1
+    mov  byte [BasicBare_basicBarePub8+1], 1
     mov  dx, 0x3F9
     xor  eax, eax
     out  dx, al                     ; Interrupts aus
@@ -82,7 +81,7 @@ public asm methode PutChar(solid base){
 
     ; ── Bildschirm ──
 .BasicBare_PutChar_screen:
-    mov  edi, [BasicBare_Cursor]
+    mov  edi, [BasicBare_basicBarePub32+0]
     cmp  r11b, 8
     je   .BasicBare_PutChar_back
     cmp  r11b, 10
@@ -95,7 +94,7 @@ public asm methode PutChar(solid base){
     je   .BasicBare_PutChar_done
     cmp  r11b, 27
     je   .BasicBare_PutChar_done
-    movzx eax, byte [BasicBare_Color]
+    movzx eax, byte [BasicBare_basicBarePub8+0]
     shl  eax, 8
     or   eax, r11d
     mov  [0xB8000 + rdi * 2], ax
@@ -106,10 +105,10 @@ public asm methode PutChar(solid base){
     test edi, edi
     jz   .BasicBare_PutChar_done    ; ganz oben links: nichts zu loeschen
     dec  edi
-    movzx eax, byte [BasicBare_Color]
+    movzx eax, byte [BasicBare_basicBarePub8+0]
     shl  eax, 8
     or   eax, 32
-    mov  [0xB8000 + rdi * 2], ax    ; Zeichen vor dem Cursor loeschen
+    mov  [0xB8000 + rdi * 2], ax    ; Zeichen vor dem basicBarePub32.Cursor loeschen
     jmp  .BasicBare_PutChar_save
 
 .BasicBare_PutChar_serbs:           ; Terminal: Rueckschritt, Leerzeichen, Rueckschritt
@@ -135,7 +134,7 @@ public asm methode PutChar(solid base){
     jmp  .BasicBare_PutChar_screen
 
 .BasicBare_PutChar_tab:
-    movzx eax, byte [BasicBare_Color]
+    movzx eax, byte [BasicBare_basicBarePub8+0]
     shl  eax, 8
     or   eax, 32
 .BasicBare_PutChar_tabloop:
@@ -147,18 +146,14 @@ public asm methode PutChar(solid base){
     jmp  .BasicBare_PutChar_store
 
 .BasicBare_PutChar_cr:
-    mov  eax, edi
-    xor  edx, edx
-    mov  ecx, 80
-    div  ecx
-    sub  edi, edx                   ; Zeilenanfang
+    imul eax, edi, 52429
+    shr  eax, 22                    ; eax = edi / 80 (Multiplikation statt div, exakt fuer edi < 70000)
+    imul edi, eax, 80               ; Zeilenanfang
     jmp  .BasicBare_PutChar_store
 
 .BasicBare_PutChar_newline:
-    mov  eax, edi
-    xor  edx, edx
-    mov  ecx, 80
-    div  ecx
+    imul eax, edi, 52429
+    shr  eax, 22                    ; eax = edi / 80
     inc  eax
     imul edi, eax, 80               ; Anfang der naechsten Zeile
 
@@ -171,20 +166,20 @@ public asm methode PutChar(solid base){
     mov  ecx, 1920
     cld
     rep  movsw
-    movzx eax, byte [BasicBare_Color]
+    movzx eax, byte [BasicBare_basicBarePub8+0]
     shl  eax, 8
     or   eax, 32
     mov  ecx, 80
     rep  stosw
     mov  edi, 1920
 .BasicBare_PutChar_save:
-    mov  [BasicBare_Cursor], edi
+    mov  [BasicBare_basicBarePub32+0], edi
 .BasicBare_PutChar_done:
     ret
 }
 
 // rsi = Zeiger, rdx = Laenge: gibt die Bytes aus (ersetzt write(1, rsi, rdx)). r14 bleibt erhalten.
-public asm methode WriteBuf(solid base){
+public asm methode WriteBuf(keep base, keep item){
     push r14
 .BasicBare_WriteBuf_loop:
     test rdx, rdx
@@ -205,21 +200,21 @@ public asm methode WriteBuf(solid base){
 
 // $work (rbx) = Attribut: Vordergrund im unteren, Hintergrund im oberen Halbbyte (z. B. 0x1F = weiss auf blau)
 prepare $work@Attribute
-public asm methode SetColor(solid work){
-    mov  [BasicBare_Color], bl
+public asm methode SetColor(keep work){
+    mov  [BasicBare_basicBarePub8+0], bl
     ret
 }
 
 // Bildschirm loeschen, Schreibposition oben links
-public asm methode Clear(_){
-    movzx eax, byte [BasicBare_Color]
+public asm methode Clear(_, admin){
+    movzx eax, byte [BasicBare_basicBarePub8+0]
     shl  eax, 8
     or   eax, 32
     mov  edi, 0xB8000
     mov  ecx, 2000
     cld
     rep  stosw
-    mov  dword [BasicBare_Cursor], 0
+    mov  dword [BasicBare_basicBarePub32+0], 0
     ret
 }
 
@@ -227,13 +222,13 @@ public asm methode Clear(_){
 // (4 Portzugriffe pro Zeichen waeren Verschwendung): vor dem Warten auf eine Eingabe aufrufen.
 // Verändert: rax, rcx, rdx.
 public asm methode ShowCursor(_){
-    mov  ecx, [BasicBare_Cursor]
+    mov  ecx, [BasicBare_basicBarePub32+0]
     mov  dx, 0x3D4
     mov  al, 0x0F
     out  dx, al
     mov  dx, 0x3D5
     mov  al, cl
-    out  dx, al                     ; Cursor-Position, unteres Byte
+    out  dx, al                     ; basicBarePub32.Cursor-Position, unteres Byte
     mov  dx, 0x3D4
     mov  al, 0x0E
     out  dx, al
@@ -245,7 +240,7 @@ public asm methode ShowCursor(_){
 
 // r11 = Zeiger auf den 0-terminierten String, ohne Steuerzeichen-Uebersetzung (dafuer gibt es Print)
 prepare r11
-public asm methode Out(_){
+public asm methode Out(_, item){
     xor     rcx, rcx
 .OutRax_len:
     cmp     byte [r11 + rcx], 0
@@ -267,7 +262,7 @@ public asm methode Out(_){
 // r11 = Zeiger auf den 0-terminierten String (wie Out), danach wird ein Zeilenumbruch ausgegeben
 // Keine Steuerzeichen-Übersetzung (dafür gibt es Print)
 prepare r11
-public asm methode OutLine(solid base){
+public asm methode OutLine(keep base, item){
     xor  ecx, ecx
 .BasicBare_OutLine_len:
     cmp  byte [r11 + rcx], 0
@@ -289,7 +284,7 @@ public asm methode OutLine(solid base){
 // $pBase muss auf einen 0-terminierten String zeigen
 // Escapes (\n \t \r \e \a \\ \xHH) wandelt der Compiler beim Übersetzen des Strings um; Print gibt die Bytes unverändert aus.
 prepare $base@Text
-public asm methode Print(solid base){
+public asm methode Print(keep base, item){
     sub  rsp, 256                   ; Ausgabepuffer auf dem Stack
     xor  ecx, ecx                   ; rcx = Leseposition im String
     xor  edx, edx                   ; rdx = Füllstand des Puffers
@@ -326,8 +321,10 @@ public asm methode PrintChar(_){
 }
 
 
+// PrintInt: schreibt $base als Dezimalzahl mit Vorzeichen auf die Standardausgabe, ohne Zeilenumbruch. $base bleibt erhalten.
+// Beispiel:  $base@Number: -45  prepare $base@Number  call BasicBare.PrintInt(keep base, item, admin)
 prepare $base@Number
-public asm methode PrintInt(solid base)
+public asm methode PrintInt(keep base, item)
 {
     sub  rsp, 40
     mov  qword [rsp], 0
@@ -344,13 +341,18 @@ public asm methode PrintInt(solid base)
     mov  qword [rsp], 1
     neg  rax
 .BasicBare_PrintInt_positive:
-    mov  rcx, 10
+    mov  rcx, 0xCCCCCCCCCCCCCCCD            ; Division durch 10 als Multiplikation
 .BasicBare_PrintInt_loop:
-    xor  rdx, rdx
-    div  rcx
-    add  dl, '0'
-    mov  [r11], dl
+    mov  rsi, rax
+    mul  rcx
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  rsi, rax
+    add  sil, '0'
+    mov  [r11], sil
     dec  r11
+    mov  rax, rdx
     test rax, rax
     jnz  .BasicBare_PrintInt_loop
     cmp  qword [rsp], 0
@@ -368,9 +370,9 @@ public asm methode PrintInt(solid base)
 }
 
 // PrintHex: schreibt $base als Hexzahl mit Vorsatz 0x, Großbuchstaben, ohne führende Nullen (0 ergibt 0x0).
-// Beispiel:  prepare $base: 31500 call BasicBare.PrintHex(solid base)   ergibt   0x7B0C
+// Beispiel:  prepare $base: 31500 call BasicBare.PrintHex(keep base, item)   ergibt   0x7B0C
 prepare $base@Number
-public asm methode PrintHex(solid base)
+public asm methode PrintHex(keep base, item)
 {
     sub  rsp, 24
     lea  r11, [rsp+23]
@@ -399,9 +401,9 @@ public asm methode PrintHex(solid base)
 }
 
 // PrintHexFix: wie PrintHex, aber mit fester Stellenzahl $work (1 bis 16), vorn mit Nullen aufgefüllt.
-// Zu große Werte werden vorn abgeschnitten. Beispiel:  prepare $base: 31500, $work: 8 call BasicBare.PrintHexFix(solid base, solid work)   ergibt   0x00007B0C
+// Zu große Werte werden vorn abgeschnitten. Beispiel:  prepare $base: 31500, $work: 8 call BasicBare.PrintHexFix(keep base, keep work, item)   ergibt   0x00007B0C
 prepare $base@Number, $work@Digits
-public asm methode PrintHexFix(solid base, solid work)
+public asm methode PrintHexFix(keep base, keep work, item)
 {
     sub  rsp, 24
     lea  r11, [rsp+23]
@@ -439,8 +441,10 @@ public asm methode PrintHexFix(solid base, solid work)
 }
 
 
+// PrintFl: gibt eine Festkommazahl aus. $base = Wert (ohne Vorzeichen gelesen), r11 = Nachkommastellen (0..60): der Wert wird durch 10^r11 geteilt.
+// Carry = 1: r11 war größer als 60, nichts wurde ausgegeben. Verändert: rax, rcx, rdx, rsi, rdi, r11.
 prepare $base@Value, r11
-public asm methode PrintFl(_, base){
+public asm methode PrintFl(_, base, item, admin){
     ; in:  r14 = Wert (als unsigned gelesen), r11 = Nachkommastellen (0..60)
     ; out: Bildschirm; Carry = 0 ok, Carry = 1 wenn r11 > 60 (nichts ausgegeben)
     ; verändert: rax, rcx, rdx, rsi, rdi, r11
@@ -479,8 +483,9 @@ public asm methode PrintFl(_, base){
     ret
 }
 
+// PrintFlSigned: wie PrintFl, aber $base wird als Zahl mit Vorzeichen gelesen (bei negativen Werten steht ein '-' davor).
 prepare $base@Value, r11
-public asm methode PrintFlSigned(_, base){
+public asm methode PrintFlSigned(_, base, item){
     ; wie PrintFl, aber r14 wird als vorzeichenbehaftet gelesen
     test r14, r14
     jns  BasicBare_PrintFl          ; positiv: direkt weiter (Tail-Call)
@@ -498,7 +503,7 @@ public asm methode PrintFlSigned(_, base){
 
 // r14 = Ziel (destination), r15 = Quelle (source), rbx = Länge
 prepare $base@Target, $temp@Source, $work@Length
-public asm methode CopyByteMini(base, solid temp, solid work){  
+public asm methode CopyByteMini(keep base, keep temp, keep work, item, admin){  
     mov rdi, r14
     mov rsi, r15
     mov rcx, rbx
@@ -514,7 +519,7 @@ public asm methode CopyByteMini(base, solid temp, solid work){
 
 // Base Target, Temp Quelle, Counter Counts, work = Zeichen
 prepare $base@Target, $temp@Source, $work@Stop, r11  // Maximal Lesezeichen
-public asm methode GetByteRegion(_, base, solid temp, focus work, focus counter){
+public asm methode GetByteRegion(_, keep base, keep temp, focus work, focus counter, item, admin){
     mov  rsi, r14
     mov  rcx, r11
     mov  rdi, rbx
@@ -542,8 +547,10 @@ public asm methode GetByteRegion(_, base, solid temp, focus work, focus counter)
 
 
 
+// GetByteRegionMulti: kopiert Bytes von $temp (Quelle) nach $base (Ziel), bis eines der Zeichen in $value (Stoppzeichen, 0-terminierter Text) vorkommt, die Quelle endet (0) oder $work Bytes kopiert sind.
+// Ergebnis: $counter = Zahl der kopierten Bytes.
 prepare $base@Target, $temp@Source, $work@MaxLen, $value@StopChars, rcx
-public asm methode GetByteRegionMulti(_, base, solid temp, solid work, solid value, focus counter){
+public asm methode GetByteRegionMulti(_, keep base, keep temp, keep work, keep value, focus counter, item){
     mov  rsi, r14
     xor  r12, r12
 
@@ -584,7 +591,7 @@ public asm methode GetByteRegionMulti(_, base, solid temp, solid work, solid val
 
 // r14 - $þBase , out $result
 prepare $base@Text
-public asm methode HashStringMini(solid base, focus work, focus value)
+public asm methode HashStringMini(keep base, focus work, focus value)
 {
     mov     rbx, 0xcbf29ce484222325
     mov     r8,  r14
@@ -615,7 +622,7 @@ public asm methode HashStringMini(solid base, focus work, focus value)
 // Es gibt zwei Varianten: HashString (call) und HashString_Inline (inline, ohne call/ret)
 // ══════════════════════════════════════════════════════
 prepare $base@Text, $value@Seed
-public asm methode HashString(solid base, focus value)
+public asm methode HashString(keep base, focus value)
 {
     mov     r11, r14
 .HashLoop:
@@ -678,7 +685,7 @@ public asm codeblock HashStringMini_Inline
 // Ergebnis: rax
 // ══════════════════════════════════════════════════════
 prepare $base@Text, $work@Length
-public asm methode HashStringHW(solid base, solid work){
+public asm methode HashStringHW(keep base, keep work){
     xor rax, rax          ; CRC-Startwert
     xor rcx, rcx          ; Byte-Zähler
 
@@ -708,7 +715,7 @@ public asm methode HashStringHW(solid base, solid work){
 
 // r14, $þBase
 prepare $base@Char
-public asm methode IsDigit(solid base){
+public asm methode IsDigit(keep base){
     movzx rax, byte [r14]
     cmp  al, '0'
     jne  .CheckDigit
@@ -738,7 +745,7 @@ public asm methode IsDigit(solid base){
 // Der Unterstrich ist ein Trenner und wird überlesen. Stoppt beim ersten ungültigen Zeichen.
 // $þBase = Text, Ergebnis in $work
 prepare $base@Text
-public asm methode AtoI(_, solid base, focus work){
+public asm methode AtoI(_, keep base, focus work){
     mov r11, r14
     xor  rbx, rbx
     movzx rax, byte [r11]
@@ -811,9 +818,9 @@ public asm methode AtoI(_, solid base, focus work){
 
 
 
-// $þBase 1 solid, $þTemp 2 solid, rbx = Anzahl Vergleich Zeichen solid
+// $þBase 1 keep, $þTemp 2 keep, rbx = Anzahl Vergleich Zeichen keep
 prepare $base@Text1, $temp@Text2, $work@Length
-public asm methode CompareByteMini(solid base, solid temp, solid work){
+public asm methode CompareByteMini(keep base, keep temp, keep work, admin){
     xor  rdx, rdx                   
     .BasicBare_CompareByteMini_loop:
     cmp  rdx, rbx                  
@@ -844,7 +851,7 @@ public asm methode CompareByteMini(solid base, solid temp, solid work){
 // base = Target, Temp = Source, value = Zeichen, welches gezählt werden soll, work = GesamtLänge Max
 // Counter = Gesamt geschriebene bytes, _ = Anzahl gefundener Zeichen
 prepare $base@Target, $temp@Source, $value@Char, $work@MaxLen
-public asm methode CopyByteRegionCount(solid base, solid temp, solid value, solid work, focus counter, focus _){
+public asm methode CopyByteRegionCount(keep base, keep temp, keep value, keep work, focus counter, focus _){
     xor   eax, eax                  ; Trefferzähler
     xor   r12d, r12d                ; $counter = geschriebene Zeichen
     .CBRCR_loop:
@@ -868,9 +875,12 @@ public asm methode CopyByteRegionCount(solid base, solid temp, solid value, soli
 }
 
 
-// MIN= $base, MAX= $temp
+// Random: echter Hardware-Zufall (rdrand), nicht vorhersagbar. Fuer Schluessel, Tokens, Salz.
+// MIN = $base, MAX = $temp  ->  $counter = Zahl von MIN bis MAX (beide eingeschlossen).
+// Bereich per mul statt div: (x * Bereich) >> 64. MIN = 0 und MAX = 2^64-1 (voller Bereich) geht auch.
+// Veraendert: rax, rdx, r11.
 prepare $base@Min, $temp@Max
-public asm methode Random(solid base, solid temp, focus counter)
+public asm methode Random(keep base, keep temp, focus counter)
 {
     mov     r11, r15
     sub     r11, r14
@@ -878,8 +888,89 @@ public asm methode Random(solid base, solid temp, focus counter)
 .Random_retry:
     rdrand  rax
     jnc     .Random_retry
-    xor     rdx, rdx
-    div     r11
+    mov     rdx, rax
+    test    r11, r11
+    jz      .Random_done
+    mul     r11
+.Random_done:
+    add     rdx, r14
+    mov     r12, rdx
+    ret
+}
+
+// RandomFast: schneller Zufall (xorshift64, etwa 5x schneller als Random), NICHT kryptografisch.
+// MIN = $base, MAX = $temp, $value (r8) = Zustand, bleibt zwischen den Aufrufen erhalten.
+//   $value: 0 beim ersten Aufruf -> Startwert aus dem Zeitzaehler (rdtsc). Eine feste Zahl ergibt immer dieselbe Folge.
+//   $counter = Zahl von MIN bis MAX (beide eingeschlossen).
+// Der Zustand liegt im Register des Aufrufers, nicht im Speicher: jeder Thread und jede power-Einheit hat seinen eigenen.
+// Veraendert: rax, rdx, r11, $value.
+prepare $base@Min, $temp@Max
+public asm methode RandomFast(keep base, keep temp, focus value, focus counter)
+{
+    test    r8, r8
+    jnz     .RandomFast_go
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     r11, 0x9E3779B97F4A7C15
+    imul    r8, rax, 1
+    imul    r8, r11
+    or      r8, 1
+.RandomFast_go:
+    mov     rax, r8
+    shl     rax, 13
+    xor     r8, rax
+    mov     rax, r8
+    shr     rax, 7
+    xor     r8, rax
+    mov     rax, r8
+    shl     rax, 17
+    xor     r8, rax
+    mov     r11, r15
+    sub     r11, r14
+    inc     r11
+    mov     rdx, r8
+    test    r11, r11
+    jz      .RandomFast_done
+    mov     rax, r8
+    mul     r11
+.RandomFast_done:
+    add     rdx, r14
+    mov     r12, rdx
+    ret
+}
+
+// Inline-Variante von RandomFast:  inline Basic.RandomFast_Inline()
+public asm codeblock RandomFast_Inline(_, keep base, keep temp, value, focus counter)
+{
+    test    r8, r8
+    jnz     .RandomFast_go
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     r11, 0x9E3779B97F4A7C15
+    imul    r8, rax, 1
+    imul    r8, r11
+    or      r8, 1
+.RandomFast_go:
+    mov     rax, r8
+    shl     rax, 13
+    xor     r8, rax
+    mov     rax, r8
+    shr     rax, 7
+    xor     r8, rax
+    mov     rax, r8
+    shl     rax, 17
+    xor     r8, rax
+    mov     r11, r15
+    sub     r11, r14
+    inc     r11
+    mov     rdx, r8
+    test    r11, r11
+    jz      .RandomFast_done
+    mov     rax, r8
+    mul     r11
+.RandomFast_done:
     add     rdx, r14
     mov     r12, rdx
     ret
@@ -898,9 +989,9 @@ public asm methode GetCoreID(focus base){
 // FillByte: füllt einen Speicherbereich mit einem Byte (rep stosb).
 // $pBase = Zieladresse, $work = Anzahl Bytes, $value = Füllwert (unterstes Byte)
 // Alle Register bleiben erhalten (rax wird über r11 gesichert, rcx/rdi sind Scratch). Richtungsflag = vorwärts.
-// Beispiel:  prepare $pBase: Puffer, $work: 256, $value: 0 call Basic.FillByte(solid base, solid work, solid value, solid _)
+// Beispiel:  prepare $pBase: Puffer, $work: 256, $value: 0 call Basic.FillByte(keep base, keep work, keep value, keep _, admin)
 prepare $base@Target, $work@Length, $value@Fill
-public asm methode FillByte(solid base, solid work, solid value, solid _){
+public asm methode FillByte(keep base, keep work, keep value, keep _, admin){
     mov  r11, rax                   ; rax sichern
     mov  rdi, r14                   ; Ziel
     mov  rcx, rbx                   ; Anzahl
@@ -914,9 +1005,9 @@ public asm methode FillByte(solid base, solid work, solid value, solid _){
 // ItoA: schreibt eine vorzeichenbehaftete 64-Bit-Zahl als Dezimaltext mit abschließender 0.
 // $value = Zahl, $pBase = Zielpuffer (mindestens 21 Byte: '-' + 19 Ziffern + 0), Rückgabe _ = Länge ohne 0.
 // base und value bleiben erhalten. Wert -9223372036854775808 funktioniert.
-// Beispiel:  prepare $pBase: Puffer, $value: -45 call Basic.ItoA(_, solid base, solid value)
+// Beispiel:  prepare $pBase: Puffer, $value: -45 call Basic.ItoA(_, keep base, keep value, item, admin)
 prepare $base@Buffer, $value@Number
-public asm methode ItoA(_, solid base, solid value){
+public asm methode ItoA(_, keep base, keep value, item, admin){
     mov  rsi, r14                   ; rsi = Schreibzeiger
     mov  rax, r8
     test rax, rax
@@ -926,13 +1017,18 @@ public asm methode ItoA(_, solid base, solid value){
     neg  rax                        ; INT64_MIN bleibt 0x8000..., div rechnet vorzeichenlos
 .BasicBare_ItoA_digits_start:
     mov  rdi, rsi                   ; rdi = Anfang der Ziffern
-    mov  r11d, 10
+    mov  rcx, 0xCCCCCCCCCCCCCCCD
 .BasicBare_ItoA_digits:
-    xor  edx, edx
-    div  r11
-    add  dl, '0'
-    mov  [rsi], dl                  ; Ziffern rückwärts
+    mov  r11, rax
+    mul  rcx
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  r11, rax
+    add  r11b, '0'
+    mov  [rsi], r11b                ; Ziffern rückwärts
     inc  rsi
+    mov  rax, rdx
     test rax, rax
     jnz  .BasicBare_ItoA_digits
     mov  byte [rsi], 0

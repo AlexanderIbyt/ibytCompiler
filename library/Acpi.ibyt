@@ -8,9 +8,9 @@
 //             Die Tabellen liegen oft im oberen RAM, zum Beispiel bei 3,9 GiB. ibytBMS bildet nur das erste GiB ab, deshalb
 //             vorher Paging.MapAll aufrufen. Acpi prueft jeden Zeiger gegen die Obergrenze bei 0x4C18 (Standard 1 GiB,
 //             Paging.MapAll setzt sie hoeher) und liest nichts, was nicht abgebildet ist. Dann kommt 0 zurueck.
-// Benutzen:   call Acpi.CpuCount(solid base, focus counter)                      → $counter = Zahl der Kerne (0: nicht gefunden oder nicht erreichbar)
-//             call Acpi.Find(focus counter)                          → $counter = Adresse des RSDP (0: nicht gefunden)
-//             prepare $base: 0x43495041   call Acpi.Table(solid base, solid value, solid unit, focus counter)
+// Benutzen:   call Acpi.CpuCount(keep base, focus counter, item, admin)                      → $counter = Zahl der Kerne (0: nicht gefunden oder nicht erreichbar)
+//             call Acpi.Find(focus counter, item)                          → $counter = Adresse des RSDP (0: nicht gefunden)
+//             prepare $base: 0x43495041   call Acpi.Table(keep base, keep value, keep unit, focus counter, item, admin)
 //                                         → $counter = Adresse der Tabelle (0: nicht da); Kennung als Zahl, hier "APIC" (MADT)
 // Hinweise:   Nur lesen. Es wird nur geprueft, dass die Tabelle im abgebildeten Speicher liegt und ihre Summe 0 ergibt (bei der
 //             MADT). Auf echter Hardware noch nicht getestet.
@@ -18,7 +18,7 @@
 // Find: sucht den RSDP → $counter (r12) = Adresse, 0 wenn keiner gefunden. Verändert: rax, rcx, rdx, rsi, r11, r12.
 needs ibyt_bare
 
-public asm methode Find(focus counter){
+public asm methode Find(focus counter, item){
     mov  rsi, 0x2052545020445352        ; "RSD PTR "
     xor  edx, edx                       ; Phase 0: EBDA, Phase 1: 0xE0000 bis 0xFFFFF
     movzx r11d, word [0x40E]
@@ -64,7 +64,7 @@ public asm methode Find(focus counter){
 // Table: $base = Kennung (4 Zeichen als Zahl) → $counter (r12) = Adresse der Tabelle, 0 wenn es sie nicht gibt oder sie nicht
 // abgebildet ist. $base bleibt erhalten. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
 prepare $base@Kennung
-public asm methode Table(solid base, solid value, solid unit, focus counter){
+public asm methode Table(keep base, keep value, keep unit, focus counter, item, admin){
     push r8
     push r9
     mov  r9d, r14d
@@ -133,7 +133,7 @@ public asm methode Table(solid base, solid value, solid unit, focus counter){
 
 // CpuCount: Zahl der eingeschalteten Prozessorkerne laut MADT → $counter (r12). 0, wenn keine MADT da ist, sie nicht erreichbar
 // ist oder ihre Summe nicht stimmt. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
-public asm methode CpuCount(solid base, focus counter){
+public asm methode CpuCount(keep base, focus counter, item, admin){
     push r14
     mov  r14d, 0x43495041               ; "APIC"
     call Acpi_Table

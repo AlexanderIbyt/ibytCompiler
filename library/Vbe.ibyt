@@ -5,18 +5,18 @@
 // Verfahren:  Das BIOS der Grafikkarte kennt die Modi, aber nur im 16-Bit-Modus. Vbe ruft es ueber Bios (INT 10h, AX=4F00h bis 4F02h)
 //             auf. Der Bildspeicher liegt meist oberhalb von 1 GiB (zum Beispiel 0xFD000000); damit er erreichbar ist, muss
 //             Paging.MapAll aufgerufen sein (Gfx.Open macht das selbst).
-// Benutzen:   call Vbe.Detect(solid work, focus counter)                      → Carry = 1: VBE da, $counter = Version (0x0200 = 2.0, 0x0300 = 3.0)
-//             prepare $base: Nr call Vbe.ListMode(solid base, focus counter)          → Carry = 1: $counter = Modusnummer Nr (0-basiert). Carry = 0: Liste zu Ende
-//             prepare $base: Modus call Vbe.ModeInfo(solid base, solid work, focus value, focus unit, focus counter)       → Carry = 1: Grafikmodus mit linearem Bildspeicher; $counter = Breite,
+// Benutzen:   call Vbe.Detect(keep work, focus counter, item, admin)                      → Carry = 1: VBE da, $counter = Version (0x0200 = 2.0, 0x0300 = 3.0)
+//             prepare $base: Nr call Vbe.ListMode(keep base, focus counter)          → Carry = 1: $counter = Modusnummer Nr (0-basiert). Carry = 0: Liste zu Ende
+//             prepare $base: Modus call Vbe.ModeInfo(keep base, keep work, focus value, focus unit, focus counter, admin)       → Carry = 1: Grafikmodus mit linearem Bildspeicher; $counter = Breite,
 //                                                      $value = Hoehe, $unit = Bits je Pixel. Carry = 0: kein solcher Modus
-//             prepare $base: Breite, $work: Hoehe, $temp: Bits call Vbe.FindMode(solid base, solid work, solid temp, solid value, solid unit, focus counter)
+//             prepare $base: Breite, $work: Hoehe, $temp: Bits call Vbe.FindMode(keep base, keep work, keep temp, keep value, keep unit, focus counter)
 //                                                    → Carry = 1: $counter = Modusnummer; 0: es gibt keinen solchen Modus
-//             prepare $base: Modus call Vbe.SetMode(solid base, solid work)        → Carry = 1: Modus ist an. Danach liefern Frame, Pitch, Width, Height, Bpp, Shifts
+//             prepare $base: Modus call Vbe.SetMode(keep base, keep work, admin)        → Carry = 1: Modus ist an. Danach liefern Frame, Pitch, Width, Height, Bpp, Shifts
 //             call Vbe.Frame(focus counter)                       → $counter = Adresse des Bildspeichers
 //             call Vbe.Pitch(focus counter)  /  Width()  /  Height()  /  Bpp()      → $counter
 //             call Vbe.Shifts(focus value, focus unit, focus counter)                      → $counter = Bitposition Rot, $value = Gruen, $unit = Blau
-//             call Vbe.Font(solid work, focus counter)                        → $counter = Adresse des BIOS-Zeichensatzes 8x16 (256 * 16 Byte), 0 = keiner
-//             call Vbe.TextMode(solid work)                    → zurueck in den Textmodus 80x25 (loescht den Bildschirm)
+//             call Vbe.Font(keep work, focus counter, admin)                        → $counter = Adresse des BIOS-Zeichensatzes 8x16 (256 * 16 Byte), 0 = keiner
+//             call Vbe.TextMode(keep work, admin)                    → zurueck in den Textmodus 80x25 (loescht den Bildschirm)
 // Hinweise:   Ein Programm muss vor seinem Ende Vbe.TextMode aufrufen, sonst bleibt der Bildschirm im Grafikmodus und die
 //             Endemeldung ist nicht zu sehen. Moderne Rechner mit UEFI ohne BIOS-Kompatibilitaet (CSM) haben kein VBE.
 //             Vbe benutzt die ersten 1024 Byte des Austauschpuffers von Bios (0x70000): Antwortblock 0x70000, Modusinfo
@@ -25,18 +25,11 @@
 
 needs ibyt_bare
 
-private int64 CurFb: 0              // Adresse des Bildspeichers (0 = kein Grafikmodus)
-private int64 CurPitch: 0           // Bytes je Zeile
-private int64 CurW: 0
-private int64 CurH: 0
-private int64 CurBpp: 0
-private int64 CurRed: 0
-private int64 CurGreen: 0
-private int64 CurBlue: 0
+private int64 vbePri64{ CurFb: 0, CurPitch: 0, CurW: 0, CurH: 0, CurBpp: 0, CurRed: 0, CurGreen: 0, CurBlue: 0 }
 
 // Int10: Hilfe fuer die Methoden: ruft INT 10h mit eax, ebx, ecx, edx, edi; es = 0x7000, ds = 0, esi und ebp = 0. Antwort: eax.
 // Verändert: rax, rcx, rdx, rsi, rdi, r11.
-private asm methode Int10(solid work){
+private asm methode Int10(keep work, admin){
 %define DISK_NEEDS_THUNK 1
     mov  [_bare_regs], eax
     mov  [_bare_regs + 4], ebx
@@ -55,7 +48,7 @@ private asm methode Int10(solid work){
 }
 
 // Detect: fragt die Grafikkarte nach VBE → Carry = 1: da, $counter (r12) = Version. Kopiert die Modusliste nach 0x70400.
-public asm methode Detect(solid work, focus counter){
+public asm methode Detect(keep work, focus counter, item, admin){
 %define DISK_NEEDS_THUNK 1
     mov  rdi, 0x70000
     xor  eax, eax
@@ -103,7 +96,7 @@ public asm methode Detect(solid work, focus counter){
 // ListMode: $base = Nr (0-basiert) → Carry = 1: $counter (r12) = Modusnummer. Carry = 0: Liste zu Ende (oder Detect fehlt).
 // Verändert: rax, r12.
 prepare $base@Number
-public asm methode ListMode(solid base, focus counter){
+public asm methode ListMode(keep base, focus counter){
     cmp  r14, 126
     ja   .Vbe_ListMode_end
     movzx eax, word [0x70400 + r14*2]
@@ -123,7 +116,7 @@ public asm methode ListMode(solid base, focus counter){
 // ModeInfo: $base = Modus → Carry = 1: brauchbarer Grafikmodus; $counter (r12) = Breite, $value (r8) = Hoehe, $unit (r9) = Bits
 // je Pixel. Carry = 0: nicht brauchbar. Danach steht die Modusinfo bei 0x70200. Verändert: rax, rcx, rdx, rsi, rdi, r11, r8, r9, r12.
 prepare $base@Mode
-public asm methode ModeInfo(solid base, solid work, focus value, focus unit, focus counter){
+public asm methode ModeInfo(keep base, keep work, focus value, focus unit, focus counter, admin){
 %define DISK_NEEDS_THUNK 1
     mov  rdi, 0x70200
     xor  eax, eax
@@ -162,10 +155,12 @@ public asm methode ModeInfo(solid base, solid work, focus value, focus unit, foc
 }
 
 // FindMode: $base = Breite, $work = Hoehe, $temp = Bits je Pixel → Carry = 1: $counter (r12) = Modusnummer.
-// Carry = 0: kein Modus mit genau diesen Werten (nach Detect). Verändert: rax, rcx, rdx, rsi, rdi, r11, r8, r9, r12.
+// Carry = 0: kein Modus mit genau diesen Werten (nach Detect). Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
 prepare $base@Width, $work@Height, $temp@Bits
-public asm methode FindMode(solid base, solid work, solid temp, solid value, solid unit, focus counter){
+public asm methode FindMode(keep base, keep work, keep temp, keep value, keep unit, focus counter){
 %define DISK_NEEDS_THUNK 1
+    push r8                             ; value und unit bleiben erhalten (ModeInfo verändert r8, r9)
+    push r9
     push r14
     push r13
     push r10
@@ -190,6 +185,8 @@ public asm methode FindMode(solid base, solid work, solid temp, solid value, sol
     pop  r10
     pop  r13
     pop  r14
+    pop  r9
+    pop  r8
     stc
     ret
 .Vbe_FindMode_step:
@@ -200,6 +197,8 @@ public asm methode FindMode(solid base, solid work, solid temp, solid value, sol
     pop  r10
     pop  r13
     pop  r14
+    pop  r9
+    pop  r8
     clc
     ret
 }
@@ -208,7 +207,7 @@ public asm methode FindMode(solid base, solid work, solid temp, solid value, sol
 // Width, Height, Bpp, Shifts). Carry = 0: nicht brauchbar oder von der Karte abgelehnt; der Bildschirm bleibt im alten Modus.
 // Verändert: rax, rcx, rdx, rsi, rdi, r11, r8, r9, r12.
 prepare $base@Mode
-public asm methode SetMode(solid base, solid work){
+public asm methode SetMode(keep base, keep work, admin){
 %define DISK_NEEDS_THUNK 1
     call Vbe_ModeInfo
     jnc  .Vbe_SetMode_fail
@@ -224,21 +223,21 @@ public asm methode SetMode(solid base, solid work){
     cmp  ax, 0x004F
     jne  .Vbe_SetMode_fail
     mov  eax, [0x70228]                 ; PhysBasePtr
-    mov  [Vbe_CurFb], rax
+    mov  [Vbe_vbePri64+0], rax
     movzx eax, word [0x70210]
-    mov  [Vbe_CurPitch], rax
+    mov  [Vbe_vbePri64+8], rax
     movzx eax, word [0x70212]
-    mov  [Vbe_CurW], rax
+    mov  [Vbe_vbePri64+16], rax
     movzx eax, word [0x70214]
-    mov  [Vbe_CurH], rax
+    mov  [Vbe_vbePri64+24], rax
     movzx eax, byte [0x70219]
-    mov  [Vbe_CurBpp], rax
+    mov  [Vbe_vbePri64+32], rax
     movzx eax, byte [0x70220]
-    mov  [Vbe_CurRed], rax
+    mov  [Vbe_vbePri64+40], rax
     movzx eax, byte [0x70222]
-    mov  [Vbe_CurGreen], rax
+    mov  [Vbe_vbePri64+48], rax
     movzx eax, byte [0x70224]
-    mov  [Vbe_CurBlue], rax
+    mov  [Vbe_vbePri64+56], rax
     stc
     ret
 .Vbe_SetMode_fail:
@@ -247,7 +246,7 @@ public asm methode SetMode(solid base, solid work){
 }
 
 // TextMode: zurueck in den Textmodus 80x25 (BIOS-Modus 3). Der Bildschirm wird geloescht. Verändert: rax, rcx, rdx, rsi, rdi, r11.
-public asm methode TextMode(solid work){
+public asm methode TextMode(keep work, admin){
 %define DISK_NEEDS_THUNK 1
     mov  eax, 0x0003
     push rbx
@@ -258,13 +257,13 @@ public asm methode TextMode(solid work){
     call Vbe_Int10
     pop  rbx
     xor  eax, eax
-    mov  [Vbe_CurFb], rax
+    mov  [Vbe_vbePri64+0], rax
     ret
 }
 
 // Font: fragt das BIOS nach dem eingebauten Zeichensatz 8x16 → $counter (r12) = Adresse der 256 Zeichen zu je 16 Byte (ein Byte je
 // Zeile, Bit 7 = linkes Pixel), 0 wenn das BIOS ihn nicht liefert. Die Tabelle liegt im ROM unter 1 MiB. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
-public asm methode Font(solid work, focus counter){
+public asm methode Font(keep work, focus counter, admin){
 %define DISK_NEEDS_THUNK 1
     mov  eax, 0x1130
     push rbx
@@ -288,38 +287,38 @@ public asm methode Font(solid work, focus counter){
 
 // Frame: → $counter (r12) = Adresse des Bildspeichers (0: kein Grafikmodus). Verändert: nur r12.
 public asm methode Frame(focus counter){
-    mov  r12, [Vbe_CurFb]
+    mov  r12, [Vbe_vbePri64+0]
     ret
 }
 
 // Pitch: → $counter (r12) = Bytes je Bildzeile. Verändert: nur r12.
 public asm methode Pitch(focus counter){
-    mov  r12, [Vbe_CurPitch]
+    mov  r12, [Vbe_vbePri64+8]
     ret
 }
 
 // Width: → $counter (r12) = Breite in Pixel. Verändert: nur r12.
 public asm methode Width(focus counter){
-    mov  r12, [Vbe_CurW]
+    mov  r12, [Vbe_vbePri64+16]
     ret
 }
 
 // Height: → $counter (r12) = Hoehe in Pixel. Verändert: nur r12.
 public asm methode Height(focus counter){
-    mov  r12, [Vbe_CurH]
+    mov  r12, [Vbe_vbePri64+24]
     ret
 }
 
 // Bpp: → $counter (r12) = Bits je Pixel. Verändert: nur r12.
 public asm methode Bpp(focus counter){
-    mov  r12, [Vbe_CurBpp]
+    mov  r12, [Vbe_vbePri64+32]
     ret
 }
 
 // Shifts: → $counter (r12) = Bitposition von Rot, $value (r8) = Gruen, $unit (r9) = Blau im Pixel. Verändert: r8, r9, r12.
 public asm methode Shifts(focus value, focus unit, focus counter){
-    mov  r12, [Vbe_CurRed]
-    mov  r8, [Vbe_CurGreen]
-    mov  r9, [Vbe_CurBlue]
+    mov  r12, [Vbe_vbePri64+40]
+    mov  r8, [Vbe_vbePri64+48]
+    mov  r9, [Vbe_vbePri64+56]
     ret
 }

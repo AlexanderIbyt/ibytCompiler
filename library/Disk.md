@@ -19,9 +19,9 @@ Verfahren:  Das BIOS kann das schon, aber nur im 16-Bit-Modus. Read springt daf�
             ruft INT 13h (erweitertes Lesen) auf und kehrt in den 64-Bit-Modus zurück (_bare_bios_call in BootBare.inc).
             Das ist langsam (jeder Aufruf schaltet die CPU zweimal um), aber es läuft mit jedem Laufwerk, das das BIOS kennt.
             In einer ibyt_app bringt das Programm den Umschaltcode selbst mit (library/AppBios.inc, Compiler bindet ihn ein).
-Benutzen:   $base: 0   $work: 1   $pTemp: Puffer   call Disk.Read(_, solid base, solid temp, solid work, focus counter)
-            goto_flag not_carry Fehler        (Write genauso; prepare $base: 0x80 call Disk.SetDrive(); $base: 0x80 call Disk.Info())
-            prepare $base: 0x81 call Disk.Boot()        (startet von einem anderen Laufwerk; kehrt bei Erfolg nicht zurueck)
+Benutzen:   $base: 0   $work: 1   $pTemp: Puffer   call Disk.Read(_, keep base, keep temp, keep work, focus counter, item, admin)
+            goto_flag not_carry Fehler        (Write genauso; prepare $base: 0x80 call Disk.SetDrive(keep base); $base: 0x80 call Disk.Info(keep base, focus value, focus counter, admin))
+            prepare $base: 0x81 call Disk.Boot(keep base, focus counter, item, admin)        (startet von einem anderen Laufwerk; kehrt bei Erfolg nicht zurueck)
 Hinweise:   Sektor 0 ist der Bootsektor. ACHTUNG: Write überschreibt Daten ohne Rückfrage; Sicherheitsabfragen sind Sache des Programms. Während des Aufrufs sind Interrupts aus (außer
             kurz im BIOS); die Tastatur wird dabei gesperrt, ein gedrückter Tastenanschlag bleibt im Controller liegen.
 ```
@@ -38,20 +38,23 @@ import <Disk.ibyt>
 byte Buf[512]
 
 Start{
-    $base: 0                       // Sektor 0
-    $work: 1                       // ein Sektor
-    $pTemp: Buf                    // Ziel
-    call Disk.Read(_, solid base, solid temp, solid work, focus counter)
+    $base@Sector: 0                // Sektor 0
+    $work@Count: 1                 // ein Sektor
+    $pTemp@Target: Buf             // Ziel
+    prepare $base@Sector, $temp@Target, $work@Count
+    call Disk.Read(_, keep base, keep temp, keep work, focus counter, item, admin)
     goto_flag not_carry Fehler
 
     _: Buf[511]
-    $base: _
-    call BasicBare.PrintInt()      // 170 (= 0xAA)
+    $base@Number: _
+    prepare $base@Number
+    call BasicBare.PrintInt(keep base, item)      // 170 (= 0xAA)
     exit
 
-    ->Fehler
-        $pBase: "Lesefehler\n"
-        call BasicBare.Print()
+    ->Fehler->
+        $pBase@Text: "Lesefehler\n"
+        prepare $base@Text
+        call BasicBare.Print(keep base, item)
         exit
 }
 ```
@@ -64,7 +67,7 @@ Start{
 
 ## Methoden
 
-### `Disk.Read(_, solid base, solid temp, solid work, focus counter)`
+### `Disk.Read(_, keep base, keep temp, keep work, focus counter, item, admin)`
 
 *asm-Methode*
 
@@ -75,7 +78,7 @@ Carry = 1: gelesen, $counter = 0.  Carry = 0: Fehler, $counter = Fehlercode des 
 Intern wird in Stücken zu 64 Sektoren über einen Puffer bei 0x70000 gelesen. Verändert: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
-### `Disk.SetDrive`
+### `Disk.SetDrive(keep base)`
 
 *asm-Methode*
 
@@ -84,7 +87,7 @@ SetDrive: $base = BIOS-Laufwerksnummer (0x00 Diskette, 0x80 erste Platte, 0x81 z
 Laufwerk. Verändert: nichts.
 ```
 
-### `Disk.Redirect`
+### `Disk.Redirect(keep base, keep work)`
 
 *asm-Methode*
 
@@ -94,7 +97,7 @@ Laufwerk dann das USB-Laufwerk. Nötig, wenn das System von einem USB-Stick läu
 Treiber, und das BIOS kann den Stick nicht mehr lesen. 0 hebt die Umleitung auf. Verändert: rax.
 ```
 
-### `Disk.BootDrive`
+### `Disk.BootDrive(focus counter)`
 
 *asm-Methode*
 
@@ -102,7 +105,7 @@ Treiber, und das BIOS kann den Stick nicht mehr lesen. 0 hebt die Umleitung auf.
 BootDrive: → $counter (r12) = Nummer des Laufwerks, von dem ibytBMS gestartet wurde (steht bei 0x4C10). Verändert: nur r12.
 ```
 
-### `Disk.Info`
+### `Disk.Info(keep base, focus value, focus counter, admin)`
 
 *asm-Methode*
 
@@ -111,7 +114,7 @@ Info: $base = Laufwerksnummer → Carry = 1: $counter (r12) = Zahl der Sektoren,
 Carry = 0: das BIOS kennt dieses Laufwerk nicht. Fragt das BIOS (INT 13h, AH=48h). Verändert: rax, rcx, rdx, rsi, rdi, r11, r8, r12.
 ```
 
-### `Disk.Write(_, solid base, solid temp, solid work, focus counter)`
+### `Disk.Write(_, keep base, keep temp, keep work, focus counter, item, admin)`
 
 *asm-Methode*
 
@@ -121,7 +124,7 @@ ACHTUNG: überschreibt Daten. Carry = 1: geschrieben, $counter = 0. Carry = 0: F
 (0x03 schreibgeschützt, 0x04 Sektor nicht gefunden, 0xAA Laufwerk nicht bereit).
 ```
 
-### `Disk.Boot`
+### `Disk.Boot(keep base, focus counter, item, admin)`
 
 *asm-Methode*
 

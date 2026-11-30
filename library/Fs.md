@@ -15,7 +15,7 @@ Aufruf: `call Fs.Methode(...)` (Registerlisten und Wirkung stehen bei den Method
 ```text
 Konventionen wie Sys: $base = Pfad (0-terminiert), bei zwei Pfaden ist $temp der zweite.
 Ergebnis: carry = 1 ja bzw. ok. carry = 0 nein bzw. Fehler, $counter = Fehlernummer (2 = gibt es nicht, 13 = keine Rechte).
-Die Pfade bleiben unverändert ($base und $temp sind solid).
+Die Pfade bleiben unverändert ($base und $temp sind keep).
 ```
 
 ## Abhängigkeit
@@ -32,20 +32,26 @@ import <Sys.ibyt>
 import <Fs.ibyt>
 
 Start{
-    $pBase: "/tmp"
-    call Fs.Exists(_, solid base, focus counter)
+    $pBase@Path: "/tmp"
+    prepare $base@Path
+    call Fs.Exists(_, keep base, focus counter)
     goto_flag carry Da
-    prepare $pBase: "nein\n" call Basic.Print()
+
+    $pBase@Text: "nein\n"
+    prepare $base@Text
+    call Basic.Print(keep base, item, admin)
     exit
 
-    ->Da
-        prepare $pBase: "ja\n" call Basic.Print()
+    ->Da->
+        $pBase@Text: "ja\n"
+        prepare $base@Text
+        call Basic.Print(keep base, item, admin)
 }
 ```
 
 ## Methoden
 
-### `Fs.Exists(_, solid base, focus counter)`
+### `Fs.Exists(_, keep base, focus counter)`
 
 *Methode*
 
@@ -53,7 +59,7 @@ Start{
 Exists: gibt es den Pfad (Datei oder Verzeichnis)? carry = 1: ja
 ```
 
-### `Fs.Size(_, solid base, temp, focus counter)`
+### `Fs.Size(_, keep base, temp, focus counter)`
 
 *Methode*
 
@@ -61,7 +67,7 @@ Exists: gibt es den Pfad (Datei oder Verzeichnis)? carry = 1: ja
 Size: Größe der Datei in Byte. Ergebnis: $counter. Bei Verzeichnissen die Größe des Eintrags (meist 4096).
 ```
 
-### `Fs.IsDir(_, solid base, temp, work, focus counter)`
+### `Fs.IsDir(_, keep base, temp, work, focus counter)`
 
 *Methode*
 
@@ -70,7 +76,7 @@ IsDir: ist der Pfad ein Verzeichnis? carry = 1: ja.
 carry = 0 und $counter = 0: es gibt den Pfad, aber es ist kein Verzeichnis. carry = 0 und $counter > 0: Fehlernummer.
 ```
 
-### `Fs.IsFile(_, solid base, temp, work, focus counter)`
+### `Fs.IsFile(_, keep base, temp, work, focus counter)`
 
 *Methode*
 
@@ -78,7 +84,7 @@ carry = 0 und $counter = 0: es gibt den Pfad, aber es ist kein Verzeichnis. carr
 IsFile: ist der Pfad eine gewöhnliche Datei? carry = 1: ja. Sonst wie bei IsDir.
 ```
 
-### `Fs.Delete(_, solid base, focus counter)`
+### `Fs.Delete(_, keep base, focus counter)`
 
 *Methode*
 
@@ -86,7 +92,7 @@ IsFile: ist der Pfad eine gewöhnliche Datei? carry = 1: ja. Sonst wie bei IsDir
 Delete: löscht eine Datei (kein Verzeichnis).
 ```
 
-### `Fs.MakeDir(_, solid base, focus counter)`
+### `Fs.MakeDir(_, keep base, focus counter)`
 
 *Methode*
 
@@ -94,7 +100,7 @@ Delete: löscht eine Datei (kein Verzeichnis).
 MakeDir: legt ein Verzeichnis an (Rechte 0755). Gibt es es schon: carry = 0, $counter = 17.
 ```
 
-### `Fs.RemoveDir(_, solid base, focus counter)`
+### `Fs.RemoveDir(_, keep base, focus counter)`
 
 *Methode*
 
@@ -102,7 +108,7 @@ MakeDir: legt ein Verzeichnis an (Rechte 0755). Gibt es es schon: carry = 0, $co
 RemoveDir: löscht ein leeres Verzeichnis.
 ```
 
-### `Fs.Rename(_, solid base, solid temp, focus counter)`
+### `Fs.Rename(_, keep base, keep temp, focus counter)`
 
 *Methode*
 

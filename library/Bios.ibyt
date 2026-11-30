@@ -7,12 +7,12 @@
 //             in das Programm ein). Die Register stehen in einem Block, den man mit Put setzt und mit Get liest. Jeder Aufruf
 //             schaltet die CPU zweimal um: er ist langsam (Millisekunden), aber fuer Einstellungen wie den Grafikmodus egal.
 // Register:   Nummer 0 eax, 1 ebx, 2 ecx, 3 edx, 4 esi, 5 edi, 6 ebp (je 32 Bit), 7 es, 8 ds (je 16 Bit, Segmente).
-// Benutzen:   call Bios.Clear(_)                          alle Register auf 0 (zuerst aufrufen)
-//             prepare $base: Nummer, $work: Wert call Bios.Put(solid base, solid work)
-//             prepare $base: Nummer call Bios.Get(solid base, focus counter)            → $counter = Wert
-//             prepare $base: 0x10 call Bios.Int(solid base)              → Carry = Carry-Flag des BIOS nach dem Aufruf
+// Benutzen:   call Bios.Clear(_, admin)                          alle Register auf 0 (zuerst aufrufen)
+//             prepare $base: Nummer, $work: Wert call Bios.Put(keep base, keep work)
+//             prepare $base: Nummer call Bios.Get(keep base, focus counter)            → $counter = Wert
+//             prepare $base: 0x10 call Bios.Int(keep base)              → Carry = Carry-Flag des BIOS nach dem Aufruf
 //             call Bios.Buffer(focus counter)                         → $counter = 0x70000 (64 KiB Austauschpuffer unter 1 MiB)
-//             Beispiel (Textmodus 80x25 einstellen):  call Bios.Clear(_)  prepare $base: 0, $work: 3 call Bios.Put(solid base, solid work)  $base: 0x10  call Bios.Int(solid base)
+//             Beispiel (Textmodus 80x25 einstellen):  call Bios.Clear(_, admin)  prepare $base: 0, $work: 3 call Bios.Put(keep base, keep work)  $base: 0x10  call Bios.Int(keep base)
 // Hinweise:   Zeiger, die das BIOS bekommt oder zurueckgibt, sind Real-Mode-Adressen Segment:Offset unter 1 MiB. Der Puffer bei
 //             0x70000 hat Segment 0x7000, Offset 0..65535; ein Programm legt Daten fuer das BIOS dorthin (es = 0x7000, edi = 0) und
 //             liest Antworten von dort. Disk und Vbe benutzen denselben Puffer. Waehrend des Aufrufs sind Interrupts aus (ausser
@@ -22,7 +22,7 @@
 // Clear: alle Register des Blocks auf 0. Verändert: rax, rcx, rdi.
 needs ibyt_bare
 
-public asm methode Clear(_){
+public asm methode Clear(_, admin){
 %define DISK_NEEDS_THUNK 1              ; ibyt_app: der Compiler bindet dann library/AppBios.inc ein
     lea  rdi, [_bare_regs]
     xor  eax, eax
@@ -33,7 +33,7 @@ public asm methode Clear(_){
 
 // Put: $base = Registernummer (0..8), $work = Wert. Nummern ausserhalb von 0..8 werden ignoriert. Verändert: nichts.
 prepare $base@Register, $work@Value
-public asm methode Put(solid base, solid work){
+public asm methode Put(keep base, keep work){
 %define DISK_NEEDS_THUNK 1
     cmp  r14, 6
     ja   .Bios_Put_seg
@@ -54,7 +54,7 @@ public asm methode Put(solid base, solid work){
 
 // Get: $base = Registernummer (0..8) → $counter (r12) = Wert (Nummer ausserhalb: 0). Verändert: nur r12.
 prepare $base@Register
-public asm methode Get(solid base, focus counter){
+public asm methode Get(keep base, focus counter){
 %define DISK_NEEDS_THUNK 1
     xor  r12d, r12d
     cmp  r14, 6
@@ -77,7 +77,7 @@ public asm methode Get(solid base, focus counter){
 // Int: $base = Interruptnummer (zum Beispiel 0x10) → ruft das BIOS mit den Registern des Blocks auf, schreibt die Antworten
 // zurueck. Carry = 1: das BIOS hat das Carry-Flag gesetzt (bei den meisten Diensten ein Fehler). Verändert: rax, rcx, rdx, rsi, rdi, r11.
 prepare $base@Number
-public asm methode Int(solid base){
+public asm methode Int(keep base){
 %define DISK_NEEDS_THUNK 1
     mov  [_bare_regs + 36], r14b
     call _bare_bios_int

@@ -8,9 +8,9 @@
 // Alle Methoden lassen die Registerwerte außer den gelisteten (und den Scratch-Registern) unverändert.
 
 // Sort64: sortiert $work Zahlen ab $base aufsteigend (vorzeichenbehaftet).
-// Beispiel:  prepare $pBase: Zahlen, $work: 100 call Sort.Sort64(solid base, solid work, focus _)
+// Beispiel:  prepare $pBase: Zahlen, $work: 100 call Sort.Sort64(keep base, keep work, focus _, item, admin)
 prepare $base@Numbers, $work@Count
-public asm methode Sort64(solid base, solid work, focus _){
+public asm methode Sort64(keep base, keep work, focus _, item, admin){
     cmp    rbx, 2
     jb     .Sort_Sort64_ret
     push   r8
@@ -69,7 +69,7 @@ public asm methode Sort64(solid base, solid work, focus _){
 
 // Reverse64: dreht die Reihenfolge von $work Zahlen ab $base um (zusammen mit Sort64 ergibt das absteigend).
 prepare $base@Numbers, $work@Count
-public asm methode Reverse64(solid base, solid work, focus _){
+public asm methode Reverse64(keep base, keep work, focus _, item){
     cmp    rbx, 2
     jb     .Sort_Reverse64_ret
     mov    rsi, r14
@@ -91,7 +91,7 @@ public asm methode Reverse64(solid base, solid work, focus _){
 // Search64: binäre Suche nach der Zahl $value in $work sortierten Zahlen ab $base.
 // carry = 1: gefunden, $counter = Index. carry = 0: nicht da, $counter = Index, an dem sie einzusortieren wäre (0 bis $work).
 prepare $base@Numbers, $work@Count, $value@Key
-public asm methode Search64(solid base, solid work, solid value, focus counter, focus _){
+public asm methode Search64(keep base, keep work, keep value, focus counter, focus _, item){
     xor    ecx, ecx                 ; unten (inklusive)
     mov    rdx, rbx                 ; oben (exklusive)
 .Sort_Search64_loop:
@@ -120,9 +120,9 @@ public asm methode Search64(solid base, solid work, solid value, focus counter, 
 
 // SortRecords: sortiert $work Sätze zu je $value Byte ab $base nach dem Text am Satzanfang (0-terminiert, nach Bytewerten).
 // Der Satz darf hinter dem Text beliebige Daten tragen; sie wandern mit. Der Text muss in die Satzlänge passen (samt 0-Byte).
-// Beispiel:  prepare $pBase: Namen, $work: 12, $value: 32 call Sort.SortRecords(solid base, solid work, solid value, focus _)
+// Beispiel:  prepare $pBase: Namen, $work: 12, $value: 32 call Sort.SortRecords(keep base, keep work, keep value, focus _, item, keep admin)
 prepare $base@Records, $work@Count, $value@Size
-public asm methode SortRecords(solid base, solid work, solid value, focus _){
+public asm methode SortRecords(keep base, keep work, keep value, focus _, item, keep admin){
     cmp    rbx, 2
     jb     .Sort_SortRecords_ret
     push   r8
@@ -229,7 +229,7 @@ public asm methode SortRecords(solid base, solid work, solid value, focus _){
 // SearchRecords: binäre Suche nach dem Text $temp in $work nach SortRecords sortierten Sätzen zu je $value Byte ab $base.
 // carry = 1: gefunden, $counter = Index des Satzes. carry = 0: nicht da, $counter = Stelle zum Einsortieren.
 prepare $base@Records, $temp@Key, $work@Count, $value@Size
-public asm methode SearchRecords(solid base, solid temp, solid work, solid value, focus counter, focus _){
+public asm methode SearchRecords(keep base, keep temp, keep work, keep value, focus counter, focus _, admin){
     push   r8
     push   r9
     push   r10

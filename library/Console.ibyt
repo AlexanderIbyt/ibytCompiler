@@ -7,22 +7,18 @@ needs not ibyt_bare
 
 private byte clearSeq[7]: {27, 91, 50, 74, 27, 91, 72}
 private byte resetSeq[4]: {27, 91, 48, 109}
-private int64 NumBuffer
+private int64 consolePri64{ NumBuffer, OutPos: 0, InPos: 0, InEnd: 0 }
 private byte CursorBuf[16]
 private byte ColorBuf[24]
 private byte LineBuf[256]
 private byte InBuf[512]       // ReadLine: noch nicht abgeholte Eingabe
 private byte OutBuf[8192]      // AddBuf: gesammelte Ausgabe
-private int64 OutPos: 0        // AddBuf: Fuellstand von OutBuf
-private int64 InPos: 0
-private int64 InEnd: 0
 
 private byte curOn[]: {27, 91, 63, 50, 53, 104}
 private byte curOff[]: {27, 91, 63, 50, 53, 108}
 
 // Größe des Terminals (nach UpdateSize)
-public int64 Columns: 80
-public int64 Rows: 24
+public int64 consolePub64{ Columns: 80, Rows: 24 }
 
 public define KEY_UP:    128
 public define KEY_DOWN:  129
@@ -32,7 +28,7 @@ public define KEY_LEFT:  131
 private byte TermOrig[36]
 private byte TermRaw[36]
 private byte KeyBuf[8]
-private byte RawActive: 0
+private byte consolePri8{ RawActive: 0 }
 
 public enum Color{
     Black, Red, Green, Yellow, Blue, Magenta, Cyan, White,
@@ -41,15 +37,15 @@ public enum Color{
 }
 
 // Löscht den gesamten Bildschirm und setzt den Cursor oben links.
-public methode Clear(base){
+public methode Clear(base, item, admin){
 	
 	$pBase: clearSeq
     prepare 7
-    call Write(solid base)  
+    call Write(keep base, item, admin)  
 }
 
 prepare rdx // rdx = Anzahl bytes, $base(r14) Pointer was ausgegeben werden soll
-private asm methode Write(solid base){
+private asm methode Write(keep base, item, admin){
     call Console_FlushKeep
     mov rax, 1
     mov rdi, 1
@@ -59,7 +55,7 @@ private asm methode Write(solid base){
 }
 
 // in: $pBase = Puffer, $index = Länge in Bytes
-private asm methode WriteBuf(solid base, solid index){
+private asm methode WriteBuf(keep base, keep index, item, admin){
     call Console_FlushKeep
     mov rax, 1
     mov rdi, 1
@@ -70,8 +66,9 @@ private asm methode WriteBuf(solid base, solid index){
 }
 
 
+// SetCursor: setzt den Cursor auf Spalte $base und Zeile $temp (die obere linke Ecke ist 0, 0).
 prepare $base@Column, $temp@Row
-public methode SetCursor(base, solid temp, work, index, slot){
+public methode SetCursor(base, keep temp, work, index, slot, item, admin){
     $pSlot: CursorBuf
     $pSlot[0]: 27
     $pSlot[1]: 91
@@ -79,49 +76,56 @@ public methode SetCursor(base, solid temp, work, index, slot){
 
     $work: $base           // x merken
     $base: $temp           // erst die Zeile (y)
-    call AppendDec(solid base)
+    call AppendDec(keep base, item)
     $pSlot[$index]: 59     // ;
     $index++
     $base: $work           // dann die Spalte (x)
-    call AppendDec(solid base)
+    call AppendDec(keep base, item)
     $pSlot[$index]: 72     // H
     $index++
 
     $pBase: CursorBuf
     
-    call WriteBuf(solid base, solid index)
+    call WriteBuf(keep base, keep index, item, admin)
 }
 
 // in:  r10 = Puffer, r13 = Position, r14 = Zahl (unsigned)
 // out: r13 = Position hinter der letzten Ziffer
 // verändert: rax, rcx, rdx, rsi, r11
-private asm methode AppendDec(solid base){
+private asm methode AppendDec(keep base, item){
+    sub  rsp, 24                        ; Ziffern erst hinten in einen kleinen Puffer, dann kopieren (nur eine Division je Ziffer)
     mov  rax, r14
-    xor  ecx, ecx
-    mov  r11d, 10
-.Console_AppendDec_count:
-    xor  edx, edx
-    div  r11
-    inc  rcx
-    test rax, rax
-    jnz  .Console_AppendDec_count
-    add  r13, rcx
-    mov  rsi, r13
-    mov  rax, r14
+    lea  rsi, [rsp+24]
+    mov  rcx, 0xCCCCCCCCCCCCCCCD
 .Console_AppendDec_put:
-    xor  edx, edx
-    div  r11
-    add  dl, '0'
+    mov  r11, rax
+    mul  rcx
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  r11, rax
+    add  r11b, '0'
     dec  rsi
-    mov  [r10 + rsi], dl
+    mov  [rsi], r11b
+    mov  rax, rdx
     test rax, rax
     jnz  .Console_AppendDec_put
+    lea  rcx, [rsp+24]
+    sub  rcx, rsi
+.Console_AppendDec_copy:
+    mov  al, [rsi]
+    mov  [r10 + r13], al
+    inc  rsi
+    inc  r13
+    dec  rcx
+    jnz  .Console_AppendDec_copy
+    add  rsp, 24
     ret
 }
 
 // in: r14 = Millisekunden
 prepare $base@Milliseconds
-public asm methode Sleep(solid base){
+public asm methode Sleep(keep base, item, admin){
     call Console_FlushKeep
     mov  rax, r14
     xor  edx, edx
@@ -155,7 +159,7 @@ public asm methode Sleep(solid base){
 // Terminal auf "sofort, ohne Echo, ohne Warten" stellen.
 // out: Carry = 1 ok, Carry = 0 (stdin ist kein Terminal)
 // verändert: rax, rcx, rdx, rsi, rdi, r11
-public asm methode RawOn(_){
+public asm methode RawOn(_, item, admin){
     mov  eax, 16                    ; ioctl
     xor  edi, edi                   ; stdin
     mov  esi, 0x5401                ; TCGETS
@@ -177,7 +181,7 @@ public asm methode RawOn(_){
     syscall
     test rax, rax
     js   .Console_RawOn_fail
-    mov  byte [Console_RawActive], 1
+    mov  byte [Console_consolePri8+0], 1
     stc
     ret
 .Console_RawOn_fail:
@@ -187,15 +191,15 @@ public asm methode RawOn(_){
 
 // Terminal wiederherstellen. IMMER am Programmende aufrufen!
 // verändert: rax, rcx, rdx, rsi, rdi, r11
-public asm methode RawOff(_){
-    cmp  byte [Console_RawActive], 0
+public asm methode RawOff(_, item, admin){
+    cmp  byte [Console_consolePri8+0], 0
     je   .Console_RawOff_done
     mov  eax, 16
     xor  edi, edi
     mov  esi, 0x5402
     mov  rdx, Console_TermOrig
     syscall
-    mov  byte [Console_RawActive], 0
+    mov  byte [Console_consolePri8+0], 0
 .Console_RawOff_done:
     ret
 }
@@ -204,7 +208,7 @@ public asm methode RawOff(_){
 // out: Carry = 1 -> Taste in r14 ($base), Carry = 0 -> keine Taste
 //      Zeichen = ASCII-Wert, Pfeile: 128 hoch, 129 runter, 130 rechts, 131 links
 // verändert: rax, rcx, rdx, rsi, rdi, r11, r14
-public asm methode GetKey(focus base){
+public asm methode GetKey(focus base, item, admin){
     call Console_FlushKeep
     xor  eax, eax                   ; read
     xor  edi, edi
@@ -247,12 +251,12 @@ public asm methode GetKey(focus base){
 // out: $pBase = Text (nullterminiert, ohne Enter und ohne CR), $counter = Laenge
 // Carry = Zeile gelesen; kein Carry = Ende der Eingabe (Strg+D) oder Fehler
 // Eine Zeile ohne Zeilenende am Dateiende zaehlt als Zeile. Laenger als 255 Zeichen: wird in 255er-Stuecke geteilt.
-public asm methode ReadLine(focus base, focus counter){
+public asm methode ReadLine(focus base, focus counter, item, admin){
     call Console_FlushKeep
 .again:
     lea     r11, [Console_InBuf]
-    mov     rsi, [Console_InPos]        ; Start der Zeile
-    mov     rcx, [Console_InEnd]        ; Ende der Daten
+    mov     rsi, [Console_consolePri64+16]        ; Start der Zeile
+    mov     rcx, [Console_consolePri64+24]        ; Ende der Daten
     mov     rdx, rsi
 .scan:
     cmp     rdx, rcx
@@ -263,7 +267,7 @@ public asm methode ReadLine(focus base, focus counter){
     jmp     .scan
 .gotnl:
     lea     rax, [rdx+1]
-    mov     [Console_InPos], rax
+    mov     [Console_consolePri64+16], rax
     jmp     .emit
 .nonl:
     mov     rax, rcx
@@ -276,9 +280,9 @@ public asm methode ReadLine(focus base, focus counter){
     push    rax
     rep movsb
     xor     eax, eax
-    mov     [Console_InPos], rax
+    mov     [Console_consolePri64+16], rax
     pop     rax
-    mov     [Console_InEnd], rax
+    mov     [Console_consolePri64+24], rax
     push    rax                         ; Rest merken (syscall zerstoert rcx, r11)
     mov     rdx, 512
     sub     rdx, rax
@@ -291,18 +295,18 @@ public asm methode ReadLine(focus base, focus counter){
     test    rax, rax
     jle     .eof
     add     rcx, rax
-    mov     [Console_InEnd], rcx
+    mov     [Console_consolePri64+24], rcx
     jmp     .again
 .eof:
     test    rcx, rcx
     jz      .fail
     xor     esi, esi                    ; Rest ist die letzte Zeile
     mov     rdx, rcx
-    mov     [Console_InPos], rcx
+    mov     [Console_consolePri64+16], rcx
     jmp     .emit
 .overlong:
     lea     rdx, [rsi+255]
-    mov     [Console_InPos], rdx
+    mov     [Console_consolePri64+16], rdx
 .emit:                                  ; Zeile = InBuf[rsi .. rdx)
     mov     rcx, rdx
     sub     rcx, rsi
@@ -327,7 +331,8 @@ public asm methode ReadLine(focus base, focus counter){
     ret
 }
 
-public asm methode CursorOff(_){
+// CursorOff: blendet den Cursor aus.
+public asm methode CursorOff(_, item, admin){
     call Console_FlushKeep
     mov     eax, 1              ; write
     mov     edi, 1              ; stdout
@@ -337,7 +342,8 @@ public asm methode CursorOff(_){
     ret
 }
 
-public asm methode CursorOn(_){
+// CursorOn: blendet den Cursor wieder ein.
+public asm methode CursorOn(_, item, admin){
     call Console_FlushKeep
     mov     eax, 1
     mov     edi, 1
@@ -349,7 +355,7 @@ public asm methode CursorOn(_){
 
 // UpdateSize: liest die Größe des Terminals nach Columns und Rows.
 // out: carry = 1 ok, carry = 0 (kein Terminal): die Werte bleiben auf 80 x 24
-public asm methode UpdateSize(_){
+public asm methode UpdateSize(_, item, admin){
     sub     rsp, 16
     mov     eax, 16             ; ioctl
     mov     edi, 1              ; stdout
@@ -364,8 +370,8 @@ public asm methode UpdateSize(_){
     jz      .fail
     test    rdx, rdx
     jz      .fail
-    mov     [Console_Columns], rdx
-    mov     [Console_Rows], rax
+    mov     [Console_consolePub64+0], rdx
+    mov     [Console_consolePub64+8], rax
     add     rsp, 16
     stc
     ret
@@ -379,9 +385,9 @@ public asm methode UpdateSize(_){
 // Macht aus der Zahl 100 einen String 1 0 0 also 3 Zeichen
 // $þBase Pointer auf String
 prepare $base@Buffer, rax
-public asm methode NumberToCharMini(base, counter){
-    lea r14, [Console_NumBuffer]
-    mov r9, 10
+public asm methode NumberToCharMini(base, counter, admin){
+    lea r14, [Console_consolePri64+0]
+    mov r9, 0xCCCCCCCCCCCCCCCD
     xor rcx, rcx
     test rax, rax
     jne .NumberToChar_divide
@@ -390,10 +396,15 @@ public asm methode NumberToCharMini(base, counter){
     mov rcx, 1
     jmp .NumberToChar_done_build
     .NumberToChar_divide:
-    xor rdx, rdx
-    div r9
-    add dl, '0'
-    push rdx
+    mov  r11, rax
+    mul  r9
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  r11, rax
+    add  r11b, '0'
+    push r11
+    mov  rax, rdx
     inc rcx
     test rax, rax
     jnz .NumberToChar_divide
@@ -416,7 +427,7 @@ public asm methode NumberToCharMini(base, counter){
 // ============================================================
 
 // intern: schreibt ESC [ <rdi> 8 ; 5 ; <$base> m   (rdi = '3' Vordergrund, '4' Hintergrund)
-private asm methode ColorSeq(solid base){
+private asm methode ColorSeq(keep base, item, admin){
     call Console_FlushKeep
     lea     r11, [Console_ColorBuf]
     mov     word [r11], 0x5B1B          ; ESC [
@@ -478,20 +489,20 @@ private asm methode ColorSeq(solid base){
 
 // SetForeground: stellt die Schriftfarbe ein. $base = Farbe 0..255 (zum Beispiel Color.Red)
 prepare $base@Color
-public asm methode SetForeground(solid base){
+public asm methode SetForeground(keep base, admin){
     mov     edi, '3'
     jmp     Console_ColorSeq
 }
 
 // SetBackground: stellt die Hintergrundfarbe ein. $base = Farbe 0..255
 prepare $base@Color
-public asm methode SetBackground(solid base){
+public asm methode SetBackground(keep base, admin){
     mov     edi, '4'
     jmp     Console_ColorSeq
 }
 
 // ResetColor: Standardfarben des Terminals wieder herstellen
-public asm methode ResetColor(_){
+public asm methode ResetColor(_, item, admin){
     call Console_FlushKeep
     mov     eax, 1
     mov     edi, 1
@@ -513,12 +524,12 @@ public asm methode ResetColor(_){
 
 // in: rsi = Quelle, rcx = Anzahl Bytes. Haengt an OutBuf an, schreibt bei vollem Puffer.
 // verändert: rax, rcx, rdx, rsi, rdi, r11
-private asm methode AppendBytes(_){
+private asm methode AppendBytes(_, keep item, admin){
 .Console_AppendBytes_more:
     test rcx, rcx
     jz   .Console_AppendBytes_done
     mov  rax, 8192
-    sub  rax, [Console_OutPos]      ; frei
+    sub  rax, [Console_consolePri64+8]      ; frei
     jnz  .Console_AppendBytes_room
     push rsi
     push rcx
@@ -530,12 +541,24 @@ private asm methode AppendBytes(_){
     cmp  rax, rcx
     cmova rax, rcx                  ; so viele Bytes passen jetzt
     lea  rdi, [Console_OutBuf]
-    add  rdi, [Console_OutPos]
-    add  [Console_OutPos], rax
+    add  rdi, [Console_consolePri64+8]
+    add  [Console_consolePri64+8], rax
     sub  rcx, rax
     mov  rdx, rcx                   ; Rest merken
     mov  rcx, rax
+    cmp  rcx, 32
+    ja   .Console_AppendBytes_big
+.Console_AppendBytes_small:         ; kleine Stuecke (Zahlen, kurze Texte): rep movsb hat 20 bis 30 Takte Anlauf, eine Schleife nicht
+    mov  al, [rsi]
+    mov  [rdi], al
+    inc  rsi
+    inc  rdi
+    dec  rcx
+    jnz  .Console_AppendBytes_small
+    jmp  .Console_AppendBytes_next
+.Console_AppendBytes_big:
     rep movsb
+.Console_AppendBytes_next:
     mov  rcx, rdx
     jmp  .Console_AppendBytes_more
 .Console_AppendBytes_done:
@@ -545,7 +568,7 @@ private asm methode AppendBytes(_){
 // in: r14 = Zeiger auf Text (nullterminiert, ohne Steuerzeichen-Uebersetzung). r14 bleibt erhalten.
 // verändert: rax, rcx, rdx, rsi, rdi, r11
 prepare $base@Text
-public asm methode AddBuf(solid base){
+public asm methode AddBuf(keep base, item){
     mov  rsi, r14
     xor  ecx, ecx
 .Console_AddBuf_len:
@@ -560,7 +583,7 @@ public asm methode AddBuf(solid base){
 // in: r14 = Zahl (int64, mit Vorzeichen), wird als Dezimalzahl angehaengt. r14 bleibt erhalten.
 // verändert: rax, rcx, rdx, rsi, rdi, r9, r11
 prepare $base@Number
-public asm methode AddBufInt(solid base, focus unit){
+public asm methode AddBufInt(keep base, focus unit, item){
     sub  rsp, 32
     lea  rsi, [rsp + 32]            ; Ziffern von hinten nach vorn
     mov  rax, r14
@@ -570,13 +593,18 @@ public asm methode AddBufInt(solid base, focus unit){
     neg  rax                        ; INT64_MIN bleibt 2^63 und wird unten unsigned geteilt
     mov  r9d, 1
 .Console_AddBufInt_digits:
-    mov  r11d, 10
+    mov  rcx, 0xCCCCCCCCCCCCCCCD
 .Console_AddBufInt_loop:
-    xor  edx, edx
-    div  r11
-    add  dl, '0'
+    mov  r11, rax
+    mul  rcx
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  r11, rax
+    add  r11b, '0'
     dec  rsi
-    mov  [rsi], dl
+    mov  [rsi], r11b
+    mov  rax, rdx
     test rax, rax
     jnz  .Console_AddBufInt_loop
     test r9d, r9d
@@ -594,7 +622,16 @@ public asm methode AddBufInt(solid base, focus unit){
 // in: r14b = Zeichen. r14 bleibt erhalten.
 // verändert: rax, rcx, rdx, rsi, rdi, r11
 prepare $base@Char
-public asm methode AddBufChar(solid base){
+public asm methode AddBufChar(keep base, item){
+    mov  rax, [Console_consolePri64+8]
+    cmp  rax, 8192
+    jae  .Console_AddBufChar_slow       ; Puffer voll: der lange Weg leert ihn
+    lea  rcx, [Console_OutBuf]
+    mov  [rcx + rax], r14b              ; Platz ist da: ein Byte, fertig
+    inc  rax
+    mov  [Console_consolePri64+8], rax
+    ret
+.Console_AddBufChar_slow:
     push r14
     mov  rsi, rsp
     mov  ecx, 1
@@ -605,8 +642,8 @@ public asm methode AddBufChar(solid base){
 
 // Schreibt den gesammelten Text auf den Bildschirm (stdout) und leert den Puffer.
 // verändert: rax, rcx, rdx, rsi, rdi, r11
-public asm methode SetBuf(_){
-    mov  rdx, [Console_OutPos]
+public asm methode SetBuf(_, item, admin){
+    mov  rdx, [Console_consolePri64+8]
     test rdx, rdx
     jz   .Console_SetBuf_done
     lea  rsi, [Console_OutBuf]
@@ -620,14 +657,14 @@ public asm methode SetBuf(_){
     sub  rdx, rax
     jnz  .Console_SetBuf_again
 .Console_SetBuf_reset:
-    mov  qword [Console_OutPos], 0
+    mov  qword [Console_consolePri64+8], 0
 .Console_SetBuf_done:
     ret
 }
 
 // intern: wie SetBuf, aber alle Register bleiben erhalten (wird vor jeder anderen Ausgabe aufgerufen)
-private asm methode FlushKeep(_){
-    cmp  qword [Console_OutPos], 0
+private asm methode FlushKeep(_, keep item, keep admin){
+    cmp  qword [Console_consolePri64+8], 0
     je   .Console_FlushKeep_done
     push rax
     push rcx

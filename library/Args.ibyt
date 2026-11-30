@@ -9,11 +9,11 @@ needs not ibyt_bare
 
 public byte Buf[4097]        // Rohtext der Kommandozeile (der Rest wird abgeschnitten)
 public int64 Ptr[128]        // Zeiger auf die einzelnen Argumente (höchstens 128, weitere werden ignoriert)
-public int64 Count: 0
+public int64 argsPub64{ Count: 0 }
 
 // Load: liest die Kommandozeile ein und zerlegt sie. carry = 1: ok.
 public methode Load(_, base, temp, work, index, counter, slot){
-    Count: 0
+    argsPub64.Count: 0
     
     prepare 0, 0, "/proc/self/cmdline"
     call Sys.Open(_, focus counter)
@@ -32,7 +32,7 @@ public methode Load(_, base, temp, work, index, counter, slot){
     $index: 0
     $slot: 0
 
-    ->NextArg
+    ->NextArg->
         compare($index >= $work) goto_true Done
         compare($slot >= 128) goto_true Done
         $base: $temp
@@ -40,14 +40,14 @@ public methode Load(_, base, temp, work, index, counter, slot){
         Ptr[$slot]: $base
         $slot++
 
-        ->Scan
+        ->Scan->
     _: $pTemp[$index]
     $index++
     compare(_ != 0) goto_true Scan↑
     goto NextArg↑
 
         ->Done
-    Count: $slot
+    argsPub64.Count: $slot
     set_carry
     return
 
@@ -57,8 +57,8 @@ public methode Load(_, base, temp, work, index, counter, slot){
 
 // Get: $base = Index → $base = Zeiger auf das Argument (0, wenn es das Argument nicht gibt).
 prepare $base@Index
-public methode Get(_, base){
-    compare($base >= Count) goto_true None
+public methode Get(_, focus base){
+    compare($base >= argsPub64.Count) goto_true None
     _: Ptr[$base]
     $base: _
     return

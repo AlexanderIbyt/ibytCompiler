@@ -16,7 +16,7 @@ public enum Fmt{
 }
 
 // Now: Sekunden seit 1970-01-01 UTC. out: _ = Sekunden.
-public asm methode Now(_){
+public asm methode Now(_, item, admin){
     sub     rsp, 16
     mov     eax, 228                ; clock_gettime
     xor     edi, edi                ; CLOCK_REALTIME
@@ -28,7 +28,7 @@ public asm methode Now(_){
 }
 
 // NowMs: Millisekunden seit 1970-01-01 UTC. out: _ = ms.
-public asm methode NowMs(_){
+public asm methode NowMs(_, item, admin){
     sub     rsp, 16
     mov     eax, 228
     xor     edi, edi
@@ -47,7 +47,7 @@ public asm methode NowMs(_){
 }
 
 // Monotonic: Millisekunden einer Uhr, die nie zurueckspringt (Zeitmessung, Frames). out: _ = ms seit einem festen Punkt.
-public asm methode Monotonic(_){
+public asm methode Monotonic(_, item, admin){
     sub     rsp, 16
     mov     eax, 228
     mov     edi, 1                  ; CLOCK_MONOTONIC
@@ -67,7 +67,7 @@ public asm methode Monotonic(_){
 
 // SleepMs: wartet $value Millisekunden.
 prepare $value@Milliseconds
-public asm methode SleepMs(_, solid value){
+public asm methode SleepMs(_, keep value, item, admin){
     sub     rsp, 16
     mov     rax, r8
     xor     edx, edx
@@ -86,7 +86,7 @@ public asm methode SleepMs(_, solid value){
 
 // ToDate: zerlegt Unix-Sekunden. in: $value = Sekunden, $pBase = int16-Feld[8]. Fuellt alle 8 Eintraege.
 prepare $base@Fields, $value@Seconds
-public asm methode ToDate(_, solid base, solid value){
+public asm methode ToDate(_, keep base, keep value){
     push    rbx
     push    r9
     push    r10
@@ -214,7 +214,7 @@ public asm methode ToDate(_, solid base, solid value){
 
 // FromDate: Gegenstueck zu ToDate. in: $pBase = int16-Feld[8] (Jahr, Monat, Tag, Stunde, Minute, Sekunde). out: _ = Unix-Sekunden.
 prepare $base@Fields
-public asm methode FromDate(_, solid base){
+public asm methode FromDate(_, keep base){
     push    rbx
     push    r9
     push    r10
@@ -276,7 +276,7 @@ public asm methode FromDate(_, solid base){
 
 // IsLeap: Carry = $work (Jahr) ist ein Schaltjahr.
 prepare $work@Year
-public asm methode IsLeap(_, solid work){
+public asm methode IsLeap(_, keep work){
     test    bl, 3
     jnz     .Time_IsLeap_no
     mov     rax, rbx
@@ -301,7 +301,7 @@ public asm methode IsLeap(_, solid work){
 
 // DaysInMonth: in: $work = Jahr, $index = Monat 1..12. out: _ = Anzahl Tage (0 bei ungueltigem Monat).
 prepare $work@Year, $index@Month
-public asm methode DaysInMonth(_, solid work, solid index){
+public asm methode DaysInMonth(_, keep work, keep index){
     lea     rcx, [r13-1]
     cmp     rcx, 11
     ja      .Time_DaysInMonth_bad
@@ -337,7 +337,7 @@ public asm methode DaysInMonth(_, solid work, solid index){
 
 // DayName: in: $work = Wochentag 0 (Montag) .. 6. out: _ = Zeiger auf den Namen (0-terminiert, "?" bei ungueltig).
 prepare $work@Day
-public asm methode DayName(_, solid work){
+public asm methode DayName(_, keep work){
     mov     rax, rbx
     cmp     rax, 6
     jbe     .Time_DayName_ok
@@ -361,7 +361,7 @@ public asm methode DayName(_, solid work){
 
 // DayNameShort: wie DayName, zweistellig (Mo, Di, ...).
 prepare $work@Day
-public asm methode DayNameShort(_, solid work){
+public asm methode DayNameShort(_, keep work){
     mov     rax, rbx
     cmp     rax, 6
     jbe     .Time_DayNameShort_ok
@@ -385,7 +385,7 @@ public asm methode DayNameShort(_, solid work){
 
 // MonthName: in: $work = Monat 1..12. out: _ = Zeiger auf den Namen ("?" bei ungueltig).
 prepare $work@Month
-public asm methode MonthName(_, solid work){
+public asm methode MonthName(_, keep work){
     mov     rax, rbx
     cmp     rax, 12
     jbe     .Time_MonthName_ok
@@ -414,7 +414,7 @@ public asm methode MonthName(_, solid work){
 
 // MonthNameShort: wie MonthName, dreistellig (Jan, Feb, Mär, ...).
 prepare $work@Month
-public asm methode MonthNameShort(_, solid work){
+public asm methode MonthNameShort(_, keep work){
     mov     rax, rbx
     cmp     rax, 12
     jbe     .Time_MonthNameShort_ok
@@ -444,7 +444,7 @@ public asm methode MonthNameShort(_, solid work){
 // Format: schreibt ein Datum als Text. in: $pBase = Zielpuffer (mind. 20 Byte), $pTemp = int16-Feld[8], $work = Time.Fmt.xxx.
 // out: _ = Laenge ohne die abschliessende 0. Bei ungueltigem Format: leerer Text.
 prepare $base@Buffer, $temp@Fields, $work@Format
-public asm methode Format(_, solid base, solid temp, solid work){
+public asm methode Format(_, keep base, keep temp, keep work, admin){
     mov     rdi, r14
     cmp     rbx, 5
     ja      .Time_Format_none
@@ -549,7 +549,7 @@ public asm methode Format(_, solid base, solid temp, solid work){
 // FormatDuration: Dauer als H:MM:SS (Stunden ohne Obergrenze). in: $pBase = Zielpuffer (mind. 28 Byte), $value = Sekunden.
 // out: _ = Laenge ohne die abschliessende 0.
 prepare $base@Buffer, $value@Seconds
-public asm methode FormatDuration(_, solid base, solid value){
+public asm methode FormatDuration(_, keep base, keep value, item, admin){
     mov     rdi, r14
     mov     rax, r8
     xor     edx, edx

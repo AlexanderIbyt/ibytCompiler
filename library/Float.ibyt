@@ -10,7 +10,7 @@
 ; Verwendet: rax, rdx, rsi, rdi   (r14 bleibt erhalten)
 */
 prepare $base@Value
-public asm methode Normalize(solid base)
+public asm methode Normalize(keep base, item, admin)
 {
     mov     rsi, r14                ; Zeiger
     xor     edi, edi                ; Punkte gesehen
@@ -51,5 +51,205 @@ public asm methode Normalize(solid base)
     ret
 .fail:
     clc
+    ret
+}
+// Float.FromText: reads a number text into a float32. $base = 0-terminated text: optional "-", digits, one "." or "," (German input is fine),
+// digits. At most 18 digits are used. No exponent. Carry = 1: $counter = the float32 bits (low 32 bits). Carry = 0: not a number or too large.
+prepare $base@Text
+public asm methode FromText(_, keep base, focus counter, item, admin){
+    push   rcx
+    push   rdx
+    push   rsi
+    push   rdi
+    push   r8
+    push   r9
+    push   r10
+    mov    rsi, r14
+    xor    r8d, r8d                 ; 1 = negative
+    cmp    byte [rsi], '-'
+    jne    .Float_FromText_nosign
+    inc    rsi
+    mov    r8d, 1
+.Float_FromText_nosign:
+    xor    edi, edi                 ; mantissa (all digits as one integer)
+    xor    ecx, ecx                 ; digits after the point
+    xor    r9d, r9d                 ; 1 = behind the point
+    xor    edx, edx                 ; digits seen
+.Float_FromText_loop:
+    movzx  eax, byte [rsi]
+    test   eax, eax
+    jz     .Float_FromText_done
+    inc    rsi
+    cmp    al, '.'
+    je     .Float_FromText_sep
+    cmp    al, ','
+    je     .Float_FromText_sep
+    sub    eax, 48
+    cmp    eax, 9
+    ja     .Float_FromText_fail
+    inc    edx
+    mov    r10, 100000000000000000  ; 1e17: more digits would not fit
+    cmp    rdi, r10
+    ja     .Float_FromText_big
+    lea    rdi, [rdi+rdi*4]
+    add    rdi, rdi
+    add    rdi, rax
+    add    ecx, r9d
+    jmp    .Float_FromText_loop
+.Float_FromText_big:
+    test   r9d, r9d
+    jz     .Float_FromText_fail     ; too many digits before the point
+    jmp    .Float_FromText_loop     ; too many digits after the point: ignored
+.Float_FromText_sep:
+    test   r9d, r9d
+    jnz    .Float_FromText_fail     ; second point
+    mov    r9d, 1
+    jmp    .Float_FromText_loop
+.Float_FromText_done:
+    test   edx, edx
+    jz     .Float_FromText_fail     ; no digit at all
+    cvtsi2sd xmm0, rdi
+    mov    rax, 0x3FF0000000000000  ; 1.0
+    movq   xmm1, rax
+    mov    rax, 0x4024000000000000  ; 10.0
+    movq   xmm2, rax
+.Float_FromText_pow:
+    test   ecx, ecx
+    jz     .Float_FromText_powd
+    mulsd  xmm1, xmm2
+    dec    ecx
+    jmp    .Float_FromText_pow
+.Float_FromText_powd:
+    divsd  xmm0, xmm1
+    cvtsd2ss xmm0, xmm0
+    movd   eax, xmm0
+    mov    edx, eax
+    and    edx, 0x7F800000
+    cmp    edx, 0x7F800000
+    je     .Float_FromText_fail     ; infinite: too large
+    test   r8d, r8d
+    jz     .Float_FromText_pos
+    xor    eax, 0x80000000
+.Float_FromText_pos:
+    mov    r12d, eax
+    mov    eax, 1
+    jmp    .Float_FromText_exit
+.Float_FromText_fail:
+    xor    eax, eax
+.Float_FromText_exit:
+    pop    r10
+    pop    r9
+    pop    r8
+    pop    rdi
+    pop    rsi
+    pop    rdx
+    pop    rcx
+    neg    eax                      ; carry = 1 only when eax was 1
+    ret
+}
+
+// Float.ToText: writes a float32 as text with a fixed number of decimals (rounded), for example 4.8 or -12.50. $base = float32 bits (low 32 bits),
+// $temp = destination (at least 32 bytes), $work = decimals 0..9. Carry = 1: $counter = length. Carry = 0: NaN, infinite, too large or too many decimals.
+// The largest value is about 9e18 divided by 10 to the power of the decimals.
+prepare $base@Bits, $temp@Dest, $work@Decimals
+public asm methode ToText(_, keep base, keep temp, keep work, focus counter, item, admin){
+    push   rcx
+    push   rdx
+    push   rsi
+    push   rdi
+    push   r8
+    push   r9
+    push   r10
+    cmp    rbx, 9
+    ja     .Float_ToText_fail
+    mov    eax, r14d
+    mov    r8d, eax
+    shr    r8d, 31                  ; sign
+    and    eax, 0x7FFFFFFF
+    cmp    eax, 0x7F800000
+    jae    .Float_ToText_fail       ; NaN or infinite
+    movd   xmm0, eax
+    cvtss2sd xmm0, xmm0
+    mov    rax, 0x3FF0000000000000  ; 1.0
+    movq   xmm1, rax
+    mov    rax, 0x4024000000000000  ; 10.0
+    movq   xmm2, rax
+    mov    rcx, rbx
+.Float_ToText_scale:
+    test   ecx, ecx
+    jz     .Float_ToText_scaled
+    mulsd  xmm1, xmm2
+    dec    ecx
+    jmp    .Float_ToText_scale
+.Float_ToText_scaled:
+    mulsd  xmm0, xmm1               ; value * 10^decimals
+    mov    rax, 0x3FE0000000000000  ; 0.5: round half up
+    movq   xmm3, rax
+    addsd  xmm0, xmm3
+    mov    rax, 0x43E0000000000000  ; 2^63
+    movq   xmm3, rax
+    comisd xmm0, xmm3
+    jae    .Float_ToText_fail
+    cvttsd2si rsi, xmm0             ; the number without a point
+    sub    rsp, 32
+    xor    ecx, ecx                 ; digits, lowest first
+    mov    rax, rsi
+    mov    r10d, 10
+.Float_ToText_digit:
+    xor    edx, edx
+    div    r10
+    add    dl, '0'
+    mov    [rsp+rcx], dl
+    inc    ecx
+    test   rax, rax
+    jnz    .Float_ToText_digit
+    lea    r9, [rbx+1]              ; at least one digit before the point
+.Float_ToText_pad:
+    cmp    rcx, r9
+    jae    .Float_ToText_padded
+    mov    byte [rsp+rcx], '0'
+    inc    ecx
+    jmp    .Float_ToText_pad
+.Float_ToText_padded:
+    mov    rdi, r15
+    test   r8d, r8d
+    jz     .Float_ToText_write
+    test   rsi, rsi
+    jz     .Float_ToText_write      ; no minus for -0.00
+    mov    byte [rdi], '-'
+    inc    rdi
+.Float_ToText_write:
+    mov    rdx, rcx
+.Float_ToText_out:
+    dec    rdx
+    mov    al, [rsp+rdx]
+    mov    [rdi], al
+    inc    rdi
+    test   rbx, rbx
+    jz     .Float_ToText_nodot
+    cmp    rdx, rbx
+    jne    .Float_ToText_nodot
+    mov    byte [rdi], '.'
+    inc    rdi
+.Float_ToText_nodot:
+    test   rdx, rdx
+    jnz    .Float_ToText_out
+    mov    byte [rdi], 0
+    sub    rdi, r15
+    mov    r12, rdi
+    add    rsp, 32
+    mov    eax, 1
+    jmp    .Float_ToText_exit
+.Float_ToText_fail:
+    xor    eax, eax
+.Float_ToText_exit:
+    pop    r10
+    pop    r9
+    pop    r8
+    pop    rdi
+    pop    rsi
+    pop    rdx
+    pop    rcx
+    neg    eax
     ret
 }

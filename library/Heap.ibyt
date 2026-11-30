@@ -1,5 +1,5 @@
 // Heap – Speicher zur Laufzeit (Linux, mmap/munmap, ohne libc)
-// Stand 2026-10-24: Entwurf, mit NASM getestet (siehe Testprogramm), noch nicht durch den ibyt-Compiler gelaufen.
+// Getestet mit dem ibyt-Compiler (Beispiel in Heap.md).
 // Alle Blöcke sind seitenweise (4096 Byte aufgerundet) und vom Kernel genullt.
 // Carry = Erfolg. Die Größe beim Freigeben gibt der Programmierer an (kein Header im Block).
 // r8, r9, r10 ($value, $unit, $slot) bleiben in Alloc erhalten.
@@ -8,7 +8,7 @@
 needs not ibyt_bare
 
 prepare $base@Bytes
-public asm methode Alloc(_, base){
+public asm methode Alloc(_, focus base, item){
     mov  rsi, r14
     call Heap_AllocRsi
     mov  r14, rax
@@ -17,7 +17,7 @@ public asm methode Alloc(_, base){
 
 // in: $base = Zeiger, $temp = Bytes   out: Carry = Erfolg, $base = 0 bei Erfolg
 prepare $base@Pointer, $temp@Bytes
-public asm methode Free(_, base, solid temp){
+public asm methode Free(_, focus base, keep temp, item, admin){
     mov  rdi, r14
     mov  rsi, r15
     call Heap_FreeRdi
@@ -31,7 +31,7 @@ public asm methode Free(_, base, solid temp){
 // Kern für vom Compiler erzeugte Anweisungen "heap Typ Name[n]"
 // in: rsi = Bytes   out: rax = Zeiger (0 bei Fehler), Carry = Erfolg
 // verändert nur rax, rcx, rdx, rsi, rdi, r11 (ibyt-intern)
-public asm methode AllocRsi(solid value, solid unit){
+public asm methode AllocRsi(keep value, keep unit, item, admin){
     push r8
     push r9
     push r10
@@ -63,7 +63,7 @@ public asm methode AllocRsi(solid value, solid unit){
 
 // Kern für "free Name[n]"
 // in: rdi = Zeiger, rsi = Bytes   out: Carry = Erfolg
-public asm methode FreeRdi(_){
+public asm methode FreeRdi(_, item){
     add  rsi, 4095
     and  rsi, -4096
     jz   .Heap_FreeRdi_fail

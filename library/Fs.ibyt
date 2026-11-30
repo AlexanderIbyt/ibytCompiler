@@ -2,24 +2,24 @@
 //
 // Konventionen wie Sys: $base = Pfad (0-terminiert), bei zwei Pfaden ist $temp der zweite.
 // Ergebnis: carry = 1 ja bzw. ok. carry = 0 nein bzw. Fehler, $counter = Fehlernummer (2 = gibt es nicht, 13 = keine Rechte).
-// Die Pfade bleiben unverändert ($base und $temp sind solid).
+// Die Pfade bleiben unverändert ($base und $temp sind keep).
 
 // Beschreibung der letzten Abfrage (struct stat, 144 Byte): st_mode bei Byte 24, st_size bei Byte 48
 needs not ibyt_bare
 
 int64 StatQ[18]
-int64 TypeWanted: 0
+public int64 fsPub64{ TypeWanted: 0 }
 
 // Exists: gibt es den Pfad (Datei oder Verzeichnis)? carry = 1: ja
 prepare $base@Path
-public methode Exists(_, solid base, focus counter){
+public methode Exists(_, keep base, focus counter){
     prepare 0, $base
     call Sys.Access(_, focus counter)
 }
 
 // Size: Größe der Datei in Byte. Ergebnis: $counter. Bei Verzeichnissen die Größe des Eintrags (meist 4096).
 prepare $base@Path
-public methode Size(_, solid base, temp, focus counter){
+public methode Size(_, keep base, temp, focus counter){
     $pTemp: StatQ
     prepare $base, $temp
     call Sys.Stat(_, focus counter)
@@ -33,29 +33,29 @@ public methode Size(_, solid base, temp, focus counter){
 // IsDir: ist der Pfad ein Verzeichnis? carry = 1: ja.
 // carry = 0 und $counter = 0: es gibt den Pfad, aber es ist kein Verzeichnis. carry = 0 und $counter > 0: Fehlernummer.
 prepare $base@Path
-public methode IsDir(_, solid base, temp, work, focus counter){
+public methode IsDir(_, keep base, temp, work, focus counter){
     $work: 0x4000
-    call Type(_, solid base, temp, work, focus counter)
+    call Type(_, keep base, temp, work, focus counter)
 }
 
 // IsFile: ist der Pfad eine gewöhnliche Datei? carry = 1: ja. Sonst wie bei IsDir.
 prepare $base@Path
-public methode IsFile(_, solid base, temp, work, focus counter){
+public methode IsFile(_, keep base, temp, work, focus counter){
     $work: 0x8000
-    call Type(_, solid base, temp, work, focus counter)
+    call Type(_, keep base, temp, work, focus counter)
 }
 
 // Type: gemeinsamer Teil von IsDir und IsFile. $work = gesuchter Typ (0x4000 = Verzeichnis, 0x8000 = Datei).
 // Der Typ steht in den Bits 12 bis 15 von st_mode: mit 0xF000 ausmaskieren.
-private methode Type(_, solid base, temp, work, focus counter){
-    TypeWanted: $work
+private methode Type(_, keep base, temp, work, focus counter){
+    fsPub64.TypeWanted: $work
     $pTemp: StatQ
     prepare $base, $temp
     call Sys.Stat(_, focus counter)
     goto_flag not_carry Failed
     $work: StatQ[3]
     $work &: 0xF000
-    $temp: TypeWanted
+    $temp: fsPub64.TypeWanted
     compare($work = $temp) goto_true Yes
     $counter: 0
     unset_carry
@@ -69,28 +69,28 @@ private methode Type(_, solid base, temp, work, focus counter){
 
 // Delete: löscht eine Datei (kein Verzeichnis).
 prepare $base@Path
-public methode Delete(_, solid base, focus counter){
+public methode Delete(_, keep base, focus counter){
     prepare $base
     call Sys.Unlink(_, focus counter)
 }
 
 // MakeDir: legt ein Verzeichnis an (Rechte 0755). Gibt es es schon: carry = 0, $counter = 17.
 prepare $base@Path
-public methode MakeDir(_, solid base, focus counter){
+public methode MakeDir(_, keep base, focus counter){
     prepare 493, $base
     call Sys.Mkdir(_, focus counter)
 }
 
 // RemoveDir: löscht ein leeres Verzeichnis.
 prepare $base@Path
-public methode RemoveDir(_, solid base, focus counter){
+public methode RemoveDir(_, keep base, focus counter){
     prepare $base
     call Sys.Rmdir(_, focus counter)
 }
 
 // Rename: benennt $base in $temp um (oder verschiebt im selben Dateisystem). Eine vorhandene Datei $temp wird ersetzt.
 prepare $base@Old, $temp@New
-public methode Rename(_, solid base, solid temp, focus counter){
+public methode Rename(_, keep base, keep temp, focus counter){
     prepare $base, $temp
     call Sys.Rename(_, focus counter)
 }

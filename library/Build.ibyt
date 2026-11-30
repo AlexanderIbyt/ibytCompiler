@@ -6,7 +6,7 @@
 //
 //   prepare $pBase: <Zeiger auf "name.asm">     // nullterminiert
 //   prepare $pTemp: <Zeiger auf "name">         // nullterminiert, Name des Programms
-//   call Build.Run(solid base, solid work, solid temp, solid value, solid unit, solid counter)
+//   call Build.Run(keep base, keep work, keep temp, keep value, keep unit, keep counter, keep item, keep admin)
 //   if_flag carry{ ... }       // carry = Programm wurde erzeugt
 //   if_flag not_carry{ ... }   // Fehler, ausführliche Meldung steht schon auf stderr
 //
@@ -20,20 +20,21 @@
 // 1 = ibyt_bare: nasm -f bin statt elf64, kein ld, Ergebnis <name>.img;  2 = ibyt_app: wie 1, Ergebnis <name>.app
 needs not ibyt_bare
 
-public byte Bare: 0
+public byte buildPub8{ Bare: 0, LibCount: 0 }
 // extern "lib": Zeiger auf die Namen (je 0-terminiert hintereinander) und ihre Anzahl; Anzahl > 0 = dynamisch binden
-public pointer byte pLibs: 0
-public byte LibCount: 0
+public int64 buildPub64{ LibsAdr: 0 }
 
 // Build.Fail — beendet den Compiler sofort mit Exit-Code 1 (Aufruf, wenn Build.Run einen Fehler meldet)
-public asm methode Fail(_){
+public asm methode Fail(_, admin){
     mov eax, 231
     mov edi, 1
     syscall
 }
 
+// Build.Run: startet nasm und ld. $base = Name der .asm-Datei (0-terminiert), $temp = Name des Programms (0-terminiert).
+// Carry = 1: Programm erzeugt. Carry = 0: Fehler (die Meldung steht schon auf stderr). Alle ibyt-Register bleiben erhalten.
 prepare $base@AsmName, $temp@Name
-public asm methode Run(solid base, solid work, solid temp, solid value, solid unit, solid counter){
+public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, keep counter, keep item, keep admin){
     ; ══════════════════════════════════════════════════════════════
     ; Build.Run — startet nasm und ld
     ;
@@ -112,7 +113,7 @@ public asm methode Run(solid base, solid work, solid temp, solid value, solid un
     call .puts_pathinfo
     inc r12d
 .nasm_found:
-    cmp byte [Build_Bare], 0
+    cmp byte [Build_buildPub8+0], 0
     jne .ld_found                       ; flaches Image: ld wird nicht gebraucht
     lea rdi, [Build_s_ld]
     lea rsi, [Build_ld_exe]
@@ -145,13 +146,13 @@ public asm methode Run(solid base, solid work, solid temp, solid value, solid un
     mov byte [rdi], '.'
     mov byte [rdi + 1], 'o'
     mov byte [rdi + 2], 0
-    cmp byte [Build_Bare], 0
+    cmp byte [Build_buildPub8+0], 0
     je .obj_named
     mov byte [rdi + 1], 'i'             ; <name>.img
     mov byte [rdi + 2], 'm'
     mov byte [rdi + 3], 'g'
     mov byte [rdi + 4], 0
-    cmp byte [Build_Bare], 2
+    cmp byte [Build_buildPub8+0], 2
     jne .obj_named
     mov byte [rdi + 1], 'a'             ; ibyt_app: <name>.app
     mov byte [rdi + 2], 'p'
@@ -164,7 +165,7 @@ public asm methode Run(solid base, solid work, solid temp, solid value, solid un
     lea rax, [Build_s_f]
     mov [Build_argv + 8], rax
     lea rax, [Build_s_elf64]
-    cmp byte [Build_Bare], 0
+    cmp byte [Build_buildPub8+0], 0
     je .fmt_set
     lea rax, [Build_s_bin]
 .fmt_set:
@@ -193,10 +194,10 @@ public asm methode Run(solid base, solid work, solid temp, solid value, solid un
     call .puts
     jmp .fail
 .nasm_ok:
-    cmp byte [Build_Bare], 0
+    cmp byte [Build_buildPub8+0], 0
     jne .ok                             ; flaches Image ist fertig
 
-    cmp byte [Build_LibCount], 0
+    cmp byte [Build_buildPub8+1], 0
     jne .ld_dynamic
 
     ; ── 5. ld -n -s -o <name> <name>.o
@@ -245,8 +246,8 @@ public asm methode Run(solid base, solid work, solid temp, solid value, solid un
     mov [Build_argv + 88], rax
     lea r8, [Build_argv + 96]           ; ab hier ein "-l:<Name>" je Bibliothek
     lea r9, [Build_libargs]
-    mov rsi, [Build_pLibs]
-    movzx ecx, byte [Build_LibCount]
+    mov rsi, [Build_buildPub64+0]
+    movzx ecx, byte [Build_buildPub8+1]
 .lib_loop:
     test ecx, ecx
     jz .lib_done

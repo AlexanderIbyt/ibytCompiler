@@ -8,12 +8,12 @@ Importe: `BasicBare, Keyboard, Bios, Paging, Vbe, Gfx, Clock, Game` (in dieser R
 ## Ablauf eines Spiels
 
 ```ibyt
-prepare $temp: 0x800000 call Gfx.OpenBest(base, temp, work, counter, value, unit)   // Seitentabellen bei 0x800000
-prepare $base: 0x2000000 call Game.Init(solid base)                                  // Rückpuffer, Uhr, Tastatur
+prepare $temp: 0x800000 call Gfx.OpenBest(base, temp, work, counter, value, unit, item, admin)   // Seitentabellen bei 0x800000
+prepare $base: 0x2000000 call Game.Init(keep base)                                  // Rückpuffer, Uhr, Tastatur
 ->Loop
     call Game.Poll(focus base, focus counter)        // $base = Tasten-Bitmaske
     ... Spiel rechnen, zeichnen ...
-    prepare $base: 60 call Game.Frame(solid base)    // Present + auf den nächsten Takt warten
+    prepare $base: 60 call Game.Frame(keep base)    // Present + auf den nächsten Takt warten
     goto Loop↑
 ```
 
@@ -44,3 +44,83 @@ Zufall und Ton: `Clock.Rand`, `Clock.Tone`, `Clock.Pump` (jede Runde aufrufen).
 - `Frame` ruft `Clock.Ms` ständig auf; sonst muss `Ms` mindestens alle 50 ms laufen.
 
 Demos: `apps/gamedemo/Main.ibyt` (Karte, Sprite, Kollision, Punkte, Ton), `apps/cave/Main.ibyt` (vollständiges Höhlenspiel).
+
+## Beispiel
+
+```
+ibyt_bare
+import <BasicBare.ibyt>
+import <Keyboard.ibyt>
+import <Bios.ibyt>
+import <Paging.ibyt>
+import <Vbe.ibyt>
+import <Gfx.ibyt>
+import <Clock.ibyt>
+import <Game.ibyt>
+
+int64 Spieler{ X: 100, Y: 100, Keys: 0 }
+
+Start{
+    $temp@Space: 0x800000
+    prepare $temp@Space
+    call Gfx.OpenBest(base, temp, work, counter, value, unit, item, admin)
+    goto_flag not_carry KeinModus
+
+    $base@Buffer: 0x2000000                          // Rückpuffer, Uhr und Tastatur starten
+    prepare $base@Buffer
+    call Game.Init(keep base)
+
+    ->Schleife->
+        call Game.Poll(focus base, focus counter)    // $base = Tasten-Bitmaske
+        Spieler.Keys: $base@Keys
+        $base: Spieler.Keys
+        $base &: Game.GK_ESC
+        compare ($base != 0) goto_true Ende
+
+        $base: Spieler.Keys                          // Pfeil links / rechts bewegt das Quadrat
+        $base &: Game.GK_LEFT
+        compare ($base = 0) goto_true NichtLinks
+        Spieler.X -: 8
+
+        ->NichtLinks->
+        $base: Spieler.Keys
+        $base &: Game.GK_RIGHT
+        compare ($base = 0) goto_true NichtRechts
+        Spieler.X +: 8
+
+        ->NichtRechts->
+        $base@Rgb: 0x203060                          // Hintergrund
+        prepare $base@Rgb
+        call Gfx.Color(keep counter)
+        $base@X: 0
+        $work@Y: 0
+        $temp@Width: 2000
+        $value@Height: 2000
+        prepare $base@X, $work@Y, $temp@Width, $value@Height
+        call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
+
+        $base@Rgb: 0xFFD000                          // Quadrat 32 x 32
+        prepare $base@Rgb
+        call Gfx.Color(keep counter)
+        $base@X: Spieler.X
+        $work@Y: Spieler.Y
+        $temp@Width: 32
+        $value@Height: 32
+        prepare $base@X, $work@Y, $temp@Width, $value@Height
+        call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
+
+        $base@Fps: 60                                // zeigen und auf den nächsten Takt warten
+        prepare $base@Fps
+        call Game.Frame(keep base)
+        goto Schleife↑
+
+    ->Ende->
+        call Gfx.Close(_)
+        exit
+
+    ->KeinModus->
+        $pBase@Text: "kein Grafikmodus\n"
+        prepare $base@Text
+        call BasicBare.Print(keep base, item)
+}
+```

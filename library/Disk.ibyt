@@ -6,9 +6,9 @@
 //             ruft INT 13h (erweitertes Lesen) auf und kehrt in den 64-Bit-Modus zurück (_bare_bios_call in BootBare.inc).
 //             Das ist langsam (jeder Aufruf schaltet die CPU zweimal um), aber es läuft mit jedem Laufwerk, das das BIOS kennt.
 //             In einer ibyt_app bringt das Programm den Umschaltcode selbst mit (library/AppBios.inc, Compiler bindet ihn ein).
-// Benutzen:   $base: 0   $work: 1   $pTemp: Puffer   call Disk.Read(_, solid base, solid temp, solid work, focus counter)
-//             goto_flag not_carry Fehler        (Write genauso; prepare $base: 0x80 call Disk.SetDrive(solid base); $base: 0x80 call Disk.Info(solid base, focus value, focus counter))
-//             prepare $base: 0x81 call Disk.Boot(solid base, focus counter)        (startet von einem anderen Laufwerk; kehrt bei Erfolg nicht zurueck)
+// Benutzen:   $base: 0   $work: 1   $pTemp: Puffer   call Disk.Read(_, keep base, keep temp, keep work, focus counter, item, admin)
+//             goto_flag not_carry Fehler        (Write genauso; prepare $base: 0x80 call Disk.SetDrive(keep base); $base: 0x80 call Disk.Info(keep base, focus value, focus counter, admin))
+//             prepare $base: 0x81 call Disk.Boot(keep base, focus counter, item, admin)        (startet von einem anderen Laufwerk; kehrt bei Erfolg nicht zurueck)
 //             Laufwerke ab Nummer 0xE0 sind USB-Laufwerke (Bibliothek Usb, Usb.Mount): 0xE0 ist das erste, 0xE1 das zweite usw.
 //             Read, Write und Info reichen sie an den USB-Treiber weiter (Redirect leitet BIOS-Laufwerke auf USB-Laufwerke um) (nur 512-Byte-Sektoren). Ohne Usb.Mount: Fehler 0xAA.
 // Hinweise:   Sektor 0 ist der Bootsektor. ACHTUNG: Write überschreibt Daten ohne Rückfrage; Sicherheitsabfragen sind Sache des Programms. Während des Aufrufs sind Interrupts aus (außer
@@ -21,7 +21,7 @@
 needs ibyt_bare
 
 prepare $base@Sector, $temp@Target, $work@Count
-public asm methode Read(_, solid base, solid temp, solid work, focus counter){
+public asm methode Read(_, keep base, keep temp, keep work, focus counter, item, admin){
 %define DISK_NEEDS_THUNK 1              ; ibyt_app: der Compiler bindet dann library/AppBios.inc ein
     movzx eax, byte [_bare_drive]
     cmp  eax, 0xE0                      ; Laufwerke ab 0xE0: USB-Treiber (Usb.Mount)
@@ -100,7 +100,7 @@ public asm methode Read(_, solid base, solid temp, solid work, focus counter){
 // SetDrive: $base = BIOS-Laufwerksnummer (0x00 Diskette, 0x80 erste Platte, 0x81 zweite ...). Read und Write benutzen danach dieses
 // Laufwerk. Verändert: nichts.
 prepare $base@Drive
-public asm methode SetDrive(solid base){
+public asm methode SetDrive(keep base){
 %define DISK_NEEDS_THUNK 1
     mov  [_bare_drive], r14b
     ret
@@ -110,7 +110,7 @@ public asm methode SetDrive(solid base){
 // Laufwerk dann das USB-Laufwerk. Nötig, wenn das System von einem USB-Stick läuft: nach Usb.Init gehört der Controller dem
 // Treiber, und das BIOS kann den Stick nicht mehr lesen. 0 hebt die Umleitung auf. Verändert: rax.
 prepare $base@BiosDrive, $work@UsbDrive
-public asm methode Redirect(solid base, solid work){
+public asm methode Redirect(keep base, keep work){
     lea  eax, [r14 - 0x80]
     cmp  eax, 15
     ja   .Disk_Redirect_out
@@ -128,7 +128,7 @@ public asm methode BootDrive(focus counter){
 // Info: $base = Laufwerksnummer → Carry = 1: $counter (r12) = Zahl der Sektoren, $value (r8) = Bytes je Sektor.
 // Carry = 0: das BIOS kennt dieses Laufwerk nicht. Fragt das BIOS (INT 13h, AH=48h). Verändert: rax, rcx, rdx, rsi, rdi, r11, r8, r12.
 prepare $base@Drive
-public asm methode Info(solid base, focus value, focus counter){
+public asm methode Info(keep base, focus value, focus counter, admin){
 %define DISK_NEEDS_THUNK 1
     mov  eax, r14d
     cmp  eax, 0xE0
@@ -183,7 +183,7 @@ public asm methode Info(solid base, focus value, focus counter){
 // ACHTUNG: überschreibt Daten. Carry = 1: geschrieben, $counter = 0. Carry = 0: Fehler, $counter = Fehlercode des BIOS
 // (0x03 schreibgeschützt, 0x04 Sektor nicht gefunden, 0xAA Laufwerk nicht bereit).
 prepare $base@Sector, $temp@Source, $work@Count
-public asm methode Write(_, solid base, solid temp, solid work, focus counter){
+public asm methode Write(_, keep base, keep temp, keep work, focus counter, item, admin){
 %define DISK_NEEDS_THUNK 1
     movzx eax, byte [_bare_drive]
     cmp  eax, 0xE0
@@ -263,7 +263,7 @@ public asm methode Write(_, solid base, solid temp, solid work, focus counter){
 // installiertes ibytBMS, Linux, Windows). Carry = 0: nichts gestartet, $counter = Fehlercode des BIOS oder 0x100 = Sektor 0 hat
 // keine Kennung 0x55AA (kein Bootsektor, zum Beispiel eine leere oder reine Datenplatte). Verändert: alle Register.
 prepare $base@Drive
-public asm methode Boot(solid base, focus counter){
+public asm methode Boot(keep base, focus counter, item, admin){
 %define DISK_NEEDS_THUNK 1
     mov  [_bare_drive], r14b
     mov  word [_bare_dap + 2], 1

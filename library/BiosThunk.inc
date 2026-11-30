@@ -196,9 +196,6 @@ bits 64
     mov  gs, ax
     mov  ss, ax
     mov  rsp, [_bare_save_rsp]
-%ifdef IBYT_TRAP
-    lidt [_trap_idtr]               ; der BIOS-Aufruf hat die Real-Mode-IDT geladen: unsere wieder setzen
-%endif
     pop  r15
     pop  r14
     pop  r13

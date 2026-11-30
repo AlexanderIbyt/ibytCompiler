@@ -66,36 +66,17 @@ private int32 Spirv[511]
 
 private int64 Arg[10]             // Argumente des naechsten C-Aufrufs (Arg[0] = erstes Argument)
 private int64 Sc[1024]            // Arbeitsfeld fuer Vulkan-Strukturen (8192 Byte)
-private int64 Inst: 0
+private int64 vulkanPri64{ Inst: 0, DevCount: 0, Phys: 0, Dev: 0, Queue: 0, QFam: 0, ShaderMod: 0, DsLayout: 0, PipeLayout: 0, Pipe: 0, DPool: 0, DSet: 0, CPool: 0, Cmd: 0, TmpA: 0, TmpB: 0, TmpC: 0, BufCount: 0, Count: 0, Want: 0 }
 private int64 Devs[8]
-private int64 DevCount: 0
-private int64 Phys: 0
-private int64 Dev: 0
-private int64 Queue: 0
-private int64 QFam: 0
-private int64 ShaderMod: 0
-private int64 DsLayout: 0
-private int64 PipeLayout: 0
-private int64 Pipe: 0
-private int64 DPool: 0
-private int64 DSet: 0
-private int64 CPool: 0
-private int64 Cmd: 0
-private int64 TmpA: 0
-private int64 TmpB: 0
-private int64 TmpC: 0
 private int64 BufH[8]
 private int64 MemH[8]
 private int64 MapP[8]
-private int64 BufCount: 0
-private int64 Count: 0
-private int64 Want: 0
 
 // ── Bausteine in asm ────────────────────────────────────────────────────────────────────────────
 
 // Cf: ruft die C-Funktion mit der Nummer $base auf. Argumente: Arg[0..7] (rdi, rsi, rdx, rcx, r8, r9, dann zwei auf dem Stack).
 // Ergebnis: rax = die unteren 32 Bit (VkResult; bei Funktionen ohne Ergebnis nicht benutzen).
-private asm methode Cf(_, base){
+private asm methode Cf(_, base, item, admin, keep peta){
     push    rbp
     push    r8
     push    r9
@@ -132,7 +113,7 @@ Vulkan_fn: resq 64
 }
 
 // LoadFns: holt die Adressen aller Funktionen der Liste ueber vkGetInstanceProcAddr. $base = Instanz (0 vor dem Anlegen).
-private asm methode LoadFns(_, base){
+private asm methode LoadFns(_, base, item, admin, keep peta){
     extern vkGetInstanceProcAddr
     push    rbp
     mov     rbp, rsp
@@ -243,7 +224,7 @@ private asm methode Peek64(_, base){
 }
 
 // Zero: loescht $temp Byte ab Byte $base im Arbeitsfeld.
-private asm methode Zero(_, base, temp){
+private asm methode Zero(_, base, temp, admin){
     lea     rdi, [Vulkan_Sc]
     add     rdi, r14
     mov     rcx, r15
@@ -273,62 +254,62 @@ private methode Fail(_, base, temp, work, index, counter, slot, value, unit){
 // ── Anlegen ─────────────────────────────────────────────────────────────────────────────────────
 
 // Init: laedt Vulkan, legt eine Instanz an und zaehlt die Geraete. Ergebnis: $counter = Anzahl (1 bis 8).
-public methode Init(_, base, temp, work, index, counter, slot, value, unit){
+public methode Init(_, base, temp, work, index, focus counter, slot, value, unit, item, admin, keep peta){
     // Funktionen ohne Instanz holen (vkCreateInstance)
     $base: 0
-    call LoadFns(_, base)
+    call LoadFns(_, base, item, admin, keep peta)
 
     // VkInstanceCreateInfo (64 Byte): sType = 1, alles andere 0
     $base: 0 $temp: 128
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 0 $temp: 1
     call Poke32(_, base, temp)
     $base: 0 $temp: 0
     call ArgP(_, base, temp)
     Arg[1]: 0
-    $pBase: Inst
+    $pBase: vulkanPri64.Inst
     Arg[2]: $base
     $base: F_CREATE_INSTANCE
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
     // jetzt alle Funktionen mit der Instanz holen
-    $base: Inst
-    call LoadFns(_, base)
+    $base: vulkanPri64.Inst
+    call LoadFns(_, base, item, admin, keep peta)
 
     // Geraete zaehlen
-    Count: 0
-    $base: Inst
+    vulkanPri64.Count: 0
+    $base: vulkanPri64.Inst
     Arg[0]: $base
-    $pBase: Count
+    $pBase: vulkanPri64.Count
     Arg[1]: $base
     Arg[2]: 0
     $base: F_ENUM_DEVICES
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
-    $work: Count
+    $work: vulkanPri64.Count
     compare ($work = 0) goto_true NoDevice
     compare ($work > MAX_BUFS) goto_false CountOk
-    Count: MAX_BUFS
+    vulkanPri64.Count: MAX_BUFS
         ->CountOk
     // und lesen
-    $base: Inst
+    $base: vulkanPri64.Inst
     Arg[0]: $base
-    $pBase: Count
+    $pBase: vulkanPri64.Count
     Arg[1]: $base
     $pBase: Devs
     Arg[2]: $base
     $base: F_ENUM_DEVICES
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     // VK_INCOMPLETE (5) ist hier kein Fehler
     compare ($base = 0) goto_true ReadOk
     compare ($base != 5) goto_true Failed
         ->ReadOk
-    $counter: Count
-    DevCount: $counter
+    $counter: vulkanPri64.Count
+    vulkanPri64.DevCount: $counter
     set_carry
     return
 
@@ -345,8 +326,8 @@ public methode Init(_, base, temp, work, index, counter, slot, value, unit){
 // DeviceInfo: $base = Geraetenummer (0 bis Anzahl-1). Ergebnis: $counter = Typ (1 integriert, 2 diskret, 3 virtuell, 4 CPU),
 // $work = Hersteller-Kennung, $temp = Zeiger auf den Namen (nullterminiert, gueltig bis zum naechsten DeviceInfo).
 prepare $base@Number
-public methode DeviceInfo(_, base, temp, work, index, counter, slot, value, unit){
-    $work: DevCount
+public methode DeviceInfo(_, base, focus temp, focus work, index, focus counter, slot, item, admin, keep peta){
+    $work: vulkanPri64.DevCount
     compare ($base >= $work) goto_true Bad
     $index: $base
     $base: Devs[$index]
@@ -354,7 +335,7 @@ public methode DeviceInfo(_, base, temp, work, index, counter, slot, value, unit
     $base: 1 $temp: 1600
     call ArgP(_, base, temp)
     $base: F_GET_PROPS
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: 1608
     call Peek32(_, base)
     $slot: _
@@ -889,39 +870,39 @@ private methode LoadShader(_, base, temp, work, index, counter, slot, value, uni
 
 // Select: waehlt das Geraet $base, legt Geraet, Warteschlange, Shader, Pipeline und Befehlspuffer an.
 prepare $base@Number
-public methode Select(_, base, temp, work, index, counter, slot, value, unit){
-    $work: DevCount
+public methode Select(_, base, temp, work, index, counter, slot, value, unit, item, admin, keep peta){
+    $work: vulkanPri64.DevCount
     compare ($base >= $work) goto_true BadDev
     $index: $base
     $base: Devs[$index]
-    Phys: $base
+    vulkanPri64.Phys: $base
 
     // Rechenwarteschlange suchen (VkQueueFamilyProperties: 24 Byte, queueFlags am Anfang, Bit 1 = COMPUTE)
     $base: 512 $temp: 8
-    call Zero(_, base, temp)
-    $base: Phys
+    call Zero(_, base, temp, admin)
+    $base: vulkanPri64.Phys
     Arg[0]: $base
     $base: 1 $temp: 512
     call ArgP(_, base, temp)
     Arg[2]: 0
     $base: F_GET_QFAM
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: 512
     call Peek32(_, base)
     $work: _
     compare ($work > 8) goto_false QfCountOk
     $work: 8
         ->QfCountOk
-    $base: Phys
+    $base: vulkanPri64.Phys
     Arg[0]: $base
     $base: 1 $temp: 512
     call ArgP(_, base, temp)
     $base: 2 $temp: 520
     call ArgP(_, base, temp)
     $base: F_GET_QFAM
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $index: 0
-        ->QfLoop
+        ->QfLoop->
     compare ($index >= $work) goto_true NoQueue
     $base: $index
     $base *: 24
@@ -933,14 +914,14 @@ public methode Select(_, base, temp, work, index, counter, slot, value, unit){
     $index++
     goto QfLoop
         ->QfFound
-    QFam: $index
+    vulkanPri64.QFam: $index
 
     // Logisches Geraet: VkDeviceQueueCreateInfo bei 0 (40 Byte), VkDeviceCreateInfo bei 128 (72 Byte), Prioritaet 1.0 bei 112
     $base: 0 $temp: 256
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 0 $temp: 2
     call Poke32(_, base, temp)
-    $base: 20 $temp: QFam
+    $base: 20 $temp: vulkanPri64.QFam
     call Poke32(_, base, temp)
     $base: 24 $temp: 1
     call Poke32(_, base, temp)
@@ -954,42 +935,42 @@ public methode Select(_, base, temp, work, index, counter, slot, value, unit){
     call Poke32(_, base, temp)
     $base: 152 $temp: 0
     call PokeP(_, base, temp)
-    $base: Phys
+    $base: vulkanPri64.Phys
     Arg[0]: $base
     $base: 1 $temp: 128
     call ArgP(_, base, temp)
     Arg[2]: 0
-    $pBase: Dev
+    $pBase: vulkanPri64.Dev
     Arg[3]: $base
     $base: F_CREATE_DEVICE
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
     // Warteschlange holen
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
-    $base: QFam
+    $base: vulkanPri64.QFam
     Arg[1]: $base
     Arg[2]: 0
-    $pBase: Queue
+    $pBase: vulkanPri64.Queue
     Arg[3]: $base
     $base: F_GET_QUEUE
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
 
     // Speichertypen merken (VkPhysicalDeviceMemoryProperties, 520 Byte, bei 1024)
-    $base: Phys
+    $base: vulkanPri64.Phys
     Arg[0]: $base
     $base: 1 $temp: 1024
     call ArgP(_, base, temp)
     $base: F_GET_MEMPROPS
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
 
     call LoadShader(_, base, temp, work, index, counter, slot, value, unit)
 
     // Shader-Modul: VkShaderModuleCreateInfo bei 0 (40 Byte)
     $base: 0 $temp: 64
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 0 $temp: 16
     call Poke32(_, base, temp)
     $base: 24 $temp: SPIRV_BYTES
@@ -997,22 +978,22 @@ public methode Select(_, base, temp, work, index, counter, slot, value, unit){
     $base: 32
     $pTemp: Spirv
     call Poke64(_, base, temp)
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
     $base: 1 $temp: 0
     call ArgP(_, base, temp)
     Arg[2]: 0
-    $pBase: ShaderMod
+    $pBase: vulkanPri64.ShaderMod
     Arg[3]: $base
     $base: F_CREATE_SHADER
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
     // Deskriptor-Layout: zwei Bindungen (VkDescriptorSetLayoutBinding, 24 Byte) bei 0 und 24, Info bei 64
     //   Bindung: binding, Typ 7 = STORAGE_BUFFER, Anzahl 1, Stufe 0x20 = COMPUTE
     $base: 0 $temp: 128
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 0 $temp: 0
     call Poke32(_, base, temp)
     $base: 4 $temp: 7
@@ -1035,21 +1016,21 @@ public methode Select(_, base, temp, work, index, counter, slot, value, unit){
     call Poke32(_, base, temp)
     $base: 88 $temp: 0
     call PokeP(_, base, temp)
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
     $base: 1 $temp: 64
     call ArgP(_, base, temp)
     Arg[2]: 0
-    $pBase: DsLayout
+    $pBase: vulkanPri64.DsLayout
     Arg[3]: $base
     $base: F_CREATE_DSLAYOUT
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
     // Pipeline-Layout: Push-Konstanten (VkPushConstantRange bei 0: Stufe 0x20, Versatz 0, Groesse 8), Info bei 32 (48 Byte)
     $base: 0 $temp: 128
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 0 $temp: 0x20
     call Poke32(_, base, temp)
     $base: 8 $temp: 8
@@ -1059,60 +1040,60 @@ public methode Select(_, base, temp, work, index, counter, slot, value, unit){
     $base: 52 $temp: 1
     call Poke32(_, base, temp)
     $base: 56
-    $pTemp: DsLayout
+    $pTemp: vulkanPri64.DsLayout
     call Poke64(_, base, temp)
     $base: 64 $temp: 1
     call Poke32(_, base, temp)
     $base: 72 $temp: 0
     call PokeP(_, base, temp)
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
     $base: 1 $temp: 32
     call ArgP(_, base, temp)
     Arg[2]: 0
-    $pBase: PipeLayout
+    $pBase: vulkanPri64.PipeLayout
     Arg[3]: $base
     $base: F_CREATE_PIPELAYOUT
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
     // Compute-Pipeline: VkComputePipelineCreateInfo bei 0 (96 Byte); Stufe bei 24; der Name "main" bei 128
     $base: 0 $temp: 256
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 0 $temp: 29
     call Poke32(_, base, temp)
     $base: 24 $temp: 18
     call Poke32(_, base, temp)
     $base: 44 $temp: 0x20
     call Poke32(_, base, temp)
-    $base: 48 $temp: ShaderMod
+    $base: 48 $temp: vulkanPri64.ShaderMod
     call Poke64(_, base, temp)
     $base: 56 $temp: 128
     call PokeP(_, base, temp)
     $base: 128 $temp: 0x6E69616D
     call Poke32(_, base, temp)
-    $base: 72 $temp: PipeLayout
+    $base: 72 $temp: vulkanPri64.PipeLayout
     call Poke64(_, base, temp)
     $base: 88 $temp: 0xFFFFFFFF
     call Poke32(_, base, temp)
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
     Arg[1]: 0
     Arg[2]: 1
     $base: 3 $temp: 0
     call ArgP(_, base, temp)
     Arg[4]: 0
-    $pBase: Pipe
+    $pBase: vulkanPri64.Pipe
     Arg[5]: $base
     $base: F_CREATE_PIPELINE
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
     // Deskriptor-Pool: VkDescriptorPoolSize bei 0 (Typ 7, Anzahl 2), Info bei 16 (40 Byte): maxSets 1
     $base: 0 $temp: 128
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 0 $temp: 7
     call Poke32(_, base, temp)
     $base: 4 $temp: 2
@@ -1125,78 +1106,78 @@ public methode Select(_, base, temp, work, index, counter, slot, value, unit){
     call Poke32(_, base, temp)
     $base: 48 $temp: 0
     call PokeP(_, base, temp)
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
     $base: 1 $temp: 16
     call ArgP(_, base, temp)
     Arg[2]: 0
-    $pBase: DPool
+    $pBase: vulkanPri64.DPool
     Arg[3]: $base
     $base: F_CREATE_DPOOL
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
     // Deskriptor-Satz: VkDescriptorSetAllocateInfo bei 0 (40 Byte)
     $base: 0 $temp: 64
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 0 $temp: 34
     call Poke32(_, base, temp)
-    $base: 16 $temp: DPool
+    $base: 16 $temp: vulkanPri64.DPool
     call Poke64(_, base, temp)
     $base: 24 $temp: 1
     call Poke32(_, base, temp)
     $base: 32
-    $pTemp: DsLayout
+    $pTemp: vulkanPri64.DsLayout
     call Poke64(_, base, temp)
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
     $base: 1 $temp: 0
     call ArgP(_, base, temp)
-    $pBase: DSet
+    $pBase: vulkanPri64.DSet
     Arg[2]: $base
     $base: F_ALLOC_DSET
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
     // Befehls-Pool (Flag 2: einzelne Puffer duerfen zurueckgesetzt werden) und ein Befehlspuffer
     $base: 0 $temp: 64
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 0 $temp: 39
     call Poke32(_, base, temp)
     $base: 16 $temp: 2
     call Poke32(_, base, temp)
-    $base: 20 $temp: QFam
+    $base: 20 $temp: vulkanPri64.QFam
     call Poke32(_, base, temp)
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
     $base: 1 $temp: 0
     call ArgP(_, base, temp)
     Arg[2]: 0
-    $pBase: CPool
+    $pBase: vulkanPri64.CPool
     Arg[3]: $base
     $base: F_CREATE_CPOOL
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
     $base: 0 $temp: 64
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 0 $temp: 40
     call Poke32(_, base, temp)
-    $base: 16 $temp: CPool
+    $base: 16 $temp: vulkanPri64.CPool
     call Poke64(_, base, temp)
     $base: 28 $temp: 1
     call Poke32(_, base, temp)
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
     $base: 1 $temp: 0
     call ArgP(_, base, temp)
-    $pBase: Cmd
+    $pBase: vulkanPri64.Cmd
     Arg[2]: $base
     $base: F_ALLOC_CMD
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
     set_carry
@@ -1221,41 +1202,41 @@ public methode Select(_, base, temp, work, index, counter, slot, value, unit){
 
 // Alloc: legt einen Puffer mit $base Byte an, fuer CPU und GPU sichtbar (und von der CPU eingeblendet). Ergebnis: $counter = handle (1 bis 8).
 prepare $base@Bytes
-public methode Alloc(_, base, temp, work, index, counter, slot, value, unit){
-    $work: BufCount
+public methode Alloc(_, base, temp, work, index, focus counter, slot, value, unit, item, admin, keep peta){
+    $work: vulkanPri64.BufCount
     compare ($work >= MAX_BUFS) goto_true TooMany
-    Want: $base
+    vulkanPri64.Want: $base
 
     // VkBufferCreateInfo bei 0 (56 Byte): Groesse, Nutzung 0x20 = STORAGE_BUFFER
     $base: 0 $temp: 64
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 0 $temp: 12
     call Poke32(_, base, temp)
-    $base: 24 $temp: Want
+    $base: 24 $temp: vulkanPri64.Want
     call Poke64(_, base, temp)
     $base: 32 $temp: 0x20
     call Poke32(_, base, temp)
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
     $base: 1 $temp: 0
     call ArgP(_, base, temp)
     Arg[2]: 0
-    $pBase: TmpA
+    $pBase: vulkanPri64.TmpA
     Arg[3]: $base
     $base: F_CREATE_BUFFER
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
     // Speicherbedarf (VkMemoryRequirements bei 256: Groesse, Ausrichtung, erlaubte Typen)
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
-    $base: TmpA
+    $base: vulkanPri64.TmpA
     Arg[1]: $base
     $base: 2 $temp: 256
     call ArgP(_, base, temp)
     $base: F_GET_BUFREQ
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
 
     // Speichertyp: sichtbar fuer die CPU (Bit 1) und gleichgehalten (Bit 2), erlaubt fuer den Puffer
     $base: 1024
@@ -1266,7 +1247,7 @@ public methode Alloc(_, base, temp, work, index, counter, slot, value, unit){
     $value: _
     $index: 0
     $unit: 1
-        ->MtLoop
+        ->MtLoop->
     compare ($index >= $work) goto_true NoMemory
     $temp: $value
     $temp &: $unit
@@ -1288,66 +1269,66 @@ public methode Alloc(_, base, temp, work, index, counter, slot, value, unit){
     $slot: $index
     $base: 256
     call Peek64(_, base)
-    Want: _
+    vulkanPri64.Want: _
     $base: 0 $temp: 64
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 0 $temp: 5
     call Poke32(_, base, temp)
-    $base: 16 $temp: Want
+    $base: 16 $temp: vulkanPri64.Want
     call Poke64(_, base, temp)
     $base: 24 $temp: $slot
     call Poke32(_, base, temp)
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
     $base: 1 $temp: 0
     call ArgP(_, base, temp)
     Arg[2]: 0
-    $pBase: TmpB
+    $pBase: vulkanPri64.TmpB
     Arg[3]: $base
     $base: F_ALLOC_MEM
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
     // Puffer an den Speicher binden
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
-    $base: TmpA
+    $base: vulkanPri64.TmpA
     Arg[1]: $base
-    $base: TmpB
+    $base: vulkanPri64.TmpB
     Arg[2]: $base
     Arg[3]: 0
     $base: F_BIND_BUF
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
     // In den Speicher der CPU einblenden (VK_WHOLE_SIZE = alle Bits 1)
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
-    $base: TmpB
+    $base: vulkanPri64.TmpB
     Arg[1]: $base
     Arg[2]: 0
     $base: 0
     $base -: 1
     Arg[3]: $base
     Arg[4]: 0
-    $pBase: TmpC
+    $pBase: vulkanPri64.TmpC
     Arg[5]: $base
     $base: F_MAP_MEM
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
-    $index: BufCount
-    $base: TmpA
+    $index: vulkanPri64.BufCount
+    $base: vulkanPri64.TmpA
     BufH[$index]: $base
-    $base: TmpB
+    $base: vulkanPri64.TmpB
     MemH[$index]: $base
-    $base: TmpC
+    $base: vulkanPri64.TmpC
     MapP[$index]: $base
     $index++
-    BufCount: $index
+    vulkanPri64.BufCount: $index
     $counter: $index
     set_carry
     return
@@ -1369,9 +1350,9 @@ public methode Alloc(_, base, temp, work, index, counter, slot, value, unit){
 
 // Pointer: $base = handle. Ergebnis: $counter = Adresse des Puffers im Speicher der CPU.
 prepare $base@Handle
-public methode Pointer(_, base, temp, work, index, counter, slot, value, unit){
+public methode Pointer(_, base, temp, work, index, focus counter, slot, value, unit){
     compare ($base = 0) goto_true Bad
-    $work: BufCount
+    $work: vulkanPri64.BufCount
     compare ($base > $work) goto_true Bad
     $index: $base
     $index -: 1
@@ -1389,36 +1370,36 @@ public methode Pointer(_, base, temp, work, index, counter, slot, value, unit){
 // Mix: mischt $work Zahlen aus Puffer $base in Puffer $temp, $index Runden (1 bis 16). Wartet auf das Ende.
 // Zahlen: 1 bis 4194240 (Obergrenze 65535 Gruppen zu 64). Die Puffer brauchen mindestens 4 Byte je Zahl (nicht geprueft).
 prepare $base@Input, $temp@Output, $work@Count, $index@Rounds
-public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
+public methode Mix(_, base, temp, work, index, counter, slot, value, unit, item, admin, keep peta){
     compare ($base = 0) goto_true Bad
     compare ($temp = 0) goto_true Bad
     compare ($work = 0) goto_true Bad
     compare ($index = 0) goto_true Bad
     compare ($index > 16) goto_true Bad
     compare ($work > 4194240) goto_true Bad
-    $value: BufCount
+    $value: vulkanPri64.BufCount
     compare ($base > $value) goto_true Bad
     compare ($temp > $value) goto_true Bad
-    Want: $work
-    TmpC: $index
+    vulkanPri64.Want: $work
+    vulkanPri64.TmpC: $index
     $slot: $base
     $slot -: 1
     $base: BufH[$slot]
-    TmpA: $base
+    vulkanPri64.TmpA: $base
     $slot: $temp
     $slot -: 1
     $base: BufH[$slot]
-    TmpB: $base
+    vulkanPri64.TmpB: $base
 
     // Deskriptoren: zwei VkDescriptorBufferInfo (24 Byte) bei 0 und 24, zwei VkWriteDescriptorSet (64 Byte) bei 64 und 128
     $base: 0 $temp: 256
-    call Zero(_, base, temp)
-    $base: 0 $temp: TmpA
+    call Zero(_, base, temp, admin)
+    $base: 0 $temp: vulkanPri64.TmpA
     call Poke64(_, base, temp)
     $base: 16 $temp: 0
     $temp -: 1
     call Poke64(_, base, temp)
-    $base: 24 $temp: TmpB
+    $base: 24 $temp: vulkanPri64.TmpB
     call Poke64(_, base, temp)
     $base: 40 $temp: 0
     $temp -: 1
@@ -1426,7 +1407,7 @@ public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
 
     $base: 64 $temp: 35
     call Poke32(_, base, temp)
-    $base: 80 $temp: DSet
+    $base: 80 $temp: vulkanPri64.DSet
     call Poke64(_, base, temp)
     $base: 88 $temp: 0
     call Poke32(_, base, temp)
@@ -1439,7 +1420,7 @@ public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
 
     $base: 128 $temp: 35
     call Poke32(_, base, temp)
-    $base: 144 $temp: DSet
+    $base: 144 $temp: vulkanPri64.DSet
     call Poke64(_, base, temp)
     $base: 152 $temp: 1
     call Poke32(_, base, temp)
@@ -1450,7 +1431,7 @@ public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
     $base: 176 $temp: 24
     call PokeP(_, base, temp)
 
-    $base: Dev
+    $base: vulkanPri64.Dev
     Arg[0]: $base
     Arg[1]: 2
     $base: 2 $temp: 64
@@ -1458,60 +1439,60 @@ public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
     Arg[3]: 0
     Arg[4]: 0
     $base: F_UPDATE_DSET
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
 
     // Befehlspuffer neu aufnehmen
-    $base: Cmd
+    $base: vulkanPri64.Cmd
     Arg[0]: $base
     Arg[1]: 0
     $base: F_RESET_CMD
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
 
     $base: 256 $temp: 64
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 256 $temp: 42
     call Poke32(_, base, temp)
     $base: 272 $temp: 1
     call Poke32(_, base, temp)
-    $base: Cmd
+    $base: vulkanPri64.Cmd
     Arg[0]: $base
     $base: 1 $temp: 256
     call ArgP(_, base, temp)
     $base: F_BEGIN_CMD
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
-    $base: Cmd
+    $base: vulkanPri64.Cmd
     Arg[0]: $base
     Arg[1]: 1
-    $base: Pipe
+    $base: vulkanPri64.Pipe
     Arg[2]: $base
     $base: F_CMD_BIND_PIPE
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
 
-    $base: Cmd
+    $base: vulkanPri64.Cmd
     Arg[0]: $base
     Arg[1]: 1
-    $base: PipeLayout
+    $base: vulkanPri64.PipeLayout
     Arg[2]: $base
     Arg[3]: 0
     Arg[4]: 1
-    $pBase: DSet
+    $pBase: vulkanPri64.DSet
     Arg[5]: $base
     Arg[6]: 0
     Arg[7]: 0
     $base: F_CMD_BIND_DSET
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
 
     // Push-Konstanten: { Anzahl der Zahlen, Runden } bei 512
-    $base: 512 $temp: Want
+    $base: 512 $temp: vulkanPri64.Want
     call Poke32(_, base, temp)
-    $base: 516 $temp: TmpC
+    $base: 516 $temp: vulkanPri64.TmpC
     call Poke32(_, base, temp)
-    $base: Cmd
+    $base: vulkanPri64.Cmd
     Arg[0]: $base
-    $base: PipeLayout
+    $base: vulkanPri64.PipeLayout
     Arg[1]: $base
     Arg[2]: 0x20
     Arg[3]: 0
@@ -1519,53 +1500,53 @@ public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
     $base: 5 $temp: 512
     call ArgP(_, base, temp)
     $base: F_CMD_PUSH
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
 
     // Gruppen zu 64 Zahlen
-    $base: Want
+    $base: vulkanPri64.Want
     $base +: 63
     $base >>: 6
     $work: $base
-    $base: Cmd
+    $base: vulkanPri64.Cmd
     Arg[0]: $base
     Arg[1]: $work
     Arg[2]: 1
     Arg[3]: 1
     $base: F_CMD_DISPATCH
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
 
-    $base: Cmd
+    $base: vulkanPri64.Cmd
     Arg[0]: $base
     $base: F_END_CMD
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
     // Abschicken (VkSubmitInfo bei 256, 72 Byte) und warten
     $base: 256 $temp: 128
-    call Zero(_, base, temp)
+    call Zero(_, base, temp, admin)
     $base: 256 $temp: 4
     call Poke32(_, base, temp)
     $base: 296 $temp: 1
     call Poke32(_, base, temp)
     $base: 304
-    $pTemp: Cmd
+    $pTemp: vulkanPri64.Cmd
     call Poke64(_, base, temp)
-    $base: Queue
+    $base: vulkanPri64.Queue
     Arg[0]: $base
     Arg[1]: 1
     $base: 2 $temp: 256
     call ArgP(_, base, temp)
     Arg[3]: 0
     $base: F_SUBMIT
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
 
-    $base: Queue
+    $base: vulkanPri64.Queue
     Arg[0]: $base
     $base: F_WAIT_IDLE
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
     $base: _
     compare ($base != 0) goto_true Failed
     set_carry
@@ -1582,11 +1563,11 @@ public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
 }
 
 // Close: gibt die Vulkan-Instanz frei (die Objekte darunter raeumt das Betriebssystem beim Beenden ab).
-public methode Close(_, base, temp, work, index, counter, slot, value, unit){
-    $base: Inst
+public methode Close(_, base, item, admin, keep peta){
+    $base: vulkanPri64.Inst
     Arg[0]: $base
     Arg[1]: 0
     $base: F_DESTROY_INSTANCE
-    call Cf(_, base)
+    call Cf(_, base, item, admin, keep peta)
 }
 

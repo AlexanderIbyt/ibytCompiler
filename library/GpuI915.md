@@ -76,3 +76,33 @@ Ungültige Werte: Übertrag 0, `$counter` = 22. Beide Puffer brauchen mindestens
 **Stand:** läuft auf Hardware (2026-11-01, i5-4210M): Ergebnis identisch mit der CPU. 1 Million Zahlen: 1 Runde GPU 2938 µs gegen CPU 2038 µs (skalar) und 1991 µs (SSE2); 16 Runden GPU 6824 µs gegen 27930 µs und 6899 µs. Siehe `claude/ibyt-65`.
 
 Beispiel: `apps/gpuvec/Main.ibyt` (1 048 576 Zahlen, 1 und 16 Runden; GPU gegen CPU skalar und SSE2, Zeit und Vergleich).
+
+## Beispiel
+
+```
+import <Basic.ibyt>
+import <Sys.ibyt>
+import <GpuI915.ibyt>
+
+Start{
+    // Intel-Grafik öffnen und die Chip-Kennung lesen
+    call GpuI915.Open(=)
+    goto_flag not_carry Fehler
+
+    $base@Param: 4                                    // PARAM_CHIPSET_ID
+    prepare $base@Param
+    call GpuI915.Param(=)
+    $base@Number: $counter@ChipId
+    prepare $base@Number
+    call Basic.PrintHex(keep base, item, admin)
+
+    call GpuI915.Close(=)
+    exit
+
+    ->Fehler->
+        // $counter = errno (1/13 = keine Rechte auf den Render-Knoten)
+        $pBase@Text: "keine Intel-Grafik\n"
+        prepare $base@Text
+        call Basic.Print(keep base, item, admin)
+}
+```

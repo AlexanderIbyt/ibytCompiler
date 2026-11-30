@@ -4,7 +4,7 @@
 //             (kurzer Name 8.3 oder langer Name mit Kurznamen-Alias, wie Windows/Linux es tun). Nur ASCII-Namen. Ausserdem Mkdir (Ordner anlegen)
 //             und Delete (Datei oder leeren Ordner loeschen; r14 = Pfad, Fehler in r12, wie Save). Zeitstempel kommen von der Uhr des Rechners (CMOS).
 // Benutzen:   import <Disk.ibyt>  import <Fat.ibyt>  import <FatWrite.ibyt>   (Fat.Mount vorher, wie beim Lesen)
-//             prepare $pBase: "/text/notiz.txt", $pTemp: Daten, $work: Anzahl Byte call FatWrite.Save(solid base, solid work, solid temp, solid value, solid unit, focus counter)
+//             prepare $pBase: "/text/notiz.txt", $pTemp: Daten, $work: Anzahl Byte call FatWrite.Save(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin)
 //             → Carry = 1: gespeichert. Carry = 0: $counter = Fehler:
 //               1 Lesefehler, 2 Pfad (Ordner) nicht gefunden, 3 Ziel ist ein Verzeichnis oder ein Teil davor ist keins, 8 nichts eingebunden,
 //               10 Platte voll, 11 Schreibfehler, 12 Verzeichnis voll, 13 Name nicht erlaubt, 14 Datei ist schreibgeschützt,
@@ -16,35 +16,7 @@
 
 needs ibyt_bare
 
-private int64 Err: 0
-private int64 WPath: 0
-private int64 WData: 0
-private int64 WSize: 0
-private int64 WDirClus: 0
-private int64 WEntLBA: 0
-private int64 WEntIdx: 0
-private int64 WOld: 0
-private int64 WFirst: 0
-private int64 WNumFats: 0
-private int64 WFsInfo: 0
-private int64 WTilde: 0
-private int64 WK: 0
-private int64 WNeed: 0
-private int64 WLeafLen: 0
-private int64 WNT: 0
-private int64 WNeedLfn: 0
-private int64 WDate: 0
-private int64 WTime: 0
-private int64 WRunStart: 0
-private int64 WRunLen: 0
-private int64 WCollide: 0
-private int64 WRem: 0
-private int64 WSrc: 0
-private int64 WPrev: 0
-private int64 WHint: 0
-private int64 WEndFlag: 0
-private int64 WFound: 0
-private int64 WAttr: 32
+private int64 fatWritePri64{ Err: 0, WPath: 0, WData: 0, WSize: 0, WDirClus: 0, WEntLBA: 0, WEntIdx: 0, WOld: 0, WFirst: 0, WNumFats: 0, WFsInfo: 0, WTilde: 0, WK: 0, WNeed: 0, WLeafLen: 0, WNT: 0, WNeedLfn: 0, WDate: 0, WTime: 0, WRunStart: 0, WRunLen: 0, WCollide: 0, WRem: 0, WSrc: 0, WPrev: 0, WHint: 0, WEndFlag: 0, WFound: 0, WAttr: 32 }
 private byte Legal[16]: {33, 35, 36, 37, 38, 39, 40, 41, 45, 64, 94, 95, 96, 123, 125, 126}
 private byte LfnOfs[13]: {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30}
 private byte PathBuf[288]
@@ -61,7 +33,7 @@ private byte ZBuf[512]
 // ── Hilfen ───────────────────────────────────────────────────────────────────────────────────────────
 
 // WriteSec: rax = Sektor, rsi = Quelle, rcx = Anzahl → Carry = 1 geschrieben. Carry = 0: Fehler (Fat_BiosErr). Verändert: rax, rcx, rdx, rsi, rdi, r11.
-private asm methode WriteSec(solid base, solid work, solid temp, solid value, solid unit, solid counter){
+private asm methode WriteSec(keep base, keep work, keep temp, keep value, keep unit, keep counter, item){
     push r8
     push r9
     push r10
@@ -72,7 +44,7 @@ private asm methode WriteSec(solid base, solid work, solid temp, solid value, so
     mov  rbx, rcx
     mov  r15, rsi
     push rax
-    mov  r14, [Fat_Drive]
+    mov  r14, [Fat_fatPri64+0]
     call Disk_SetDrive
     pop  r14
     call Disk_Write
@@ -87,7 +59,7 @@ private asm methode WriteSec(solid base, solid work, solid temp, solid value, so
     stc
     ret
 .FatWrite_WriteSec_fail:
-    mov  [Fat_BiosErr], r12
+    mov  [Fat_fatPri64+16], r12
     pop  rbx
     pop  r15
     pop  r14
@@ -102,10 +74,10 @@ private asm methode WriteSec(solid base, solid work, solid temp, solid value, so
 // EocVal: edx = Endemarke der Kette für die Art der FAT.
 private asm methode EocVal(_){
     mov  edx, 0xFFF
-    cmp  qword [Fat_FType], 12
+    cmp  qword [Fat_fatPri64+24], 12
     je   .FatWrite_EocVal_d
     mov  edx, 0xFFFF
-    cmp  qword [Fat_FType], 16
+    cmp  qword [Fat_fatPri64+24], 16
     je   .FatWrite_EocVal_d
     mov  edx, 0x0FFFFFFF
 .FatWrite_EocVal_d:
@@ -113,7 +85,7 @@ private asm methode EocVal(_){
 }
 
 // SetFat: eax = Cluster, edx = Wert → trägt ihn in alle FAT-Kopien ein. Carry = 0: Fehler. Verändert: rax, rcx, rdx, rsi, rdi, r11.
-private asm methode SetFat(solid work, solid value, solid unit, solid counter){
+private asm methode SetFat(keep work, keep value, keep unit, keep counter, item, admin){
     push rbx
     push r8
     push r9
@@ -122,7 +94,7 @@ private asm methode SetFat(solid work, solid value, solid unit, solid counter){
     push r13
     mov  r13d, eax
     mov  r9d, edx
-    mov  rdx, [Fat_FType]
+    mov  rdx, [Fat_fatPri64+24]
     mov  eax, r13d
     cmp  edx, 32
     je   .FatWrite_SetFat_s32
@@ -148,9 +120,9 @@ private asm methode SetFat(solid work, solid value, solid unit, solid counter){
 .FatWrite_SetFat_cnt:
     xor  r8d, r8d
 .FatWrite_SetFat_copy:
-    mov  rax, [Fat_FatSecs]
+    mov  rax, [Fat_fatPri64+56]
     imul rax, r8
-    add  rax, [Fat_FatLBA]
+    add  rax, [Fat_fatPri64+48]
     add  rax, rbx
     push rax
     lea  rdi, [FatWrite_FBuf]
@@ -159,7 +131,7 @@ private asm methode SetFat(solid work, solid value, solid unit, solid counter){
     jnc  .FatWrite_SetFat_rfail
     lea  rsi, [FatWrite_FBuf]
     add  rsi, r10
-    mov  rdx, [Fat_FType]
+    mov  rdx, [Fat_fatPri64+24]
     cmp  edx, 32
     je   .FatWrite_SetFat_m32
     cmp  edx, 16
@@ -198,9 +170,9 @@ private asm methode SetFat(solid work, solid value, solid unit, solid counter){
     call FatWrite_WriteSec
     jnc  .FatWrite_SetFat_wfail
     inc  r8d
-    cmp  r8, [FatWrite_WNumFats]
+    cmp  r8, [FatWrite_fatWritePri64+72]
     jb   .FatWrite_SetFat_copy
-    mov  qword [Fat_FatCacheLBA], -1
+    mov  qword [Fat_fatPri64+296], -1
     pop  r13
     pop  r12
     pop  r10
@@ -211,12 +183,12 @@ private asm methode SetFat(solid work, solid value, solid unit, solid counter){
     ret
 .FatWrite_SetFat_rfail:
     add  rsp, 8
-    mov  qword [FatWrite_Err], 1
+    mov  qword [FatWrite_fatWritePri64+0], 1
     jmp  .FatWrite_SetFat_fail
 .FatWrite_SetFat_wfail:
-    mov  qword [FatWrite_Err], 11
+    mov  qword [FatWrite_fatWritePri64+0], 11
 .FatWrite_SetFat_fail:
-    mov  qword [Fat_FatCacheLBA], -1
+    mov  qword [Fat_fatPri64+296], -1
     pop  r13
     pop  r12
     pop  r10
@@ -228,14 +200,14 @@ private asm methode SetFat(solid work, solid value, solid unit, solid counter){
 }
 
 // FindFree: eax = Suchbeginn (Cluster) → eax = freier Cluster. Carry = 0: Err = 10 (voll) oder 1 (Lesefehler).
-private asm methode FindFree(solid unit){
+private asm methode FindFree(keep unit){
     push r9
     mov  r9d, eax
     cmp  r9d, 2
     jae  .FatWrite_FindFree_l
     mov  r9d, 2
 .FatWrite_FindFree_l:
-    mov  rax, [Fat_ClusCount]
+    mov  rax, [Fat_fatPri64+96]
     add  rax, 2
     cmp  r9, rax
     jae  .FatWrite_FindFree_full
@@ -252,19 +224,19 @@ private asm methode FindFree(solid unit){
     stc
     ret
 .FatWrite_FindFree_full:
-    mov  qword [FatWrite_Err], 10
+    mov  qword [FatWrite_fatWritePri64+0], 10
     pop  r9
     clc
     ret
 .FatWrite_FindFree_rerr:
-    mov  qword [FatWrite_Err], 1
+    mov  qword [FatWrite_fatWritePri64+0], 1
     pop  r9
     clc
     ret
 }
 
 // FreeChain: eax = erster Cluster → gibt die ganze Kette frei. Carry = 0: Fehler.
-private asm methode FreeChain(solid unit){
+private asm methode FreeChain(keep unit){
     push r9
     mov  r9d, eax
 .FatWrite_FreeChain_l:
@@ -285,7 +257,7 @@ private asm methode FreeChain(solid unit){
     stc
     ret
 .FatWrite_FreeChain_rerr:
-    mov  qword [FatWrite_Err], 1
+    mov  qword [FatWrite_fatWritePri64+0], 1
 .FatWrite_FreeChain_fail:
     pop  r9
     clc
@@ -293,22 +265,22 @@ private asm methode FreeChain(solid unit){
 }
 
 // DirSector: eax = Nummer des Sektors im Verzeichnis WDirClus (0 = Wurzel) → rax = Sektor (LBA). Carry = 0: WEndFlag = 1 hinter dem Ende, sonst Lesefehler (Err = 1).
-private asm methode DirSector(solid unit){
+private asm methode DirSector(keep unit){
     push r9
     push r10
-    mov  qword [FatWrite_WEndFlag], 0
+    mov  qword [FatWrite_fatWritePri64+208], 0
     mov  r9d, eax
-    mov  rax, [FatWrite_WDirClus]
+    mov  rax, [FatWrite_fatWritePri64+32]
     test rax, rax
     jnz  .FatWrite_DirSector_chain
-    cmp  qword [Fat_FType], 32
+    cmp  qword [Fat_fatPri64+24], 32
     jne  .FatWrite_DirSector_fixed
-    mov  eax, [Fat_RootClus]
+    mov  eax, [Fat_fatPri64+80]
     jmp  .FatWrite_DirSector_chain
 .FatWrite_DirSector_fixed:
-    cmp  r9, [Fat_RootSecs]
+    cmp  r9, [Fat_fatPri64+72]
     jae  .FatWrite_DirSector_end
-    mov  rax, [Fat_RootLBA]
+    mov  rax, [Fat_fatPri64+64]
     add  rax, r9
     pop  r10
     pop  r9
@@ -318,7 +290,7 @@ private asm methode DirSector(solid unit){
     mov  r10d, eax
     mov  eax, r9d
     xor  edx, edx
-    div  qword [Fat_SecPerClus]
+    div  qword [Fat_fatPri64+40]
     mov  r9d, edx
     push rax
 .FatWrite_DirSector_walk:
@@ -344,7 +316,7 @@ private asm methode DirSector(solid unit){
     ret
 .FatWrite_DirSector_rerr:
     add  rsp, 8
-    mov  qword [FatWrite_Err], 1
+    mov  qword [FatWrite_fatWritePri64+0], 1
     pop  r10
     pop  r9
     clc
@@ -352,7 +324,7 @@ private asm methode DirSector(solid unit){
 .FatWrite_DirSector_end2:
     add  rsp, 8
 .FatWrite_DirSector_end:
-    mov  qword [FatWrite_WEndFlag], 1
+    mov  qword [FatWrite_fatWritePri64+208], 1
     pop  r10
     pop  r9
     clc
@@ -360,15 +332,15 @@ private asm methode DirSector(solid unit){
 }
 
 // DirExtend: hängt an das Verzeichnis WDirClus einen leeren Cluster an (nicht beim festen Wurzelbereich von FAT12/16). Carry = 0: Err.
-private asm methode DirExtend(solid unit){
+private asm methode DirExtend(keep unit, item){
     push r9
     push r10
-    mov  rax, [FatWrite_WDirClus]
+    mov  rax, [FatWrite_fatWritePri64+32]
     test rax, rax
     jnz  .FatWrite_DirExtend_have
-    cmp  qword [Fat_FType], 32
+    cmp  qword [Fat_fatPri64+24], 32
     jne  .FatWrite_DirExtend_full
-    mov  eax, [Fat_RootClus]
+    mov  eax, [Fat_fatPri64+80]
 .FatWrite_DirExtend_have:
     mov  r9d, eax
 .FatWrite_DirExtend_last:
@@ -397,7 +369,7 @@ private asm methode DirExtend(solid unit){
     mov  r9, rax
     xor  r10d, r10d
 .FatWrite_DirExtend_z:
-    cmp  r10, [Fat_SecPerClus]
+    cmp  r10, [Fat_fatPri64+40]
     jae  .FatWrite_DirExtend_ok
     lea  rax, [r9 + r10]
     lea  rsi, [FatWrite_ZBuf]
@@ -412,16 +384,16 @@ private asm methode DirExtend(solid unit){
     stc
     ret
 .FatWrite_DirExtend_full:
-    mov  qword [FatWrite_Err], 12
+    mov  qword [FatWrite_fatWritePri64+0], 12
     jmp  .FatWrite_DirExtend_fail
 .FatWrite_DirExtend_diskfull:
-    mov  qword [FatWrite_Err], 12
+    mov  qword [FatWrite_fatWritePri64+0], 12
     jmp  .FatWrite_DirExtend_fail
 .FatWrite_DirExtend_rerr:
-    mov  qword [FatWrite_Err], 1
+    mov  qword [FatWrite_fatWritePri64+0], 1
     jmp  .FatWrite_DirExtend_fail
 .FatWrite_DirExtend_wfail:
-    mov  qword [FatWrite_Err], 11
+    mov  qword [FatWrite_fatWritePri64+0], 11
 .FatWrite_DirExtend_fail:
     pop  r10
     pop  r9
@@ -430,7 +402,7 @@ private asm methode DirExtend(solid unit){
 }
 
 // GetStamp: liest die Uhr (CMOS) → WDate, WTime im FAT-Format (bei unsinnigen Werten 2026-01-01 00:00).
-private asm methode GetStamp(solid work, focus value){
+private asm methode GetStamp(keep work, focus value, item, admin){
     push rbx
     mov  ecx, 100000
 .FatWrite_GetStamp_w:
@@ -492,7 +464,7 @@ private asm methode GetStamp(solid work, focus value){
     shl  edx, 5
     or   eax, edx
     or   eax, ecx
-    mov  [FatWrite_WDate], rax
+    mov  [FatWrite_fatWritePri64+136], rax
     mov  eax, r11d
     shl  eax, 11
     mov  edx, edi
@@ -501,12 +473,12 @@ private asm methode GetStamp(solid work, focus value){
     mov  edx, esi
     shr  edx, 1
     or   eax, edx
-    mov  [FatWrite_WTime], rax
+    mov  [FatWrite_fatWritePri64+144], rax
     pop  rbx
     ret
 .FatWrite_GetStamp_bad:
-    mov  qword [FatWrite_WDate], 0x5C21
-    mov  qword [FatWrite_WTime], 0
+    mov  qword [FatWrite_fatWritePri64+136], 0x5C21
+    mov  qword [FatWrite_fatWritePri64+144], 0
     pop  rbx
     ret
 .FatWrite_GetStamp_cv:
@@ -524,25 +496,25 @@ private asm methode GetStamp(solid work, focus value){
 }
 
 // ReadVol: liest den Bootsektor der Partition → WNumFats, WFsInfo. Carry = 0: Lesefehler.
-private asm methode ReadVol(_){
-    mov  rax, [Fat_VolLBA]
+private asm methode ReadVol(_, item, admin){
+    mov  rax, [Fat_fatPri64+32]
     lea  rdi, [FatWrite_VBuf]
     mov  ecx, 1
     call Fat_ReadSec
     jnc  .FatWrite_ReadVol_f
     lea  rsi, [FatWrite_VBuf]
     movzx eax, byte [rsi + 16]
-    mov  [FatWrite_WNumFats], rax
-    mov  qword [FatWrite_WFsInfo], 0
-    cmp  qword [Fat_FType], 32
+    mov  [FatWrite_fatWritePri64+72], rax
+    mov  qword [FatWrite_fatWritePri64+80], 0
+    cmp  qword [Fat_fatPri64+24], 32
     jne  .FatWrite_ReadVol_ok
     movzx eax, word [rsi + 48]
     test eax, eax
     jz   .FatWrite_ReadVol_ok
     cmp  eax, 0xFFFF
     je   .FatWrite_ReadVol_ok
-    add  rax, [Fat_VolLBA]
-    mov  [FatWrite_WFsInfo], rax
+    add  rax, [Fat_fatPri64+32]
+    mov  [FatWrite_fatWritePri64+80], rax
 .FatWrite_ReadVol_ok:
     stc
     ret
@@ -552,8 +524,8 @@ private asm methode ReadVol(_){
 }
 
 // FsInfo: FAT32: freie Cluster und nächster freier Cluster auf "unbekannt" setzen (damit keine falschen Zahlen stehen bleiben).
-private asm methode FsInfo(_){
-    mov  rax, [FatWrite_WFsInfo]
+private asm methode FsInfo(_, item, admin){
+    mov  rax, [FatWrite_fatWritePri64+80]
     test rax, rax
     jz   .FatWrite_FsInfo_d
     lea  rdi, [FatWrite_SBuf]
@@ -576,8 +548,8 @@ private asm methode FsInfo(_){
 }
 
 // SplitPath: WPath → ParBuf (Ordnerpfad), LeafBuf (Name), WLeafLen. Carry = 0: Err = 13 (Name nicht erlaubt).
-private asm methode SplitPath(focus value, focus unit){
-    mov  rsi, [FatWrite_WPath]
+private asm methode SplitPath(focus value, focus unit, item, admin){
+    mov  rsi, [FatWrite_fatWritePri64+8]
     lea  rdi, [FatWrite_PathBuf]
     xor  ecx, ecx
     mov  r8d, -1
@@ -605,7 +577,7 @@ private asm methode SplitPath(focus value, focus unit){
     jz   .FatWrite_SplitPath_bad
     cmp  eax, 255
     ja   .FatWrite_SplitPath_bad
-    mov  [FatWrite_WLeafLen], rax
+    mov  [FatWrite_fatWritePri64+112], rax
     ; Ordnerpfad kopieren (r8 Zeichen)
     lea  rsi, [FatWrite_PathBuf]
     lea  rdi, [FatWrite_ParBuf]
@@ -665,20 +637,20 @@ private asm methode SplitPath(focus value, focus unit){
     stc
     ret
 .FatWrite_SplitPath_bad:
-    mov  qword [FatWrite_Err], 13
+    mov  qword [FatWrite_fatWritePri64+0], 13
     clc
     ret
 }
 
 // MakeShort: LeafBuf → Short11 (11 Byte), WNeedLfn (1 = langer Name nötig), WNT (Kleinschreibung-Merker für Name/Endung), WK (Namensstücke), WNeed (Einträge), WTilde.
-private asm methode MakeShort(solid base, solid work, solid temp, focus value, focus unit, solid counter){
+private asm methode MakeShort(keep base, keep work, keep temp, focus value, focus unit, keep counter, item, keep admin){
     push rbx
     push r12
     push r13
     push r14
     push r15
     lea  rsi, [FatWrite_LeafBuf]
-    mov  ecx, [FatWrite_WLeafLen]
+    mov  ecx, [FatWrite_fatWritePri64+112]
     mov  r8d, -1
     xor  r9d, r9d
     xor  edx, edx
@@ -785,7 +757,7 @@ private asm methode MakeShort(solid base, solid work, solid temp, focus value, f
     jne  .FatWrite_MakeShort_c2
     mov  r10d, 1
 .FatWrite_MakeShort_c2:
-    mov  [FatWrite_WNeedLfn], r10
+    mov  [FatWrite_fatWritePri64+128], r10
     xor  eax, eax
     test r14b, 1
     jz   .FatWrite_MakeShort_nt1
@@ -799,7 +771,7 @@ private asm methode MakeShort(solid base, solid work, solid temp, focus value, f
     jz   .FatWrite_MakeShort_nt3
     xor  eax, eax
 .FatWrite_MakeShort_nt3:
-    mov  [FatWrite_WNT], rax
+    mov  [FatWrite_fatWritePri64+120], rax
     ; Short11 mit Leerzeichen füllen
     lea  rdi, [FatWrite_Short11]
     mov  eax, 0x20202020
@@ -840,8 +812,8 @@ private asm methode MakeShort(solid base, solid work, solid temp, focus value, f
     inc  edx
     jmp  .FatWrite_MakeShort_ke
 .FatWrite_MakeShort_ked:
-    mov  qword [FatWrite_WK], 0
-    mov  qword [FatWrite_WNeed], 1
+    mov  qword [FatWrite_fatWritePri64+96], 0
+    mov  qword [FatWrite_fatWritePri64+104], 1
     jmp  .FatWrite_MakeShort_end
 .FatWrite_MakeShort_alias:
     ; Quelle für den Namensteil: Anfang/Länge in r14d/r15d, Endung: ebx/r11d
@@ -885,7 +857,7 @@ private asm methode MakeShort(solid base, solid work, solid temp, focus value, f
 .FatWrite_MakeShort_nz:
     mov  byte [rdi + r9], '~'
     mov  byte [rdi + r9 + 1], '1'
-    mov  [FatWrite_WTilde], r9
+    mov  [FatWrite_fatWritePri64+88], r9
     xor  r9d, r9d
     xor  edx, edx
 .FatWrite_MakeShort_al2:
@@ -904,14 +876,14 @@ private asm methode MakeShort(solid base, solid work, solid temp, focus value, f
     inc  edx
     jmp  .FatWrite_MakeShort_al2
 .FatWrite_MakeShort_al2d:
-    mov  eax, [FatWrite_WLeafLen]
+    mov  eax, [FatWrite_fatWritePri64+112]
     add  eax, 12
     xor  edx, edx
     mov  ecx, 13
     div  ecx
-    mov  [FatWrite_WK], rax
+    mov  [FatWrite_fatWritePri64+96], rax
     inc  rax
-    mov  [FatWrite_WNeed], rax
+    mov  [FatWrite_fatWritePri64+104], rax
 .FatWrite_MakeShort_end:
     pop  r15
     pop  r14
@@ -965,15 +937,15 @@ private asm methode MakeShort(solid base, solid work, solid temp, focus value, f
 
 // ScanDir: durchsucht das Verzeichnis WDirClus: WRunStart = Nummer des ersten Eintrags einer freien Folge von WNeed Einträgen (oder hinter dem letzten),
 // WCollide = 1, wenn Short11 schon als Kurzname vorkommt. Carry = 0: Lesefehler (Err = 1).
-private asm methode ScanDir(solid work, solid unit, solid counter){
+private asm methode ScanDir(keep work, keep unit, keep counter, item, admin){
     push rbx
     push r9
     push r10
     push r12
     push r13
-    mov  qword [FatWrite_WCollide], 0
-    mov  qword [FatWrite_WFound], 0
-    mov  qword [FatWrite_WRunStart], 0
+    mov  qword [FatWrite_fatWritePri64+168], 0
+    mov  qword [FatWrite_fatWritePri64+216], 0
+    mov  qword [FatWrite_fatWritePri64+152], 0
     xor  r12d, r12d                     ; Nummer des Eintrags
     xor  r13d, r13d                     ; Länge der laufenden freien Folge
     xor  r10d, r10d                     ; Anfang der laufenden Folge
@@ -1012,7 +984,7 @@ private asm methode ScanDir(solid work, solid unit, solid counter){
     mov  ecx, 11
     repe cmpsb
     jne  .FatWrite_ScanDir_next
-    mov  qword [FatWrite_WCollide], 1
+    mov  qword [FatWrite_fatWritePri64+168], 1
     jmp  .FatWrite_ScanDir_next
 .FatWrite_ScanDir_free:
     test r13d, r13d
@@ -1020,27 +992,27 @@ private asm methode ScanDir(solid work, solid unit, solid counter){
     mov  r10d, r12d
 .FatWrite_ScanDir_f1:
     inc  r13d
-    cmp  qword [FatWrite_WFound], 0
+    cmp  qword [FatWrite_fatWritePri64+216], 0
     jne  .FatWrite_ScanDir_next
-    cmp  r13, [FatWrite_WNeed]
+    cmp  r13, [FatWrite_fatWritePri64+104]
     jb   .FatWrite_ScanDir_next
-    mov  [FatWrite_WRunStart], r10
-    mov  qword [FatWrite_WFound], 1
+    mov  [FatWrite_fatWritePri64+152], r10
+    mov  qword [FatWrite_fatWritePri64+216], 1
 .FatWrite_ScanDir_next:
     inc  r12d
     jmp  .FatWrite_ScanDir_loop
 .FatWrite_ScanDir_dsf:
-    cmp  qword [FatWrite_WEndFlag], 1
+    cmp  qword [FatWrite_fatWritePri64+208], 1
     jne  .FatWrite_ScanDir_fail
 .FatWrite_ScanDir_tail:
-    cmp  qword [FatWrite_WFound], 0
+    cmp  qword [FatWrite_fatWritePri64+216], 0
     jne  .FatWrite_ScanDir_ok
     test r13d, r13d
     jnz  .FatWrite_ScanDir_t1
     mov  r10d, r12d
 .FatWrite_ScanDir_t1:
-    mov  [FatWrite_WRunStart], r10
-    mov  qword [FatWrite_WFound], 1
+    mov  [FatWrite_fatWritePri64+152], r10
+    mov  qword [FatWrite_fatWritePri64+216], 1
 .FatWrite_ScanDir_ok:
     pop  r13
     pop  r12
@@ -1050,7 +1022,7 @@ private asm methode ScanDir(solid work, solid unit, solid counter){
     stc
     ret
 .FatWrite_ScanDir_rerr:
-    mov  qword [FatWrite_Err], 1
+    mov  qword [FatWrite_fatWritePri64+0], 1
 .FatWrite_ScanDir_fail:
     pop  r13
     pop  r12
@@ -1062,7 +1034,7 @@ private asm methode ScanDir(solid work, solid unit, solid counter){
 }
 
 // BuildEntries: baut EBuf (WNeed Einträge zu 32 Byte): erst die Namensstücke (falls nötig), dann den Eintrag mit dem Kurznamen.
-private asm methode BuildEntries(solid base, solid work, focus value, solid counter){
+private asm methode BuildEntries(keep base, keep work, focus value, keep counter, item, admin){
     push rbx
     push r12
     push r13
@@ -1084,9 +1056,9 @@ private asm methode BuildEntries(solid base, solid work, focus value, solid coun
     mov  r14d, r8d                      ; Prüfsumme
     xor  r12d, r12d                     ; m = Nummer des Namensstücks in EBuf
 .FatWrite_BuildEntries_lfn:
-    cmp  r12, [FatWrite_WK]
+    cmp  r12, [FatWrite_fatWritePri64+96]
     jae  .FatWrite_BuildEntries_sfn
-    mov  r13, [FatWrite_WK]
+    mov  r13, [FatWrite_fatWritePri64+96]
     sub  r13, r12                       ; j = Stück (1-basiert) = K - m
     mov  eax, r12d
     shl  eax, 5
@@ -1105,7 +1077,7 @@ private asm methode BuildEntries(solid base, solid work, focus value, solid coun
     xor  ecx, ecx
 .FatWrite_BuildEntries_ch:
     lea  ebx, [rax + rcx]
-    cmp  rbx, [FatWrite_WLeafLen]
+    cmp  rbx, [FatWrite_fatWritePri64+112]
     jb   .FatWrite_BuildEntries_c1
     je   .FatWrite_BuildEntries_c0
     mov  edx, 0xFFFF
@@ -1137,22 +1109,22 @@ private asm methode BuildEntries(solid base, solid work, focus value, solid coun
     mov  eax, r12d
     shl  eax, 5
     add  rdi, rax
-    mov  rax, [FatWrite_WAttr]
+    mov  rax, [FatWrite_fatWritePri64+224]
     mov  [rdi + 11], al
-    mov  rax, [FatWrite_WNT]
+    mov  rax, [FatWrite_fatWritePri64+120]
     mov  [rdi + 12], al
-    mov  rax, [FatWrite_WTime]
+    mov  rax, [FatWrite_fatWritePri64+144]
     mov  [rdi + 14], ax
     mov  [rdi + 22], ax
-    mov  rax, [FatWrite_WDate]
+    mov  rax, [FatWrite_fatWritePri64+136]
     mov  [rdi + 16], ax
     mov  [rdi + 18], ax
     mov  [rdi + 24], ax
-    mov  rax, [FatWrite_WFirst]
+    mov  rax, [FatWrite_fatWritePri64+64]
     mov  [rdi + 26], ax
     shr  eax, 16
     mov  [rdi + 20], ax
-    mov  rax, [FatWrite_WSize]
+    mov  rax, [FatWrite_fatWritePri64+24]
     mov  [rdi + 28], eax
     pop  r14
     pop  r13
@@ -1162,22 +1134,22 @@ private asm methode BuildEntries(solid base, solid work, focus value, solid coun
 }
 
 // PutEntries: schreibt die Einträge aus EBuf ab Eintrag WRunStart in das Verzeichnis (erweitert es bei Bedarf). Carry = 0: Err.
-private asm methode PutEntries(solid unit, solid counter){
+private asm methode PutEntries(keep unit, keep counter, item, admin){
     push r9
     push r12
     push r13
     xor  r12d, r12d
 .FatWrite_PutEntries_l:
-    cmp  r12, [FatWrite_WNeed]
+    cmp  r12, [FatWrite_fatWritePri64+104]
     jae  .FatWrite_PutEntries_ok
-    mov  r13, [FatWrite_WRunStart]
+    mov  r13, [FatWrite_fatWritePri64+152]
     add  r13, r12
 .FatWrite_PutEntries_try:
     mov  eax, r13d
     shr  eax, 4
     call FatWrite_DirSector
     jc   .FatWrite_PutEntries_got
-    cmp  qword [FatWrite_WEndFlag], 1
+    cmp  qword [FatWrite_fatWritePri64+208], 1
     jne  .FatWrite_PutEntries_fail
     call FatWrite_DirExtend
     jnc  .FatWrite_PutEntries_fail
@@ -1213,10 +1185,10 @@ private asm methode PutEntries(solid unit, solid counter){
     stc
     ret
 .FatWrite_PutEntries_rerr:
-    mov  qword [FatWrite_Err], 1
+    mov  qword [FatWrite_fatWritePri64+0], 1
     jmp  .FatWrite_PutEntries_fail
 .FatWrite_PutEntries_wfail:
-    mov  qword [FatWrite_Err], 11
+    mov  qword [FatWrite_fatWritePri64+0], 11
 .FatWrite_PutEntries_fail:
     pop  r13
     pop  r12
@@ -1226,22 +1198,22 @@ private asm methode PutEntries(solid unit, solid counter){
 }
 
 // AllocWrite: belegt Cluster für WSize Byte, schreibt WData hinein, verkettet sie. WFirst = erster Cluster (0 bei Größe 0). Carry = 0: Err (WFirst kann halb belegt sein).
-private asm methode AllocWrite(solid unit, solid counter){
+private asm methode AllocWrite(keep unit, keep counter, item, admin){
     push r9
     push r10
     push r12
     push r13
-    mov  qword [FatWrite_WFirst], 0
-    mov  qword [FatWrite_WPrev], 0
-    mov  qword [FatWrite_WHint], 2
-    mov  rax, [FatWrite_WSize]
-    mov  [FatWrite_WRem], rax
-    mov  rax, [FatWrite_WData]
-    mov  [FatWrite_WSrc], rax
+    mov  qword [FatWrite_fatWritePri64+64], 0
+    mov  qword [FatWrite_fatWritePri64+192], 0
+    mov  qword [FatWrite_fatWritePri64+200], 2
+    mov  rax, [FatWrite_fatWritePri64+24]
+    mov  [FatWrite_fatWritePri64+176], rax
+    mov  rax, [FatWrite_fatWritePri64+16]
+    mov  [FatWrite_fatWritePri64+184], rax
 .FatWrite_AllocWrite_cl:
-    cmp  qword [FatWrite_WRem], 0
+    cmp  qword [FatWrite_fatWritePri64+176], 0
     je   .FatWrite_AllocWrite_ok
-    mov  eax, [FatWrite_WHint]
+    mov  eax, [FatWrite_fatWritePri64+200]
     call FatWrite_FindFree
     jnc  .FatWrite_AllocWrite_fail
     mov  r13d, eax
@@ -1249,7 +1221,7 @@ private asm methode AllocWrite(solid unit, solid counter){
     mov  eax, r13d
     call FatWrite_SetFat
     jnc  .FatWrite_AllocWrite_fail
-    mov  rax, [FatWrite_WPrev]
+    mov  rax, [FatWrite_fatWritePri64+192]
     test rax, rax
     jz   .FatWrite_AllocWrite_first
     mov  edx, r13d
@@ -1257,53 +1229,53 @@ private asm methode AllocWrite(solid unit, solid counter){
     jnc  .FatWrite_AllocWrite_fail
     jmp  .FatWrite_AllocWrite_data
 .FatWrite_AllocWrite_first:
-    mov  [FatWrite_WFirst], r13
+    mov  [FatWrite_fatWritePri64+64], r13
 .FatWrite_AllocWrite_data:
-    mov  [FatWrite_WPrev], r13
+    mov  [FatWrite_fatWritePri64+192], r13
     lea  rax, [r13 + 1]
-    mov  [FatWrite_WHint], rax
+    mov  [FatWrite_fatWritePri64+200], rax
     mov  eax, r13d
     call Fat_ClusToLBA
     mov  r9, rax
-    mov  r10, [Fat_SecPerClus]
+    mov  r10, [Fat_fatPri64+40]
     shl  r10, 9
-    mov  rax, [FatWrite_WRem]
+    mov  rax, [FatWrite_fatWritePri64+176]
     cmp  rax, r10
     jb   .FatWrite_AllocWrite_part
     mov  rax, r9
-    mov  rsi, [FatWrite_WSrc]
-    mov  rcx, [Fat_SecPerClus]
+    mov  rsi, [FatWrite_fatWritePri64+184]
+    mov  rcx, [Fat_fatPri64+40]
     call FatWrite_WriteSec
     jnc  .FatWrite_AllocWrite_wfail
-    add  [FatWrite_WSrc], r10
-    sub  [FatWrite_WRem], r10
+    add  [FatWrite_fatWritePri64+184], r10
+    sub  [FatWrite_fatWritePri64+176], r10
     jmp  .FatWrite_AllocWrite_cl
 .FatWrite_AllocWrite_part:
     xor  r12d, r12d
 .FatWrite_AllocWrite_ps:
-    cmp  qword [FatWrite_WRem], 0
+    cmp  qword [FatWrite_fatWritePri64+176], 0
     je   .FatWrite_AllocWrite_cl
-    cmp  r12, [Fat_SecPerClus]
+    cmp  r12, [Fat_fatPri64+40]
     jae  .FatWrite_AllocWrite_cl
-    mov  rax, [FatWrite_WRem]
+    mov  rax, [FatWrite_fatWritePri64+176]
     cmp  rax, 512
     jb   .FatWrite_AllocWrite_last
     lea  rax, [r9 + r12]
-    mov  rsi, [FatWrite_WSrc]
+    mov  rsi, [FatWrite_fatWritePri64+184]
     mov  ecx, 1
     call FatWrite_WriteSec
     jnc  .FatWrite_AllocWrite_wfail
-    add  qword [FatWrite_WSrc], 512
-    sub  qword [FatWrite_WRem], 512
+    add  qword [FatWrite_fatWritePri64+184], 512
+    sub  qword [FatWrite_fatWritePri64+176], 512
     inc  r12d
     jmp  .FatWrite_AllocWrite_ps
 .FatWrite_AllocWrite_last:
     lea  rdi, [FatWrite_SBuf]
-    mov  rsi, [FatWrite_WSrc]
-    mov  rcx, [FatWrite_WRem]
+    mov  rsi, [FatWrite_fatWritePri64+184]
+    mov  rcx, [FatWrite_fatWritePri64+176]
     rep  movsb
     mov  rcx, 512
-    sub  rcx, [FatWrite_WRem]
+    sub  rcx, [FatWrite_fatWritePri64+176]
     xor  eax, eax
     rep  stosb
     lea  rax, [r9 + r12]
@@ -1311,7 +1283,7 @@ private asm methode AllocWrite(solid unit, solid counter){
     mov  ecx, 1
     call FatWrite_WriteSec
     jnc  .FatWrite_AllocWrite_wfail
-    mov  qword [FatWrite_WRem], 0
+    mov  qword [FatWrite_fatWritePri64+176], 0
     jmp  .FatWrite_AllocWrite_cl
 .FatWrite_AllocWrite_ok:
     pop  r13
@@ -1321,7 +1293,7 @@ private asm methode AllocWrite(solid unit, solid counter){
     stc
     ret
 .FatWrite_AllocWrite_wfail:
-    mov  qword [FatWrite_Err], 11
+    mov  qword [FatWrite_fatWritePri64+0], 11
 .FatWrite_AllocWrite_fail:
     pop  r13
     pop  r12
@@ -1333,7 +1305,7 @@ private asm methode AllocWrite(solid unit, solid counter){
 
 
 // IsEmpty: Verzeichnis WDirClus enthaelt ausser . und .. nichts. Carry = 1: leer. Carry = 0: Err = 17 (nicht leer) oder 1 (Lesefehler).
-private asm methode IsEmpty(solid work, solid counter){
+private asm methode IsEmpty(keep work, keep counter, item, admin){
     push rbx
     push r12
     xor  r12d, r12d
@@ -1367,16 +1339,16 @@ private asm methode IsEmpty(solid work, solid counter){
     and  dl, 0x3F
     cmp  dl, 0x0F
     je   .FatWrite_IsEmpty_next
-    mov  qword [FatWrite_Err], 17
+    mov  qword [FatWrite_fatWritePri64+0], 17
     jmp  .FatWrite_IsEmpty_no
 .FatWrite_IsEmpty_next:
     inc  r12d
     jmp  .FatWrite_IsEmpty_l
 .FatWrite_IsEmpty_dsf:
-    cmp  qword [FatWrite_WEndFlag], 1
+    cmp  qword [FatWrite_fatWritePri64+208], 1
     je   .FatWrite_IsEmpty_yes
 .FatWrite_IsEmpty_rerr:
-    mov  qword [FatWrite_Err], 1
+    mov  qword [FatWrite_fatWritePri64+0], 1
 .FatWrite_IsEmpty_no:
     pop  r12
     pop  rbx
@@ -1390,7 +1362,7 @@ private asm methode IsEmpty(solid work, solid counter){
 }
 
 // DelMark: im Verzeichnis WDirClus den Eintrag (WEntLBA, WEntIdx) samt seinen Namenseintraegen davor als geloescht (0xE5) markieren. Carry = 0: Err.
-private asm methode DelMark(solid work, solid unit, solid counter){
+private asm methode DelMark(keep work, keep unit, keep counter, item, admin){
     push rbx
     push r9
     push r10
@@ -1427,11 +1399,11 @@ private asm methode DelMark(solid work, solid unit, solid counter){
     and  dl, 0x3F
     cmp  dl, 0x0F
     je   .FatWrite_DelMark_next
-    cmp  r9, [FatWrite_WEntLBA]
+    cmp  r9, [FatWrite_fatWritePri64+40]
     jne  .FatWrite_DelMark_reset
     mov  eax, r12d
     and  eax, 15
-    cmp  rax, [FatWrite_WEntIdx]
+    cmp  rax, [FatWrite_fatWritePri64+48]
     je   .FatWrite_DelMark_found
 .FatWrite_DelMark_reset:
     lea  r10d, [r12 + 1]
@@ -1473,15 +1445,15 @@ private asm methode DelMark(solid work, solid unit, solid counter){
     stc
     ret
 .FatWrite_DelMark_dsf:
-    cmp  qword [FatWrite_WEndFlag], 1
+    cmp  qword [FatWrite_fatWritePri64+208], 1
     jne  .FatWrite_DelMark_rerr
-    mov  qword [FatWrite_Err], 2
+    mov  qword [FatWrite_fatWritePri64+0], 2
     jmp  .FatWrite_DelMark_fail
 .FatWrite_DelMark_rerr:
-    mov  qword [FatWrite_Err], 1
+    mov  qword [FatWrite_fatWritePri64+0], 1
     jmp  .FatWrite_DelMark_fail
 .FatWrite_DelMark_wfail:
-    mov  qword [FatWrite_Err], 11
+    mov  qword [FatWrite_fatWritePri64+0], 11
 .FatWrite_DelMark_fail:
     pop  r13
     pop  r12
@@ -1496,7 +1468,7 @@ private asm methode DelMark(solid work, solid unit, solid counter){
 
 // Save: $pBase = Pfad, $pTemp = Daten, $work = Anzahl Byte → speichert die Datei. Carry = 1: fertig. Carry = 0: $counter = Fehler (siehe Kopf).
 prepare $base@Path, $temp@Data, $work@Count
-public asm methode Save(solid base, solid work, solid temp, solid value, solid unit, focus counter){
+public asm methode Save(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin){
     push r8
     push r9
     push r10
@@ -1504,51 +1476,51 @@ public asm methode Save(solid base, solid work, solid temp, solid value, solid u
     push r14
     push r15
     push rbx
-    mov  [FatWrite_WPath], r14
-    mov  [FatWrite_WData], r15
-    mov  [FatWrite_WSize], rbx
-    mov  qword [FatWrite_Err], 0
-    mov  qword [FatWrite_WAttr], 0x20
-    cmp  qword [Fat_FType], 0
+    mov  [FatWrite_fatWritePri64+8], r14
+    mov  [FatWrite_fatWritePri64+16], r15
+    mov  [FatWrite_fatWritePri64+24], rbx
+    mov  qword [FatWrite_fatWritePri64+0], 0
+    mov  qword [FatWrite_fatWritePri64+224], 0x20
+    cmp  qword [Fat_fatPri64+24], 0
     jne  .FatWrite_Save_m
-    mov  qword [FatWrite_Err], 8
+    mov  qword [FatWrite_fatWritePri64+0], 8
     jmp  .FatWrite_Save_fail
 .FatWrite_Save_m:
-    mov  qword [Fat_Opened], 0
-    mov  qword [Fat_FileSecLBA], -1
-    mov  qword [Fat_DirLoaded], -1
-    mov  qword [Fat_FatCacheLBA], -1
-    mov  qword [FatWrite_WFirst], 0
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
+    mov  qword [FatWrite_fatWritePri64+64], 0
     call FatWrite_ReadVol
     jnc  .FatWrite_Save_e1
     call FatWrite_SplitPath
     jnc  .FatWrite_Save_fail
     call FatWrite_GetStamp
-    mov  rsi, [FatWrite_WPath]
+    mov  rsi, [FatWrite_fatWritePri64+8]
     call Fat_Walk
     jc   .FatWrite_Save_exists
-    mov  rax, [Fat_Err]
+    mov  rax, [Fat_fatPri64+8]
     cmp  rax, 2
     jne  .FatWrite_Save_wf
     ; neue Datei: Ordner suchen
     lea  rsi, [FatWrite_ParBuf]
     call Fat_Walk
     jnc  .FatWrite_Save_wf
-    test qword [Fat_EntAttr], 0x10
+    test qword [Fat_fatPri64+208], 0x10
     jz   .FatWrite_Save_e3
-    mov  rax, [Fat_EntClus]
-    mov  [FatWrite_WDirClus], rax
+    mov  rax, [Fat_fatPri64+224]
+    mov  [FatWrite_fatWritePri64+32], rax
     call FatWrite_MakeShort
     call FatWrite_AllocWrite
     jnc  .FatWrite_Save_undo
 .FatWrite_Save_scan:
     call FatWrite_ScanDir
     jnc  .FatWrite_Save_undo
-    cmp  qword [FatWrite_WCollide], 0
+    cmp  qword [FatWrite_fatWritePri64+168], 0
     je   .FatWrite_Save_put
-    cmp  qword [FatWrite_WNeedLfn], 0
+    cmp  qword [FatWrite_fatWritePri64+128], 0
     je   .FatWrite_Save_e15
-    mov  rax, [FatWrite_WTilde]
+    mov  rax, [FatWrite_fatWritePri64+88]
     lea  rsi, [FatWrite_Short11]
     cmp  byte [rsi + rax + 1], '9'
     jae  .FatWrite_Save_e15
@@ -1560,93 +1532,93 @@ public asm methode Save(solid base, solid work, solid temp, solid value, solid u
     jnc  .FatWrite_Save_undo
     jmp  .FatWrite_Save_ok
 .FatWrite_Save_exists:
-    test qword [Fat_EntAttr], 0x10
+    test qword [Fat_fatPri64+208], 0x10
     jnz  .FatWrite_Save_e3
-    test qword [Fat_EntAttr], 1
+    test qword [Fat_fatPri64+208], 1
     jnz  .FatWrite_Save_e14
-    mov  rax, [Fat_DirLoaded]
-    mov  [FatWrite_WEntLBA], rax
-    mov  rcx, [Fat_DirIdx]
+    mov  rax, [Fat_fatPri64+304]
+    mov  [FatWrite_fatWritePri64+40], rax
+    mov  rcx, [Fat_fatPri64+160]
     mov  rax, rcx
     dec  rax
     test rcx, rcx
     jnz  .FatWrite_Save_ix
     mov  eax, 15
 .FatWrite_Save_ix:
-    mov  [FatWrite_WEntIdx], rax
-    mov  rax, [Fat_EntClus]
-    mov  [FatWrite_WOld], rax
+    mov  [FatWrite_fatWritePri64+48], rax
+    mov  rax, [Fat_fatPri64+224]
+    mov  [FatWrite_fatWritePri64+56], rax
     call FatWrite_AllocWrite
     jnc  .FatWrite_Save_undo
-    mov  rax, [FatWrite_WEntLBA]
+    mov  rax, [FatWrite_fatWritePri64+40]
     lea  rdi, [FatWrite_DBuf]
     mov  ecx, 1
     call Fat_ReadSec
     jnc  .FatWrite_Save_undo1
-    mov  rax, [FatWrite_WEntIdx]
+    mov  rax, [FatWrite_fatWritePri64+48]
     shl  eax, 5
     lea  rdi, [FatWrite_DBuf]
     add  rdi, rax
-    mov  rax, [FatWrite_WFirst]
+    mov  rax, [FatWrite_fatWritePri64+64]
     mov  [rdi + 26], ax
     shr  eax, 16
     mov  [rdi + 20], ax
-    mov  rax, [FatWrite_WSize]
+    mov  rax, [FatWrite_fatWritePri64+24]
     mov  [rdi + 28], eax
     or   byte [rdi + 11], 0x20
-    mov  rax, [FatWrite_WTime]
+    mov  rax, [FatWrite_fatWritePri64+144]
     mov  [rdi + 22], ax
-    mov  rax, [FatWrite_WDate]
+    mov  rax, [FatWrite_fatWritePri64+136]
     mov  [rdi + 24], ax
     mov  [rdi + 18], ax
-    mov  rax, [FatWrite_WEntLBA]
+    mov  rax, [FatWrite_fatWritePri64+40]
     lea  rsi, [FatWrite_DBuf]
     mov  ecx, 1
     call FatWrite_WriteSec
     jnc  .FatWrite_Save_undo2
-    mov  rax, [FatWrite_WOld]
+    mov  rax, [FatWrite_fatWritePri64+56]
     cmp  rax, 2
     jb   .FatWrite_Save_ok
     call FatWrite_FreeChain
     jmp  .FatWrite_Save_ok
 .FatWrite_Save_undo1:
-    mov  qword [FatWrite_Err], 1
+    mov  qword [FatWrite_fatWritePri64+0], 1
     jmp  .FatWrite_Save_undo
 .FatWrite_Save_undo2:
-    mov  qword [FatWrite_Err], 11
+    mov  qword [FatWrite_fatWritePri64+0], 11
 .FatWrite_Save_undo:
-    mov  rax, [FatWrite_Err]
+    mov  rax, [FatWrite_fatWritePri64+0]
     push rax
-    mov  rax, [FatWrite_WFirst]
+    mov  rax, [FatWrite_fatWritePri64+64]
     cmp  rax, 2
     jb   .FatWrite_Save_u2
     call FatWrite_FreeChain
 .FatWrite_Save_u2:
     pop  rax
-    mov  [FatWrite_Err], rax
+    mov  [FatWrite_fatWritePri64+0], rax
     jmp  .FatWrite_Save_fail
 .FatWrite_Save_wf:
-    mov  rax, [Fat_Err]
-    mov  [FatWrite_Err], rax
+    mov  rax, [Fat_fatPri64+8]
+    mov  [FatWrite_fatWritePri64+0], rax
     jmp  .FatWrite_Save_fail
 .FatWrite_Save_e1:
-    mov  qword [FatWrite_Err], 1
+    mov  qword [FatWrite_fatWritePri64+0], 1
     jmp  .FatWrite_Save_fail
 .FatWrite_Save_e3:
-    mov  qword [FatWrite_Err], 3
+    mov  qword [FatWrite_fatWritePri64+0], 3
     jmp  .FatWrite_Save_fail
 .FatWrite_Save_e14:
-    mov  qword [FatWrite_Err], 14
+    mov  qword [FatWrite_fatWritePri64+0], 14
     jmp  .FatWrite_Save_fail
 .FatWrite_Save_e15:
-    mov  qword [FatWrite_Err], 15
+    mov  qword [FatWrite_fatWritePri64+0], 15
     jmp  .FatWrite_Save_undo
 .FatWrite_Save_ok:
     call FatWrite_FsInfo
-    mov  qword [Fat_Opened], 0
-    mov  qword [Fat_FileSecLBA], -1
-    mov  qword [Fat_DirLoaded], -1
-    mov  qword [Fat_FatCacheLBA], -1
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
     xor  r12d, r12d
     pop  rbx
     pop  r15
@@ -1658,11 +1630,11 @@ public asm methode Save(solid base, solid work, solid temp, solid value, solid u
     stc
     ret
 .FatWrite_Save_fail:
-    mov  qword [Fat_Opened], 0
-    mov  qword [Fat_FileSecLBA], -1
-    mov  qword [Fat_DirLoaded], -1
-    mov  qword [Fat_FatCacheLBA], -1
-    mov  r12, [FatWrite_Err]
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
+    mov  r12, [FatWrite_fatWritePri64+0]
     pop  rbx
     pop  r15
     pop  r14
@@ -1679,7 +1651,7 @@ public asm methode Save(solid base, solid work, solid temp, solid value, solid u
 // Delete: $pBase = Pfad einer Datei oder eines leeren Ordners -> loescht ihn. Carry = 1: fertig. Carry = 0: $counter = Fehler
 //         (wie Save; zusaetzlich 17 = Ordner ist nicht leer, 13 = Wurzel/kein Name, 14 = schreibgeschuetzt).
 prepare $base@Path
-public asm methode Delete(solid base, solid work, solid temp, solid value, solid unit, focus counter){
+public asm methode Delete(keep base, keep work, keep temp, keep value, keep unit, focus counter, item){
     push r8
     push r9
     push r10
@@ -1687,73 +1659,73 @@ public asm methode Delete(solid base, solid work, solid temp, solid value, solid
     push r14
     push r15
     push rbx
-    mov  [FatWrite_WPath], r14
-    mov  qword [FatWrite_Err], 0
-    cmp  qword [Fat_FType], 0
+    mov  [FatWrite_fatWritePri64+8], r14
+    mov  qword [FatWrite_fatWritePri64+0], 0
+    cmp  qword [Fat_fatPri64+24], 0
     jne  .FatWrite_Delete_m
-    mov  qword [FatWrite_Err], 8
+    mov  qword [FatWrite_fatWritePri64+0], 8
     jmp  .FatWrite_Delete_fail
 .FatWrite_Delete_m:
-    mov  qword [Fat_Opened], 0
-    mov  qword [Fat_FileSecLBA], -1
-    mov  qword [Fat_DirLoaded], -1
-    mov  qword [Fat_FatCacheLBA], -1
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
     call FatWrite_ReadVol
     jnc  .FatWrite_Delete_e1
     call FatWrite_SplitPath
     jnc  .FatWrite_Delete_fail
-    mov  rsi, [FatWrite_WPath]
+    mov  rsi, [FatWrite_fatWritePri64+8]
     call Fat_Walk
     jnc  .FatWrite_Delete_wf
-    test qword [Fat_EntAttr], 1
+    test qword [Fat_fatPri64+208], 1
     jnz  .FatWrite_Delete_e14
-    mov  rax, [Fat_DirLoaded]
-    mov  [FatWrite_WEntLBA], rax
-    mov  rcx, [Fat_DirIdx]
+    mov  rax, [Fat_fatPri64+304]
+    mov  [FatWrite_fatWritePri64+40], rax
+    mov  rcx, [Fat_fatPri64+160]
     mov  rax, rcx
     dec  rax
     test rcx, rcx
     jnz  .FatWrite_Delete_ix
     mov  eax, 15
 .FatWrite_Delete_ix:
-    mov  [FatWrite_WEntIdx], rax
-    mov  rax, [Fat_EntClus]
-    mov  [FatWrite_WOld], rax
-    test qword [Fat_EntAttr], 0x10
+    mov  [FatWrite_fatWritePri64+48], rax
+    mov  rax, [Fat_fatPri64+224]
+    mov  [FatWrite_fatWritePri64+56], rax
+    test qword [Fat_fatPri64+208], 0x10
     jz   .FatWrite_Delete_par
-    mov  [FatWrite_WDirClus], rax
+    mov  [FatWrite_fatWritePri64+32], rax
     call FatWrite_IsEmpty
     jnc  .FatWrite_Delete_fail
 .FatWrite_Delete_par:
     lea  rsi, [FatWrite_ParBuf]
     call Fat_Walk
     jnc  .FatWrite_Delete_wf
-    mov  rax, [Fat_EntClus]
-    mov  [FatWrite_WDirClus], rax
+    mov  rax, [Fat_fatPri64+224]
+    mov  [FatWrite_fatWritePri64+32], rax
     call FatWrite_DelMark
     jnc  .FatWrite_Delete_fail
-    mov  rax, [FatWrite_WOld]
+    mov  rax, [FatWrite_fatWritePri64+56]
     cmp  rax, 2
     jb   .FatWrite_Delete_ok
     call FatWrite_FreeChain
     jnc  .FatWrite_Delete_fail
     jmp  .FatWrite_Delete_ok
 .FatWrite_Delete_wf:
-    mov  rax, [Fat_Err]
-    mov  [FatWrite_Err], rax
+    mov  rax, [Fat_fatPri64+8]
+    mov  [FatWrite_fatWritePri64+0], rax
     jmp  .FatWrite_Delete_fail
 .FatWrite_Delete_e1:
-    mov  qword [FatWrite_Err], 1
+    mov  qword [FatWrite_fatWritePri64+0], 1
     jmp  .FatWrite_Delete_fail
 .FatWrite_Delete_e14:
-    mov  qword [FatWrite_Err], 14
+    mov  qword [FatWrite_fatWritePri64+0], 14
     jmp  .FatWrite_Delete_fail
 .FatWrite_Delete_ok:
     call FatWrite_FsInfo
-    mov  qword [Fat_Opened], 0
-    mov  qword [Fat_FileSecLBA], -1
-    mov  qword [Fat_DirLoaded], -1
-    mov  qword [Fat_FatCacheLBA], -1
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
     xor  r12d, r12d
     pop  rbx
     pop  r15
@@ -1765,11 +1737,11 @@ public asm methode Delete(solid base, solid work, solid temp, solid value, solid
     stc
     ret
 .FatWrite_Delete_fail:
-    mov  qword [Fat_Opened], 0
-    mov  qword [Fat_FileSecLBA], -1
-    mov  qword [Fat_DirLoaded], -1
-    mov  qword [Fat_FatCacheLBA], -1
-    mov  r12, [FatWrite_Err]
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
+    mov  r12, [FatWrite_fatWritePri64+0]
     pop  rbx
     pop  r15
     pop  r14
@@ -1784,7 +1756,7 @@ public asm methode Delete(solid base, solid work, solid temp, solid value, solid
 // Mkdir: $pBase = Pfad des neuen Ordners (der Ordner davor muss es geben) -> legt ihn an (mit . und ..). Carry = 1: fertig.
 //        Carry = 0: $counter = Fehler (wie Save; zusaetzlich 16 = gibt es schon).
 prepare $base@Path
-public asm methode Mkdir(solid base, solid work, solid temp, solid value, solid unit, focus counter){
+public asm methode Mkdir(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin){
     push r8
     push r9
     push r10
@@ -1792,38 +1764,38 @@ public asm methode Mkdir(solid base, solid work, solid temp, solid value, solid 
     push r14
     push r15
     push rbx
-    mov  [FatWrite_WPath], r14
-    mov  qword [FatWrite_Err], 0
-    mov  qword [FatWrite_WSize], 0
-    mov  qword [FatWrite_WAttr], 0x10
-    cmp  qword [Fat_FType], 0
+    mov  [FatWrite_fatWritePri64+8], r14
+    mov  qword [FatWrite_fatWritePri64+0], 0
+    mov  qword [FatWrite_fatWritePri64+24], 0
+    mov  qword [FatWrite_fatWritePri64+224], 0x10
+    cmp  qword [Fat_fatPri64+24], 0
     jne  .FatWrite_Mkdir_m
-    mov  qword [FatWrite_Err], 8
+    mov  qword [FatWrite_fatWritePri64+0], 8
     jmp  .FatWrite_Mkdir_fail
 .FatWrite_Mkdir_m:
-    mov  qword [Fat_Opened], 0
-    mov  qword [Fat_FileSecLBA], -1
-    mov  qword [Fat_DirLoaded], -1
-    mov  qword [Fat_FatCacheLBA], -1
-    mov  qword [FatWrite_WFirst], 0
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
+    mov  qword [FatWrite_fatWritePri64+64], 0
     call FatWrite_ReadVol
     jnc  .FatWrite_Mkdir_e1
     call FatWrite_SplitPath
     jnc  .FatWrite_Mkdir_fail
     call FatWrite_GetStamp
-    mov  rsi, [FatWrite_WPath]
+    mov  rsi, [FatWrite_fatWritePri64+8]
     call Fat_Walk
     jc   .FatWrite_Mkdir_e16
-    mov  rax, [Fat_Err]
+    mov  rax, [Fat_fatPri64+8]
     cmp  rax, 2
     jne  .FatWrite_Mkdir_wf
     lea  rsi, [FatWrite_ParBuf]
     call Fat_Walk
     jnc  .FatWrite_Mkdir_wf
-    test qword [Fat_EntAttr], 0x10
+    test qword [Fat_fatPri64+208], 0x10
     jz   .FatWrite_Mkdir_e3
-    mov  rax, [Fat_EntClus]
-    mov  [FatWrite_WDirClus], rax
+    mov  rax, [Fat_fatPri64+224]
+    mov  [FatWrite_fatWritePri64+32], rax
     call FatWrite_MakeShort
     mov  eax, 2
     call FatWrite_FindFree
@@ -1833,7 +1805,7 @@ public asm methode Mkdir(solid base, solid work, solid temp, solid value, solid 
     mov  eax, r13d
     call FatWrite_SetFat
     jnc  .FatWrite_Mkdir_fail
-    mov  [FatWrite_WFirst], r13
+    mov  [FatWrite_fatWritePri64+64], r13
     ; erster Sektor des Ordners: . und ..
     lea  rdi, [FatWrite_SBuf]
     mov  ecx, 512
@@ -1851,10 +1823,10 @@ public asm methode Mkdir(solid base, solid work, solid temp, solid value, solid 
     mov  byte [rdi + 32], '.'
     mov  byte [rdi + 33], '.'
     xor  r8d, r8d
-    mov  r9, [FatWrite_WDirClus]
-    cmp  qword [Fat_FType], 32
+    mov  r9, [FatWrite_fatWritePri64+32]
+    cmp  qword [Fat_fatPri64+24], 32
     jne  .FatWrite_Mkdir_ent
-    mov  eax, [Fat_RootClus]
+    mov  eax, [Fat_fatPri64+80]
     cmp  r9, rax
     jne  .FatWrite_Mkdir_ent
     xor  r9d, r9d
@@ -1863,10 +1835,10 @@ public asm methode Mkdir(solid base, solid work, solid temp, solid value, solid 
     mov  r10d, 2
 .FatWrite_Mkdir_e:
     mov  byte [rdi + 11], 0x10
-    mov  rax, [FatWrite_WTime]
+    mov  rax, [FatWrite_fatWritePri64+144]
     mov  [rdi + 14], ax
     mov  [rdi + 22], ax
-    mov  rax, [FatWrite_WDate]
+    mov  rax, [FatWrite_fatWritePri64+136]
     mov  [rdi + 16], ax
     mov  [rdi + 18], ax
     mov  [rdi + 24], ax
@@ -1891,7 +1863,7 @@ public asm methode Mkdir(solid base, solid work, solid temp, solid value, solid 
     jnc  .FatWrite_Mkdir_wfail
     mov  r10d, 1
 .FatWrite_Mkdir_z:
-    cmp  r10, [Fat_SecPerClus]
+    cmp  r10, [Fat_fatPri64+40]
     jae  .FatWrite_Mkdir_scan
     lea  rax, [r9 + r10]
     lea  rsi, [FatWrite_ZBuf]
@@ -1903,11 +1875,11 @@ public asm methode Mkdir(solid base, solid work, solid temp, solid value, solid 
 .FatWrite_Mkdir_scan:
     call FatWrite_ScanDir
     jnc  .FatWrite_Mkdir_undo
-    cmp  qword [FatWrite_WCollide], 0
+    cmp  qword [FatWrite_fatWritePri64+168], 0
     je   .FatWrite_Mkdir_put
-    cmp  qword [FatWrite_WNeedLfn], 0
+    cmp  qword [FatWrite_fatWritePri64+128], 0
     je   .FatWrite_Mkdir_e15
-    mov  rax, [FatWrite_WTilde]
+    mov  rax, [FatWrite_fatWritePri64+88]
     lea  rsi, [FatWrite_Short11]
     cmp  byte [rsi + rax + 1], '9'
     jae  .FatWrite_Mkdir_e15
@@ -1919,40 +1891,40 @@ public asm methode Mkdir(solid base, solid work, solid temp, solid value, solid 
     jnc  .FatWrite_Mkdir_undo
     jmp  .FatWrite_Mkdir_ok
 .FatWrite_Mkdir_wfail:
-    mov  qword [FatWrite_Err], 11
+    mov  qword [FatWrite_fatWritePri64+0], 11
 .FatWrite_Mkdir_undo:
-    mov  rax, [FatWrite_Err]
+    mov  rax, [FatWrite_fatWritePri64+0]
     push rax
-    mov  rax, [FatWrite_WFirst]
+    mov  rax, [FatWrite_fatWritePri64+64]
     cmp  rax, 2
     jb   .FatWrite_Mkdir_u2
     call FatWrite_FreeChain
 .FatWrite_Mkdir_u2:
     pop  rax
-    mov  [FatWrite_Err], rax
+    mov  [FatWrite_fatWritePri64+0], rax
     jmp  .FatWrite_Mkdir_fail
 .FatWrite_Mkdir_wf:
-    mov  rax, [Fat_Err]
-    mov  [FatWrite_Err], rax
+    mov  rax, [Fat_fatPri64+8]
+    mov  [FatWrite_fatWritePri64+0], rax
     jmp  .FatWrite_Mkdir_fail
 .FatWrite_Mkdir_e1:
-    mov  qword [FatWrite_Err], 1
+    mov  qword [FatWrite_fatWritePri64+0], 1
     jmp  .FatWrite_Mkdir_fail
 .FatWrite_Mkdir_e3:
-    mov  qword [FatWrite_Err], 3
+    mov  qword [FatWrite_fatWritePri64+0], 3
     jmp  .FatWrite_Mkdir_fail
 .FatWrite_Mkdir_e16:
-    mov  qword [FatWrite_Err], 16
+    mov  qword [FatWrite_fatWritePri64+0], 16
     jmp  .FatWrite_Mkdir_fail
 .FatWrite_Mkdir_e15:
-    mov  qword [FatWrite_Err], 15
+    mov  qword [FatWrite_fatWritePri64+0], 15
     jmp  .FatWrite_Mkdir_undo
 .FatWrite_Mkdir_ok:
     call FatWrite_FsInfo
-    mov  qword [Fat_Opened], 0
-    mov  qword [Fat_FileSecLBA], -1
-    mov  qword [Fat_DirLoaded], -1
-    mov  qword [Fat_FatCacheLBA], -1
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
     xor  r12d, r12d
     pop  rbx
     pop  r15
@@ -1964,11 +1936,11 @@ public asm methode Mkdir(solid base, solid work, solid temp, solid value, solid 
     stc
     ret
 .FatWrite_Mkdir_fail:
-    mov  qword [Fat_Opened], 0
-    mov  qword [Fat_FileSecLBA], -1
-    mov  qword [Fat_DirLoaded], -1
-    mov  qword [Fat_FatCacheLBA], -1
-    mov  r12, [FatWrite_Err]
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
+    mov  r12, [FatWrite_fatWritePri64+0]
     pop  rbx
     pop  r15
     pop  r14

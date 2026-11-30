@@ -6,24 +6,24 @@
 //             "Superfloppy", MBR mit vier Einträgen, GPT hinter dem Schutz-MBR), erkennt FAT12/16/32, NTFS und exFAT am Bootsektor und
 //             bindet eine FAT-Partition ein (Mount). Danach lassen sich Verzeichnisse durchlaufen und Dateien nacheinander lesen.
 // Benutzen:   import <Disk.ibyt> und import <Fat.ibyt> (Bibliotheken binden sich nicht gegenseitig ein).
-//             prepare $base: 0x81 call Fat.Scan(solid base, solid work, solid temp, focus counter)               → Carry = 1: $counter = Zahl der Partitionen (0: keine gefunden)
-//             prepare $base: Nr call Fat.Part(solid base, focus value, focus unit, focus counter)                → Nr ab 1: $counter = Startsektor, $value = Größe in Sektoren,
+//             prepare $base: 0x81 call Fat.Scan(keep base, keep work, keep temp, focus counter)               → Carry = 1: $counter = Zahl der Partitionen (0: keine gefunden)
+//             prepare $base: Nr call Fat.Part(keep base, focus value, focus unit, focus counter)                → Nr ab 1: $counter = Startsektor, $value = Größe in Sektoren,
 //                                                           $unit = Art (1 FAT12, 2 FAT16, 3 FAT32, 4 NTFS, 5 exFAT, 6 anderes)
-//             prepare $base: 0x81, $work: 0 call Fat.Mount(solid base, solid work, solid temp, focus value, focus counter)    → Partition einbinden; $work = 0: die erste FAT-Partition, sonst Nummer (ab 1).
+//             prepare $base: 0x81, $work: 0 call Fat.Mount(keep base, keep work, keep temp, focus value, focus counter)    → Partition einbinden; $work = 0: die erste FAT-Partition, sonst Nummer (ab 1).
 //                                                           Carry = 1: ok. Carry = 0: $counter = Fehler (siehe unten)
 //             call Fat.Info(focus value, focus unit, focus counter)                             → $counter = 12, 16 oder 32, $value = Bytes je Cluster, $unit = Zahl der Cluster
 //             call Fat.Label(focus base)                            → $pBase = Name des Laufwerks (0-terminiert, kann leer sein)
-//             call Fat.Free(solid base, solid work, solid temp, focus counter)                             → $counter = freie Cluster (liest die ganze FAT, bei großen Sticks einige Sekunden)
-//             prepare $pBase: "/apps" call Fat.DirOpen(solid base, solid work, solid temp, focus counter)         → Verzeichnis zum Durchlaufen öffnen ("/" oder "" = Wurzel)
-//             call Fat.DirNext(solid base, solid work, solid temp, focus value, focus unit, focus counter)                          → Carry = 1: $counter = Größe, $value = erster Cluster, $unit = Attribute
+//             call Fat.Free(keep base, keep work, keep temp, focus counter)                             → $counter = freie Cluster (liest die ganze FAT, bei großen Sticks einige Sekunden)
+//             prepare $pBase: "/apps" call Fat.DirOpen(keep base, keep work, keep temp, focus counter, item)         → Verzeichnis zum Durchlaufen öffnen ("/" oder "" = Wurzel)
+//             call Fat.DirNext(keep base, keep work, keep temp, focus value, focus unit, focus counter)                          → Carry = 1: $counter = Größe, $value = erster Cluster, $unit = Attribute
 //                                                           (Bit 4 = Verzeichnis, Bit 0 = schreibgeschützt, 1 = versteckt, 2 = System)
 //                                                           Carry = 0: Ende ($counter = 0) oder Lesefehler ($counter = 1)
 //             call Fat.Name(focus base)                             → $pBase = Name des letzten Eintrags (0-terminiert)
 //             call Fat.Stamp(focus value, focus counter)                            → $counter = FAT-Datum, $value = FAT-Uhrzeit des letzten Eintrags
-//             prepare $pBase: "/apps/diskcheck.app" call Fat.Open(solid base, solid work, solid temp, focus counter)  → Carry = 1: $counter = Größe in Byte. Carry = 0: $counter = Fehler
-//             prepare $pTemp: Puffer, $work: Anzahl call Fat.Read(solid base, solid work, solid temp, solid value, solid unit, focus counter)  → liest ab der aktuellen Stelle, Carry = 1: $counter = gelesene Byte
+//             prepare $pBase: "/apps/diskcheck.app" call Fat.Open(keep base, keep work, keep temp, focus counter, item)  → Carry = 1: $counter = Größe in Byte. Carry = 0: $counter = Fehler
+//             prepare $pTemp: Puffer, $work: Anzahl call Fat.Read(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin)  → liest ab der aktuellen Stelle, Carry = 1: $counter = gelesene Byte
 //                                                           (0 am Dateiende, weniger als verlangt nur am Ende)
-//             prepare $base: Stelle call Fat.Seek(solid base, focus counter)              → $counter = neue Stelle (höchstens die Größe)
+//             prepare $base: Stelle call Fat.Seek(keep base, focus counter)              → $counter = neue Stelle (höchstens die Größe)
 //             call Fat.Size(focus counter)  /  call Fat.Pos(focus counter)          → $counter = Größe / aktuelle Stelle der geöffneten Datei
 //             call Fat.Unmount(_)                          → vergisst die eingebundene Partition
 //             call Fat.BiosError(focus counter)                        → $counter = BIOS-Fehlercode des letzten fehlgeschlagenen Lesens
@@ -39,47 +39,8 @@
 
 needs ibyt_bare
 
-private int64 Drive: 128            // BIOS-Laufwerk von Scan/Mount
-private int64 Err: 0                // Fehlernummer der letzten Methode
-private int64 BiosErr: 0            // BIOS-Fehlercode des letzten Lesefehlers
-private int64 FType: 0              // 0 = nichts eingebunden, sonst 12, 16 oder 32
-private int64 VolLBA: 0             // erster Sektor der eingebundenen Partition
-private int64 SecPerClus: 0
-private int64 FatLBA: 0             // erster Sektor der ersten FAT
-private int64 FatSecs: 0            // Sektoren je FAT
-private int64 RootLBA: 0            // FAT12/16: fester Wurzelbereich
-private int64 RootSecs: 0
-private int64 RootClus: 0           // FAT32: erster Cluster der Wurzel
-private int64 DataLBA: 0            // Sektor von Cluster 2
-private int64 ClusCount: 0          // Zahl der Cluster der Daten
-private int64 TotSecs: 0
-private int64 FatCacheLBA: -1       // Sektor, der in FatBuf (2 Sektoren) steht, -1 = keiner
-private int64 PartCnt: 0
+private int64 fatPri64{ Drive: 128, Err: 0, BiosErr: 0, FType: 0, VolLBA: 0, SecPerClus: 0, FatLBA: 0, FatSecs: 0, RootLBA: 0, RootSecs: 0, RootClus: 0, DataLBA: 0, ClusCount: 0, TotSecs: 0, PartCnt: 0, GptLBA: 0, GptCnt: 0, GptSize: 0, DirClus: 0, DirSecN: 0, DirIdx: 0, DirEnd: 0, LfnValid: 0, LfnNext: 0, LfnChk: 0, WalkClus: 0, EntAttr: 0, EntSize: 0, EntClus: 0, EntDate: 0, EntTime: 0, Opened: 0, FileClus: 0, FileSize: 0, FilePos: 0, CurClus: 0, ClusIdx: 0, FatCacheLBA: -1, DirLoaded: -1, FileSecLBA: -1 }
 private int64 PartTab[48]           // je Partition: Start, Größe, Art (16 Stück)
-private int64 GptLBA: 0
-private int64 GptCnt: 0
-private int64 GptSize: 0
-private int64 DirClus: 0            // Verzeichnis durchlaufen: Cluster (0 = fester Wurzelbereich FAT12/16)
-private int64 DirSecN: 0            // Sektor im Cluster / im Wurzelbereich
-private int64 DirIdx: 0             // Eintrag 0..15 im Sektor
-private int64 DirEnd: 0             // 0 = weiter, 1 = Ende, 2 = Lesefehler
-private int64 DirLoaded: -1         // Sektor, der in DirSecBuf steht
-private int64 LfnValid: 0
-private int64 LfnNext: 0            // Nummer des zuletzt gelesenen Namensstücks (am Ende muss es 1 sein)
-private int64 LfnChk: 0             // Prüfsumme aus den Namensstücken
-private int64 WalkClus: 0
-private int64 EntAttr: 0
-private int64 EntSize: 0
-private int64 EntClus: 0
-private int64 EntDate: 0
-private int64 EntTime: 0
-private int64 Opened: 0             // 1 = Datei geöffnet
-private int64 FileClus: 0
-private int64 FileSize: 0
-private int64 FilePos: 0
-private int64 CurClus: 0            // Cluster Nummer ClusIdx der Datei
-private int64 ClusIdx: 0
-private int64 FileSecLBA: -1        // Sektor, der in FileSecBuf steht
 private byte SecBuf[512]
 private byte ScanBuf[512]
 private byte FatBuf[1024]
@@ -95,7 +56,7 @@ private byte MbrCopy[64]
 
 // ReadSec: rax = Sektor (LBA), rdi = Ziel, rcx = Anzahl → Carry = 1: gelesen. Carry = 0: Fehler, BiosErr gesetzt.
 // Verändert: rax, rcx, rdx, rsi, rdi, r11 (alles andere bleibt).
-private asm methode ReadSec(solid base, solid work, solid temp, solid value, solid unit, solid counter){
+private asm methode ReadSec(keep base, keep work, keep temp, keep value, keep unit, keep counter, admin){
     push r8
     push r9
     push r10
@@ -106,7 +67,7 @@ private asm methode ReadSec(solid base, solid work, solid temp, solid value, sol
     mov  rbx, rcx
     mov  r15, rdi
     push rax
-    mov  r14, [Fat_Drive]
+    mov  r14, [Fat_fatPri64+0]
     call Disk_SetDrive
     pop  r14
     call Disk_Read
@@ -121,7 +82,7 @@ private asm methode ReadSec(solid base, solid work, solid temp, solid value, sol
     stc
     ret
 .Fat_ReadSec_fail:
-    mov  [Fat_BiosErr], r12
+    mov  [Fat_fatPri64+16], r12
     pop  rbx
     pop  r15
     pop  r14
@@ -136,17 +97,17 @@ private asm methode ReadSec(solid base, solid work, solid temp, solid value, sol
 // ClusToLBA: eax = Cluster (ab 2) → rax = Sektor. Verändert: rax, rcx.
 private asm methode ClusToLBA(_){
     sub  eax, 2
-    mov  rcx, [Fat_SecPerClus]
+    mov  rcx, [Fat_fatPri64+40]
     imul rax, rcx
-    add  rax, [Fat_DataLBA]
+    add  rax, [Fat_fatPri64+88]
     ret
 }
 
 // FatGet: eax = Cluster → eax = Eintrag der FAT (roh, bei FAT32 ohne die oberen 4 Bit). Carry = 0: Lesefehler.
 // Verändert: rax, rcx, rdx, rsi, rdi, r8, r11.
-private asm methode FatGet(solid value){
+private asm methode FatGet(keep value, item, admin){
     mov  ecx, eax                       ; n
-    mov  rdx, [Fat_FType]
+    mov  rdx, [Fat_fatPri64+24]
     cmp  edx, 32
     je   .Fat_FatGet_o32
     cmp  edx, 16
@@ -165,9 +126,9 @@ private asm methode FatGet(solid value){
 .Fat_FatGet_have:
     mov  r8d, eax
     shr  eax, 9
-    add  rax, [Fat_FatLBA]              ; rax = Sektor der FAT
+    add  rax, [Fat_fatPri64+48]              ; rax = Sektor der FAT
     and  r8d, 511                       ; r8 = Stelle im Sektor
-    cmp  rax, [Fat_FatCacheLBA]
+    cmp  rax, [Fat_fatPri64+296]
     je   .Fat_FatGet_cached
     push rcx
     push r8
@@ -182,17 +143,17 @@ private asm methode FatGet(solid value){
     call Fat_ReadSec
     jc   .Fat_FatGet_loaded
     add  rsp, 24
-    mov  qword [Fat_FatCacheLBA], -1
+    mov  qword [Fat_fatPri64+296], -1
     clc
     ret
 .Fat_FatGet_loaded:
     pop  rax
-    mov  [Fat_FatCacheLBA], rax
+    mov  [Fat_fatPri64+296], rax
     pop  r8
     pop  rcx
 .Fat_FatGet_cached:
     lea  rsi, [Fat_FatBuf]
-    mov  rdx, [Fat_FType]
+    mov  rdx, [Fat_fatPri64+24]
     cmp  edx, 32
     je   .Fat_FatGet_g32
     movzx eax, word [rsi + r8]
@@ -218,7 +179,7 @@ private asm methode FatGet(solid value){
 private asm methode NextClus(_){
     call Fat_FatGet
     jnc  .Fat_NextClus_fail
-    mov  rcx, [Fat_FType]
+    mov  rcx, [Fat_fatPri64+24]
     mov  edx, 0xFF7                     ; ab F7: schlechter Cluster oder Ende
     cmp  ecx, 16
     jne  .Fat_NextClus_t2
@@ -232,7 +193,7 @@ private asm methode NextClus(_){
     jae  .Fat_NextClus_end
     cmp  eax, 2
     jb   .Fat_NextClus_end
-    mov  rcx, [Fat_ClusCount]
+    mov  rcx, [Fat_fatPri64+96]
     add  rcx, 2
     cmp  rax, rcx
     jae  .Fat_NextClus_end
@@ -251,50 +212,50 @@ private asm methode NextClus(_){
 private asm methode DirReset(_){
     test eax, eax
     jnz  .Fat_DirReset_set
-    cmp  qword [Fat_FType], 32
+    cmp  qword [Fat_fatPri64+24], 32
     jne  .Fat_DirReset_set
-    mov  eax, [Fat_RootClus]
+    mov  eax, [Fat_fatPri64+80]
 .Fat_DirReset_set:
-    mov  [Fat_DirClus], rax
+    mov  [Fat_fatPri64+144], rax
     xor  eax, eax
-    mov  [Fat_DirSecN], rax
-    mov  [Fat_DirIdx], rax
-    mov  [Fat_DirEnd], rax
-    mov  [Fat_LfnValid], rax
-    mov  qword [Fat_DirLoaded], -1
+    mov  [Fat_fatPri64+152], rax
+    mov  [Fat_fatPri64+160], rax
+    mov  [Fat_fatPri64+168], rax
+    mov  [Fat_fatPri64+176], rax
+    mov  qword [Fat_fatPri64+304], -1
     ret
 }
 
 // DirRead: nächster roher Eintrag (32 Byte) des Verzeichnisses → rsi zeigt hinein (gilt bis zum nächsten DirRead). Carry = 0: Ende
 // (DirEnd = 1) oder Lesefehler (DirEnd = 2). Verändert: rax, rcx, rdx, rsi, rdi, r8, r11.
-private asm methode DirRead(_){
+private asm methode DirRead(_, item, admin){
 .Fat_DirRead_again:
-    cmp  qword [Fat_DirEnd], 0
+    cmp  qword [Fat_fatPri64+168], 0
     jne  .Fat_DirRead_end
-    mov  rax, [Fat_DirSecN]
-    cmp  qword [Fat_DirClus], 0
+    mov  rax, [Fat_fatPri64+152]
+    cmp  qword [Fat_fatPri64+144], 0
     jne  .Fat_DirRead_clus
-    cmp  rax, [Fat_RootSecs]            ; fester Wurzelbereich
+    cmp  rax, [Fat_fatPri64+72]            ; fester Wurzelbereich
     jae  .Fat_DirRead_setend
-    add  rax, [Fat_RootLBA]
+    add  rax, [Fat_fatPri64+64]
     jmp  .Fat_DirRead_load
 .Fat_DirRead_clus:
-    cmp  rax, [Fat_SecPerClus]
+    cmp  rax, [Fat_fatPri64+40]
     jb   .Fat_DirRead_inclus
-    mov  eax, [Fat_DirClus]             ; Cluster zu Ende: nächster
+    mov  eax, [Fat_fatPri64+144]             ; Cluster zu Ende: nächster
     call Fat_NextClus
     jnc  .Fat_DirRead_rderr
     test eax, eax
     jz   .Fat_DirRead_setend
-    mov  [Fat_DirClus], rax
-    mov  qword [Fat_DirSecN], 0
+    mov  [Fat_fatPri64+144], rax
+    mov  qword [Fat_fatPri64+152], 0
     jmp  .Fat_DirRead_again
 .Fat_DirRead_inclus:
-    mov  eax, [Fat_DirClus]
+    mov  eax, [Fat_fatPri64+144]
     call Fat_ClusToLBA
-    add  rax, [Fat_DirSecN]
+    add  rax, [Fat_fatPri64+152]
 .Fat_DirRead_load:
-    cmp  rax, [Fat_DirLoaded]
+    cmp  rax, [Fat_fatPri64+304]
     je   .Fat_DirRead_have
     push rax
     lea  rdi, [Fat_DirSecBuf]
@@ -302,28 +263,28 @@ private asm methode DirRead(_){
     call Fat_ReadSec
     pop  rax
     jnc  .Fat_DirRead_rderr
-    mov  [Fat_DirLoaded], rax
+    mov  [Fat_fatPri64+304], rax
 .Fat_DirRead_have:
-    mov  rax, [Fat_DirIdx]
+    mov  rax, [Fat_fatPri64+160]
     shl  eax, 5
     lea  rsi, [Fat_DirSecBuf]
     add  rsi, rax
-    mov  rax, [Fat_DirIdx]
+    mov  rax, [Fat_fatPri64+160]
     inc  rax
     cmp  rax, 16
     jb   .Fat_DirRead_store
     xor  eax, eax
-    inc  qword [Fat_DirSecN]
+    inc  qword [Fat_fatPri64+152]
 .Fat_DirRead_store:
-    mov  [Fat_DirIdx], rax
+    mov  [Fat_fatPri64+160], rax
     stc
     ret
 .Fat_DirRead_rderr:
-    mov  qword [Fat_DirEnd], 2
+    mov  qword [Fat_fatPri64+168], 2
     clc
     ret
 .Fat_DirRead_setend:
-    mov  qword [Fat_DirEnd], 1
+    mov  qword [Fat_fatPri64+168], 1
 .Fat_DirRead_end:
     clc
     ret
@@ -332,7 +293,7 @@ private asm methode DirRead(_){
 // DirNextCore: nächster sichtbarer Eintrag → Carry = 1: Name in NameBuf, EntAttr, EntSize, EntClus, EntDate, EntTime gesetzt.
 // Carry = 0: Ende oder Lesefehler (DirEnd). Überspringt gelöschte Einträge, Laufwerksnamen, "." und "..".
 // Verändert: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11.
-private asm methode DirNextCore(focus value, focus unit){
+private asm methode DirNextCore(focus value, focus unit, item, admin){
 .Fat_DirNextCore_next:
     call Fat_DirRead
     jnc  .Fat_DirNextCore_none
@@ -350,12 +311,12 @@ private asm methode DirNextCore(focus value, focus unit){
     jnz  .Fat_DirNextCore_skip
     jmp  .Fat_DirNextCore_short
 .Fat_DirNextCore_endmark:
-    mov  qword [Fat_DirEnd], 1
+    mov  qword [Fat_fatPri64+168], 1
 .Fat_DirNextCore_none:
     clc
     ret
 .Fat_DirNextCore_skip:
-    mov  qword [Fat_LfnValid], 0
+    mov  qword [Fat_fatPri64+176], 0
     jmp  .Fat_DirNextCore_next
 
 ; ---- Stück eines langen Namens (Bit 6 = erstes Stück gelesen = höchste Nummer)
@@ -369,8 +330,8 @@ private asm methode DirNextCore(focus value, focus unit){
     test eax, 0x40
     jz   .Fat_DirNextCore_lfncont
     movzx edx, byte [rsi + 13]
-    mov  [Fat_LfnChk], rdx
-    mov  qword [Fat_LfnValid], 1
+    mov  [Fat_fatPri64+192], rdx
+    mov  qword [Fat_fatPri64+176], 1
     push rcx
     lea  rdi, [Fat_LfnBuf]
     xor  eax, eax
@@ -380,17 +341,17 @@ private asm methode DirNextCore(focus value, focus unit){
     pop  rcx
     jmp  .Fat_DirNextCore_lfnstore
 .Fat_DirNextCore_lfncont:
-    cmp  qword [Fat_LfnValid], 0
+    cmp  qword [Fat_fatPri64+176], 0
     je   .Fat_DirNextCore_next
-    mov  rax, [Fat_LfnNext]
+    mov  rax, [Fat_fatPri64+184]
     dec  rax
     cmp  rcx, rax
     jne  .Fat_DirNextCore_skip
     movzx edx, byte [rsi + 13]
-    cmp  rdx, [Fat_LfnChk]
+    cmp  rdx, [Fat_fatPri64+192]
     jne  .Fat_DirNextCore_skip
 .Fat_DirNextCore_lfnstore:
-    mov  [Fat_LfnNext], rcx
+    mov  [Fat_fatPri64+184], rcx
     lea  rdi, [Fat_LfnBuf]
     lea  eax, [rcx - 1]
     imul eax, eax, 13
@@ -483,11 +444,11 @@ private asm methode DirNextCore(focus value, focus unit){
     cmp  ecx, 11
     jb   .Fat_DirNextCore_cs
     movzx eax, al
-    cmp  qword [Fat_LfnValid], 1
+    cmp  qword [Fat_fatPri64+176], 1
     jne  .Fat_DirNextCore_build
-    cmp  qword [Fat_LfnNext], 1
+    cmp  qword [Fat_fatPri64+184], 1
     jne  .Fat_DirNextCore_build
-    cmp  rax, [Fat_LfnChk]
+    cmp  rax, [Fat_fatPri64+192]
     jne  .Fat_DirNextCore_build
     lea  r10, [Fat_LfnBuf]              ; langer Name gültig
     lea  rdi, [Fat_NameBuf]
@@ -555,28 +516,28 @@ private asm methode DirNextCore(focus value, focus unit){
     mov  byte [rdi], 0
 .Fat_DirNextCore_fill:
     movzx eax, byte [rsi + 11]
-    mov  [Fat_EntAttr], rax
+    mov  [Fat_fatPri64+208], rax
     mov  eax, [rsi + 28]
-    mov  [Fat_EntSize], rax
+    mov  [Fat_fatPri64+216], rax
     movzx eax, word [rsi + 26]
-    cmp  qword [Fat_FType], 32
+    cmp  qword [Fat_fatPri64+24], 32
     jne  .Fat_DirNextCore_nohi
     movzx edx, word [rsi + 20]
     shl  edx, 16
     or   eax, edx
 .Fat_DirNextCore_nohi:
-    mov  [Fat_EntClus], rax
+    mov  [Fat_fatPri64+224], rax
     movzx eax, word [rsi + 24]
-    mov  [Fat_EntDate], rax
+    mov  [Fat_fatPri64+232], rax
     movzx eax, word [rsi + 22]
-    mov  [Fat_EntTime], rax
-    mov  qword [Fat_LfnValid], 0
+    mov  [Fat_fatPri64+240], rax
+    mov  qword [Fat_fatPri64+176], 0
     stc
     ret
 }
 
 // NameEq: rsi = Name A, rdi = Name B (beide 0-terminiert) → Carry = 1: gleich (Groß/Klein egal). Verändert: rax, rdx, rsi, rdi.
-private asm methode NameEq(_){
+private asm methode NameEq(_, item, admin){
 .Fat_NameEq_l:
     mov  al, [rsi]
     mov  dl, [rdi]
@@ -609,9 +570,9 @@ private asm methode NameEq(_){
 
 // Walk: rsi = Pfad → Carry = 1: der letzte Teil des Pfades steht in NameBuf, EntAttr, EntSize, EntClus (leerer Pfad = Wurzel, Attribut 0x10).
 // Carry = 0: Err = 1 Lesefehler, 2 nicht gefunden, 3 ein Teil davor ist kein Verzeichnis. Verändert: r13 und alles wie DirNextCore.
-private asm methode Walk(_){
+private asm methode Walk(_, item, admin){
     mov  r13, rsi
-    mov  qword [Fat_WalkClus], 0
+    mov  qword [Fat_fatPri64+200], 0
 .Fat_Walk_nextcomp:
 .Fat_Walk_sk:
     mov  al, [r13]
@@ -625,10 +586,10 @@ private asm methode Walk(_){
 .Fat_Walk_sk2:
     test al, al
     jnz  .Fat_Walk_comp
-    mov  rax, [Fat_WalkClus]            ; Pfad zu Ende, ohne dass ein Teil gefunden wurde: die Wurzel (oder das Verzeichnis davor)
-    mov  [Fat_EntClus], rax
-    mov  qword [Fat_EntAttr], 0x10
-    mov  qword [Fat_EntSize], 0
+    mov  rax, [Fat_fatPri64+200]            ; Pfad zu Ende, ohne dass ein Teil gefunden wurde: die Wurzel (oder das Verzeichnis davor)
+    mov  [Fat_fatPri64+224], rax
+    mov  qword [Fat_fatPri64+208], 0x10
+    mov  qword [Fat_fatPri64+216], 0
     mov  byte [Fat_NameBuf], 0
     stc
     ret
@@ -656,7 +617,7 @@ private asm methode Walk(_){
     cmp  byte [rdi], '.'                ; "." heißt: hier bleiben
     je   .Fat_Walk_nextcomp
 .Fat_Walk_open:
-    mov  eax, [Fat_WalkClus]
+    mov  eax, [Fat_fatPri64+200]
     call Fat_DirReset
 .Fat_Walk_search:
     call Fat_DirNextCore
@@ -678,32 +639,32 @@ private asm methode Walk(_){
 .Fat_Walk_pe:
     test dl, dl
     jz   .Fat_Walk_last
-    test qword [Fat_EntAttr], 0x10      ; noch mehr Pfad: dieser Teil muss ein Verzeichnis sein
+    test qword [Fat_fatPri64+208], 0x10      ; noch mehr Pfad: dieser Teil muss ein Verzeichnis sein
     jz   .Fat_Walk_notdir
-    mov  rax, [Fat_EntClus]
-    mov  [Fat_WalkClus], rax
+    mov  rax, [Fat_fatPri64+224]
+    mov  [Fat_fatPri64+200], rax
     jmp  .Fat_Walk_nextcomp
 .Fat_Walk_last:
     stc
     ret
 .Fat_Walk_end:
-    mov  qword [Fat_Err], 2
-    cmp  qword [Fat_DirEnd], 2
+    mov  qword [Fat_fatPri64+8], 2
+    cmp  qword [Fat_fatPri64+168], 2
     jne  .Fat_Walk_fail
-    mov  qword [Fat_Err], 1
+    mov  qword [Fat_fatPri64+8], 1
     jmp  .Fat_Walk_fail
 .Fat_Walk_notfound:
-    mov  qword [Fat_Err], 2
+    mov  qword [Fat_fatPri64+8], 2
     jmp  .Fat_Walk_fail
 .Fat_Walk_notdir:
-    mov  qword [Fat_Err], 3
+    mov  qword [Fat_fatPri64+8], 3
 .Fat_Walk_fail:
     clc
     ret
 }
 
 // Classify: rsi = Bootsektor (512 Byte) → eax = Art: 1 FAT12, 2 FAT16, 3 FAT32, 4 NTFS, 5 exFAT, 6 anderes. Verändert: rax, rcx, rdx, r8, r9.
-private asm methode Classify(focus value, focus unit){
+private asm methode Classify(focus value, focus unit, item){
     cmp  dword [rsi + 3], 'NTFS'
     jne  .Fat_Classify_n1
     cmp  dword [rsi + 7], '    '
@@ -789,8 +750,8 @@ private asm methode Classify(focus value, focus unit){
 }
 
 // AddPart: r8 = Start, r9 = Größe, rax = Art → trägt die Partition in PartTab ein (höchstens 16). Verändert: rcx, rdx, r11.
-private asm methode AddPart(solid value, solid unit){
-    mov  rcx, [Fat_PartCnt]
+private asm methode AddPart(keep value, keep unit){
+    mov  rcx, [Fat_fatPri64+112]
     cmp  rcx, 16
     jae  .Fat_AddPart_full
     lea  rdx, [rcx + rcx * 2]
@@ -798,18 +759,18 @@ private asm methode AddPart(solid value, solid unit){
     mov  [r11 + rdx * 8], r8
     mov  [r11 + rdx * 8 + 8], r9
     mov  [r11 + rdx * 8 + 16], rax
-    inc  qword [Fat_PartCnt]
+    inc  qword [Fat_fatPri64+112]
 .Fat_AddPart_full:
     ret
 }
 
 // ScanCore: sucht die Partitionen von Drive → PartTab, PartCnt. Carry = 0: Sektor 0 nicht lesbar (BiosErr).
 // Verändert: r13 und alles wie DirNextCore.
-private asm methode ScanCore(solid value, solid unit){
-    mov  qword [Fat_PartCnt], 0
-    mov  qword [Fat_FatCacheLBA], -1
-    mov  qword [Fat_DirLoaded], -1
-    mov  qword [Fat_FileSecLBA], -1
+private asm methode ScanCore(keep value, keep unit, item, admin){
+    mov  qword [Fat_fatPri64+112], 0
+    mov  qword [Fat_fatPri64+296], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+312], -1
     xor  eax, eax
     lea  rdi, [Fat_ScanBuf]
     mov  ecx, 1
@@ -890,27 +851,27 @@ private asm methode ScanCore(solid value, solid unit){
     cmp  dword [Fat_ScanBuf + 4], 'PART'
     jne  .Fat_ScanCore_done
     mov  rax, [Fat_ScanBuf + 72]
-    mov  [Fat_GptLBA], rax
+    mov  [Fat_fatPri64+120], rax
     mov  eax, [Fat_ScanBuf + 80]
-    mov  [Fat_GptCnt], rax
+    mov  [Fat_fatPri64+128], rax
     mov  eax, [Fat_ScanBuf + 84]
-    mov  [Fat_GptSize], rax
+    mov  [Fat_fatPri64+136], rax
     test eax, eax
     jz   .Fat_ScanCore_done
     cmp  eax, 512
     ja   .Fat_ScanCore_done
     xor  r13d, r13d
 .Fat_ScanCore_gloop:
-    cmp  r13, [Fat_GptCnt]
+    cmp  r13, [Fat_fatPri64+128]
     jae  .Fat_ScanCore_done
     cmp  r13d, 64
     jae  .Fat_ScanCore_done
     mov  rax, r13
-    imul rax, [Fat_GptSize]
+    imul rax, [Fat_fatPri64+136]
     mov  rdx, rax
     shr  rax, 9
     and  edx, 511
-    add  rax, [Fat_GptLBA]
+    add  rax, [Fat_fatPri64+120]
     push rdx
     lea  rdi, [Fat_ScanBuf]
     mov  ecx, 1
@@ -954,10 +915,10 @@ private asm methode ScanCore(solid value, solid unit){
 
 // MountVol: r8 = Startsektor der Partition → liest den Bootsektor und setzt alle Werte. Carry = 0: Err (1 Lesefehler, 5 nicht FAT, 6 NTFS, 7 exFAT).
 // Verändert: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11.
-private asm methode MountVol(focus value, focus unit){
-    mov  qword [Fat_FType], 0
-    mov  qword [Fat_Opened], 0
-    mov  [Fat_VolLBA], r8
+private asm methode MountVol(focus value, focus unit, item, admin){
+    mov  qword [Fat_fatPri64+24], 0
+    mov  qword [Fat_fatPri64+248], 0
+    mov  [Fat_fatPri64+32], r8
     mov  rax, r8
     lea  rdi, [Fat_SecBuf]
     mov  ecx, 1
@@ -970,42 +931,42 @@ private asm methode MountVol(focus value, focus unit){
     mov  r10d, eax
     lea  rsi, [Fat_SecBuf]
     movzx eax, byte [rsi + 13]
-    mov  [Fat_SecPerClus], rax
+    mov  [Fat_fatPri64+40], rax
     movzx eax, word [rsi + 14]
-    add  rax, [Fat_VolLBA]
-    mov  [Fat_FatLBA], rax
+    add  rax, [Fat_fatPri64+32]
+    mov  [Fat_fatPri64+48], rax
     movzx edx, word [rsi + 22]
     test edx, edx
     jnz  .Fat_MountVol_fs
     mov  edx, [rsi + 36]
 .Fat_MountVol_fs:
-    mov  [Fat_FatSecs], rdx
+    mov  [Fat_fatPri64+56], rdx
     movzx ecx, byte [rsi + 16]
     imul rcx, rdx
     add  rcx, rax
-    mov  [Fat_RootLBA], rcx
+    mov  [Fat_fatPri64+64], rcx
     movzx edx, word [rsi + 17]
     shl  edx, 5
     add  edx, 511
     shr  edx, 9
-    mov  [Fat_RootSecs], rdx
+    mov  [Fat_fatPri64+72], rdx
     add  rcx, rdx
-    mov  [Fat_DataLBA], rcx
+    mov  [Fat_fatPri64+88], rcx
     movzx r9d, word [rsi + 19]
     test r9d, r9d
     jnz  .Fat_MountVol_ts
     mov  r9d, [rsi + 32]
 .Fat_MountVol_ts:
-    mov  [Fat_TotSecs], r9
-    mov  rax, [Fat_DataLBA]
-    sub  rax, [Fat_VolLBA]
+    mov  [Fat_fatPri64+104], r9
+    mov  rax, [Fat_fatPri64+88]
+    sub  rax, [Fat_fatPri64+32]
     sub  r9, rax
     mov  rax, r9
     xor  edx, edx
-    div  qword [Fat_SecPerClus]
-    mov  [Fat_ClusCount], rax
+    div  qword [Fat_fatPri64+40]
+    mov  [Fat_fatPri64+96], rax
     mov  eax, [rsi + 44]
-    mov  [Fat_RootClus], rax
+    mov  [Fat_fatPri64+80], rax
     mov  eax, 12
     cmp  r10d, 1
     je   .Fat_MountVol_st
@@ -1014,7 +975,7 @@ private asm methode MountVol(focus value, focus unit){
     je   .Fat_MountVol_st
     mov  eax, 32
 .Fat_MountVol_st:
-    mov  [Fat_FType], rax
+    mov  [Fat_fatPri64+24], rax
     lea  r8, [rsi + 43]                 ; Name des Laufwerks: FAT12/16 bei 43, FAT32 bei 71
     cmp  eax, 32
     jne  .Fat_MountVol_lbl
@@ -1037,25 +998,25 @@ private asm methode MountVol(focus value, focus unit){
     jmp  .Fat_MountVol_t
 .Fat_MountVol_te:
     mov  byte [rdi + rcx], 0
-    mov  qword [Fat_FatCacheLBA], -1
-    mov  qword [Fat_FileSecLBA], -1
-    mov  qword [Fat_DirLoaded], -1
+    mov  qword [Fat_fatPri64+296], -1
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
     stc
     ret
 .Fat_MountVol_notfat:
-    mov  qword [Fat_Err], 5
+    mov  qword [Fat_fatPri64+8], 5
     cmp  eax, 4
     jne  .Fat_MountVol_n1
-    mov  qword [Fat_Err], 6
+    mov  qword [Fat_fatPri64+8], 6
 .Fat_MountVol_n1:
     cmp  eax, 5
     jne  .Fat_MountVol_nf
-    mov  qword [Fat_Err], 7
+    mov  qword [Fat_fatPri64+8], 7
 .Fat_MountVol_nf:
     clc
     ret
 .Fat_MountVol_rerr:
-    mov  qword [Fat_Err], 1
+    mov  qword [Fat_fatPri64+8], 1
     clc
     ret
 }
@@ -1065,21 +1026,21 @@ private asm methode MountVol(focus value, focus unit){
 // Scan: $base = BIOS-Laufwerk → sucht die Partitionen. Carry = 1: $counter (r12) = Zahl der Partitionen (0 = keine, auch kein einzelner
 // Bootsektor). Carry = 0: Sektor 0 nicht lesbar, $counter = BIOS-Fehlercode. Hängt eine eingebundene Partition aus.
 prepare $base@Drive
-public asm methode Scan(solid base, solid work, solid temp, focus counter){
+public asm methode Scan(keep base, keep work, keep temp, focus counter){
     push rbx
     push r10
     push r13
     push r14
     push r15
-    mov  [Fat_Drive], r14
-    mov  qword [Fat_FType], 0
-    mov  qword [Fat_Opened], 0
+    mov  [Fat_fatPri64+0], r14
+    mov  qword [Fat_fatPri64+24], 0
+    mov  qword [Fat_fatPri64+248], 0
     call Fat_ScanCore
     jnc  .Fat_Scan_fail
-    mov  r12, [Fat_PartCnt]
+    mov  r12, [Fat_fatPri64+112]
     jmp  .Fat_Scan_ok
 .Fat_Scan_fail:
-    mov  r12, [Fat_BiosErr]
+    mov  r12, [Fat_fatPri64+16]
     pop  r15
     pop  r14
     pop  r13
@@ -1100,12 +1061,12 @@ public asm methode Scan(solid base, solid work, solid temp, focus counter){
 // Part: $base = Nummer (ab 1) einer Partition aus Scan (oder Mount) → Carry = 1: $counter = Startsektor, $value (r8) = Größe in Sektoren,
 // $unit (r9) = Art (1 FAT12, 2 FAT16, 3 FAT32, 4 NTFS, 5 exFAT, 6 anderes). Carry = 0: es gibt diese Nummer nicht.
 prepare $base@Number
-public asm methode Part(solid base, focus value, focus unit, focus counter){
+public asm methode Part(keep base, focus value, focus unit, focus counter){
     test r14, r14
     jz   .Fat_Part_no
     mov  rax, r14
     dec  rax
-    cmp  rax, [Fat_PartCnt]
+    cmp  rax, [Fat_fatPri64+112]
     jae  .Fat_Part_no
     lea  rdx, [rax + rax * 2]
     lea  r11, [Fat_PartTab]
@@ -1122,20 +1083,20 @@ public asm methode Part(solid base, focus value, focus unit, focus counter){
 // Mount: $base = BIOS-Laufwerk, $work = Partition (0 = die erste FAT-Partition, sonst die Nummer aus Scan ab 1) → bindet sie ein.
 // Carry = 1: ok. Carry = 0: $counter (r12) = Fehler (1 Lesefehler, 2 keine FAT-Partition, 4 Nummer gibt es nicht, 5 nicht FAT, 6 NTFS, 7 exFAT).
 prepare $base@Drive, $work@Partition
-public asm methode Mount(solid base, solid work, solid temp, focus value, focus counter){
+public asm methode Mount(keep base, keep work, keep temp, focus value, focus counter){
     push rbx
     push r10
     push r13
     push r14
     push r15
     mov  r10, rbx                       ; gewünschte Partition (ScanCore benutzt r13)
-    mov  [Fat_Drive], r14
-    mov  qword [Fat_FType], 0
-    mov  qword [Fat_Opened], 0
-    mov  qword [Fat_Err], 0
+    mov  [Fat_fatPri64+0], r14
+    mov  qword [Fat_fatPri64+24], 0
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+8], 0
     call Fat_ScanCore
     jnc  .Fat_Mount_rerr
-    mov  rcx, [Fat_PartCnt]
+    mov  rcx, [Fat_fatPri64+112]
     lea  r11, [Fat_PartTab]
     test r10, r10
     jnz  .Fat_Mount_explicit
@@ -1150,7 +1111,7 @@ public asm methode Mount(solid base, solid work, solid temp, focus value, focus 
     inc  rdx
     jmp  .Fat_Mount_a
 .Fat_Mount_noauto:                      ; keine FAT-Partition: gibt es wenigstens NTFS oder exFAT?
-    mov  qword [Fat_Err], 2
+    mov  qword [Fat_fatPri64+8], 2
     xor  edx, edx
 .Fat_Mount_b:
     cmp  rdx, rcx
@@ -1159,12 +1120,12 @@ public asm methode Mount(solid base, solid work, solid temp, focus value, focus 
     mov  rax, [r11 + rax * 8 + 16]
     cmp  rax, 4
     jne  .Fat_Mount_b1
-    mov  qword [Fat_Err], 6
+    mov  qword [Fat_fatPri64+8], 6
     jmp  .Fat_Mount_fail
 .Fat_Mount_b1:
     cmp  rax, 5
     jne  .Fat_Mount_b2
-    mov  qword [Fat_Err], 7
+    mov  qword [Fat_fatPri64+8], 7
     jmp  .Fat_Mount_fail
 .Fat_Mount_b2:
     inc  rdx
@@ -1174,7 +1135,7 @@ public asm methode Mount(solid base, solid work, solid temp, focus value, focus 
     dec  rdx
     cmp  rdx, rcx
     jb   .Fat_Mount_pick
-    mov  qword [Fat_Err], 4
+    mov  qword [Fat_fatPri64+8], 4
     jmp  .Fat_Mount_fail
 .Fat_Mount_pick:
     lea  rax, [rdx + rdx * 2]
@@ -1190,9 +1151,9 @@ public asm methode Mount(solid base, solid work, solid temp, focus value, focus 
     stc
     ret
 .Fat_Mount_rerr:
-    mov  qword [Fat_Err], 1
+    mov  qword [Fat_fatPri64+8], 1
 .Fat_Mount_fail:
-    mov  r12, [Fat_Err]
+    mov  r12, [Fat_fatPri64+8]
     pop  r15
     pop  r14
     pop  r13
@@ -1204,26 +1165,26 @@ public asm methode Mount(solid base, solid work, solid temp, focus value, focus 
 
 // Unmount: vergisst die eingebundene Partition und die geöffnete Datei. Verändert: nichts.
 public asm methode Unmount(_){
-    mov  qword [Fat_FType], 0
-    mov  qword [Fat_Opened], 0
+    mov  qword [Fat_fatPri64+24], 0
+    mov  qword [Fat_fatPri64+248], 0
     ret
 }
 
 // BiosError: → $counter (r12) = BIOS-Fehlercode des letzten fehlgeschlagenen Lesens. Verändert: nur r12.
 public asm methode BiosError(focus counter){
-    mov  r12, [Fat_BiosErr]
+    mov  r12, [Fat_fatPri64+16]
     ret
 }
 
 // Info: → Carry = 1: $counter (r12) = 12, 16 oder 32, $value (r8) = Bytes je Cluster, $unit (r9) = Zahl der Cluster.
 // Carry = 0: nichts eingebunden.
 public asm methode Info(focus value, focus unit, focus counter){
-    mov  r12, [Fat_FType]
+    mov  r12, [Fat_fatPri64+24]
     test r12, r12
     jz   .Fat_Info_no
-    mov  r8, [Fat_SecPerClus]
+    mov  r8, [Fat_fatPri64+40]
     shl  r8, 9
-    mov  r9, [Fat_ClusCount]
+    mov  r9, [Fat_fatPri64+96]
     stc
     ret
 .Fat_Info_no:
@@ -1239,17 +1200,17 @@ public asm methode Label(focus base){
 
 // Free: → Carry = 1: $counter (r12) = freie Cluster. Liest die gesamte FAT (bei einem 32-GB-Stick rund 8000 Sektoren, einige Sekunden).
 // Carry = 0: nichts eingebunden (Fehler 8) oder Lesefehler (Fehler 1).
-public asm methode Free(solid base, solid work, solid temp, focus counter){
+public asm methode Free(keep base, keep work, keep temp, focus counter){
     push rbx
     push r10
     push r13
     push r14
     push r15
-    cmp  qword [Fat_FType], 0
+    cmp  qword [Fat_fatPri64+24], 0
     je   .Fat_Free_nomount
     xor  r13d, r13d                     ; frei
     mov  r10d, 2                        ; Cluster
-    mov  rbx, [Fat_ClusCount]
+    mov  rbx, [Fat_fatPri64+96]
     add  rbx, 2
 .Fat_Free_l:
     cmp  r10, rbx
@@ -1289,21 +1250,21 @@ public asm methode Free(solid base, solid work, solid temp, focus counter){
 
 // DirOpen: $pBase = Pfad eines Verzeichnisses ("/" oder "" = Wurzel) → Carry = 1: bereit für DirNext. Carry = 0: $counter = Fehler (1, 2, 3, 8).
 prepare $base@Path
-public asm methode DirOpen(solid base, solid work, solid temp, focus counter){
+public asm methode DirOpen(keep base, keep work, keep temp, focus counter, item){
     push rbx
     push r10
     push r13
     push r14
     push r15
-    mov  qword [Fat_Err], 0
-    cmp  qword [Fat_FType], 0
+    mov  qword [Fat_fatPri64+8], 0
+    cmp  qword [Fat_fatPri64+24], 0
     je   .Fat_DirOpen_nomount
     mov  rsi, r14
     call Fat_Walk
     jnc  .Fat_DirOpen_fail
-    test qword [Fat_EntAttr], 0x10
+    test qword [Fat_fatPri64+208], 0x10
     jz   .Fat_DirOpen_notdir
-    mov  eax, [Fat_EntClus]
+    mov  eax, [Fat_fatPri64+224]
     call Fat_DirReset
     xor  r12d, r12d
     pop  r15
@@ -1314,12 +1275,12 @@ public asm methode DirOpen(solid base, solid work, solid temp, focus counter){
     stc
     ret
 .Fat_DirOpen_nomount:
-    mov  qword [Fat_Err], 8
+    mov  qword [Fat_fatPri64+8], 8
     jmp  .Fat_DirOpen_fail
 .Fat_DirOpen_notdir:
-    mov  qword [Fat_Err], 3
+    mov  qword [Fat_fatPri64+8], 3
 .Fat_DirOpen_fail:
-    mov  r12, [Fat_Err]
+    mov  r12, [Fat_fatPri64+8]
     pop  r15
     pop  r14
     pop  r13
@@ -1331,19 +1292,19 @@ public asm methode DirOpen(solid base, solid work, solid temp, focus counter){
 
 // DirNext: → Carry = 1: nächster Eintrag: $counter (r12) = Größe in Byte, $value (r8) = erster Cluster, $unit (r9) = Attribute;
 // der Name steht dann bei Fat.Name. Carry = 0: Ende ($counter = 0) oder Lesefehler ($counter = 1) oder nichts geöffnet (8).
-public asm methode DirNext(solid base, solid work, solid temp, focus value, focus unit, focus counter){
+public asm methode DirNext(keep base, keep work, keep temp, focus value, focus unit, focus counter){
     push rbx
     push r10
     push r13
     push r14
     push r15
-    cmp  qword [Fat_FType], 0
+    cmp  qword [Fat_fatPri64+24], 0
     je   .Fat_DirNext_nomount
     call Fat_DirNextCore
     jnc  .Fat_DirNext_end
-    mov  r12, [Fat_EntSize]
-    mov  r8, [Fat_EntClus]
-    mov  r9, [Fat_EntAttr]
+    mov  r12, [Fat_fatPri64+216]
+    mov  r8, [Fat_fatPri64+224]
+    mov  r9, [Fat_fatPri64+208]
     pop  r15
     pop  r14
     pop  r13
@@ -1356,7 +1317,7 @@ public asm methode DirNext(solid base, solid work, solid temp, focus value, focu
     jmp  .Fat_DirNext_fail
 .Fat_DirNext_end:
     xor  r12d, r12d
-    cmp  qword [Fat_DirEnd], 2
+    cmp  qword [Fat_fatPri64+168], 2
     jne  .Fat_DirNext_fail
     mov  r12d, 1
 .Fat_DirNext_fail:
@@ -1378,40 +1339,40 @@ public asm methode Name(focus base){
 // Stamp: → $counter (r12) = FAT-Datum (Bit 0-4 Tag, 5-8 Monat, 9-15 Jahr seit 1980), $value (r8) = FAT-Uhrzeit (Bit 0-4 Sekunden/2, 5-10 Minute,
 // 11-15 Stunde) des letzten Eintrags von DirNext. Verändert: r12, r8.
 public asm methode Stamp(focus value, focus counter){
-    mov  r12, [Fat_EntDate]
-    mov  r8, [Fat_EntTime]
+    mov  r12, [Fat_fatPri64+232]
+    mov  r8, [Fat_fatPri64+240]
     ret
 }
 
 // Open: $pBase = Pfad einer Datei → Carry = 1: geöffnet, $counter (r12) = Größe in Byte, Lesestelle 0. Carry = 0: $counter = Fehler (1, 2, 3 = ist ein
 // Verzeichnis, 8 = nichts eingebunden). Es ist immer nur eine Datei offen.
 prepare $base@Path
-public asm methode Open(solid base, solid work, solid temp, focus counter){
+public asm methode Open(keep base, keep work, keep temp, focus counter, item){
     push rbx
     push r10
     push r13
     push r14
     push r15
-    mov  qword [Fat_Err], 0
-    mov  qword [Fat_Opened], 0
-    cmp  qword [Fat_FType], 0
+    mov  qword [Fat_fatPri64+8], 0
+    mov  qword [Fat_fatPri64+248], 0
+    cmp  qword [Fat_fatPri64+24], 0
     je   .Fat_Open_nomount
     mov  rsi, r14
     call Fat_Walk
     jnc  .Fat_Open_fail
-    test qword [Fat_EntAttr], 0x10
+    test qword [Fat_fatPri64+208], 0x10
     jnz  .Fat_Open_isdir
-    mov  rax, [Fat_EntClus]
-    mov  [Fat_FileClus], rax
-    mov  [Fat_CurClus], rax
-    mov  rax, [Fat_EntSize]
-    mov  [Fat_FileSize], rax
+    mov  rax, [Fat_fatPri64+224]
+    mov  [Fat_fatPri64+256], rax
+    mov  [Fat_fatPri64+280], rax
+    mov  rax, [Fat_fatPri64+216]
+    mov  [Fat_fatPri64+264], rax
     mov  r12, rax
     xor  eax, eax
-    mov  [Fat_FilePos], rax
-    mov  [Fat_ClusIdx], rax
-    mov  qword [Fat_FileSecLBA], -1
-    mov  qword [Fat_Opened], 1
+    mov  [Fat_fatPri64+272], rax
+    mov  [Fat_fatPri64+288], rax
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+248], 1
     pop  r15
     pop  r14
     pop  r13
@@ -1420,12 +1381,12 @@ public asm methode Open(solid base, solid work, solid temp, focus counter){
     stc
     ret
 .Fat_Open_nomount:
-    mov  qword [Fat_Err], 8
+    mov  qword [Fat_fatPri64+8], 8
     jmp  .Fat_Open_fail
 .Fat_Open_isdir:
-    mov  qword [Fat_Err], 3
+    mov  qword [Fat_fatPri64+8], 3
 .Fat_Open_fail:
-    mov  r12, [Fat_Err]
+    mov  r12, [Fat_fatPri64+8]
     pop  r15
     pop  r14
     pop  r13
@@ -1439,20 +1400,20 @@ public asm methode Open(solid base, solid work, solid temp, focus counter){
 // Byte (kleiner als verlangt nur am Dateiende, 0 = Ende). Carry = 0: $counter = Fehler (1 Lesefehler, 8 keine Datei offen, 9 Kette beschädigt);
 // was vorher gelesen wurde, steht im Puffer. $pTemp und $work bleiben unverändert.
 prepare $temp@Target, $work@Count
-public asm methode Read(solid base, solid work, solid temp, solid value, solid unit, focus counter){
+public asm methode Read(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin){
     push rbx
     push r10
     push r13
     push r14
     push r15
-    mov  qword [Fat_Err], 0
+    mov  qword [Fat_fatPri64+8], 0
     xor  r10d, r10d                     ; gelesen
-    cmp  qword [Fat_FType], 0
+    cmp  qword [Fat_fatPri64+24], 0
     je   .Fat_Read_nomount
-    cmp  qword [Fat_Opened], 0
+    cmp  qword [Fat_fatPri64+248], 0
     je   .Fat_Read_nomount
-    mov  rax, [Fat_FileSize]
-    sub  rax, [Fat_FilePos]
+    mov  rax, [Fat_fatPri64+264]
+    sub  rax, [Fat_fatPri64+272]
     cmp  rbx, rax
     jbe  .Fat_Read_lim
     mov  rbx, rax                       ; höchstens bis zum Dateiende
@@ -1461,24 +1422,24 @@ public asm methode Read(solid base, solid work, solid temp, solid value, solid u
 .Fat_Read_loop:
     test r13, r13
     jz   .Fat_Read_done
-    mov  rax, [Fat_FilePos]             ; Cluster-Nummer der Datei und Stelle im Cluster
-    mov  rcx, [Fat_SecPerClus]
+    mov  rax, [Fat_fatPri64+272]             ; Cluster-Nummer der Datei und Stelle im Cluster
+    mov  rcx, [Fat_fatPri64+40]
     shl  rcx, 9
     xor  edx, edx
     div  rcx
     mov  r8, rax
     mov  r9, rdx
-    cmp  r8, [Fat_ClusIdx]
+    cmp  r8, [Fat_fatPri64+288]
     jae  .Fat_Read_fwd
-    mov  rax, [Fat_FileClus]            ; zurückgesprungen: von vorn zählen
-    mov  [Fat_CurClus], rax
-    mov  qword [Fat_ClusIdx], 0
+    mov  rax, [Fat_fatPri64+256]            ; zurückgesprungen: von vorn zählen
+    mov  [Fat_fatPri64+280], rax
+    mov  qword [Fat_fatPri64+288], 0
 .Fat_Read_fwd:
-    cmp  r8, [Fat_ClusIdx]
+    cmp  r8, [Fat_fatPri64+288]
     je   .Fat_Read_at
-    cmp  qword [Fat_CurClus], 2
+    cmp  qword [Fat_fatPri64+280], 2
     jb   .Fat_Read_broken
-    mov  eax, [Fat_CurClus]
+    mov  eax, [Fat_fatPri64+280]
     push r8
     push r9
     call Fat_NextClus
@@ -1487,20 +1448,20 @@ public asm methode Read(solid base, solid work, solid temp, solid value, solid u
     jnc  .Fat_Read_rerr
     test eax, eax
     jz   .Fat_Read_broken
-    mov  [Fat_CurClus], rax
-    inc  qword [Fat_ClusIdx]
+    mov  [Fat_fatPri64+280], rax
+    inc  qword [Fat_fatPri64+288]
     jmp  .Fat_Read_fwd
 .Fat_Read_at:
-    cmp  qword [Fat_CurClus], 2
+    cmp  qword [Fat_fatPri64+280], 2
     jb   .Fat_Read_broken
-    mov  eax, [Fat_CurClus]
+    mov  eax, [Fat_fatPri64+280]
     call Fat_ClusToLBA
     mov  rdx, r9
     shr  rdx, 9
     add  rax, rdx                       ; rax = Sektor der aktuellen Stelle
     mov  r8, r9
     and  r8d, 511                       ; r8 = Stelle im Sektor
-    mov  r9, [Fat_SecPerClus]
+    mov  r9, [Fat_fatPri64+40]
     sub  r9, rdx                        ; r9 = Sektoren bis zum Ende des Clusters
     test r8d, r8d
     jnz  .Fat_Read_partial
@@ -1520,7 +1481,7 @@ public asm methode Read(solid base, solid work, solid temp, solid value, solid u
     shl  rcx, 9
     jmp  .Fat_Read_advance
 .Fat_Read_partial:
-    cmp  rax, [Fat_FileSecLBA]
+    cmp  rax, [Fat_fatPri64+312]
     je   .Fat_Read_have
     push rax
     lea  rdi, [Fat_FileSecBuf]
@@ -1528,7 +1489,7 @@ public asm methode Read(solid base, solid work, solid temp, solid value, solid u
     call Fat_ReadSec
     pop  rax
     jnc  .Fat_Read_rerr
-    mov  [Fat_FileSecLBA], rax
+    mov  [Fat_fatPri64+312], rax
 .Fat_Read_have:
     mov  rdx, 512
     sub  rdx, r8
@@ -1544,7 +1505,7 @@ public asm methode Read(solid base, solid work, solid temp, solid value, solid u
     rep  movsb
     mov  rcx, rdx
 .Fat_Read_advance:
-    add  [Fat_FilePos], rcx
+    add  [Fat_fatPri64+272], rcx
     add  r15, rcx
     sub  r13, rcx
     add  r10, rcx
@@ -1559,15 +1520,15 @@ public asm methode Read(solid base, solid work, solid temp, solid value, solid u
     stc
     ret
 .Fat_Read_nomount:
-    mov  qword [Fat_Err], 8
+    mov  qword [Fat_fatPri64+8], 8
     jmp  .Fat_Read_fail
 .Fat_Read_broken:
-    mov  qword [Fat_Err], 9
+    mov  qword [Fat_fatPri64+8], 9
     jmp  .Fat_Read_fail
 .Fat_Read_rerr:
-    mov  qword [Fat_Err], 1
+    mov  qword [Fat_fatPri64+8], 1
 .Fat_Read_fail:
-    mov  r12, [Fat_Err]
+    mov  r12, [Fat_fatPri64+8]
     pop  r15
     pop  r14
     pop  r13
@@ -1579,15 +1540,15 @@ public asm methode Read(solid base, solid work, solid temp, solid value, solid u
 
 // Seek: $base = neue Stelle in der geöffneten Datei (wird auf die Größe begrenzt) → $counter (r12) = neue Stelle. Carry = 0: keine Datei offen (8).
 prepare $base@Position
-public asm methode Seek(solid base, focus counter){
-    cmp  qword [Fat_Opened], 0
+public asm methode Seek(keep base, focus counter){
+    cmp  qword [Fat_fatPri64+248], 0
     je   .Fat_Seek_no
     mov  rax, r14
-    cmp  rax, [Fat_FileSize]
+    cmp  rax, [Fat_fatPri64+264]
     jbe  .Fat_Seek_ok
-    mov  rax, [Fat_FileSize]
+    mov  rax, [Fat_fatPri64+264]
 .Fat_Seek_ok:
-    mov  [Fat_FilePos], rax
+    mov  [Fat_fatPri64+272], rax
     mov  r12, rax
     stc
     ret
@@ -1600,9 +1561,9 @@ public asm methode Seek(solid base, focus counter){
 // Size: → $counter (r12) = Größe der geöffneten Datei (0 ohne offene Datei). Verändert: nur r12.
 public asm methode Size(focus counter){
     xor  r12d, r12d
-    cmp  qword [Fat_Opened], 0
+    cmp  qword [Fat_fatPri64+248], 0
     je   .Fat_Size_end
-    mov  r12, [Fat_FileSize]
+    mov  r12, [Fat_fatPri64+264]
 .Fat_Size_end:
     ret
 }
@@ -1610,9 +1571,9 @@ public asm methode Size(focus counter){
 // Pos: → $counter (r12) = aktuelle Lesestelle der geöffneten Datei (0 ohne offene Datei). Verändert: nur r12.
 public asm methode Pos(focus counter){
     xor  r12d, r12d
-    cmp  qword [Fat_Opened], 0
+    cmp  qword [Fat_fatPri64+248], 0
     je   .Fat_Pos_end
-    mov  r12, [Fat_FilePos]
+    mov  r12, [Fat_fatPri64+272]
 .Fat_Pos_end:
     ret
 }

@@ -230,9 +230,6 @@ _bare_lm64:
     xor eax, eax
     rep stosb
 
-%ifdef IBYT_TRAP
-    call _trap_install              ; ibyt_trap: IDT und Fehleranzeige (TrapBare.inc)
-%endif
     jmp _start
 
 ; ── GDT: Null, 32-Bit-Code (0x08), Daten (0x10), 64-Bit-Code (0x18), 16-Bit-Code (0x20), 16-Bit-Daten (0x28) ──
@@ -254,7 +251,3 @@ _bare_gdtr:
 %endif
 %strcat _ibyt_thunk, IBYT_LIBDIR, "BiosThunk.inc"
 %include _ibyt_thunk
-%ifdef IBYT_TRAP
-%strcat _ibyt_trapinc, IBYT_LIBDIR, "TrapBare.inc"
-%include _ibyt_trapinc
-%endif

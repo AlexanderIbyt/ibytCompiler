@@ -1,6 +1,6 @@
 // Dns — Namen auflösen: "example.org" -> IP-Adresse (nur Linux, ohne libc, über Net).
 //
-// Dns.Resolve(_, solid base, solid temp, solid work, focus counter)
+// Dns.Resolve(_, keep base, keep temp, keep work, focus counter)
 //   $base = Name (0-terminiert), $temp = Addr-Puffer (32 Byte, siehe Net), $work = gewünschte Familie: 0 = egal, 4 = nur IPv4, 6 = nur IPv6.
 //   carry = 1: Adresse im Addr-Puffer (Port 0), $counter = Familie (2 oder 10).
 //   carry = 0: $counter = 1 nicht gefunden, 2 kein Namensserver hat geantwortet (Zeit abgelaufen / nicht erreichbar),
@@ -11,64 +11,35 @@
 // Antworten werden geprüft: Nummer der Anfrage, Frage, und nur Einträge, die zum Namen oder zur CNAME-Kette gehören, zählen.
 // Namen mit nur einem Teil ("rechner") werden nicht um Suchdomains ergänzt. Hinter dem Namen darf ein Punkt stehen.
 //
-// Dns.SetFiles(_, solid base, solid temp): andere Dateien statt /etc/resolv.conf ($base) und /etc/hosts ($temp), zum Beispiel für Tests (Pfade bis 127 Zeichen).
-// Dns.SetServer(_, solid base): feste Adresse des Namensservers (Addr-Puffer mit Port, meist 53) statt resolv.conf; $base = 0 hebt das wieder auf.
+// Dns.SetFiles(_, keep base, keep temp): andere Dateien statt /etc/resolv.conf ($base) und /etc/hosts ($temp), zum Beispiel für Tests (Pfade bis 127 Zeichen).
+// Dns.SetServer(_, keep base): feste Adresse des Namensservers (Addr-Puffer mit Port, meist 53) statt resolv.conf; $base = 0 hebt das wieder auf.
 // Dns.Timeout (ms, Vorgabe 2000) und Dns.Attempts (Versuche je Server, Vorgabe 2) steuern das Warten.
 
 needs not ibyt_bare
 
-public int64 Timeout: 2000
-public int64 Attempts: 2
+public int64 dnsPub64{ Timeout: 2000, Attempts: 2 }
 
 private byte DefConf[]: "/etc/resolv.conf"
 private byte DefHosts[]: "/etc/hosts"
 private byte ConfPath[128]
 private byte HostsPath[128]
-private int64 ConfSet: 0
-private int64 HostsSet: 0
+private int64 dnsPri64{ ConfSet: 0, HostsSet: 0, UseOverride: 0, NServers: 0, QLen: 0, RespLen: 0, QType: 0, QId: 0, SavedTimeout: 0, Status: 0, UserAddr: 0, Cur: 0, Pref: 0, Qi: 0, Si: 0, Ai: 0, SawNF: 0, SawErr: 0, Pos: 0, RdOff: 0, NextRec: 0, RType: 0, RClass: 0, RdLen: 0, Left: 0, Passes: 0, Changed: 0, AnsStart: 0, AnCount: 0 }
 private byte ServerOverride[32]
-private int64 UseOverride: 0
 private byte Servers[96]
-private int64 NServers: 0
 private byte FileBuf[16384]
 private byte NameBuf[272]
 private byte CurBuf[272]
 private byte OwnBuf[272]
 private byte TokBuf[80]
 private byte Query[300]
-private int64 QLen: 0
 private byte Resp[4096]
-private int64 RespLen: 0
-private int64 QType: 0
-private int64 QId: 0
 private byte OutAddr[32]
 private byte TmpAddr[32]
-private int64 SavedTimeout: 0
-private int64 Status: 0
-private int64 UserAddr: 0
-private int64 Cur: 0
-private int64 Pref: 0
-private int64 Qi: 0
-private int64 Si: 0
-private int64 Ai: 0
-private int64 SawNF: 0
-private int64 SawErr: 0
-private int64 Pos: 0
-private int64 RdOff: 0
-private int64 NextRec: 0
-private int64 RType: 0
-private int64 RClass: 0
-private int64 RdLen: 0
-private int64 Left: 0
-private int64 Passes: 0
-private int64 Changed: 0
-private int64 AnsStart: 0
-private int64 AnCount: 0
 private byte Localhost[]: "localhost"
 
 // SetFiles: andere Dateien für Namensserver und hosts.
 prepare $base@ResolvFile, $temp@HostsFile
-public asm methode SetFiles(_, solid base, solid temp){
+public asm methode SetFiles(_, keep base, keep temp, item, admin){
     push   r13
     lea    rdi, [Dns_ConfPath]
     mov    rsi, r14
@@ -98,9 +69,9 @@ public asm methode SetFiles(_, solid base, solid temp){
     jnz    .Dns_SetFiles_b
     mov    byte [rdi], 0
 .Dns_SetFiles_done:
-    mov    qword [Dns_ConfSet], 1
-    mov    qword [Dns_HostsSet], 1
-    mov    qword [Dns_NServers], 0       ; resolv.conf neu lesen
+    mov    qword [Dns_dnsPri64+0], 1
+    mov    qword [Dns_dnsPri64+8], 1
+    mov    qword [Dns_dnsPri64+24], 0       ; resolv.conf neu lesen
     stc
     pop    r13
     ret
@@ -108,11 +79,11 @@ public asm methode SetFiles(_, solid base, solid temp){
 
 // SetServer: fester Namensserver. $base = Addr-Puffer (Familie und Port gesetzt) oder 0.
 prepare $base@Address
-public asm methode SetServer(_, solid base){
+public asm methode SetServer(_, keep base){
     test   r14, r14
     jnz    .Dns_SetServer_set
-    mov    qword [Dns_UseOverride], 0
-    mov    qword [Dns_NServers], 0
+    mov    qword [Dns_dnsPri64+16], 0
+    mov    qword [Dns_dnsPri64+24], 0
     stc
     ret
 .Dns_SetServer_set:
@@ -124,29 +95,33 @@ public asm methode SetServer(_, solid base){
     mov    [Dns_ServerOverride+16], rax
     mov    rax, [r14+24]
     mov    [Dns_ServerOverride+24], rax
-    mov    qword [Dns_UseOverride], 1
-    mov    qword [Dns_NServers], 0
+    mov    qword [Dns_dnsPri64+16], 1
+    mov    qword [Dns_dnsPri64+24], 0
     stc
     ret
 }
 
 // intern: Datei laden. in: r14 = Pfad. out: carry, r12 = Länge; Inhalt in FileBuf, 0-terminiert. (verändert rax, rcx, rdx, rsi, rdi, r11)
-private asm methode LoadFile(solid base, solid temp, solid counter){
+private asm methode LoadFile(keep base, keep temp, keep counter, item){
     push   r13
     push   r14
     push   r15
     xor    esi, esi
     xor    edx, edx
+    mov    rdi, r14
     call   Sys_Open
     jnc    .Dns_LoadFile_fail
     mov    r13, r12
     mov    r14, r13
     lea    r15, [Dns_FileBuf]
     mov    edx, 16383
+    mov    rdi, r14
+    mov    rsi, r15
     call   Sys_Read
     pushfq
     push   r12
     mov    r14, r13
+    mov    rdi, r14
     call   Sys_Close
     pop    r12
     popfq
@@ -167,7 +142,7 @@ private asm methode LoadFile(solid base, solid temp, solid counter){
 }
 
 // intern: Name aus r14 nach NameBuf kopieren (klein geschrieben, ohne Punkt am Ende) und prüfen. carry = ok. (verändert rax, rcx, rdx, rsi, rdi)
-private asm methode Normalize(solid base){
+private asm methode Normalize(keep base, item, admin){
     lea    rdi, [Dns_NameBuf]
     mov    rsi, r14
     xor    ecx, ecx                  ; Länge
@@ -220,24 +195,24 @@ private asm methode Normalize(solid base){
 }
 
 // intern: Namensserver laden (Überschreibung, sonst resolv.conf). Danach NServers >= 1.
-private asm methode LoadServers(solid base, solid temp, solid value){
+private asm methode LoadServers(keep base, keep temp, keep value, keep item, admin){
     push   r8
     push   r13
     push   r14
     push   r15
-    cmp    qword [Dns_NServers], 0
+    cmp    qword [Dns_dnsPri64+24], 0
     jne    .Dns_LoadServers_done
-    cmp    qword [Dns_UseOverride], 0
+    cmp    qword [Dns_dnsPri64+16], 0
     je     .Dns_LoadServers_file
     lea    rsi, [Dns_ServerOverride]
     lea    rdi, [Dns_Servers]
     mov    ecx, 4
     rep movsq
-    mov    qword [Dns_NServers], 1
+    mov    qword [Dns_dnsPri64+24], 1
     jmp    .Dns_LoadServers_done
 .Dns_LoadServers_file:
     lea    r14, [Dns_DefConf]
-    cmp    qword [Dns_ConfSet], 0
+    cmp    qword [Dns_dnsPri64+0], 0
     je     .Dns_LoadServers_path
     lea    r14, [Dns_ConfPath]
 .Dns_LoadServers_path:
@@ -324,7 +299,7 @@ private asm methode LoadServers(solid base, solid temp, solid value){
 .Dns_LoadServers_found:
     test   r13, r13
     jz     .Dns_LoadServers_default
-    mov    [Dns_NServers], r13
+    mov    [Dns_dnsPri64+24], r13
     jmp    .Dns_LoadServers_done
 .Dns_LoadServers_default:
     lea    rdi, [Dns_Servers]
@@ -336,7 +311,7 @@ private asm methode LoadServers(solid base, solid temp, solid value){
     mov    word [rdi], 2
     mov    word [rdi+2], 0x3500       ; Port 53
     mov    dword [rdi+4], 0x0100007F  ; 127.0.0.1
-    mov    qword [Dns_NServers], 1
+    mov    qword [Dns_dnsPri64+24], 1
 .Dns_LoadServers_done:
     pop    r15
     pop    r14
@@ -346,7 +321,7 @@ private asm methode LoadServers(solid base, solid temp, solid value){
 }
 
 // intern: sucht den Namen aus NameBuf in der hosts-Datei. in: r8d = Familie (2 oder 10). out: carry, Adresse in OutAddr.
-private asm methode HostsFind(solid base, solid temp, solid value, solid unit){
+private asm methode HostsFind(keep base, keep temp, keep value, keep unit, keep item, admin){
     push   r9
     push   r10
     push   r13
@@ -354,7 +329,7 @@ private asm methode HostsFind(solid base, solid temp, solid value, solid unit){
     push   r15
     mov    r10d, r8d
     lea    r14, [Dns_DefHosts]
-    cmp    qword [Dns_HostsSet], 0
+    cmp    qword [Dns_dnsPri64+8], 0
     je     .Dns_HostsFind_path
     lea    r14, [Dns_HostsPath]
 .Dns_HostsFind_path:
@@ -483,7 +458,7 @@ private asm methode HostsFind(solid base, solid temp, solid value, solid unit){
 }
 
 // intern: baut die Anfrage für NameBuf und QType in Query (QLen, QId).
-private asm methode BuildQuery(solid work){
+private asm methode BuildQuery(keep work, item, keep admin){
     push   rbx
     lea    rdi, [Dns_Query]
     mov    eax, 318                  ; getrandom: die Nummer der Anfrage
@@ -493,7 +468,7 @@ private asm methode BuildQuery(solid work){
     syscall
     pop    rdi
     movzx  eax, word [Dns_Query]
-    mov    [Dns_QId], rax
+    mov    [Dns_dnsPri64+56], rax
     mov    word [Dns_Query+2], 0x0001   ; Flags: RD (Rekursion gewünscht)
     mov    word [Dns_Query+4], 0x0100   ; eine Frage
     xor    eax, eax
@@ -525,31 +500,31 @@ private asm methode BuildQuery(solid work){
 .Dns_BuildQuery_end:
     mov    byte [rdi], 0
     inc    rdi
-    mov    rax, [Dns_QType]
+    mov    rax, [Dns_dnsPri64+48]
     xchg   al, ah
     mov    [rdi], ax
     mov    word [rdi+2], 0x0100         ; Klasse IN
     add    rdi, 4
     lea    rax, [Dns_Query]
     sub    rdi, rax
-    mov    [Dns_QLen], rdi
+    mov    [Dns_dnsPri64+32], rdi
     pop    rbx
     ret
 }
 
 // intern: prüft die Antwort in Resp (RespLen): Nummer, Antwortbit, genau eine Frage, Frage gleich der gestellten (Groß/Klein egal). carry = ok.
-private asm methode CheckResp(_){
-    mov    rcx, [Dns_RespLen]
+private asm methode CheckResp(_, item, admin){
+    mov    rcx, [Dns_dnsPri64+40]
     cmp    rcx, 12
     jb     .Dns_CheckResp_bad
     movzx  eax, word [Dns_Resp]
-    cmp    rax, [Dns_QId]
+    cmp    rax, [Dns_dnsPri64+56]
     jne    .Dns_CheckResp_bad
     test   byte [Dns_Resp+2], 0x80
     jz     .Dns_CheckResp_bad
     cmp    word [Dns_Resp+4], 0x0100
     jne    .Dns_CheckResp_bad
-    mov    rdx, [Dns_QLen]
+    mov    rdx, [Dns_dnsPri64+32]
     cmp    rcx, rdx
     jb     .Dns_CheckResp_bad
     lea    rsi, [Dns_Resp+12]
@@ -585,7 +560,8 @@ private asm methode CheckResp(_){
 }
 
 // intern: schickt Query an den Namensserver Nummer ecx (UDP, bei abgeschnittener Antwort TCP). out: eax = 0 Antwort in Resp, 2 keine Antwort.
-private asm methode Ask(solid base, solid work, solid temp, solid counter){
+private asm methode Ask(keep base, keep work, keep temp, keep counter, item, admin){
+    push   r12                        ; keep counter: wird unten wieder zurueckgeholt
     push   rbx
     push   r13
     push   r14
@@ -594,7 +570,7 @@ private asm methode Ask(solid base, solid work, solid temp, solid counter){
     shl    rbx, 5
     lea    r15, [Dns_Servers]
     add    r15, rbx
-    mov    [Dns_Cur], r15
+    mov    [Dns_dnsPri64+88], r15
     movzx  r14d, word [r15]
     call   Net_UdpSocket
     jnc    .Dns_Ask_fail
@@ -604,7 +580,7 @@ private asm methode Ask(solid base, solid work, solid temp, solid counter){
     jnc    .Dns_Ask_closefail
     mov    r14, r13
     lea    r15, [Dns_Query]
-    mov    rbx, [Dns_QLen]
+    mov    rbx, [Dns_dnsPri64+32]
     call   Net_Send
     jnc    .Dns_Ask_closefail
     mov    ebx, 6                    ; höchstens 6 Pakete lesen, falls Fremdes dazwischenkommt
@@ -616,7 +592,7 @@ private asm methode Ask(solid base, solid work, solid temp, solid counter){
     call   Net_Recv
     pop    rbx
     jnc    .Dns_Ask_closefail
-    mov    [Dns_RespLen], r12
+    mov    [Dns_dnsPri64+40], r12
     call   Dns_CheckResp
     jc     .Dns_Ask_gotudp
     dec    ebx
@@ -624,6 +600,7 @@ private asm methode Ask(solid base, solid work, solid temp, solid counter){
     jmp    .Dns_Ask_closefail
 .Dns_Ask_gotudp:
     mov    r14, r13
+    mov    rdi, r14
     call   Sys_Close
     test   byte [Dns_Resp+2], 2       ; TC: abgeschnitten -> TCP
     jnz    .Dns_Ask_tcp
@@ -632,26 +609,27 @@ private asm methode Ask(solid base, solid work, solid temp, solid counter){
     pop    r14
     pop    r13
     pop    rbx
+    pop    r12
     ret
 .Dns_Ask_tcp:
     ; Server-Adresse noch einmal berechnen (rbx wurde verbraucht): aus der Anfrage-Nummer ist sie in r15 nicht mehr sicher
-    mov    r15, [Dns_Cur]
+    mov    r15, [Dns_dnsPri64+88]
     mov    r14, r15
     call   Net_TcpConnect
     jnc    .Dns_Ask_fail
     mov    r13, r12
     ; Länge (2 Byte, big-endian) + Anfrage
     lea    rdi, [Dns_Resp]
-    mov    rax, [Dns_QLen]
+    mov    rax, [Dns_dnsPri64+32]
     xchg   al, ah
     mov    [rdi], ax
     lea    rsi, [Dns_Query]
     lea    rdi, [Dns_Resp+2]
-    mov    rcx, [Dns_QLen]
+    mov    rcx, [Dns_dnsPri64+32]
     rep movsb
     mov    r14, r13
     lea    r15, [Dns_Resp]
-    mov    rbx, [Dns_QLen]
+    mov    rbx, [Dns_dnsPri64+32]
     add    rbx, 2
     call   Net_Send
     jnc    .Dns_Ask_closefail
@@ -670,19 +648,22 @@ private asm methode Ask(solid base, solid work, solid temp, solid counter){
     lea    r15, [Dns_Resp]
     call   Net_RecvFull
     jnc    .Dns_Ask_closefail
-    mov    [Dns_RespLen], rbx
+    mov    [Dns_dnsPri64+40], rbx
     call   Dns_CheckResp
     jnc    .Dns_Ask_closefail
     mov    r14, r13
+    mov    rdi, r14
     call   Sys_Close
     xor    eax, eax
     pop    r15
     pop    r14
     pop    r13
     pop    rbx
+    pop    r12
     ret
 .Dns_Ask_closefail:
     mov    r14, r13
+    mov    rdi, r14
     call   Sys_Close
 .Dns_Ask_fail:
     mov    eax, 2
@@ -690,15 +671,16 @@ private asm methode Ask(solid base, solid work, solid temp, solid counter){
     pop    r14
     pop    r13
     pop    rbx
+    pop    r12
     ret
 }
 
 // intern: liest einen Namen aus der Antwort. in: edx = Stelle in Resp, rdi = Ausgabe (klein geschrieben, mit Punkten, 0-terminiert) oder 0 = nur überspringen.
 // out: carry = ok, eax = Stelle hinter dem Namen (hinter dem ersten Zeiger oder der abschließenden 0). Folgt Kompressionszeigern (höchstens 16 Sprünge).
 // verändert rax, rcx, rdx, rbx, r9, r10, r11, rsi, rdi
-private asm methode ReadName(focus work, focus value, focus unit){
+private asm methode ReadName(focus work, focus value, focus unit, item, admin){
     lea    rsi, [Dns_Resp]
-    mov    r9, [Dns_RespLen]
+    mov    r9, [Dns_dnsPri64+40]
     xor    r10d, r10d                ; Stelle hinter dem Namen (0 = noch nicht bestimmt)
     xor    ebx, ebx                  ; Länge der Ausgabe
     xor    ecx, ecx                  ; Anzahl Sprünge
@@ -783,13 +765,13 @@ private asm methode ReadName(focus work, focus value, focus unit){
 }
 
 // intern: wertet die Antwort in Resp aus. out: eax = 0 gefunden (OutAddr), 1 nicht gefunden (NXDOMAIN oder keine passenden Einträge), 4 Fehler (Serverfehler oder kaputte Antwort).
-private asm methode ParseAnswer(solid work, solid value, solid unit){
+private asm methode ParseAnswer(keep work, keep value, keep unit, item, admin){
     push   rbx
     push   r8
     push   r9
     push   r10
     push   r13
-    mov    rax, [Dns_RespLen]
+    mov    rax, [Dns_dnsPri64+40]
     cmp    rax, 12
     jb     .Dns_ParseAnswer_err
     movzx  eax, byte [Dns_Resp+3]
@@ -801,55 +783,55 @@ private asm methode ParseAnswer(solid work, solid value, solid unit){
 .Dns_ParseAnswer_ok0:
     movzx  eax, word [Dns_Resp+6]
     xchg   al, ah
-    mov    [Dns_AnCount], rax
+    mov    [Dns_dnsPri64+224], rax
     mov    edx, 12
     xor    edi, edi
     call   Dns_ReadName               ; Frage überspringen
     jnc    .Dns_ParseAnswer_err
     add    eax, 4
-    cmp    rax, [Dns_RespLen]
+    cmp    rax, [Dns_dnsPri64+40]
     ja     .Dns_ParseAnswer_err
-    mov    [Dns_AnsStart], rax
-    mov    qword [Dns_Passes], 8
+    mov    [Dns_dnsPri64+216], rax
+    mov    qword [Dns_dnsPri64+200], 8
     ; Verfolgter Name = die Frage
     lea    rsi, [Dns_NameBuf]
     lea    rdi, [Dns_CurBuf]
     mov    ecx, 34
     rep movsq
 .Dns_ParseAnswer_pass:
-    mov    rax, [Dns_AnsStart]
-    mov    [Dns_Pos], rax
-    mov    rax, [Dns_AnCount]
-    mov    [Dns_Left], rax
-    mov    qword [Dns_Changed], 0
+    mov    rax, [Dns_dnsPri64+216]
+    mov    [Dns_dnsPri64+144], rax
+    mov    rax, [Dns_dnsPri64+224]
+    mov    [Dns_dnsPri64+192], rax
+    mov    qword [Dns_dnsPri64+208], 0
 .Dns_ParseAnswer_rec:
-    cmp    qword [Dns_Left], 0
+    cmp    qword [Dns_dnsPri64+192], 0
     je     .Dns_ParseAnswer_passend
-    mov    rdx, [Dns_Pos]
+    mov    rdx, [Dns_dnsPri64+144]
     lea    rdi, [Dns_OwnBuf]
     call   Dns_ReadName
     jnc    .Dns_ParseAnswer_err
     mov    edx, eax
     lea    ecx, [rdx+10]
-    cmp    rcx, [Dns_RespLen]
+    cmp    rcx, [Dns_dnsPri64+40]
     ja     .Dns_ParseAnswer_err
     lea    rsi, [Dns_Resp]
     movzx  eax, word [rsi+rdx]
     xchg   al, ah
-    mov    [Dns_RType], rax
+    mov    [Dns_dnsPri64+168], rax
     movzx  eax, word [rsi+rdx+2]
     xchg   al, ah
-    mov    [Dns_RClass], rax
+    mov    [Dns_dnsPri64+176], rax
     movzx  eax, word [rsi+rdx+8]
     xchg   al, ah
-    mov    [Dns_RdLen], rax
+    mov    [Dns_dnsPri64+184], rax
     add    edx, 10
-    mov    [Dns_RdOff], rdx
+    mov    [Dns_dnsPri64+152], rdx
     add    rdx, rax
-    cmp    rdx, [Dns_RespLen]
+    cmp    rdx, [Dns_dnsPri64+40]
     ja     .Dns_ParseAnswer_err
-    mov    [Dns_NextRec], rdx
-    cmp    qword [Dns_RClass], 1
+    mov    [Dns_dnsPri64+160], rdx
+    cmp    qword [Dns_dnsPri64+176], 1
     jne    .Dns_ParseAnswer_adv
     ; gehört der Eintrag zum verfolgten Namen?
     lea    rsi, [Dns_OwnBuf]
@@ -864,12 +846,12 @@ private asm methode ParseAnswer(solid work, solid value, solid unit){
     inc    rdi
     jmp    .Dns_ParseAnswer_eq
 .Dns_ParseAnswer_mine:
-    mov    rax, [Dns_RType]
+    mov    rax, [Dns_dnsPri64+168]
     cmp    rax, 5
     je     .Dns_ParseAnswer_cname
-    cmp    rax, [Dns_QType]
+    cmp    rax, [Dns_dnsPri64+48]
     jne    .Dns_ParseAnswer_adv
-    mov    rcx, [Dns_RdLen]
+    mov    rcx, [Dns_dnsPri64+184]
     cmp    rax, 1
     jne    .Dns_ParseAnswer_aaaa
     cmp    rcx, 4
@@ -881,7 +863,7 @@ private asm methode ParseAnswer(solid work, solid value, solid unit){
     mov    [rdi+16], rax
     mov    [rdi+24], rax
     mov    word [rdi], 2
-    mov    rdx, [Dns_RdOff]
+    mov    rdx, [Dns_dnsPri64+152]
     lea    rsi, [Dns_Resp]
     mov    eax, [rsi+rdx]
     mov    [rdi+4], eax
@@ -896,7 +878,7 @@ private asm methode ParseAnswer(solid work, solid value, solid unit){
     mov    [rdi+16], rax
     mov    [rdi+24], rax
     mov    word [rdi], 10
-    mov    rdx, [Dns_RdOff]
+    mov    rdx, [Dns_dnsPri64+152]
     lea    rsi, [Dns_Resp]
     mov    rax, [rsi+rdx]
     mov    [rdi+8], rax
@@ -911,7 +893,7 @@ private asm methode ParseAnswer(solid work, solid value, solid unit){
     pop    rbx
     ret
 .Dns_ParseAnswer_cname:
-    mov    rdx, [Dns_RdOff]
+    mov    rdx, [Dns_dnsPri64+152]
     lea    rdi, [Dns_OwnBuf]
     call   Dns_ReadName
     jnc    .Dns_ParseAnswer_adv      ; kaputter Zielname: Eintrag ignorieren
@@ -919,16 +901,16 @@ private asm methode ParseAnswer(solid work, solid value, solid unit){
     lea    rdi, [Dns_CurBuf]
     mov    ecx, 34
     rep movsq
-    mov    qword [Dns_Changed], 1
+    mov    qword [Dns_dnsPri64+208], 1
 .Dns_ParseAnswer_adv:
-    mov    rax, [Dns_NextRec]
-    mov    [Dns_Pos], rax
-    dec    qword [Dns_Left]
+    mov    rax, [Dns_dnsPri64+160]
+    mov    [Dns_dnsPri64+144], rax
+    dec    qword [Dns_dnsPri64+192]
     jmp    .Dns_ParseAnswer_rec
 .Dns_ParseAnswer_passend:
-    cmp    qword [Dns_Changed], 0
+    cmp    qword [Dns_dnsPri64+208], 0
     je     .Dns_ParseAnswer_nf
-    dec    qword [Dns_Passes]
+    dec    qword [Dns_dnsPri64+200]
     jnz    .Dns_ParseAnswer_pass
 .Dns_ParseAnswer_nf:
     mov    eax, 1
@@ -950,7 +932,7 @@ private asm methode ParseAnswer(solid work, solid value, solid unit){
 
 // Resolve: siehe oben.
 prepare $base@Name, $temp@Address, $work@Family
-public asm methode Resolve(_, solid base, solid temp, solid work, focus counter){
+public asm methode Resolve(_, keep base, keep temp, keep work, focus counter, item, admin){
     push   rbx
     push   r8
     push   r9
@@ -958,17 +940,17 @@ public asm methode Resolve(_, solid base, solid temp, solid work, focus counter)
     push   r13
     push   r14
     push   r15
-    mov    [Dns_UserAddr], r15
-    mov    [Dns_Pref], rbx
+    mov    [Dns_dnsPri64+80], r15
+    mov    [Dns_dnsPri64+96], rbx
     ; 1. ist es schon eine IP-Adresse?
     call   Net_ParseIP
     jnc    .Dns_Resolve_name
-    cmp    qword [Dns_Pref], 4
+    cmp    qword [Dns_dnsPri64+96], 4
     jne    .Dns_Resolve_n6
     cmp    r12d, 2
     jne    .Dns_Resolve_nf
 .Dns_Resolve_n6:
-    cmp    qword [Dns_Pref], 6
+    cmp    qword [Dns_dnsPri64+96], 6
     jne    .Dns_Resolve_numok
     cmp    r12d, 10
     jne    .Dns_Resolve_nf
@@ -985,18 +967,18 @@ public asm methode Resolve(_, solid base, solid temp, solid work, focus counter)
 .Dns_Resolve_name:
     call   Dns_Normalize
     jnc    .Dns_Resolve_badname
-    mov    rax, [Net_Timeout]
-    mov    [Dns_SavedTimeout], rax
-    mov    rax, [Dns_Timeout]
-    mov    [Net_Timeout], rax
+    mov    rax, [Net_netPub64+0]
+    mov    [Dns_dnsPri64+64], rax
+    mov    rax, [Dns_dnsPub64+0]
+    mov    [Net_netPub64+0], rax
     ; 2. hosts-Datei
-    cmp    qword [Dns_Pref], 6
+    cmp    qword [Dns_dnsPri64+96], 6
     je     .Dns_Resolve_h6
     mov    r8d, 2
     call   Dns_HostsFind
     jc     .Dns_Resolve_have
 .Dns_Resolve_h6:
-    cmp    qword [Dns_Pref], 4
+    cmp    qword [Dns_dnsPri64+96], 4
     je     .Dns_Resolve_lo
     mov    r8d, 10
     call   Dns_HostsFind
@@ -1014,7 +996,7 @@ public asm methode Resolve(_, solid base, solid temp, solid work, focus counter)
     mov    [rdi+8], rax
     mov    [rdi+16], rax
     mov    [rdi+24], rax
-    cmp    qword [Dns_Pref], 6
+    cmp    qword [Dns_dnsPri64+96], 6
     je     .Dns_Resolve_lo6
     mov    word [rdi], 2
     mov    dword [rdi+4], 0x0100007F
@@ -1026,13 +1008,13 @@ public asm methode Resolve(_, solid base, solid temp, solid work, focus counter)
     ; 4. Namensserver fragen
 .Dns_Resolve_dns:
     call   Dns_LoadServers
-    mov    qword [Dns_SawNF], 0
-    mov    qword [Dns_SawErr], 0
-    mov    qword [Dns_Qi], 0
+    mov    qword [Dns_dnsPri64+128], 0
+    mov    qword [Dns_dnsPri64+136], 0
+    mov    qword [Dns_dnsPri64+104], 0
 .Dns_Resolve_qloop:
     ; welcher Typ ist als nächstes dran?
-    mov    rax, [Dns_Qi]
-    mov    rcx, [Dns_Pref]
+    mov    rax, [Dns_dnsPri64+104]
+    mov    rcx, [Dns_dnsPri64+96]
     mov    edx, 1                     ; A
     cmp    rcx, 6
     je     .Dns_Resolve_t6only
@@ -1049,19 +1031,19 @@ public asm methode Resolve(_, solid base, solid temp, solid work, focus counter)
     jnz    .Dns_Resolve_end
     mov    edx, 28
 .Dns_Resolve_tgot:
-    mov    [Dns_QType], rdx
+    mov    [Dns_dnsPri64+48], rdx
     call   Dns_BuildQuery
-    mov    qword [Dns_Si], 0
+    mov    qword [Dns_dnsPri64+112], 0
 .Dns_Resolve_sloop:
-    mov    rax, [Dns_Si]
-    cmp    rax, [Dns_NServers]
+    mov    rax, [Dns_dnsPri64+112]
+    cmp    rax, [Dns_dnsPri64+24]
     jae    .Dns_Resolve_qnext
-    mov    qword [Dns_Ai], 0
+    mov    qword [Dns_dnsPri64+120], 0
 .Dns_Resolve_aloop:
-    mov    rax, [Dns_Ai]
-    cmp    rax, [Dns_Attempts]
+    mov    rax, [Dns_dnsPri64+120]
+    cmp    rax, [Dns_dnsPub64+8]
     jae    .Dns_Resolve_snext
-    mov    rcx, [Dns_Si]
+    mov    rcx, [Dns_dnsPri64+112]
     call   Dns_Ask
     test   eax, eax
     jnz    .Dns_Resolve_anext         ; keine Antwort: nochmal
@@ -1070,25 +1052,25 @@ public asm methode Resolve(_, solid base, solid temp, solid work, focus counter)
     jz     .Dns_Resolve_have
     cmp    eax, 1
     je     .Dns_Resolve_notfound
-    mov    qword [Dns_SawErr], 1      ; Serverfehler: nächster Server
+    mov    qword [Dns_dnsPri64+136], 1      ; Serverfehler: nächster Server
     jmp    .Dns_Resolve_snext
 .Dns_Resolve_anext:
-    inc    qword [Dns_Ai]
+    inc    qword [Dns_dnsPri64+120]
     jmp    .Dns_Resolve_aloop
 .Dns_Resolve_snext:
-    inc    qword [Dns_Si]
+    inc    qword [Dns_dnsPri64+112]
     jmp    .Dns_Resolve_sloop
 .Dns_Resolve_notfound:
-    mov    qword [Dns_SawNF], 1       ; für diesen Typ gibt es nichts: nächster Typ
+    mov    qword [Dns_dnsPri64+128], 1       ; für diesen Typ gibt es nichts: nächster Typ
 .Dns_Resolve_qnext:
-    inc    qword [Dns_Qi]
+    inc    qword [Dns_dnsPri64+104]
     jmp    .Dns_Resolve_qloop
 .Dns_Resolve_end:
-    mov    rax, [Net_Timeout]
-    mov    rax, [Dns_SavedTimeout]
-    mov    [Net_Timeout], rax
+    mov    rax, [Net_netPub64+0]
+    mov    rax, [Dns_dnsPri64+64]
+    mov    [Net_netPub64+0], rax
     mov    r12d, 2
-    cmp    qword [Dns_SawNF], 0
+    cmp    qword [Dns_dnsPri64+128], 0
     je     .Dns_Resolve_e2
     mov    r12d, 1
     clc
@@ -1101,7 +1083,7 @@ public asm methode Resolve(_, solid base, solid temp, solid work, focus counter)
     pop    rbx
     ret
 .Dns_Resolve_e2:
-    cmp    qword [Dns_SawErr], 0
+    cmp    qword [Dns_dnsPri64+136], 0
     je     .Dns_Resolve_e3
     mov    r12d, 4
 .Dns_Resolve_e3:
@@ -1115,10 +1097,10 @@ public asm methode Resolve(_, solid base, solid temp, solid work, focus counter)
     pop    rbx
     ret
 .Dns_Resolve_have:
-    mov    rax, [Dns_SavedTimeout]
-    mov    [Net_Timeout], rax
+    mov    rax, [Dns_dnsPri64+64]
+    mov    [Net_netPub64+0], rax
     lea    rsi, [Dns_OutAddr]
-    mov    rdi, [Dns_UserAddr]
+    mov    rdi, [Dns_dnsPri64+80]
     mov    ecx, 4
     rep movsq
     movzx  r12d, word [Dns_OutAddr]

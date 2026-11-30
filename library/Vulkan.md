@@ -42,3 +42,27 @@ Alle Methoden haben die volle Registerliste; **carry = 1** Erfolg, **carry = 0**
 - Auf Systemen ohne Vulkan startet das Programm nicht (Lader: „cannot open shared object file“).
 
 Beispiel: `apps/vkvec/Main.ibyt` (Geräteliste, dann 1 048 576 Zahlen mit 1 und 16 Runden: GPU gegen CPU skalar und SSE2, mit Zeit und Vergleich).
+
+## Beispiel
+
+```
+import <Basic.ibyt>
+import <Vulkan.ibyt>
+
+Start{
+    // Vulkan laden und die Geräte zählen
+    call Vulkan.Init(=)
+    goto_flag not_carry KeinVulkan
+    $base@Number: $counter@Devices
+    prepare $base@Number
+    call Basic.PrintInt(keep base, item, admin)       // Zahl der Geräte (1 bis 8)
+
+    call Vulkan.Close(=)
+    exit
+
+    ->KeinVulkan->
+        $pBase@Text: "kein Vulkan\n"
+        prepare $base@Text
+        call Basic.Print(keep base, item, admin)
+}
+```

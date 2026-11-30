@@ -6,7 +6,7 @@
 // verloren geht (zum Beispiel § auf Code 21). Enter, Rückschritt, Tab und Esc sind die normalen Steuerzeichen 10, 8, 9, 27.
 // USB-Tastatur: Usb.KeyStart (Bibliothek Usb) wandelt die Tastenberichte in Scancodes um und legt sie in einen Ring bei 0x4C60;
 // TryKey liest sie vor dem PS/2-Port und ruft dabei die USB-Abfrage auf (Zeiger bei 0x4CA0). Layouts, Shift und AltGr gelten gleich.
-// Benutzen:  import <BasicBare.ibyt>  import <Keyboard.ibyt>   call Keyboard.Init(_)   call Keyboard.GetKey(_, focus base)
+// Benutzen:  import <BasicBare.ibyt>  import <Keyboard.ibyt>   call Keyboard.Init(_, admin)   call Keyboard.GetKey(_, focus base)
 
 needs ibyt_bare
 
@@ -36,18 +36,14 @@ public define KB_F10:       274
 public define KB_F11:       275
 public define KB_F12:       276
 
-private byte Layout: 0          // 0 = US (Standard), 1 = Deutsch
-private byte Shift: 0           // Shift gedrueckt
-private byte Ctrl: 0
-private byte AltGr: 0
-private byte Caps: 0            // Caps Lock an
-private byte Ext: 0             // das vorige Byte war 0xE0 (erweiterte Taste)
+private byte keyboardPri8{ Layout: 0, Shift: 0, Ctrl: 0, AltGr: 0, Caps: 0, Ext: 0, Skip: 0, RawPos: 0 }
+private byte RawBuf[8]             // die letzten acht rohen Bytes der Tastatur (nur zur Fehlersuche, Raw liest sie)
+private int64 keyboardStat{ Aux: 0 }   // Maus-Bytes, die TryKey verworfen hat
 private byte Down[256]          // Tastenzustand je Scancode: 1 = gedrueckt (erweiterte Tasten ab 128), von TryKey nachgefuehrt
-private byte Skip: 0            // noch zu ueberspringende Bytes (Pause-Taste)
 
 // Leert den Tastaturpuffer, schaltet die Tastatur ein und uebernimmt das Layout, das ibytBMS (layout us|de) bei 0x4C11 hinterlassen
 // hat (Standard US). Einmal am Programmanfang aufrufen.
-public asm methode Init(_){
+public asm methode Init(_, admin){
     mov  al, 0xAE
     out  0x64, al                   ; Tastaturschnittstelle freigeben
     mov  ecx, 64                    ; hoechstens 64 Bytes verwerfen (ohne PS/2-Controller liest man dauernd 0xFF)
@@ -61,10 +57,10 @@ public asm methode Init(_){
     dec  ecx
     jnz  .Keyboard_Init_flush
 .Keyboard_Init_done:
-    movzx eax, byte [0x4C11]        ; Layout, das ibytBMS (Befehl layout) hinterlassen hat
+    movzx eax, byte [0x4C11]        ; keyboardPri8.Layout, das ibytBMS (Befehl layout) hinterlassen hat
     cmp  al, 1
     ja   .Keyboard_Init_end
-    mov  [Keyboard_Layout], al
+    mov  [Keyboard_keyboardPri8+0], al
 .Keyboard_Init_end:
     lea  rdi, [Keyboard_Down]
     mov  ecx, 32
@@ -76,10 +72,10 @@ public asm methode Init(_){
 
 // $base = 0 (US) oder 1 (Deutsch): stellt das Tastaturlayout um. Andere Werte werden ignoriert.
 prepare $base@Layout
-public asm methode SetLayout(solid base){
+public asm methode SetLayout(keep base){
     cmp  r14, 1
     ja   .Keyboard_SetLayout_done
-    mov  [Keyboard_Layout], r14b
+    mov  [Keyboard_keyboardPri8+0], r14b
     mov  [0x4C11], r14b             ; merken: ein danach gestartetes Programm (ibyt_app) uebernimmt es in Init
 .Keyboard_SetLayout_done:
     ret
@@ -129,7 +125,7 @@ public asm methode Reboot(_){
 // Carry = 1: $base = Zeichen (1..255, CP437) oder Sondertaste (ab 256, KB_...). Carry = 0: nichts gedrueckt.
 // Loslassen, Shift, Strg, Alt und unbekannte Tasten liefern kein Zeichen (die Methode liest dann weiter).
 // Verändert: rax, rcx, rdx, rsi, rdi, r11.
-public asm methode TryKey(_, focus base){
+public asm methode TryKey(_, focus base, item, admin){
 .Keyboard_TryKey_next:
     mov  eax, [0x4C58]              ; USB-Tastatur (Usb.KeyStart): Scancodes im Ring bei 0x4C60 (Kopf 0x4C58, Ende 0x4C5C)
     cmp  eax, [0x4C5C]
@@ -149,15 +145,21 @@ public asm methode TryKey(_, focus base){
     jz   .Keyboard_TryKey_none
     test al, 0x20                   ; Bit 5: Byte kommt von der Maus
     jz   .Keyboard_TryKey_keyboard
+    inc  qword [Keyboard_keyboardStat+0]
     in   al, 0x60
     jmp  .Keyboard_TryKey_next
 .Keyboard_TryKey_keyboard:
     in   al, 0x60
 .Keyboard_TryKey_gotbyte:
     movzx eax, al
-    cmp  byte [Keyboard_Skip], 0
+    movzx ecx, byte [Keyboard_keyboardPri8+7]
+    mov  [Keyboard_RawBuf + rcx], al
+    inc  ecx
+    and  ecx, 7
+    mov  [Keyboard_keyboardPri8+7], cl
+    cmp  byte [Keyboard_keyboardPri8+6], 0
     je   .Keyboard_TryKey_noskip
-    dec  byte [Keyboard_Skip]
+    dec  byte [Keyboard_keyboardPri8+6]
     jmp  .Keyboard_TryKey_next
 .Keyboard_TryKey_noskip:
     cmp  eax, 0xE0
@@ -168,8 +170,8 @@ public asm methode TryKey(_, focus base){
     and  ecx, 0x7F                  ; ecx = Taste
     mov  edx, eax
     shr  edx, 7                     ; edx = 1 beim Loslassen
-    movzx esi, byte [Keyboard_Ext]
-    mov  byte [Keyboard_Ext], 0
+    movzx esi, byte [Keyboard_keyboardPri8+5]
+    mov  byte [Keyboard_keyboardPri8+5], 0
     mov  edi, ecx                   ; Tastenzustand merken (edx = 1 beim Loslassen)
     test esi, esi
     jz   .Keyboard_TryKey_dn
@@ -210,21 +212,21 @@ public asm methode TryKey(_, focus base){
     ret
 .Keyboard_TryKey_table:
 
-    ; ── Zeichen aus der Tabelle: Layout * 384 + (0 normal | 128 Shift | 256 AltGr) ──
-    movzx eax, byte [Keyboard_Layout]
+    ; ── Zeichen aus der Tabelle: keyboardPri8.Layout * 384 + (0 normal | 128 keyboardPri8.Shift | 256 keyboardPri8.AltGr) ──
+    movzx eax, byte [Keyboard_keyboardPri8+0]
     imul eax, eax, 384
     mov  esi, .Keyboard_TryKey_tables
     add  esi, eax
     movzx eax, byte [rsi + rcx]     ; Zeichen ohne Umschalten
-    movzx r11d, byte [Keyboard_Shift]
-    cmp  byte [Keyboard_Caps], 0
+    movzx r11d, byte [Keyboard_keyboardPri8+1]
+    cmp  byte [Keyboard_keyboardPri8+4], 0
     je   .Keyboard_TryKey_nocaps
     lea  edi, [rax - 'a']
     cmp  edi, 25
-    ja   .Keyboard_TryKey_nocaps    ; Caps Lock wirkt nur auf a..z
+    ja   .Keyboard_TryKey_nocaps    ; keyboardPri8.Caps Lock wirkt nur auf a..z
     xor  r11d, 1
 .Keyboard_TryKey_nocaps:
-    cmp  byte [Keyboard_AltGr], 0
+    cmp  byte [Keyboard_keyboardPri8+3], 0
     jne  .Keyboard_TryKey_altgr
     test r11d, r11d
     jz   .Keyboard_TryKey_have
@@ -248,31 +250,31 @@ public asm methode TryKey(_, focus base){
     mov  eax, ecx
     jmp  .Keyboard_TryKey_gotbyte
 .Keyboard_TryKey_shift:
-    mov  [Keyboard_Shift], dl       ; edx = 1 beim Loslassen: Shift aus = 1 -> umdrehen
-    xor  byte [Keyboard_Shift], 1
+    mov  [Keyboard_keyboardPri8+1], dl       ; edx = 1 beim Loslassen: keyboardPri8.Shift aus = 1 -> umdrehen
+    xor  byte [Keyboard_keyboardPri8+1], 1
     jmp  .Keyboard_TryKey_next
 .Keyboard_TryKey_ctrl:
-    mov  [Keyboard_Ctrl], dl
-    xor  byte [Keyboard_Ctrl], 1
+    mov  [Keyboard_keyboardPri8+2], dl
+    xor  byte [Keyboard_keyboardPri8+2], 1
     jmp  .Keyboard_TryKey_next
 .Keyboard_TryKey_caps:
     test edx, edx
     jnz  .Keyboard_TryKey_next
-    xor  byte [Keyboard_Caps], 1    ; Umschalten beim Druecken
+    xor  byte [Keyboard_keyboardPri8+4], 1    ; Umschalten beim Druecken
     jmp  .Keyboard_TryKey_next
 .Keyboard_TryKey_prefix:
-    mov  byte [Keyboard_Ext], 1
+    mov  byte [Keyboard_keyboardPri8+5], 1
     jmp  .Keyboard_TryKey_next
 .Keyboard_TryKey_pause:
-    mov  byte [Keyboard_Skip], 5
+    mov  byte [Keyboard_keyboardPri8+6], 5
     jmp  .Keyboard_TryKey_next
 .Keyboard_TryKey_none:
     clc
     ret
 
-    ; ── erweiterte Tasten (Byte 0xE0 davor): Pfeile, Pos1, Ende, Entf, Bild, rechtes Strg, AltGr ──
+    ; ── erweiterte Tasten (Byte 0xE0 davor): Pfeile, Pos1, Ende, Entf, Bild, rechtes Strg, keyboardPri8.AltGr ──
 .Keyboard_TryKey_extended:
-    cmp  ecx, 0x2A                  ; falsche Shift-Codes, die manche Tastaturen vor Einfg/Pos1... schicken
+    cmp  ecx, 0x2A                  ; falsche keyboardPri8.Shift-Codes, die manche Tastaturen vor Einfg/Pos1... schicken
     je   .Keyboard_TryKey_next
     cmp  ecx, 0x36
     je   .Keyboard_TryKey_next
@@ -317,11 +319,11 @@ public asm methode TryKey(_, focus base){
     je   .Keyboard_TryKey_have
     jmp  .Keyboard_TryKey_next
 .Keyboard_TryKey_altgrkey:
-    mov  [Keyboard_AltGr], dl
-    xor  byte [Keyboard_AltGr], 1
+    mov  [Keyboard_keyboardPri8+3], dl
+    xor  byte [Keyboard_keyboardPri8+3], 1
     jmp  .Keyboard_TryKey_next
 
-    ; ── Tabellen: je Layout 3 x 128 Byte (ohne Umschalten, Shift, AltGr); erzeugt mit tools/gen_keytab.py ──
+    ; ── Tabellen: je keyboardPri8.Layout 3 x 128 Byte (ohne Umschalten, keyboardPri8.Shift, keyboardPri8.AltGr); erzeugt mit tools/gen_keytab.py ──
 .Keyboard_TryKey_tables:
     ; US, ohne Umschalten
     db   0,  27,  49,  50,  51,  52,  53,  54,  55,  56,  57,  48,  45,  61,   8,   9    ; 00
@@ -332,7 +334,7 @@ public asm methode TryKey(_, focus base){
     db  50,  51,  48,  46,   0,   0,  92,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
     db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
     db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
-    ; US, mit Shift
+    ; US, mit keyboardPri8.Shift
     db   0,  27,  33,  64,  35,  36,  37,  94,  38,  42,  40,  41,  95,  43,   8,   9    ; 00
     db  81,  87,  69,  82,  84,  89,  85,  73,  79,  80, 123, 125,  10,   0,  65,  83    ; 10
     db  68,  70,  71,  72,  74,  75,  76,  58,  34, 126,   0, 124,  90,  88,  67,  86    ; 20
@@ -341,7 +343,7 @@ public asm methode TryKey(_, focus base){
     db  50,  51,  48,  46,   0,   0, 124,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
     db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
     db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
-    ; US, mit AltGr
+    ; US, mit keyboardPri8.AltGr
     db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 00
     db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 10
     db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 20
@@ -359,7 +361,7 @@ public asm methode TryKey(_, focus base){
     db  50,  51,  48,  46,   0,   0,  60,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
     db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
     db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
-    ; DE, mit Shift
+    ; DE, mit keyboardPri8.Shift
     db   0,  27,  33,  34,  21,  36,  37,  38,  47,  40,  41,  61,  63,  96,   8,   9    ; 00
     db  81,  87,  69,  82,  84,  90,  85,  73,  79,  80, 154,  42,  10,   0,  65,  83    ; 10
     db  68,  70,  71,  72,  74,  75,  76, 153, 142, 248,   0,  39,  89,  88,  67,  86    ; 20
@@ -368,7 +370,7 @@ public asm methode TryKey(_, focus base){
     db  50,  51,  48,  46,   0,   0,  62,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
     db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
     db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
-    ; DE, mit AltGr
+    ; DE, mit keyboardPri8.AltGr
     db   0,   0,   0, 253,   0,   0,   0,   0, 123,  91,  93, 125,  92,   0,   0,   0    ; 00
     db  64,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 126,   0,   0,   0,   0    ; 10
     db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 20
@@ -383,7 +385,7 @@ public asm methode TryKey(_, focus base){
 // -> Carry = 1: die Taste ist gedrueckt. Der Zustand wird nur nachgefuehrt, wenn TryKey (oder GetKey) laeuft: Schleife ruft TryKey auf.
 // Verändert: rax.
 prepare $base@Scancode
-public asm methode IsDown(solid base){
+public asm methode IsDown(keep base){
     cmp  r14, 255
     ja   .Keyboard_IsDown_no
     lea  rax, [Keyboard_Down]
@@ -405,5 +407,63 @@ public asm methode GetKey(_, focus base){
     pause
     jmp  .Keyboard_GetKey_again
 .Keyboard_GetKey_done:
+    ret
+}
+
+// Raw: Fehlersuche. $base = 0..7: das n-te letzte rohe Tastaturbyte (0 = neuestes); $base = 8: Zahl der verworfenen Maus-Bytes.
+prepare $base@Back
+public asm methode Raw(_, focus base){
+    cmp  r14, 8
+    jb   .Keyboard_Raw_byte
+    mov  r14, [Keyboard_keyboardStat+0]
+    ret
+.Keyboard_Raw_byte:
+    movzx ecx, byte [Keyboard_keyboardPri8+7]
+    dec  ecx
+    sub  ecx, r14d
+    and  ecx, 7
+    movzx r14d, byte [Keyboard_RawBuf + rcx]
+    ret
+}
+
+// RawNext: Fehlersuche, holt das naechste rohe Byte der Tastatur ohne jede Auswertung (kein Shift, kein Zeichen, keine Prefix-Behandlung).
+// Quelle wie TryKey: zuerst der USB-Ring, dann der PS/2-Controller. Carry = 1: $base = Byte, $counter = 1 wenn es vom Maus-Kanal (Touchpad) kam, sonst 0.
+// Carry = 0: nichts da. Nicht zusammen mit TryKey benutzen (beide leeren denselben Puffer).
+public asm methode RawNext(_, focus base, focus counter){
+    xor  r12d, r12d
+    mov  eax, [0x4C58]
+    cmp  eax, [0x4C5C]
+    jne  .Keyboard_RawNext_usb
+    mov  rax, [0x4CA0]
+    test rax, rax
+    jz   .Keyboard_RawNext_ps2
+    call rax
+    mov  eax, [0x4C58]
+    cmp  eax, [0x4C5C]
+    jne  .Keyboard_RawNext_usb
+.Keyboard_RawNext_ps2:
+    in   al, 0x64
+    cmp  al, 0xFF
+    je   .Keyboard_RawNext_none
+    test al, 1
+    jz   .Keyboard_RawNext_none
+    test al, 0x20
+    jz   .Keyboard_RawNext_kbd
+    mov  r12d, 1
+.Keyboard_RawNext_kbd:
+    in   al, 0x60
+    movzx r14d, al
+    stc
+    ret
+.Keyboard_RawNext_usb:
+    mov  eax, [0x4C58]
+    movzx r14d, byte [rax + 0x4C60]
+    inc  eax
+    and  eax, 63
+    mov  [0x4C58], eax
+    stc
+    ret
+.Keyboard_RawNext_none:
+    clc
     ret
 }

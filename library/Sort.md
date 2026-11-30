@@ -32,9 +32,10 @@ import <Sort.ibyt>
 public int64 Zahlen[5]: {40, -3, 17, 99, 0}
 
 Start{
-    $pBase: Zahlen
-    $work: 5
-    call Sort.Sort64(solid base, solid work, focus _)
+    $pBase@Numbers: Zahlen
+    $work@Count: 5
+    prepare $base@Numbers, $work@Count
+    call Sort.Sort64(keep base, keep work, focus _, item, admin)     // Zahlen = -3, 0, 17, 40, 99
 }
 ```
 
@@ -42,16 +43,16 @@ Heapsort ist nicht stabil: gleiche Texte können ihre Reihenfolge tauschen. `Sea
 
 ## Methoden
 
-### `Sort.Sort64(solid base, solid work, focus _)`
+### `Sort.Sort64(keep base, keep work, focus _, item, admin)`
 
 *asm-Methode*
 
 ```text
 Sort64: sortiert $work Zahlen ab $base aufsteigend (vorzeichenbehaftet).
-Beispiel:  prepare $pBase: Zahlen, $work: 100 call Sort.Sort64(solid base, solid work, focus _)
+Beispiel:  prepare $pBase: Zahlen, $work: 100 call Sort.Sort64(keep base, keep work, focus _, item, admin)
 ```
 
-### `Sort.Reverse64(solid base, solid work, focus _)`
+### `Sort.Reverse64(keep base, keep work, focus _, item)`
 
 *asm-Methode*
 
@@ -59,7 +60,7 @@ Beispiel:  prepare $pBase: Zahlen, $work: 100 call Sort.Sort64(solid base, solid
 Reverse64: dreht die Reihenfolge von $work Zahlen ab $base um (zusammen mit Sort64 ergibt das absteigend).
 ```
 
-### `Sort.Search64(solid base, solid work, solid value, focus counter, focus _)`
+### `Sort.Search64(keep base, keep work, keep value, focus counter, focus _, item)`
 
 *asm-Methode*
 
@@ -68,17 +69,17 @@ Search64: binäre Suche nach der Zahl $value in $work sortierten Zahlen ab $base
 carry = 1: gefunden, $counter = Index. carry = 0: nicht da, $counter = Index, an dem sie einzusortieren wäre (0 bis $work).
 ```
 
-### `Sort.SortRecords(solid base, solid work, solid value, focus _)`
+### `Sort.SortRecords(keep base, keep work, keep value, focus _, item, keep admin)`
 
 *asm-Methode*
 
 ```text
 SortRecords: sortiert $work Sätze zu je $value Byte ab $base nach dem Text am Satzanfang (0-terminiert, nach Bytewerten).
 Der Satz darf hinter dem Text beliebige Daten tragen; sie wandern mit. Der Text muss in die Satzlänge passen (samt 0-Byte).
-Beispiel:  prepare $pBase: Namen, $work: 12, $value: 32 call Sort.SortRecords(solid base, solid work, solid value, focus _)
+Beispiel:  prepare $pBase: Namen, $work: 12, $value: 32 call Sort.SortRecords(keep base, keep work, keep value, focus _, item, keep admin)
 ```
 
-### `Sort.SearchRecords(solid base, solid temp, solid work, solid value, focus counter, focus _)`
+### `Sort.SearchRecords(keep base, keep temp, keep work, keep value, focus counter, focus _, admin)`
 
 *asm-Methode*
 

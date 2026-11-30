@@ -19,7 +19,7 @@ RawOn und RawOff immer aus demselben Modul aufrufen.
 
 ## Methoden
 
-### `Console.Clear(base)`
+### `Console.Clear(base, item, admin)`
 
 *Methode*
 
@@ -27,13 +27,15 @@ RawOn und RawOff immer aus demselben Modul aufrufen.
 Löscht den gesamten Bildschirm und setzt den Cursor oben links.
 ```
 
-### `Console.SetCursor(base, solid temp, work, index, slot)`
+### `Console.SetCursor(base, keep temp, work, index, slot, item, admin)`
 
 *Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+SetCursor: setzt den Cursor auf Spalte $base und Zeile $temp (die obere linke Ecke ist 0, 0).
+```
 
-### `Console.Sleep`
+### `Console.Sleep(keep base, item, admin)`
 
 *asm-Methode*
 
@@ -41,7 +43,7 @@ Löscht den gesamten Bildschirm und setzt den Cursor oben links.
 in: r14 = Millisekunden
 ```
 
-### `Console.RawOn`
+### `Console.RawOn(_, item, admin)`
 
 *asm-Methode*
 
@@ -51,7 +53,7 @@ out: Carry = 1 ok, Carry = 0 (stdin ist kein Terminal)
 verändert: rax, rcx, rdx, rsi, rdi, r11
 ```
 
-### `Console.RawOff`
+### `Console.RawOff(_, item, admin)`
 
 *asm-Methode*
 
@@ -60,7 +62,7 @@ Terminal wiederherstellen. IMMER am Programmende aufrufen!
 verändert: rax, rcx, rdx, rsi, rdi, r11
 ```
 
-### `Console.GetKey`
+### `Console.GetKey(focus base, item, admin)`
 
 *asm-Methode*
 
@@ -71,7 +73,7 @@ out: Carry = 1 -> Taste in r14 ($base), Carry = 0 -> keine Taste
 verändert: rax, rcx, rdx, rsi, rdi, r11, r14
 ```
 
-### `Console.ReadLine(focus base, focus counter)`
+### `Console.ReadLine(focus base, focus counter, item, admin)`
 
 *asm-Methode*
 
@@ -83,19 +85,23 @@ Carry = Zeile gelesen; kein Carry = Ende der Eingabe (Strg+D) oder Fehler
 Eine Zeile ohne Zeilenende am Dateiende zaehlt als Zeile. Laenger als 255 Zeichen: wird in 255er-Stuecke geteilt.
 ```
 
-### `Console.CursorOff`
+### `Console.CursorOff(_, item, admin)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+CursorOff: blendet den Cursor aus.
+```
 
-### `Console.CursorOn`
+### `Console.CursorOn(_, item, admin)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+CursorOn: blendet den Cursor wieder ein.
+```
 
-### `Console.UpdateSize`
+### `Console.UpdateSize(_, item, admin)`
 
 *asm-Methode*
 
@@ -104,7 +110,7 @@ UpdateSize: liest die Größe des Terminals nach Columns und Rows.
 out: carry = 1 ok, carry = 0 (kein Terminal): die Werte bleiben auf 80 x 24
 ```
 
-### `Console.NumberToCharMini(base, counter)`
+### `Console.NumberToCharMini(base, counter, admin)`
 
 *asm-Methode*  ·  Vorbereitung: `prepare rax`
 
@@ -114,7 +120,7 @@ Macht aus der Zahl 100 einen String 1 0 0 also 3 Zeichen
 $þBase Pointer auf String
 ```
 
-### `Console.SetForeground(solid base)`
+### `Console.SetForeground(keep base, admin)`
 
 *asm-Methode*
 
@@ -122,7 +128,7 @@ $þBase Pointer auf String
 SetForeground: stellt die Schriftfarbe ein. $base = Farbe 0..255 (zum Beispiel Color.Red)
 ```
 
-### `Console.SetBackground(solid base)`
+### `Console.SetBackground(keep base, admin)`
 
 *asm-Methode*
 
@@ -130,7 +136,7 @@ SetForeground: stellt die Schriftfarbe ein. $base = Farbe 0..255 (zum Beispiel C
 SetBackground: stellt die Hintergrundfarbe ein. $base = Farbe 0..255
 ```
 
-### `Console.ResetColor`
+### `Console.ResetColor(_, item, admin)`
 
 *asm-Methode*
 
@@ -138,7 +144,7 @@ SetBackground: stellt die Hintergrundfarbe ein. $base = Farbe 0..255
 ResetColor: Standardfarben des Terminals wieder herstellen
 ```
 
-### `Console.AddBuf`
+### `Console.AddBuf(keep base, item)`
 
 *asm-Methode*
 
@@ -149,7 +155,7 @@ verändert: rax, rcx, rdx, rsi, rdi, r11
 Ist der Puffer voll, wird er von selbst geschrieben; auch Texte über 8192 Byte gehen.
 ```
 
-### `Console.AddBufInt`
+### `Console.AddBufInt(keep base, focus unit, item)`
 
 *asm-Methode*
 
@@ -159,7 +165,7 @@ in: r14 ($base) = Zahl. r14 bleibt erhalten.
 verändert: rax, rcx, rdx, rsi, rdi, r9, r11
 ```
 
-### `Console.AddBufChar`
+### `Console.AddBufChar(keep base, item)`
 
 *asm-Methode*
 
@@ -169,7 +175,7 @@ in: r14b ($base) = Zeichen. r14 bleibt erhalten.
 verändert: rax, rcx, rdx, rsi, rdi, r11
 ```
 
-### `Console.SetBuf`
+### `Console.SetBuf(_, item, admin)`
 
 *asm-Methode*
 
@@ -187,9 +193,38 @@ verändert: rax, rcx, rdx, rsi, rdi, r11
   Bei gemischter Nutzung vorher Console.SetBuf aufrufen.
 - Am Programmende immer Console.SetBuf aufrufen, sonst geht der Rest im Puffer verloren.
 - Beispiel (Ausgabe eines Bildes mit vielen kleinen Teilen, ein Syscall statt hunderte):
-      prepare $pBase: "Wert: " call Console.AddBuf()
-      prepare $base: $index call Console.AddBufInt()
-      prepare $base: 10 call Console.AddBufChar()
-      call Console.SetBuf()
+      prepare $pBase: "Wert: " call Console.AddBuf(keep base, item)
+      prepare $base: $index call Console.AddBufInt(keep base, focus unit, item)
+      prepare $base: 10 call Console.AddBufChar(keep base, item)
+      call Console.SetBuf(_, item, admin)
 - ConsoleGfx hat seinen eigenen Zustand und diese Methoden (noch) nicht.
+```
+
+## Beispiel
+
+```
+import <Basic.ibyt>
+import <Console.ibyt>
+
+Start{
+    call Console.Clear(base, item, admin)
+
+    // Cursor auf Spalte 5, Zeile 3
+    $base@Column: 5
+    $temp@Row: 3
+    prepare $base@Column, $temp@Row
+    call Console.SetCursor(base, keep temp, work, index, slot, item, admin)
+
+    // grüner Text, danach die Standardfarben wieder herstellen
+    $base@Color: Console.Color.Green
+    prepare $base@Color
+    call Console.SetForeground(keep base, admin)
+
+    $pBase@Text: "Hallo Terminal"
+    prepare $base@Text
+    call Console.AddBuf(keep base, item)
+    call Console.SetBuf(_, item, admin)
+
+    call Console.ResetColor(_, item, admin)
+}
 ```

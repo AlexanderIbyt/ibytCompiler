@@ -22,7 +22,7 @@ Nicht dabei (brauchen ein Betriebssystem): Open, Close, Read, MakeDir, GetLength
 
 ## Methoden
 
-### `IOBare.FPrint`
+### `IOBare.FPrint(keep base, item)`
 
 *asm-Methode*
 
@@ -30,7 +30,7 @@ Nicht dabei (brauchen ein Betriebssystem): Open, Close, Read, MakeDir, GetLength
 r14 = Pointer auf Text (nullterminiert)
 ```
 
-### `IOBare.FPrintInt`
+### `IOBare.FPrintInt(keep base, focus value, focus unit, item)`
 
 *asm-Methode*
 
@@ -38,7 +38,7 @@ r14 = Pointer auf Text (nullterminiert)
 r14 = Zahl (int64, ohne Vorzeichen), wird als Dezimalzahl geschrieben
 ```
 
-### `IOBare.FPrintChar`
+### `IOBare.FPrintChar(_)`
 
 *asm-Methode*
 
@@ -46,7 +46,7 @@ r14 = Zahl (int64, ohne Vorzeichen), wird als Dezimalzahl geschrieben
 r14b = Zeichen
 ```
 
-### `IOBare.AddBuf`
+### `IOBare.AddBuf(keep base, item, admin)`
 
 *asm-Methode*
 
@@ -57,7 +57,7 @@ Schutz: sind weniger als 1024 Byte frei, wird der Puffer vorher geschrieben (Set
 Dadurch läuft der Puffer nie über; ein SetBuf am Schluss vor Close bleibt Pflicht.
 ```
 
-### `IOBare.AddBufInt`
+### `IOBare.AddBufInt(keep base, focus unit, admin)`
 
 *asm-Methode*
 
@@ -65,15 +65,40 @@ Dadurch läuft der Puffer nie über; ein SetBuf am Schluss vor Close bleibt Pfli
 r14 = Zahl (int64), wird als Dezimalstring in FileBuffer geschrieben
 ```
 
-### `IOBare.AddBufChar`
+### `IOBare.AddBufChar(keep base, item, admin)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+AddBufChar: hängt das Zeichen $base (unterstes Byte) an den Ausgabepuffer. $base bleibt erhalten.
+```
 
-### `IOBare.SetBuf`
+### `IOBare.SetBuf(_, item)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+SetBuf: schreibt den gesammelten Text des Puffers aus und leert ihn. Ohne Inhalt passiert nichts.
+```
 
+## Beispiel
+
+```
+ibyt_bare
+import <BasicBare.ibyt>
+import <IOBare.ibyt>
+
+Start{
+    // Text und Zahl in den Puffer sammeln, am Ende mit einem Aufruf ausgeben
+    $pBase@Text: "Wert: "
+    prepare $base@Text
+    call IOBare.AddBuf(keep base, item, admin)
+    $base@Number: 1234
+    prepare $base@Number
+    call IOBare.AddBufInt(keep base, focus unit, admin)
+    $base@Char: 10
+    prepare $base@Char
+    call IOBare.AddBufChar(keep base, item, admin)
+    call IOBare.SetBuf(_, item)
+}
+```

@@ -36,14 +36,20 @@ import <Basic.ibyt>
 import <Math.ibyt>
 
 Start{
-    $work: -7
+    $work@Value: -7
+    prepare $work@Value
     call Math.Abs(_, work)
-    prepare $base: _ call Basic.PrintInt()
+    $base@Number: _
+    prepare $base@Number
+    call Basic.PrintInt(keep base, item, admin)          // 7
 
-    $work: 12
-    $value: 30
+    $work@A: 12
+    $value@B: 30
+    prepare $work@A, $value@B
     call Math.Max(_, work, value)
-    prepare $base: _ call Basic.PrintInt()
+    $base@Number: _
+    prepare $base@Number
+    call Basic.PrintInt(keep base, item, admin)          // 30
 }
 ```
 
@@ -51,7 +57,7 @@ Ganzzahl-Methoden bekommen ihre Werte in `$work`, `$value`, `$unit` und liefern 
 
 ## Methoden
 
-### `Math.Pi`
+### `Math.Pi(_)`
 
 *asm-Methode*
 
@@ -59,17 +65,21 @@ Ganzzahl-Methoden bekommen ihre Werte in `$work`, `$value`, `$unit` und liefern 
 Konstanten als Methoden, Ergebnis in xmm0 (eine Zuweisung Float-Variable: Float-Variable gibt es noch nicht)
 ```
 
-### `Math.Tau`
+### `Math.Tau(_)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+Tau: 2 * Pi als Float64 in xmm0.
+```
 
-### `Math.Euler`
+### `Math.Euler(_)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+Euler: die Eulersche Zahl e als Float64 in xmm0.
+```
 
 ### `Math.Abs(_, work)`
 
@@ -127,7 +137,7 @@ Pow: work hoch value (value >= 0), Quadrieren und Multiplizieren
 Gcd: größter gemeinsamer Teiler von work und value (unsigned)
 ```
 
-### `Math.SqrtInt(_, work)`
+### `Math.SqrtInt(_, work, item)`
 
 *asm-Methode*
 
@@ -179,7 +189,9 @@ Schieben und Drehen um eine variable Anzahl (value), die Sprache selbst kennt nu
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+ShiftR: $work logisch nach rechts um $value Bit geschoben (ohne Vorzeichen, links werden Nullen eingefüllt). Ergebnis _.
+```
 
 ### `Math.ShiftSar(_, work, value)`
 
@@ -193,21 +205,27 @@ ShiftSar: arithmetisch nach rechts (Vorzeichen bleibt)
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+RotL: $work um $value Bit nach links rotiert (herausgeschobene Bits kommen rechts wieder hinein). Ergebnis _.
+```
 
 ### `Math.RotR(_, work, value)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+RotR: $work um $value Bit nach rechts rotiert. Ergebnis _.
+```
 
-### `Math.Sqrt`
+### `Math.Sqrt(_)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+Sqrt: Quadratwurzel von xmm0 (Float64). Ergebnis xmm0.
+```
 
-### `Math.Floor`
+### `Math.Floor(_)`
 
 *asm-Methode*
 
@@ -215,7 +233,7 @@ ShiftSar: arithmetisch nach rechts (Vorzeichen bleibt)
 Floor: abrunden (Richtung minus unendlich)
 ```
 
-### `Math.Ceil`
+### `Math.Ceil(_)`
 
 *asm-Methode*
 
@@ -223,7 +241,7 @@ Floor: abrunden (Richtung minus unendlich)
 Ceil: aufrunden
 ```
 
-### `Math.Trunc`
+### `Math.Trunc(_)`
 
 *asm-Methode*
 
@@ -231,7 +249,7 @@ Ceil: aufrunden
 Trunc: Nachkommastellen abschneiden (Richtung 0)
 ```
 
-### `Math.RoundEven`
+### `Math.RoundEven(_)`
 
 *asm-Methode*
 
@@ -239,7 +257,7 @@ Trunc: Nachkommastellen abschneiden (Richtung 0)
 RoundEven: zur nächsten geraden Zahl bei .5 (IEEE-Standard)
 ```
 
-### `Math.Round`
+### `Math.Round(_)`
 
 *asm-Methode*
 
@@ -247,25 +265,31 @@ RoundEven: zur nächsten geraden Zahl bei .5 (IEEE-Standard)
 Round: kaufmännisch, .5 wird von 0 weg gerundet
 ```
 
-### `Math.AbsFl`
+### `Math.AbsFl(_)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+AbsFl: Betrag von xmm0 (Float64). Ergebnis xmm0.
+```
 
-### `Math.MinFl`
-
-*asm-Methode*
-
-*(kein Kommentar im Quelltext)*
-
-### `Math.MaxFl`
+### `Math.MinFl(_)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+MinFl: das kleinere von xmm0 und xmm1 (Float64). Ergebnis xmm0.
+```
 
-### `Math.ClampFl`
+### `Math.MaxFl(_)`
+
+*asm-Methode*
+
+```text
+MaxFl: das größere von xmm0 und xmm1 (Float64). Ergebnis xmm0.
+```
+
+### `Math.ClampFl(_)`
 
 *asm-Methode*
 
@@ -273,7 +297,7 @@ Round: kaufmännisch, .5 wird von 0 weg gerundet
 ClampFl: xmm0 begrenzt auf xmm1 (Minimum) bis xmm2 (Maximum)
 ```
 
-### `Math.SignFl`
+### `Math.SignFl(_)`
 
 *asm-Methode*
 
@@ -281,7 +305,7 @@ ClampFl: xmm0 begrenzt auf xmm1 (Minimum) bis xmm2 (Maximum)
 SignFl: -1.0, 0.0 oder 1.0
 ```
 
-### `Math.Lerp`
+### `Math.Lerp(_)`
 
 *asm-Methode*
 
@@ -305,31 +329,39 @@ ToInt: xmm0 nach _ (Nachkommastellen abgeschnitten)
 ToFloat: work nach xmm0
 ```
 
-### `Math.Sin`
+### `Math.Sin(_)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+Sin: Sinus von xmm0 (Bogenmaß, Float64, x87). Ergebnis xmm0.
+```
 
-### `Math.Cos`
-
-*asm-Methode*
-
-*(kein Kommentar im Quelltext)*
-
-### `Math.Tan`
+### `Math.Cos(_)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+Cos: Kosinus von xmm0 (Bogenmaß, Float64, x87). Ergebnis xmm0.
+```
 
-### `Math.Atan`
+### `Math.Tan(_)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+Tan: Tangens von xmm0 (Bogenmaß, Float64, x87). Ergebnis xmm0.
+```
 
-### `Math.Atan2`
+### `Math.Atan(_)`
+
+*asm-Methode*
+
+```text
+Atan: Arkustangens von xmm0 (Float64, x87). Ergebnis xmm0 im Bogenmaß.
+```
+
+### `Math.Atan2(_)`
 
 *asm-Methode*
 
@@ -337,7 +369,7 @@ ToFloat: work nach xmm0
 Atan2: Winkel von (x = xmm1, y = xmm0), Ergebnis -PI .. PI
 ```
 
-### `Math.Exp2`
+### `Math.Exp2(_)`
 
 *asm-Methode*
 
@@ -345,7 +377,7 @@ Atan2: Winkel von (x = xmm1, y = xmm0), Ergebnis -PI .. PI
 Exp2: 2 hoch xmm0
 ```
 
-### `Math.Exp`
+### `Math.Exp(_)`
 
 *asm-Methode*
 
@@ -353,7 +385,7 @@ Exp2: 2 hoch xmm0
 Exp: e hoch xmm0
 ```
 
-### `Math.Log`
+### `Math.Log(_)`
 
 *asm-Methode*
 
@@ -361,19 +393,23 @@ Exp: e hoch xmm0
 Log: natürlicher Logarithmus
 ```
 
-### `Math.Log2`
+### `Math.Log2(_)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+Log2: Logarithmus zur Basis 2 von xmm0 (Float64, x87). Ergebnis xmm0.
+```
 
-### `Math.Log10`
+### `Math.Log10(_)`
 
 *asm-Methode*
 
-*(kein Kommentar im Quelltext)*
+```text
+Log10: Logarithmus zur Basis 10 von xmm0 (Float64, x87). Ergebnis xmm0.
+```
 
-### `Math.PowFl`
+### `Math.PowFl(_)`
 
 *asm-Methode*
 

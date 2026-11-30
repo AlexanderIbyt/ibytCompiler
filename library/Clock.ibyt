@@ -10,13 +10,8 @@
 
 needs ibyt_bare
 
-private int64 Ticks: 0         // PIT-Takte seit Init
-private int64 LastCnt: 0       // Zaehlerstand beim letzten Lesen
-private int64 SndEnd: 0        // Zeit (ms), zu der der laufende Ton endet; 0 = kein Ton
-private int64 QHead: 0
-private int64 QTail: 0
+private int64 clockPri64{ Ticks: 0, LastCnt: 0, SndEnd: 0, QHead: 0, QTail: 0, RandState: 2685821657736338717 }
 private int64 QBuf[32]         // Paare (Frequenz, Dauer in ms); 16 Plaetze, einer bleibt frei
-private int64 RandState: 0x2545F4914F6CDD1D
 
 // Init: Zaehler stellen (Betriebsart 2, Teiler 65536), Zeit auf 0, Zufall mischen, Lautsprecher aus.
 public asm methode Init(_){
@@ -32,15 +27,15 @@ public asm methode Init(_){
     in   al, 0x40
     mov  ch, al
     movzx ecx, cx
-    mov  [Clock_LastCnt], rcx
-    mov  qword [Clock_Ticks], 0
-    mov  qword [Clock_SndEnd], 0
-    mov  qword [Clock_QHead], 0
-    mov  qword [Clock_QTail], 0
+    mov  [Clock_clockPri64+8], rcx
+    mov  qword [Clock_clockPri64+0], 0
+    mov  qword [Clock_clockPri64+16], 0
+    mov  qword [Clock_clockPri64+24], 0
+    mov  qword [Clock_clockPri64+32], 0
     rdtsc
     shl  rdx, 32
     or   rax, rdx
-    xor  [Clock_RandState], rax
+    xor  [Clock_clockPri64+40], rax
     in   al, 0x61
     and  al, 0xFC
     out  0x61, al
@@ -56,12 +51,12 @@ public asm methode Ms(_){
     in   al, 0x40
     mov  ch, al
     movzx ecx, cx
-    mov  rax, [Clock_LastCnt]
+    mov  rax, [Clock_clockPri64+8]
     sub  eax, ecx
     and  eax, 0xFFFF
-    mov  [Clock_LastCnt], rcx
-    add  rax, [Clock_Ticks]
-    mov  [Clock_Ticks], rax
+    mov  [Clock_clockPri64+8], rcx
+    add  rax, [Clock_clockPri64+0]
+    mov  [Clock_clockPri64+0], rax
     mov  ecx, 1000
     mul  rcx
     mov  ecx, 1193182
@@ -71,8 +66,8 @@ public asm methode Ms(_){
 
 // Rand: $base = n -> $counter = Zahl von 0 bis n-1. Verändert: rax, rcx, rdx, r11.
 prepare $base@Limit
-public asm methode Rand(solid base, focus counter){
-    mov  rax, [Clock_RandState]
+public asm methode Rand(keep base, focus counter){
+    mov  rax, [Clock_clockPri64+40]
     mov  rcx, rax
     shl  rcx, 13
     xor  rax, rcx
@@ -82,7 +77,7 @@ public asm methode Rand(solid base, focus counter){
     mov  rcx, rax
     shl  rcx, 17
     xor  rax, rcx
-    mov  [Clock_RandState], rax
+    mov  [Clock_clockPri64+40], rax
     shr  rax, 11
     xor  edx, edx
     mov  r11, r14
@@ -98,27 +93,27 @@ public asm methode Rand(solid base, focus counter){
 
 // Tone: $base = Frequenz in Hz (0 = Pause), $work = Dauer in ms. Reiht den Ton ein (ist die Warteschlange voll, wird er verworfen).
 prepare $base@Hz, $work@Ms
-public asm methode Tone(solid base, solid work){
-    mov  rax, [Clock_QTail]
+public asm methode Tone(keep base, keep work){
+    mov  rax, [Clock_clockPri64+32]
     lea  rcx, [rax + 1]
     and  ecx, 15
-    cmp  rcx, [Clock_QHead]
+    cmp  rcx, [Clock_clockPri64+24]
     je   .Clock_Tone_full
     shl  rax, 4
     lea  rdx, [Clock_QBuf]
     mov  [rdx + rax], r14
     mov  [rdx + rax + 8], rbx
-    mov  [Clock_QTail], rcx
+    mov  [Clock_clockPri64+32], rcx
 .Clock_Tone_full:
     ret
 }
 
 // Pump: in jeder Spielrunde aufrufen. Beendet abgelaufene Toene und startet den naechsten aus der Warteschlange.
-public asm methode Pump(solid base){
+public asm methode Pump(keep base){
     push r14
     call Clock_Ms
     mov  r11, rax                       ; jetzt
-    mov  rax, [Clock_SndEnd]
+    mov  rax, [Clock_clockPri64+16]
     test rax, rax
     jz   .Clock_Pump_next
     cmp  r11, rax
@@ -126,21 +121,21 @@ public asm methode Pump(solid base){
     in   al, 0x61                       ; Ton zu Ende: Lautsprecher aus
     and  al, 0xFC
     out  0x61, al
-    mov  qword [Clock_SndEnd], 0
+    mov  qword [Clock_clockPri64+16], 0
 .Clock_Pump_next:
-    mov  rax, [Clock_QHead]
-    cmp  rax, [Clock_QTail]
+    mov  rax, [Clock_clockPri64+24]
+    cmp  rax, [Clock_clockPri64+32]
     je   .Clock_Pump_done
     shl  rax, 4
     lea  rdx, [Clock_QBuf]
     mov  rcx, [rdx + rax]               ; Frequenz
     mov  rax, [rdx + rax + 8]           ; Dauer
     add  r11, rax
-    mov  [Clock_SndEnd], r11
-    mov  rax, [Clock_QHead]
+    mov  [Clock_clockPri64+16], r11
+    mov  rax, [Clock_clockPri64+24]
     inc  eax
     and  eax, 15
-    mov  [Clock_QHead], rax
+    mov  [Clock_clockPri64+24], rax
     test rcx, rcx
     jz   .Clock_Pump_done               ; Pause: nur warten
     mov  eax, 1193182
@@ -166,8 +161,8 @@ public asm methode Silence(_){
     in   al, 0x61
     and  al, 0xFC
     out  0x61, al
-    mov  qword [Clock_SndEnd], 0
-    mov  qword [Clock_QHead], 0
-    mov  qword [Clock_QTail], 0
+    mov  qword [Clock_clockPri64+16], 0
+    mov  qword [Clock_clockPri64+24], 0
+    mov  qword [Clock_clockPri64+32], 0
     ret
 }

@@ -23,9 +23,7 @@ public define SEEK_END:     2
 public define BLKGETSIZE64: 2148012658   // 0x80081272, ioctl: Größe eines Blockgeräts in Byte (int64)
 
 // Zwischenspeicher von ReadFull/WriteFull (die Register werden vom Aufruf überschrieben)
-int64 FullFd: 0
-int64 FullBuf: 0
-int64 FullCount: 0
+public int64 sysPub64{ FullFd: 0, FullBuf: 0, FullCount: 0 }
 
 // Open: öffnet eine Datei oder ein Verzeichnis.
 // rdi = Pfad (0-terminiert), prepare rsi = Flags (O_*), rdx = Zugriffsrechte (nur mit O_CREAT, z. B. 420 = 0644)
@@ -397,7 +395,7 @@ public asm methode Listen(_, focus counter){
 // Accept: wartet auf eine Verbindung am Listen-Socket rdi. Ergebnis: $counter = neuer fd.
 // rsi = Puffer (mindestens 28 Byte) für die Adresse des Gegenübers, oder 0. Die Verbindung wird mit SOCK_CLOEXEC angelegt.
 prepare rdi, rsi
-public asm methode Accept(_, focus counter){
+public asm methode Accept(_, focus counter, item){
     push   r10
     sub    rsp, 16
     mov    qword [rsp], 28
@@ -480,7 +478,7 @@ public asm methode Recv(_, focus counter){
 // SendTo: sendet rdx Byte aus rsi über den (UDP-)Socket rdi an die Adresse, auf die $value zeigt.
 // prepare rdx = Anzahl. Die Länge der Adresse folgt aus der Familie (2 = 16 Byte, 10 = 28 Byte).
 prepare $value@Address, rdx, rdi, rsi
-public asm methode SendTo(_, solid value, focus counter){
+public asm methode SendTo(_, keep value, focus counter){
     push   r8
     push   r9
     push   r10
@@ -510,7 +508,7 @@ public asm methode SendTo(_, solid value, focus counter){
 // RecvFrom: empfängt höchstens rdx Byte vom (UDP-)Socket rdi in rsi; die Absenderadresse kommt nach $value (mindestens 28 Byte, oder 0).
 // prepare rdx = Anzahl. Ergebnis: $counter = empfangene Bytes.
 prepare $value@Address, rdx, rdi, rsi
-public asm methode RecvFrom(_, solid value, focus counter){
+public asm methode RecvFrom(_, keep value, focus counter){
     push   r8
     push   r9
     push   r10
@@ -543,7 +541,7 @@ public asm methode RecvFrom(_, solid value, focus counter){
 // SetSockOpt: setzt eine Option am Socket rdi. base zeigt auf den Wert (4 Byte; bei Option 20/21 SO_RCVTIMEO/SO_SNDTIMEO 16 Byte timeval).
 // prepare rsi = Ebene (1 = SOL_SOCKET, 6 = TCP, 41 = IPv6), rdx = Option (2 SO_REUSEADDR, 20 SO_RCVTIMEO, 21 SO_SNDTIMEO, TCP 1 = TCP_NODELAY, IPv6 26 = V6ONLY).
 prepare $base@Value, rsi, rdx, rdi
-public asm methode SetSockOpt(_, solid base, focus counter){
+public asm methode SetSockOpt(_, keep base, focus counter, item){
     push   r8
     push   r10
     mov    r10, r14
@@ -633,7 +631,7 @@ public asm methode Poll(_, focus counter){
 
 // Exit: beendet das Programm mit dem Rückgabewert $base (0 = ok). Das ibyt-Wort `exit` liefert immer 0.
 prepare $base@Code
-public asm methode Exit(solid base){
+public asm methode Exit(keep base, admin){
     mov    edi, r14d
     mov    eax, 231
     syscall
@@ -644,7 +642,7 @@ public asm methode Exit(solid base){
 // $base = Pfad, $temp = Puffer, $work = Puffergröße (mindestens 2; das Ende bekommt eine 0, es werden höchstens work - 1 Byte gelesen).
 // Ergebnis: carry = 1: $counter = gelesene Bytes, Puffer 0-terminiert.  carry = 0: $counter = errno.
 prepare $base@Path, $temp@Buffer, $work@Size
-public methode ReadFile(_, base, temp, work, counter){
+public methode ReadFile(_, base, temp, work, focus counter){
     prepare 0, 0, $base
     call Open(_, focus counter)
     goto_flag not_carry Fail
@@ -678,18 +676,18 @@ public methode ReadFile(_, base, temp, work, counter){
 // ReadFull: liest bis zu $work Byte aus $base (fd) in den Puffer $temp; wiederholt, bis alles da ist oder die Datei endet.
 // Ergebnis: carry = 1: $counter = gelesene Bytes (kleiner als $work nur am Dateiende).  carry = 0: $counter = errno.
 prepare $base@Fd, $temp@Buffer, $work@Size
-public methode ReadFull(_, base, temp, work, index, counter){
-    FullFd: $base
-    FullBuf: $temp
-    FullCount: $work
+public methode ReadFull(_, base, temp, work, index, focus counter){
+    sysPub64.FullFd: $base
+    sysPub64.FullBuf: $temp
+    sysPub64.FullCount: $work
     $index: 0
 
-    ->Loop
-		compare($index >= FullCount) goto_true Done
-		$base: FullFd
-		$temp: FullBuf
+    ->Loop->
+		compare($index >= sysPub64.FullCount) goto_true Done
+		$base: sysPub64.FullFd
+		$temp: sysPub64.FullBuf
 		$temp +: $index
-		$work: FullCount
+		$work: sysPub64.FullCount
 		$work -: $index
 		
 		prepare $work, $base, $temp
@@ -708,45 +706,43 @@ public methode ReadFull(_, base, temp, work, index, counter){
     	unset_carry
 }
 
-public codeblock ReadFull_Inline(_, base, temp, work, index, counter){
+public codeblock ReadFull_Inline(_, base, temp, work, index, focus counter){
     $index: 0
-    
-    ->Loop
-		compare($index >= $work) goto_true Done
-		$temp +: $index          // temp zeigt jetzt auf buf+index
-		$work -: $index          // work = noch zu lesen
-		prepare $work, $base, $temp
-		inline Read_Inline(_, focus counter)
-		goto_flag not_carry Fail
-		compare($counter = 0) goto_true Done
-		$index +: $counter
-		goto Loop↑
-    
+    compare($work = 0) goto_true Done
+    ->Loop->
+        prepare $work, $base, $temp
+        inline Read_Inline(_, focus counter)
+        goto_flag not_carry Fail
+        compare($counter = 0) goto_true Done
+        $index +: $counter
+        $temp +: $counter
+        $work -: $counter
+        goto_flag not_zero Loop↑
     ->Done
-    	$counter: $index
-    	set_carry
-    	end
+        $counter: $index
+        set_carry
+        end
 
     ->Fail
-    	unset_carry
+        unset_carry
 }
 
 // WriteFull: schreibt genau $work Byte aus dem Puffer $temp in $base (fd).
 // Ergebnis: carry = 1: $counter = $work.  carry = 0: $counter = errno (5 = EIO, wenn der Datenträger nichts mehr annimmt).
 prepare $base@Fd, $temp@Buffer, $work@Size
 public methode WriteFull(_, base, temp, work, index, counter){
-    FullFd: $base
-    FullBuf: $temp
-    FullCount: $work
+    sysPub64.FullFd: $base
+    sysPub64.FullBuf: $temp
+    sysPub64.FullCount: $work
     $index: 0
 
-    ->Loop
-        compare($index >= FullCount) goto_true Done
+    ->Loop->
+        compare($index >= sysPub64.FullCount) goto_true Done
         
-        $base: FullFd
-        $temp: FullBuf
+        $base: sysPub64.FullFd
+        $temp: sysPub64.FullBuf
         $temp +: $index
-        $work: FullCount
+        $work: sysPub64.FullCount
         $work -: $index
         
         prepare $work, $base, $temp

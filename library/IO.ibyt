@@ -3,7 +3,7 @@
 // Aufgabe:    Öffnen, Lesen und Schließen einer Datei, Ordner anlegen, Pfad und Dateiname untersuchen.
 //             Dazu die Ausgabe in eine Datei: FPrint* schreiben direkt, AddBuf* sammeln Text in einem Puffer,
 //             SetBuf schreibt den Puffer in die geöffnete Datei.
-// Benutzung:  IO.pFilePath: "./datei.txt"   call IO.GetLength(_)   IO.Flag / IO.Mode setzen   call IO.Open(_)
+// Benutzung:  IO.pFilePath: "./datei.txt"   call IO.GetLength(_)   IO.Flag / IO.Mode setzen   call IO.Open(_, item, admin)
 //             IO.Source = eingelesener Inhalt (0-terminiert, höchstens MAX_BYTES). Open, Read: Carry = Fehler.
 // Hinweise:   MAX_BYTES ist die größte Datei, die der Compiler als Quelltext einliest.
 //             Die Methoden sind asm-Methoden: sie ändern nur ihre dokumentierten Register.
@@ -20,77 +20,75 @@ public enum SeekMode {
     SeekEnd
 }
 
-public define MAX_BYTES: 2_000_000
+public define MAX_BYTES: 4_000_000
 
 // Interne Daten
-public pointer byte pFilePath
-public byte FilePathLength: 0
+public int64 ioPub64{ FilePathAdr, Position: 0, InversePosition: 8192 }
+public byte ioPub8{ FilePathLength: 0, FileNameLength: 0, CleanPathLength: 0 }
 public byte FileName[32]
-public byte FileNameLength: 0
 public byte Source[MAX_BYTES]	// mit 0 terminiert und +1 mehr 
-public int32 I32r: 0
-public int32 FileDescriptor: 0
+public int32 ioPub32{ I32r: 0, FileDescriptor: 0, Flag: 0, Mode: 0 }
 public byte CleanPath[64]
-public byte CleanPathLength: 0
-public int32 Flag: 0
-public int32 Mode: 0
 // IO.Open & IO.Read - CarryFlag wird gesetzt bei Fehler
 
 // Interne Puffer
 private byte CharBuffer[1]   // FPrintChar
 private byte NumBuffer[24]   // FPrintInt: bis 20 Ziffern (int64) + Null-Byte
 private byte FileBuffer[8192]
-public int64 Position: 0
-public int64 InversePosition: 8192
 
-public asm methode Open(_){
+// Open: öffnet die Datei, deren Pfad in IO.ioPub64.FilePathAdr steht, mit den Flags IO.ioPub32.Flag und den Rechten IO.ioPub32.Mode (Rechte nur mit O_CREAT).
+// Flags: 0 = lesen, 577 = schreiben + anlegen + leeren. Rechte: 420 = 0644. Carry = 1: Fehler. Sonst steht der fd in IO.ioPub32.FileDescriptor.
+public asm methode Open(_, item, admin){
     mov  rax, 2
-    mov  rdi, [IO_pFilePath]
-    mov  esi, [IO_Flag]
-    mov  edx, [IO_Mode]
+    mov  rdi, [IO_ioPub64+0]
+    mov  esi, [IO_ioPub32+8]
+    mov  edx, [IO_ioPub32+12]
     syscall
-    mov  dword [IO_FileDescriptor], eax
+    mov  dword [IO_ioPub32+4], eax
     mov  rcx, 0xFFFFF000
     cmp  rax, rcx
     ja   .IO_Open_Error
     clc           
     ret
 .IO_Open_Error:
-    mov  dword [IO_FileDescriptor], 0xFFFFFFFF
+    mov  dword [IO_ioPub32+4], 0xFFFFFFFF
     stc
     ret
 }
 
+// Open2: wie Open, aber der Pfad (0-terminiert) kommt in $base statt aus FilePathAdr.
 prepare $base@Path
-public asm methode Open2(solid base){
+public asm methode Open2(keep base, item, admin){
     mov  rax, 2
     mov  rdi, r14
-    mov  esi, [IO_Flag]
-    mov  edx, [IO_Mode]
+    mov  esi, [IO_ioPub32+8]
+    mov  edx, [IO_ioPub32+12]
     syscall
-    mov  dword [IO_FileDescriptor], eax
+    mov  dword [IO_ioPub32+4], eax
     mov  rcx, 0xFFFFF000
     cmp  rax, rcx
     ja   .IO_Open_Error
     clc           
     ret
 .IO_Open_Error:
-    mov  dword [IO_FileDescriptor], 0xFFFFFFFF
+    mov  dword [IO_ioPub32+4], 0xFFFFFFFF
     stc
     ret
 }
 
-public asm methode Close(_){
+// Close: schließt die mit Open geöffnete Datei.
+public asm methode Close(_, admin){
     mov  eax, 3
-    mov  edi, dword [IO_FileDescriptor]
+    mov  edi, dword [IO_ioPub32+4]
     syscall
-    mov  dword [IO_FileDescriptor], 0
+    mov  dword [IO_ioPub32+4], 0
     ret
 }
 
-public asm methode Read(_){
+// Read: liest die geöffnete Datei (höchstens MAX_BYTES) nach IO.Source und hängt eine 0 an. IO.ioPub32.I32r = Zahl der gelesenen Bytes. Carry = 1: Fehler.
+public asm methode Read(_, item, admin){
     mov  rax, 0
-    mov  edi, dword [IO_FileDescriptor]
+    mov  edi, dword [IO_ioPub32+4]
     lea  rsi, [IO_Source]
     mov  rdx, 2000000
     syscall
@@ -101,7 +99,7 @@ public asm methode Read(_){
 	ja   .IO_Read_Error
 
     ; Gelesene Bytes speichern
-    mov  dword [IO_I32r], eax
+    mov  dword [IO_ioPub32+0], eax
 
     ; Null-Byte setzen
     movsxd rcx, eax
@@ -111,33 +109,34 @@ public asm methode Read(_){
     ret
 
 .IO_Read_Error:
-    mov  dword [IO_I32r], 0
+    mov  dword [IO_ioPub32+0], 0
     stc
     ret
 }
 
 // Voraussetzung: IO.þFilePath zeigt auf den Verzeichnisnamen
 // IO.þFilePath: "Debug"
-//    call IO.MakeDir(_)          // Verzeichnis anlegen (falls nicht vorhanden)
-public asm methode MakeDir(_){
+//    call IO.MakeDir(_, item, admin)          // Verzeichnis anlegen (falls nicht vorhanden)
+public asm methode MakeDir(_, item, admin){
     mov rax, 83
-    mov rdi, [IO_pFilePath]
+    mov rdi, [IO_ioPub64+0]
     mov rsi, 0755o
     syscall
     ret
 }
 
 
+// GetLength: zählt die Zeichen des Pfads in IO.ioPub64.FilePathAdr bis zur 0 und legt das Ergebnis in IO.ioPub8.FilePathLength ab.
 public asm methode GetLength(_){
-    mov byte [IO_FilePathLength], 0
+    mov byte [IO_ioPub8+0], 0
  .LIO_GetLength_Loop:
-    mov  rax, [IO_pFilePath]
-    movzx rcx, byte [IO_FilePathLength]
+    mov  rax, [IO_ioPub64+0]
+    movzx rcx, byte [IO_ioPub8+0]
     add  rax, rcx
     movzx rax, byte [rax]
     cmp  rax, 0
     je  .LIO_GetLength_Done
-    inc byte [IO_FilePathLength]
+    inc byte [IO_ioPub8+0]
     jmp  .LIO_GetLength_Loop
  .LIO_GetLength_Done:
     ret
@@ -150,8 +149,8 @@ public asm methode GetLength(_){
 // Vorher muss Datei eingelesen werden
 // Oder þFilePath vorher definieren
 prepare $base@Ending
-public asm methode CheckEndsWith(_, solid base, unit){
-    mov r11,  [IO_pFilePath]
+public asm methode CheckEndsWith(_, keep base, unit){
+    mov r11,  [IO_ioPub64+0]
     xor rcx, rcx
 
 .CheckEnds_lenloop:
@@ -197,8 +196,9 @@ public asm methode CheckEndsWith(_, solid base, unit){
 }
 
 
+// GetFileName: zerlegt den Pfad in IO.ioPub64.FilePathAdr: der Dateiname kommt nach IO.FileName (Länge in IO.ioPub8.FileNameLength), der Ordnerteil nach IO.CleanPath.
 public asm methode GetFileName(_, slot, value, unit){
-    mov r8,  [IO_pFilePath]
+    mov r8,  [IO_ioPub64+0]
     lea r10, [IO_FileName]
     lea r11,  [IO_CleanPath]
     xor rcx, rcx
@@ -229,7 +229,7 @@ public asm methode GetFileName(_, slot, value, unit){
 
 .CleanPath_done:
     mov byte [r11 + rdx], 0
-    mov byte [IO_CleanPathLength], dl
+    mov byte [IO_ioPub8+2], dl
     xor rcx, rcx
 
 .Copy_loop:
@@ -247,7 +247,7 @@ public asm methode GetFileName(_, slot, value, unit){
 
 .Copy_done:
     mov byte [r10 + rcx], 0
-    mov byte [IO_FileNameLength], cl
+    mov byte [IO_ioPub8+1], cl
     ret
 }
 
@@ -263,7 +263,7 @@ public asm methode GetFileName(_, slot, value, unit){
 
 // r14 = Pointer auf Text (nullterminiert)
 prepare $base@Text
-public asm methode FPrint(solid base){
+public asm methode FPrint(keep base, item, admin){
     xor rcx, rcx
     .FPrint_len:
     cmp byte [r14 + rcx], 0
@@ -274,7 +274,7 @@ public asm methode FPrint(solid base){
     test rcx, rcx
     jz .FPrint_done
     mov rax, 1
-    mov rdi, [IO_FileDescriptor]
+    mov rdi, [IO_ioPub32+4]
     mov rsi, r14
     mov rdx, rcx
     syscall
@@ -284,10 +284,10 @@ public asm methode FPrint(solid base){
 
 // r14 = Zahl (int64, ohne Vorzeichen), wird als Dezimalzahl geschrieben
 prepare $base@Number
-public asm methode FPrintInt(solid base, focus value, focus unit){
+public asm methode FPrintInt(keep base, focus value, focus unit, item, admin){
     mov rax, r14
     lea r8, [IO_NumBuffer]
-    mov r11, 10
+    mov r11, 0xCCCCCCCCCCCCCCCD
     xor rcx, rcx
     test rax, rax
     jne .FPrintInt_divide
@@ -296,10 +296,15 @@ public asm methode FPrintInt(solid base, focus value, focus unit){
     mov rcx, 1
     jmp .FPrintInt_write
     .FPrintInt_divide:
-    xor rdx, rdx
-    div r11
-    add dl, '0'
-    push rdx
+    mov  rsi, rax
+    mul  r11
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  rsi, rax
+    add  sil, '0'
+    push rsi
+    mov  rax, rdx
     inc rcx
     test rax, rax
     jnz .FPrintInt_divide
@@ -316,7 +321,7 @@ public asm methode FPrintInt(solid base, focus value, focus unit){
     test rcx, rcx
     jz .FPrintInt_done
     mov rax, 1
-    mov rdi, [IO_FileDescriptor]
+    mov rdi, [IO_ioPub32+4]
     mov rsi, r8
     mov rdx, rcx
     syscall
@@ -326,9 +331,9 @@ public asm methode FPrintInt(solid base, focus value, focus unit){
 
 // r14b = Zeichen
 prepare $base@Char
-public asm methode FPrintChar(solid base){
+public asm methode FPrintChar(keep base, item, admin){
     movzx rax, r14b
-    mov    rdi, [IO_FileDescriptor]
+    mov    rdi, [IO_ioPub32+4]
     lea    rsi, [IO_CharBuffer]
     mov    byte [IO_CharBuffer], al
     mov    rdx, 1
@@ -338,18 +343,108 @@ public asm methode FPrintChar(solid base){
 }
 
 
+// CmpToTest: macht aus der zuletzt geschriebenen Zeile "cmp REG, 0" ein "test REG, REG" (gleiche Flags, kuerzer).
+// Nur wenn die Zeile komplett im Puffer steht und genug Platz ist; sonst bleibt alles wie es ist.
+public asm methode CmpToTest(item, admin){
+    mov  rcx, [IO_ioPub64+8]
+    cmp  rcx, 32
+    jb   .ct_done
+    cmp  qword [IO_ioPub64+16], 64
+    jb   .ct_done
+    lea  rsi, [IO_FileBuffer]
+    add  rsi, rcx
+    mov  rdi, rsi
+.ct_trim:
+    cmp  byte [rsi-1], 10
+    jne  .ct_tail
+    dec  rsi
+    jmp  .ct_trim
+.ct_tail:
+    cmp  byte [rsi-1], '0'
+    jne  .ct_done
+    cmp  word [rsi-3], 0x202C
+    jne  .ct_done
+    lea  rdx, [rsi-3]
+    mov  rax, rdx
+.ct_reg:
+    movzx ecx, byte [rax-1]
+    cmp  cl, '0'
+    jb   .ct_regend
+    cmp  cl, '9'
+    jbe  .ct_regnext
+    cmp  cl, 'a'
+    jb   .ct_regend
+    cmp  cl, 'z'
+    ja   .ct_regend
+.ct_regnext:
+    dec  rax
+    jmp  .ct_reg
+.ct_regend:
+    mov  rcx, rdx
+    sub  rcx, rax
+    cmp  rcx, 2
+    jb   .ct_done
+    cmp  rcx, 4
+    ja   .ct_done
+    cmp  dword [rax-4], 0x20706D63
+    jne  .ct_done
+    sub  rdi, rsi
+    mov  r11, rdi
+    mov  edx, dword [rax]
+    lea  rdi, [rax-4]
+    mov  rax, rcx
+    mov  dword [rdi], 0x74736574
+    mov  byte [rdi+4], ' '
+    add  rdi, 5
+    mov  esi, edx
+.ct_c1:
+    mov  byte [rdi], sil
+    shr  esi, 8
+    inc  rdi
+    dec  rcx
+    jnz  .ct_c1
+    mov  word [rdi], 0x202C
+    add  rdi, 2
+    mov  esi, edx
+    mov  rcx, rax
+.ct_c2:
+    mov  byte [rdi], sil
+    shr  esi, 8
+    inc  rdi
+    dec  rcx
+    jnz  .ct_c2
+.ct_nl:
+    test r11, r11
+    jz   .ct_fin
+    mov  byte [rdi], 10
+    inc  rdi
+    dec  r11
+    jmp  .ct_nl
+.ct_fin:
+    lea  rax, [IO_FileBuffer]
+    sub  rdi, rax
+    mov  rax, [IO_ioPub64+8]
+    sub  rax, rdi
+    mov  rcx, [IO_ioPub64+16]
+    add  rcx, rax
+    mov  [IO_ioPub64+16], rcx
+    mov  [IO_ioPub64+8], rdi
+.ct_done:
+    ret
+}
+
 // r14 = Pointer auf Text (nullterminiert)
 // Kopiert nach FileBuffer+Position, bis 0-Byte.
 // Schutz: sind weniger als 1024 Byte frei, wird der Puffer vorher geschrieben (SetBuf).
 // Dadurch läuft der Puffer nie über; ein SetBuf am Schluss vor Close bleibt Pflicht.
 prepare $base@Text
-public asm methode AddBuf(solid base){
-    cmp qword [IO_InversePosition], 1024
+public asm methode AddBuf(keep base, item, admin){
+    cmp qword [IO_ioPub64+16], 1024
     jae .AddBuf_room
     call SetBuf
 .AddBuf_room:
     lea rdi, [IO_FileBuffer]
-    mov rsi, [IO_Position]
+    mov rsi, [IO_ioPub64+8]
     add rdi, rsi
     mov rsi, r14
     xor rcx, rcx
@@ -361,45 +456,50 @@ public asm methode AddBuf(solid base){
     inc rcx
     jmp .CopyLoop
 .CopyDone:
-    add qword [IO_Position], rcx
-    mov rax, [IO_InversePosition]
+    add qword [IO_ioPub64+8], rcx
+    mov rax, [IO_ioPub64+16]
     sub rax, rcx
-    mov [IO_InversePosition], rax
+    mov [IO_ioPub64+16], rax
     ret
 }
 
 
 // r14 = Zahl (int64), wird als Dezimalstring in FileBuffer geschrieben
 prepare $base@Number
-public asm methode AddBufInt(solid base, focus unit){
-    cmp qword [IO_InversePosition], 1024
+public asm methode AddBufInt(keep base, focus unit, admin){
+    cmp qword [IO_ioPub64+16], 1024
     jae .AddBufInt_room
     call SetBuf
 .AddBufInt_room:
     mov rax, r14
-    mov r11, 10
+    mov r11, 0xCCCCCCCCCCCCCCCD
     xor rcx, rcx
     test rax, rax
     jne .AddBufInt_divide
 
     lea rdi, [IO_FileBuffer]
-    mov rdx, [IO_Position]
+    mov rdx, [IO_ioPub64+8]
     add rdi, rdx
     mov byte [rdi], '0'
     mov rcx, 1
     jmp .AddBufInt_advance
 
 .AddBufInt_divide:
-    xor rdx, rdx
-    div r11
-    add dl, '0'
-    push rdx
+    mov  r9, rax
+    mul  r11
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  r9, rax
+    add  r9b, '0'
+    push r9
+    mov  rax, rdx
     inc rcx
     test rax, rax
     jnz .AddBufInt_divide
 
     lea rdi, [IO_FileBuffer]
-    mov rdx, [IO_Position]
+    mov rdx, [IO_ioPub64+8]
     add rdi, rdx
     xor r9, r9
 
@@ -412,40 +512,42 @@ public asm methode AddBufInt(solid base, focus unit){
     mov rcx, r9
 
 .AddBufInt_advance:
-    add qword [IO_Position], rcx
-    mov rax, [IO_InversePosition]
+    add qword [IO_ioPub64+8], rcx
+    mov rax, [IO_ioPub64+16]
     sub rax, rcx
-    mov [IO_InversePosition], rax
+    mov [IO_ioPub64+16], rax
     ret
 }
 
+// AddBufChar: hängt das Zeichen $base (unterstes Byte) an den Dateipuffer. Ist er voll, wird er mit SetBuf geschrieben. $base bleibt erhalten.
 prepare $base@Char
-public asm methode AddBufChar(solid base){
-    cmp qword [IO_InversePosition], 1024
+public asm methode AddBufChar(keep base, item, admin){
+    cmp qword [IO_ioPub64+16], 1024
     jae .AddBufChar_room
     call SetBuf
 .AddBufChar_room:
     lea rdi, [IO_FileBuffer]
-    mov rsi, [IO_Position]
+    mov rsi, [IO_ioPub64+8]
     add rdi, rsi
     mov al, r14b
     mov byte [rdi], al
-    inc qword [IO_Position]
-    dec qword [IO_InversePosition]
+    inc qword [IO_ioPub64+8]
+    dec qword [IO_ioPub64+16]
     ret
 }
 
 
-public asm methode SetBuf(_){
-    cmp qword [IO_Position], 0
+// SetBuf: schreibt den gesammelten Text des Puffers in die geöffnete Datei und leert den Puffer. Ohne Inhalt passiert nichts.
+public asm methode SetBuf(_, item, admin){
+    cmp qword [IO_ioPub64+8], 0
     je .SetBuf_done
     mov rax, 1
-    mov rdi, [IO_FileDescriptor]
+    mov rdi, [IO_ioPub32+4]
     lea rsi, [IO_FileBuffer]
-    mov rdx, [IO_Position]
+    mov rdx, [IO_ioPub64+8]
     syscall
-    mov qword [IO_Position], 0
-    mov qword [IO_InversePosition], 8192
+    mov qword [IO_ioPub64+8], 0
+    mov qword [IO_ioPub64+16], 8192
 .SetBuf_done:
     ret
 }

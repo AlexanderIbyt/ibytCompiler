@@ -205,7 +205,7 @@ Bind: bindet den Socket rdi an die Adresse rsi. prepare rdx = Länge der Adresse
 Listen: der Socket rdi nimmt Verbindungen an. prepare rsi = Warteschlange (zum Beispiel 128).
 ```
 
-### `Sys.Accept(_, focus counter)`
+### `Sys.Accept(_, focus counter, item)`
 
 *asm-Methode*  ·  Vorbereitung: `prepare rdi, rsi`
 
@@ -232,7 +232,7 @@ Recv: empfängt höchstens rdx Byte vom Socket rdi in den Puffer rsi.
 prepare rdx = Anzahl. Ergebnis: $counter = empfangene Bytes (0 = Gegenüber hat geschlossen).
 ```
 
-### `Sys.SendTo(_, solid value, focus counter)`
+### `Sys.SendTo(_, keep value, focus counter)`
 
 *asm-Methode*  ·  Vorbereitung: `prepare rdx, rdi, rsi`
 
@@ -241,7 +241,7 @@ SendTo: sendet rdx Byte aus rsi über den (UDP-)Socket rdi an die Adresse, auf d
 prepare rdx = Anzahl. Die Länge der Adresse folgt aus der Familie (2 = 16 Byte, 10 = 28 Byte).
 ```
 
-### `Sys.RecvFrom(_, solid value, focus counter)`
+### `Sys.RecvFrom(_, keep value, focus counter)`
 
 *asm-Methode*  ·  Vorbereitung: `prepare rdx, rdi, rsi`
 
@@ -250,7 +250,7 @@ RecvFrom: empfängt höchstens rdx Byte vom (UDP-)Socket rdi in rsi; die Absende
 prepare rdx = Anzahl. Ergebnis: $counter = empfangene Bytes.
 ```
 
-### `Sys.SetSockOpt(_, solid base, focus counter)`
+### `Sys.SetSockOpt(_, keep base, focus counter, item)`
 
 *asm-Methode*  ·  Vorbereitung: `prepare rsi, rdx, rdi`
 
@@ -284,7 +284,7 @@ Poll: wartet auf Ereignisse. rdi zeigt auf ein Feld von pollfd (je 8 Byte: fd in
 prepare rsi = Anzahl der Einträge, rdx = Wartezeit in Millisekunden (-1 = ewig). Ergebnis: $counter = Anzahl der Einträge mit Ereignis (0 = Zeit abgelaufen).
 ```
 
-### `Sys.Exit(solid base)`
+### `Sys.Exit(keep base, admin)`
 
 *asm-Methode*
 
@@ -292,7 +292,7 @@ prepare rsi = Anzahl der Einträge, rdx = Wartezeit in Millisekunden (-1 = ewig)
 Exit: beendet das Programm mit dem Rückgabewert $base (0 = ok). Das ibyt-Wort `exit` liefert immer 0.
 ```
 
-### `Sys.ReadFile(_, base, temp, work, counter)`
+### `Sys.ReadFile(_, base, temp, work, focus counter)`
 
 *Methode*
 
@@ -302,7 +302,7 @@ $base = Pfad, $temp = Puffer, $work = Puffergröße (mindestens 2; das Ende beko
 Ergebnis: carry = 1: $counter = gelesene Bytes, Puffer 0-terminiert.  carry = 0: $counter = errno.
 ```
 
-### `Sys.ReadFull(_, base, temp, work, index, counter)`
+### `Sys.ReadFull(_, base, temp, work, index, focus counter)`
 
 *Methode*
 
@@ -315,7 +315,10 @@ Ergebnis: carry = 1: $counter = gelesene Bytes (kleiner als $work nur am Dateien
 
 *Codeblock*
 
-*(kein Kommentar im Quelltext)*
+```text
+ReadFull_Inline: wie ReadFull (liest genau $work Byte aus $base nach $temp, wiederholt bei Teillesungen), aber als Inline-Block ohne call/ret.
+Carry = 1: $counter = Anzahl. Carry = 0: Fehler oder Ende der Datei zu früh.
+```
 
 ### `Sys.WriteFull(_, base, temp, work, index, counter)`
 
@@ -326,3 +329,21 @@ WriteFull: schreibt genau $work Byte aus dem Puffer $temp in $base (fd).
 Ergebnis: carry = 1: $counter = $work.  carry = 0: $counter = errno (5 = EIO, wenn der Datenträger nichts mehr annimmt).
 ```
 
+## Beispiel
+
+```
+import <Sys.ibyt>
+
+Start{
+    // 6 Byte auf die Standardausgabe (fd 1) schreiben: rdx = Anzahl, rdi = fd, rsi = Puffer
+    $pBase@Text: "Hallo\n"
+    $work@Count: 6
+    prepare $work@Count, 1, $pBase@Text
+    call Sys.Write(_, focus counter)
+    goto_flag not_carry Fehler
+    exit
+
+    ->Fehler->
+        // $counter = Fehlernummer (errno)
+}
+```

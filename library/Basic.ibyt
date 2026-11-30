@@ -3,12 +3,12 @@
 // Ausgabe:      Print, PrintChar, PrintInt, PrintFl, PrintFlSigned, PrintHex, PrintHexFix, Out, OutLine
 // Text/Bytes:   CopyByteMini, CompareByteMini, GetByteRegion*, CopyByteRegionCount, FillByte
 // Zahlen/Text:  AtoI (Text zu Zahl), ItoA (Zahl zu Text), IsDigit
-// Sonstiges:    Random, HashString*, HashStringHW, GetCoreID; Inline-Varianten als asm codeblock (Name_Inline)
+// Sonstiges:    Random, RandomFast, HashString*, HashStringHW, GetCoreID; Inline-Varianten als asm codeblock (Name_Inline)
 // Konvention:   Carry = Erfolg bzw. gleich bzw. gefunden. Zu jeder Methode siehe Basic.md.
 
 // r11 = Zeiger auf den 0-terminierten String, ohne Steuerzeichen-Uebersetzung (dafuer gibt es Print)
 prepare r11
-public asm methode Out(_){
+public asm methode Out(_, item, admin){
     xor     rcx, rcx
 .OutRax_len:
     cmp     byte [r11 + rcx], 0
@@ -30,9 +30,9 @@ public asm methode Out(_){
 
 
 // r11 = Zeiger auf den Text, rcx = Laenge in Byte: schreibt genau so viele Byte (kein Suchen nach der 0, kleinster Aufruf)
-// Aufruf:  prepare "Hello", 5   call Basic.Put(_)
+// Aufruf:  prepare "Hello", 5   call Basic.Put(_, item, admin)
 prepare r11, rcx
-public asm methode Put(_){
+public asm methode Put(_, item, admin){
     mov     eax, 1
     mov     edi, eax
     mov     rsi, r11
@@ -45,7 +45,7 @@ public asm methode Put(_){
 // r11 = Zeiger auf den 0-terminierten String (wie Out), danach wird ein Zeilenumbruch ausgegeben
 // Keine Steuerzeichen-Übersetzung (dafür gibt es Print)
 prepare r11
-public asm methode OutLine(_){
+public asm methode OutLine(_, item, admin){
     xor  ecx, ecx
 .Basic_OutLine_len:
     cmp  byte [r11 + rcx], 0
@@ -73,7 +73,7 @@ public asm methode OutLine(_){
 // $pBase muss auf einen 0-terminierten String zeigen
 // Escapes (\n \t \r \e \a \\ \xHH) wandelt der Compiler beim Übersetzen des Strings um; Print gibt die Bytes unverändert aus.
 prepare $base@Text
-public asm methode Print(solid base){
+public asm methode Print(keep base, item, admin){
     sub  rsp, 256                   ; Ausgabepuffer auf dem Stack
     xor  ecx, ecx                   ; rcx = Leseposition im String
     xor  edx, edx                   ; rdx = Füllstand des Puffers
@@ -109,7 +109,7 @@ public asm methode Print(solid base){
 
 // $base (r14) = Zeichen (unterstes Byte). r14 bleibt erhalten, verändert: rax, rcx, rdx, rsi, rdi, r11
 prepare $base@Char
-public asm methode PrintChar(solid base){
+public asm methode PrintChar(keep base, item, admin){
     push r14                        ; das Zeichen liegt als unterstes Byte auf dem Stack
     mov  rsi, rsp
     mov  eax, 1
@@ -121,8 +121,10 @@ public asm methode PrintChar(solid base){
 }
 
 
+// PrintInt: schreibt $base als Dezimalzahl mit Vorzeichen auf die Standardausgabe, ohne Zeilenumbruch. $base bleibt erhalten.
+// Beispiel:  $base@Number: -45  prepare $base@Number  call Basic.PrintInt(keep base, item, admin)
 prepare $base@Number
-public asm methode PrintInt(solid base)
+public asm methode PrintInt(keep base, item, admin)
 {
     sub  rsp, 40
     mov  qword [rsp], 0
@@ -139,13 +141,18 @@ public asm methode PrintInt(solid base)
     mov  qword [rsp], 1
     neg  rax
 .Basic_PrintInt_positive:
-    mov  rcx, 10
+    mov  rcx, 0xCCCCCCCCCCCCCCCD            ; Division durch 10 als Multiplikation (div ist 10 bis 30 mal langsamer)
 .Basic_PrintInt_loop:
-    xor  rdx, rdx
-    div  rcx
-    add  dl, '0'
-    mov  [r11], dl
+    mov  rsi, rax
+    mul  rcx
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  rsi, rax
+    add  sil, '0'
+    mov  [r11], sil
     dec  r11
+    mov  rax, rdx
     test rax, rax
     jnz  .Basic_PrintInt_loop
     cmp  qword [rsp], 0
@@ -165,9 +172,9 @@ public asm methode PrintInt(solid base)
 }
 
 // PrintHex: schreibt $base als Hexzahl mit Vorsatz 0x, Großbuchstaben, ohne führende Nullen (0 ergibt 0x0).
-// Beispiel:  prepare $base: 31500 call Basic.PrintHex(solid base)   ergibt   0x7B0C
+// Beispiel:  prepare $base: 31500 call Basic.PrintHex(keep base, item, admin)   ergibt   0x7B0C
 prepare $base@Number
-public asm methode PrintHex(solid base)
+public asm methode PrintHex(keep base, item, admin)
 {
     sub  rsp, 24
     lea  r11, [rsp+23]
@@ -198,9 +205,9 @@ public asm methode PrintHex(solid base)
 }
 
 // PrintHexFix: wie PrintHex, aber mit fester Stellenzahl $work (1 bis 16), vorn mit Nullen aufgefüllt.
-// Zu große Werte werden vorn abgeschnitten. Beispiel:  prepare $base: 31500, $work: 8 call Basic.PrintHexFix(solid base, solid work)   ergibt   0x00007B0C
+// Zu große Werte werden vorn abgeschnitten. Beispiel:  prepare $base: 31500, $work: 8 call Basic.PrintHexFix(keep base, keep work, item, admin)   ergibt   0x00007B0C
 prepare $base@Number, $work@Digits
-public asm methode PrintHexFix(solid base, solid work)
+public asm methode PrintHexFix(keep base, keep work, item, admin)
 {
     sub  rsp, 24
     lea  r11, [rsp+23]
@@ -240,8 +247,10 @@ public asm methode PrintHexFix(solid base, solid work)
 }
 
 
+// PrintFl: gibt eine Festkommazahl aus. $base = Wert (ohne Vorzeichen gelesen), r11 = Nachkommastellen (0..60): der Wert wird durch 10^r11 geteilt.
+// Carry = 1: r11 war größer als 60, nichts wurde ausgegeben. Verändert: rax, rcx, rdx, rsi, rdi, r11.
 prepare $base@Value, r11
-public asm methode PrintFl(_, base){
+public asm methode PrintFl(_, base, item, admin){
     ; in:  r14 = Wert (als unsigned gelesen), r11 = Nachkommastellen (0..60)
     ; out: Bildschirm; Carry = 0 ok, Carry = 1 wenn r11 > 60 (nichts ausgegeben)
     ; verändert: rax, rcx, rdx, rsi, rdi, r11
@@ -282,8 +291,9 @@ public asm methode PrintFl(_, base){
     ret
 }
 
+// PrintFlSigned: wie PrintFl, aber $base wird als Zahl mit Vorzeichen gelesen (bei negativen Werten steht ein '-' davor).
 prepare $base@Value, r11
-public asm methode PrintFlSigned(_, base){
+public asm methode PrintFlSigned(_, base, item, admin){
     ; wie PrintFl, aber r14 wird als vorzeichenbehaftet gelesen
     test r14, r14
     jns  Basic_PrintFl          ; positiv: direkt weiter (Tail-Call)
@@ -303,7 +313,7 @@ public asm methode PrintFlSigned(_, base){
 
 // r14 = Ziel (destination), r15 = Quelle (source), rbx = Länge
 prepare $base@Target, $temp@Source, $work@Length
-public asm methode CopyByteMini(base, solid temp, solid work){  
+public asm methode CopyByteMini(keep base, keep temp, keep work, item, admin){  
     mov rdi, r14
     mov rsi, r15
     mov rcx, rbx
@@ -319,7 +329,7 @@ public asm methode CopyByteMini(base, solid temp, solid work){
 
 // Base Target, Temp Quelle, Counter Counts, work = Zeichen
 prepare $base@Target, $temp@Source, $work@Stop, r11  // Maximal Lesezeichen
-public asm methode GetByteRegion(_, base, solid temp, focus work, focus counter){
+public asm methode GetByteRegion(_, keep base, keep temp, focus work, focus counter, item, admin){
     mov  rsi, r14
     mov  rcx, r11
     mov  rdi, rbx
@@ -347,8 +357,10 @@ public asm methode GetByteRegion(_, base, solid temp, focus work, focus counter)
 
 
 
+// GetByteRegionMulti: kopiert Bytes von $temp (Quelle) nach $base (Ziel), bis eines der Zeichen in $value (Stoppzeichen, 0-terminierter Text) vorkommt, die Quelle endet (0) oder $work Bytes kopiert sind.
+// Ergebnis: $counter = Zahl der kopierten Bytes.
 prepare $base@Target, $temp@Source, $work@MaxLen, $value@StopChars, rcx
-public asm methode GetByteRegionMulti(_, base, solid temp, solid work, solid value, focus counter){
+public asm methode GetByteRegionMulti(_, keep base, keep temp, keep work, keep value, focus counter, item){
     mov  rsi, r14
     xor  r12, r12
 
@@ -389,7 +401,7 @@ public asm methode GetByteRegionMulti(_, base, solid temp, solid work, solid val
 
 // r14 - $þBase , out $result
 prepare $base@Text
-public asm methode HashStringMini(solid base, focus work, focus value)
+public asm methode HashStringMini(keep base, focus work, focus value)
 {
     mov     rbx, 0xcbf29ce484222325
     mov     r8,  r14
@@ -420,7 +432,7 @@ public asm methode HashStringMini(solid base, focus work, focus value)
 // Es gibt zwei Varianten: HashString (call) und HashString_Inline (inline, ohne call/ret)
 // ══════════════════════════════════════════════════════
 prepare $base@Text, $value@Seed
-public asm methode HashString(solid base, focus value)
+public asm methode HashString(keep base, focus value)
 {
     mov     r11, r14
 .HashLoop:
@@ -483,7 +495,7 @@ public asm codeblock HashStringMini_Inline
 // Ergebnis: rax
 // ══════════════════════════════════════════════════════
 prepare $base@Text, $work@Length
-public asm methode HashStringHW(solid base, solid work){
+public asm methode HashStringHW(keep base, keep work){
     xor rax, rax          ; CRC-Startwert
     xor rcx, rcx          ; Byte-Zähler
 
@@ -513,7 +525,7 @@ public asm methode HashStringHW(solid base, solid work){
 
 // r14, $þBase
 prepare $base@Char
-public asm methode IsDigit(solid base){
+public asm methode IsDigit(keep base){
     movzx rax, byte [r14]
     cmp  al, '0'
     jne  .CheckDigit
@@ -543,7 +555,7 @@ public asm methode IsDigit(solid base){
 // Der Unterstrich ist ein Trenner und wird überlesen. Stoppt beim ersten ungültigen Zeichen.
 // $þBase = Text, Ergebnis in $work
 prepare $base@Text
-public asm methode AtoI(_, solid base, focus work){
+public asm methode AtoI(_, keep base, focus work){
     mov r11, r14
     xor  rbx, rbx
     movzx rax, byte [r11]
@@ -616,9 +628,9 @@ public asm methode AtoI(_, solid base, focus work){
 
 
 
-// $þBase 1 solid, $þTemp 2 solid, rbx = Anzahl Vergleich Zeichen solid
+// $þBase 1 keep, $þTemp 2 keep, rbx = Anzahl Vergleich Zeichen keep
 prepare $base@Text1, $temp@Text2, $work@Length
-public asm methode CompareByteMini(solid base, solid temp, solid work){
+public asm methode CompareByteMini(keep base, keep temp, keep work, admin){
     xor  rdx, rdx                   
     .Basic_CompareByteMini_loop:
     cmp  rdx, rbx                  
@@ -649,7 +661,7 @@ public asm methode CompareByteMini(solid base, solid temp, solid work){
 // base = Target, Temp = Source, value = Zeichen, welches gezählt werden soll, work = GesamtLänge Max
 // Counter = Gesamt geschriebene bytes, _ = Anzahl gefundener Zeichen
 prepare $base@Target, $temp@Source, $value@Char, $work@MaxLen
-public asm methode CopyByteRegionCount(solid base, solid temp, solid value, solid work, focus counter, focus _){
+public asm methode CopyByteRegionCount(keep base, keep temp, keep value, keep work, focus counter, focus _){
     xor   eax, eax                  ; Trefferzähler
     xor   r12d, r12d                ; $counter = geschriebene Zeichen
     .CBRCR_loop:
@@ -673,9 +685,12 @@ public asm methode CopyByteRegionCount(solid base, solid temp, solid value, soli
 }
 
 
-// MIN= $base, MAX= $temp
+// Random: echter Hardware-Zufall (rdrand), nicht vorhersagbar. Fuer Schluessel, Tokens, Salz.
+// MIN = $base, MAX = $temp  ->  $counter = Zahl von MIN bis MAX (beide eingeschlossen).
+// Bereich per mul statt div: (x * Bereich) >> 64. MIN = 0 und MAX = 2^64-1 (voller Bereich) geht auch.
+// Veraendert: rax, rdx, r11.
 prepare $base@Min, $temp@Max
-public asm methode Random(solid base, solid temp, focus counter)
+public asm methode Random(keep base, keep temp, focus counter)
 {
     mov     r11, r15
     sub     r11, r14
@@ -683,8 +698,89 @@ public asm methode Random(solid base, solid temp, focus counter)
 .Random_retry:
     rdrand  rax
     jnc     .Random_retry
-    xor     rdx, rdx
-    div     r11
+    mov     rdx, rax
+    test    r11, r11
+    jz      .Random_done
+    mul     r11
+.Random_done:
+    add     rdx, r14
+    mov     r12, rdx
+    ret
+}
+
+// RandomFast: schneller Zufall (xorshift64, etwa 5x schneller als Random), NICHT kryptografisch.
+// MIN = $base, MAX = $temp, $value (r8) = Zustand, bleibt zwischen den Aufrufen erhalten.
+//   $value: 0 beim ersten Aufruf -> Startwert aus dem Zeitzaehler (rdtsc). Eine feste Zahl ergibt immer dieselbe Folge.
+//   $counter = Zahl von MIN bis MAX (beide eingeschlossen).
+// Der Zustand liegt im Register des Aufrufers, nicht im Speicher: jeder Thread und jede power-Einheit hat seinen eigenen.
+// Veraendert: rax, rdx, r11, $value.
+prepare $base@Min, $temp@Max
+public asm methode RandomFast(keep base, keep temp, focus value, focus counter)
+{
+    test    r8, r8
+    jnz     .RandomFast_go
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     r11, 0x9E3779B97F4A7C15
+    imul    r8, rax, 1
+    imul    r8, r11
+    or      r8, 1
+.RandomFast_go:
+    mov     rax, r8
+    shl     rax, 13
+    xor     r8, rax
+    mov     rax, r8
+    shr     rax, 7
+    xor     r8, rax
+    mov     rax, r8
+    shl     rax, 17
+    xor     r8, rax
+    mov     r11, r15
+    sub     r11, r14
+    inc     r11
+    mov     rdx, r8
+    test    r11, r11
+    jz      .RandomFast_done
+    mov     rax, r8
+    mul     r11
+.RandomFast_done:
+    add     rdx, r14
+    mov     r12, rdx
+    ret
+}
+
+// Inline-Variante von RandomFast:  inline Basic.RandomFast_Inline()
+public asm codeblock RandomFast_Inline(_, keep base, keep temp, value, focus counter)
+{
+    test    r8, r8
+    jnz     .RandomFast_go
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     r11, 0x9E3779B97F4A7C15
+    imul    r8, rax, 1
+    imul    r8, r11
+    or      r8, 1
+.RandomFast_go:
+    mov     rax, r8
+    shl     rax, 13
+    xor     r8, rax
+    mov     rax, r8
+    shr     rax, 7
+    xor     r8, rax
+    mov     rax, r8
+    shl     rax, 17
+    xor     r8, rax
+    mov     r11, r15
+    sub     r11, r14
+    inc     r11
+    mov     rdx, r8
+    test    r11, r11
+    jz      .RandomFast_done
+    mov     rax, r8
+    mul     r11
+.RandomFast_done:
     add     rdx, r14
     mov     r12, rdx
     ret
@@ -703,9 +799,9 @@ public asm methode GetCoreID(focus base){
 // FillByte: füllt einen Speicherbereich mit einem Byte (rep stosb).
 // $pBase = Zieladresse, $work = Anzahl Bytes, $value = Füllwert (unterstes Byte)
 // Alle Register bleiben erhalten (rax wird über r11 gesichert, rcx/rdi sind Scratch). Richtungsflag = vorwärts.
-// Beispiel:  prepare $pBase: Puffer, $work: 256, $value: 0 call Basic.FillByte(solid base, solid work, solid value, solid _)
+// Beispiel:  prepare $pBase: Puffer, $work: 256, $value: 0 call Basic.FillByte(keep base, keep work, keep value, keep _, admin)
 prepare $base@Target, $work@Length, $value@Fill
-public asm methode FillByte(solid base, solid work, solid value, solid _){
+public asm methode FillByte(keep base, keep work, keep value, keep _, admin){
     mov  r11, rax                   ; rax sichern
     mov  rdi, r14                   ; Ziel
     mov  rcx, rbx                   ; Anzahl
@@ -719,9 +815,9 @@ public asm methode FillByte(solid base, solid work, solid value, solid _){
 // ItoA: schreibt eine vorzeichenbehaftete 64-Bit-Zahl als Dezimaltext mit abschließender 0.
 // $value = Zahl, $pBase = Zielpuffer (mindestens 21 Byte: '-' + 19 Ziffern + 0), Rückgabe _ = Länge ohne 0.
 // base und value bleiben erhalten. Wert -9223372036854775808 funktioniert.
-// Beispiel:  prepare $pBase: Puffer, $value: -45 call Basic.ItoA(_, solid base, solid value)
+// Beispiel:  prepare $pBase: Puffer, $value: -45 call Basic.ItoA(_, keep base, keep value, item, admin)
 prepare $base@Buffer, $value@Number
-public asm methode ItoA(_, solid base, solid value){
+public asm methode ItoA(_, keep base, keep value, item, admin){
     mov  rsi, r14                   ; rsi = Schreibzeiger
     mov  rax, r8
     test rax, rax
@@ -731,13 +827,18 @@ public asm methode ItoA(_, solid base, solid value){
     neg  rax                        ; INT64_MIN bleibt 0x8000..., div rechnet vorzeichenlos
 .Basic_ItoA_digits_start:
     mov  rdi, rsi                   ; rdi = Anfang der Ziffern
-    mov  r11d, 10
+    mov  rcx, 0xCCCCCCCCCCCCCCCD
 .Basic_ItoA_digits:
-    xor  edx, edx
-    div  r11
-    add  dl, '0'
-    mov  [rsi], dl                  ; Ziffern rückwärts
+    mov  r11, rax
+    mul  rcx
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  r11, rax
+    add  r11b, '0'
+    mov  [rsi], r11b                ; Ziffern rückwärts
     inc  rsi
+    mov  rax, rdx
     test rax, rax
     jnz  .Basic_ItoA_digits
     mov  byte [rsi], 0
@@ -763,7 +864,7 @@ public asm methode ItoA(_, solid base, solid value){
 // aber 16 Byte pro Schritt mit xmm. in: pBase Ziel, pTemp Quelle, work Zeichen, unit Grenze. out: counter = Anzahl.
 // Die Quelle darf bis zu 15 Byte ueber das Ende gelesen werden (Source ist grosszuegig bemessen).
 prepare $base@Target, $temp@Source, $work@Stop, $unit@Limit
-public methode GetByteRegionX(focus _, solid base, solid temp, solid work, focus counter, value, solid unit, xmm10, xmm11, xmm12){
+public methode GetByteRegionX(focus _, keep base, keep temp, keep work, focus counter, value, keep unit, xmm10, xmm11, xmm12){
     byte $xmm10
     byte $xmm11
     byte $xmm12
@@ -771,7 +872,7 @@ public methode GetByteRegionX(focus _, solid base, solid temp, solid work, focus
     $xmm12: 0
     $counter: 0
 
-    ->GBX_Block
+    ->GBX_Block->
         $value: $counter + 16
         compare($value > $unit) goto_true GBX_Tail
         $xmm10: $pTemp[$counter]
@@ -781,7 +882,7 @@ public methode GetByteRegionX(focus _, solid base, solid temp, solid work, focus
         $counter +: 16
         goto GBX_Block
 
-    ->GBX_Tail
+    ->GBX_Tail->
         compare($counter >= $unit) goto_true GBX_Done
         _: $pTemp[$counter]
         compare(_ = 0) goto_true GBX_Done

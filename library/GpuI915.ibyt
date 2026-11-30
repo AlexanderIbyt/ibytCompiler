@@ -10,12 +10,12 @@
 // Speicher auf der Karte heisst "Objekt" und wird ueber eine Nummer (handle) angesprochen. Handles sind nie 0.
 // Alle Methoden haben die volle Registerliste; die Register ausser den angegebenen Ergebnissen sind danach unbestimmt.
 //
-// Benutzen:   call GpuI915.Open(_, base, temp, work, index, counter, slot, value, unit)                              -> $counter = fd
-//             prepare $base: Nr call GpuI915.Param(_, base, temp, work, index, counter, slot, value, unit)                   -> $counter = Wert (0x04 Chip-Kennung, 0x1C Version des Befehlspruefers)
-//             prepare $base: Bytes call GpuI915.Alloc(_, base, temp, work, index, counter, slot, value, unit)                -> $counter = handle
-//             prepare $base: handle, $work: Wert, $index: Offset call GpuI915.Store(_, base, temp, work, index, counter, slot, value, unit)   -> die GPU schreibt $work an Byte $index im Objekt
-//             prepare $base: handle, $temp: Zeiger, $work: Bytes, $index: Offset call GpuI915.Write(_, base, temp, work, index, counter, slot, value, unit) / Read()
-//             prepare $base: handle call GpuI915.Free(_, base, temp, work, index, counter, slot, value, unit)
+// Benutzen:   call GpuI915.Open(_, base, temp, work, index, focus counter, slot, value, unit)                              -> $counter = fd
+//             prepare $base: Nr call GpuI915.Param(_, base, temp, work, index, focus counter, slot, value, unit)                   -> $counter = Wert (0x04 Chip-Kennung, 0x1C Version des Befehlspruefers)
+//             prepare $base: Bytes call GpuI915.Alloc(_, base, temp, work, index, focus counter, slot, value, unit)                -> $counter = handle
+//             prepare $base: handle, $work: Wert, $index: Offset call GpuI915.Store(_, base, temp, work, index, focus counter, slot, value, unit)   -> die GPU schreibt $work an Byte $index im Objekt
+//             prepare $base: handle, $temp: Zeiger, $work: Bytes, $index: Offset call GpuI915.Write(_, base, temp, work, index, focus counter, slot, value, unit) / Read()
+//             prepare $base: handle call GpuI915.Free(_, base, temp, work, index, focus counter, slot, value, unit)
 needs not ibyt_bare
 
 // Die ioctl-Nummern stehen in /usr/include/drm/i915_drm.h und drm.h (DRM_IOCTL_*), hier als Dezimalzahl
@@ -33,10 +33,7 @@ public define PARAM_REVISION:       32
 
 private define BATCH_WORDS:    24          // Laenge des Befehlsstapels in Byte (muss durch 8 teilbar sein)
 
-private int64 Fd: 0
-private int64 IocReq: 0
-private int64 IocArg: 0
-private int64 ParamOut: 0
+private int64 gpuI915Pri64{ Fd: 0, IocReq: 0, IocArg: 0, ParamOut: 0, SavedHandle: 0, SavedValue: 0, SavedOffset: 0, SavedBatch: 0, CmdLen: 0, RelCount: 0, SubCount: 0, SubRing: 0, SubBatch: 0, SubI: 0, SubJ: 0, BlitSrc: 0, BlitDst: 0, BlitW: 0, BlitH: 0, BlitPitch: 0, BlitRop: 0, DataOn: 0, DataLen: 416, MixIn: 0, MixOut: 0, MixRounds: 0, MixR: 0, CompOut: 0, CompSize: 0, CompGroups: 0, CompMode: 0 }
 
 // Strukturen des Kernels, jedes Feld als Qword (zwei 32-Bit-Felder liegen in einem Qword: unten das erste)
 private int64 ArgParam[2]        // { param, Zeiger auf den Wert }
@@ -49,10 +46,6 @@ private int64 ArgObj[14]         // zwei exec_object2 zu je 7 Qwords
 private int64 ArgReloc[4]        // relocation_entry
 private int32 Batch[8]           // der Befehlsstapel fuer die GPU
 
-private int64 SavedHandle: 0
-private int64 SavedValue: 0
-private int64 SavedOffset: 0
-private int64 SavedBatch: 0
 
 // Baukasten und Blitter (siehe unten)
 public define ROP_COPY:   204       // 0xCC  Ziel = Quelle
@@ -67,51 +60,28 @@ private define CMD_MAX:   60        // Wörter im Stapel (ohne Abschluss)
 private define REL_MAX:   8
 
 private int32 Cmd[64]
-private int64 CmdLen: 0
-private int64 RelCount: 0
 private int64 RelH[8]
 private int64 RelDelta[8]
 private int64 RelW[8]
 private int64 RelOff[8]
 private int64 SubHandles[8]
 private int64 SubWrite[8]
-private int64 SubCount: 0
 private int64 SubObj[63]          // bis zu 8 Ziele plus der Stapel, je 7 Qwords
 private int64 SubReloc[32]
-private int64 SubRing: 0
-private int64 SubBatch: 0
-private int64 SubI: 0
-private int64 SubJ: 0
-private int64 BlitSrc: 0
-private int64 BlitDst: 0
-private int64 BlitW: 0
-private int64 BlitH: 0
-private int64 BlitPitch: 0
-private int64 BlitRop: 0
 private int32 Data[576]
 private int32 MixTail[24]            // Zustandsdaten hinter dem Stapel (Byte 512 bis 927): Kernel, Descriptor, Bindungstabelle, Oberflaeche
-private int64 DataOn: 0
-private int64 DataLen: 416
-private int64 MixIn: 0
-private int64 MixOut: 0
-private int64 MixRounds: 0
-private int64 MixR: 0
-private int64 CompOut: 0
-private int64 CompSize: 0
-private int64 CompGroups: 0
-private int64 CompMode: 0
 
 // Ioc: ruft ioctl auf. $base = Anforderung, $temp = Zeiger auf die Struktur.
-private methode Ioc(_, base, temp, work, index, counter, slot, value, unit){
-    IocReq: $base
-    IocArg: $temp
-    $base: Fd
-    prepare IocReq, $base, IocArg
+private methode Ioc(_, base, temp, work, index, focus counter, slot, value, unit){
+    gpuI915Pri64.IocReq: $base
+    gpuI915Pri64.IocArg: $temp
+    $base: gpuI915Pri64.Fd
+    prepare gpuI915Pri64.IocReq, $base, gpuI915Pri64.IocArg
     call Sys.Ioctl(_, focus counter)
 }
 
 // Open: oeffnet die Grafikkarte. Versucht renderD128, renderD129 und card0.
-public methode Open(_, base, temp, work, index, counter, slot, value, unit){
+public methode Open(_, base, temp, work, index, focus counter, slot, value, unit){
     $pBase: "/dev/dri/renderD128"
     prepare 2, 0, $base
     call Sys.Open(_, focus counter)
@@ -128,7 +98,7 @@ public methode Open(_, base, temp, work, index, counter, slot, value, unit){
     goto_flag not_carry Failed
 
         ->Found
-    Fd: $counter
+    gpuI915Pri64.Fd: $counter
     set_carry
     return
 
@@ -137,24 +107,24 @@ public methode Open(_, base, temp, work, index, counter, slot, value, unit){
 }
 
 // Close: schliesst die Karte.
-public methode Close(_, base, temp, work, index, counter, slot, value, unit){
-    $base: Fd
+public methode Close(_, base, temp, work, index, focus counter, slot, value, unit){
+    $base: gpuI915Pri64.Fd
     prepare $base
     call Sys.Close(_, focus counter)
 }
 
 // Param: fragt einen Wert des Treibers. $base = Nummer (PARAM_*). Ergebnis: $counter = Wert.
 prepare $base@Param
-public methode Param(_, base, temp, work, index, counter, slot, value, unit){
-    ParamOut: 0
+public methode Param(_, base, temp, work, index, focus counter, slot, value, unit){
+    gpuI915Pri64.ParamOut: 0
     ArgParam[0]: $base
-    $pTemp: ParamOut
+    $pTemp: gpuI915Pri64.ParamOut
     ArgParam[1]: $temp
     $base: IOCTL_GETPARAM
     $pTemp: ArgParam
-    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+    call Ioc(_, base, temp, work, index, focus counter, slot, value, unit)
     goto_flag not_carry Failed
-    $counter: ParamOut
+    $counter: gpuI915Pri64.ParamOut
     $counter &: 0xFFFFFFFF
     set_carry
     return
@@ -165,12 +135,12 @@ public methode Param(_, base, temp, work, index, counter, slot, value, unit){
 
 // Alloc: legt ein Objekt an. $base = Groesse in Byte (wird auf 4096 aufgerundet). Ergebnis: $counter = handle.
 prepare $base@Size
-public methode Alloc(_, base, temp, work, index, counter, slot, value, unit){
+public methode Alloc(_, base, temp, work, index, focus counter, slot, value, unit){
     ArgCreate[0]: $base
     ArgCreate[1]: 0
     $base: IOCTL_CREATE
     $pTemp: ArgCreate
-    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+    call Ioc(_, base, temp, work, index, focus counter, slot, value, unit)
     goto_flag not_carry Failed
     $counter: ArgCreate[1]
     $counter &: 0xFFFFFFFF
@@ -183,45 +153,45 @@ public methode Alloc(_, base, temp, work, index, counter, slot, value, unit){
 
 // Free: gibt ein Objekt frei. $base = handle.
 prepare $base@Handle
-public methode Free(_, base, temp, work, index, counter, slot, value, unit){
+public methode Free(_, base, temp, work, index, focus counter, slot, value, unit){
     ArgClose[0]: $base
     $base: IOCTL_CLOSE
     $pTemp: ArgClose
-    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+    call Ioc(_, base, temp, work, index, focus counter, slot, value, unit)
 }
 
 // Write: kopiert Bytes von der CPU ins Objekt. $base = handle, $temp = Zeiger auf die Daten, $work = Bytes, $index = Offset im Objekt.
 prepare $base@Handle, $temp@Data, $work@Bytes, $index@Offset
-public methode Write(_, base, temp, work, index, counter, slot, value, unit){
+public methode Write(_, base, temp, work, index, focus counter, slot, value, unit){
     ArgRw[0]: $base
     ArgRw[1]: $index
     ArgRw[2]: $work
     ArgRw[3]: $temp
     $base: IOCTL_PWRITE
     $pTemp: ArgRw
-    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+    call Ioc(_, base, temp, work, index, focus counter, slot, value, unit)
 }
 
 // Read: kopiert Bytes aus dem Objekt zur CPU. $base = handle, $temp = Zeiger auf den Zielpuffer, $work = Bytes, $index = Offset im Objekt.
 prepare $base@Handle, $temp@Target, $work@Bytes, $index@Offset
-public methode Read(_, base, temp, work, index, counter, slot, value, unit){
+public methode Read(_, base, temp, work, index, focus counter, slot, value, unit){
     ArgRw[0]: $base
     ArgRw[1]: $index
     ArgRw[2]: $work
     ArgRw[3]: $temp
     $base: IOCTL_PREAD
     $pTemp: ArgRw
-    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+    call Ioc(_, base, temp, work, index, focus counter, slot, value, unit)
 }
 
 // Wait: wartet, bis die GPU mit dem Objekt fertig ist (hoechstens 2 Sekunden). $base = handle. carry = 0 und $counter = 62 (ETIME): Zeit abgelaufen.
 prepare $base@Handle
-public methode Wait(_, base, temp, work, index, counter, slot, value, unit){
+public methode Wait(_, base, temp, work, index, focus counter, slot, value, unit){
     ArgWait[0]: $base
     ArgWait[1]: 2000000000
     $base: IOCTL_WAIT
     $pTemp: ArgWait
-    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+    call Ioc(_, base, temp, work, index, focus counter, slot, value, unit)
 }
 
 // Store: die GPU schreibt eine 32-Bit-Zahl in ein Objekt.
@@ -229,29 +199,29 @@ public methode Wait(_, base, temp, work, index, counter, slot, value, unit){
 // Ablauf: Befehlsstapel bauen (MI_STORE_DATA_IMM, MI_BATCH_BUFFER_END), ihn als zweites Objekt anlegen, abschicken, warten.
 // Die Adresse im Stapel traegt der Kernel selbst ein (Relocation): wir wissen nicht, wo das Ziel in der Karte liegt.
 prepare $base@Handle, $work@Value, $index@Offset
-public methode Store(_, base, temp, work, index, counter, slot, value, unit){
-    SavedHandle: $base
-    SavedValue: $work
-    SavedOffset: $index
+public methode Store(_, base, temp, work, index, focus counter, slot, value, unit){
+    gpuI915Pri64.SavedHandle: $base
+    gpuI915Pri64.SavedValue: $work
+    gpuI915Pri64.SavedOffset: $index
 
     Batch[0]: 268435458            // 0x10000002 = MI_STORE_DATA_IMM, 4 Woerter, Adresse im Prozessadressraum der Karte
     Batch[1]: 0
     Batch[2]: 0                    // hier traegt der Kernel die Adresse ein
-    Batch[3]: SavedValue
+    Batch[3]: gpuI915Pri64.SavedValue
     Batch[4]: 83886080             // 0x05000000 = MI_BATCH_BUFFER_END
     Batch[5]: 0
 
-    prepare $base: 4096 call Alloc(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 4096 call Alloc(_, base, temp, work, index, focus counter, slot, value, unit)
     goto_flag not_carry Failed
-    SavedBatch: $counter
+    gpuI915Pri64.SavedBatch: $counter
 
-    $base: SavedBatch
+    $base: gpuI915Pri64.SavedBatch
     $pTemp: Batch
-    prepare $base, $temp, $work: BATCH_WORDS, $index: 0 call Write(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base, $temp, $work: BATCH_WORDS, $index: 0 call Write(_, base, temp, work, index, focus counter, slot, value, unit)
     goto_flag not_carry FailFree
 
     // Objekt 0 = das Ziel (wird beschrieben), Objekt 1 = der Befehlsstapel (muss das letzte sein)
-    ArgObj[0]: SavedHandle
+    ArgObj[0]: gpuI915Pri64.SavedHandle
     ArgObj[1]: 0
     ArgObj[2]: 0
     ArgObj[3]: 0
@@ -260,7 +230,7 @@ public methode Store(_, base, temp, work, index, counter, slot, value, unit){
     ArgObj[6]: 0
     $work: 1
     $work <<: 32                   // relocation_count = 1 (obere 32 Bit)
-    $work |: SavedBatch
+    $work |: gpuI915Pri64.SavedBatch
     ArgObj[7]: $work
     $pTemp: ArgReloc
     ArgObj[8]: $temp
@@ -271,9 +241,9 @@ public methode Store(_, base, temp, work, index, counter, slot, value, unit){
     ArgObj[13]: 0
 
     // Relocation: das Ziel (Objekt SavedHandle), Offset im Ziel, die Adresse steht im Stapel bei Byte 8
-    $work: SavedOffset
+    $work: gpuI915Pri64.SavedOffset
     $work <<: 32                   // delta = Offset im Ziel (obere 32 Bit)
-    $work |: SavedHandle
+    $work |: gpuI915Pri64.SavedHandle
     ArgReloc[0]: $work
     ArgReloc[1]: 8
     ArgReloc[2]: 0
@@ -294,19 +264,19 @@ public methode Store(_, base, temp, work, index, counter, slot, value, unit){
 
     $base: IOCTL_EXEC2
     $pTemp: ArgExec
-    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+    call Ioc(_, base, temp, work, index, focus counter, slot, value, unit)
     goto_flag not_carry FailFree
 
-    prepare $base: SavedHandle call Wait(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: gpuI915Pri64.SavedHandle call Wait(_, base, temp, work, index, focus counter, slot, value, unit)
     goto_flag not_carry FailFree
 
-    prepare $base: SavedBatch call Free(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: gpuI915Pri64.SavedBatch call Free(_, base, temp, work, index, focus counter, slot, value, unit)
     set_carry
     return
 
         ->FailFree
     $index: $counter                // Fehlernummer merken
-    prepare $base: SavedBatch call Free(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: gpuI915Pri64.SavedBatch call Free(_, base, temp, work, index, focus counter, slot, value, unit)
     $counter: $index
 
         ->Failed
@@ -324,21 +294,21 @@ public methode Store(_, base, temp, work, index, counter, slot, value, unit){
 
 
 // Begin: fängt einen neuen Stapel an.
-public methode Begin(_, base, temp, work, index, counter, slot, value, unit){
-    CmdLen: 0
-    RelCount: 0
-    DataOn: 0
+public methode Begin(_, base, temp, work, index, focus counter, slot, value, unit){
+    gpuI915Pri64.CmdLen: 0
+    gpuI915Pri64.RelCount: 0
+    gpuI915Pri64.DataOn: 0
     set_carry
 }
 
 // Emit: hängt ein 32-Bit-Wort ($base) an den Stapel. carry = 0 und $counter = 7 (E2BIG), wenn der Stapel voll ist.
 prepare $base@Word
-public methode Emit(_, base, temp, work, index, counter, slot, value, unit){
-    $index: CmdLen
+public methode Emit(_, base, temp, work, index, focus counter, slot, value, unit){
+    $index: gpuI915Pri64.CmdLen
     compare ($index >= CMD_MAX) goto_true Full
     Cmd[$index]: $base
     $index++
-    CmdLen: $index
+    gpuI915Pri64.CmdLen: $index
     set_carry
     return
 
@@ -350,10 +320,10 @@ public methode Emit(_, base, temp, work, index, counter, slot, value, unit){
 // Reloc: hängt ein Wort an, das der Kernel mit der Kartenadresse eines Objekts überschreibt.
 // $base = handle, $temp = Byte-Offset im Objekt, $work = 1 wenn die GPU in das Objekt schreibt, sonst 0.
 prepare $base@Handle, $temp@Offset, $work@Write
-public methode Reloc(_, base, temp, work, index, counter, slot, value, unit){
-    $index: RelCount
+public methode Reloc(_, base, temp, work, index, focus counter, slot, value, unit){
+    $index: gpuI915Pri64.RelCount
     compare ($index >= REL_MAX) goto_true Full
-    $slot: CmdLen
+    $slot: gpuI915Pri64.CmdLen
     compare ($slot >= CMD_MAX) goto_true Full
     RelH[$index]: $base
     RelDelta[$index]: $temp
@@ -363,9 +333,9 @@ public methode Reloc(_, base, temp, work, index, counter, slot, value, unit){
     RelOff[$index]: $unit
     Cmd[$slot]: 0
     $slot++
-    CmdLen: $slot
+    gpuI915Pri64.CmdLen: $slot
     $index++
-    RelCount: $index
+    gpuI915Pri64.RelCount: $index
     set_carry
     return
 
@@ -377,11 +347,11 @@ public methode Reloc(_, base, temp, work, index, counter, slot, value, unit){
 // Submit: schließt den Stapel ab, schickt ihn an den Ring $base (RING_RENDER oder RING_BLITTER) und wartet auf das Ende.
 // carry = 0: $counter = errno (22 = der Kernel hat den Stapel abgelehnt, 62 = Zeit abgelaufen).
 prepare $base@Ring
-public methode Submit(_, base, temp, work, index, counter, slot, value, unit){
-    SubRing: $base
+public methode Submit(_, base, temp, work, index, focus counter, slot, value, unit){
+    gpuI915Pri64.SubRing: $base
 
     // Abschluss: MI_BATCH_BUFFER_END, MI_NOOP, bei ungerader Wortzahl ein weiteres MI_NOOP
-    $index: CmdLen
+    $index: gpuI915Pri64.CmdLen
     Cmd[$index]: 83886080
     $index++
     Cmd[$index]: 0
@@ -392,73 +362,73 @@ public methode Submit(_, base, temp, work, index, counter, slot, value, unit){
     Cmd[$index]: 0
     $index++
         ->Even
-    CmdLen: $index
+    gpuI915Pri64.CmdLen: $index
 
     // Ziele aus den Relocations sammeln (jedes Objekt nur einmal; schreibend, wenn eine Relocation schreibt)
-    SubCount: 0
-    SubI: 0
-        ->NextReloc
-    $index: SubI
-    compare ($index >= RelCount) goto_true Collected
+    gpuI915Pri64.SubCount: 0
+    gpuI915Pri64.SubI: 0
+        ->NextReloc->
+    $index: gpuI915Pri64.SubI
+    compare ($index >= gpuI915Pri64.RelCount) goto_true Collected
     $base: RelH[$index]
     compare ($base = 0) goto_true NoWrite
-    SubJ: 0
-        ->Find
-    $index: SubJ
-    compare ($index >= SubCount) goto_true Append
+    gpuI915Pri64.SubJ: 0
+        ->Find->
+    $index: gpuI915Pri64.SubJ
+    compare ($index >= gpuI915Pri64.SubCount) goto_true Append
     $work: SubHandles[$index]
     compare ($work = $base) goto_true Found
     $index++
-    SubJ: $index
+    gpuI915Pri64.SubJ: $index
     goto Find
 
         ->Append
-    $index: SubCount
+    $index: gpuI915Pri64.SubCount
     SubHandles[$index]: $base
     SubWrite[$index]: 0
-    SubJ: $index
+    gpuI915Pri64.SubJ: $index
     $index++
-    SubCount: $index
+    gpuI915Pri64.SubCount: $index
 
         ->Found
-    $index: SubI
+    $index: gpuI915Pri64.SubI
     $work: RelW[$index]
     compare ($work = 0) goto_true NoWrite
-    $index: SubJ
+    $index: gpuI915Pri64.SubJ
     SubWrite[$index]: 1
         ->NoWrite
-    $index: SubI
+    $index: gpuI915Pri64.SubI
     $index++
-    SubI: $index
+    gpuI915Pri64.SubI: $index
     goto NextReloc
 
         ->Collected
     // Objekt für den Stapel selbst
-    prepare $base: 4096 call Alloc(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 4096 call Alloc(_, base, temp, work, index, focus counter, slot, value, unit)
     goto_flag not_carry Failed
-    SubBatch: $counter
+    gpuI915Pri64.SubBatch: $counter
 
-    $base: SubBatch
+    $base: gpuI915Pri64.SubBatch
     $pTemp: Cmd
-    $work: CmdLen
+    $work: gpuI915Pri64.CmdLen
     $work <<: 2
-    prepare $base, $temp, $work, $index: 0 call Write(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base, $temp, $work, $index: 0 call Write(_, base, temp, work, index, focus counter, slot, value, unit)
     goto_flag not_carry FailFree
 
     // Zustandsdaten (Kernel usw.) ab Byte 512 des Stapelobjekts
-    $work: DataOn
+    $work: gpuI915Pri64.DataOn
     compare ($work = 0) goto_true NoData
-    $base: SubBatch
+    $base: gpuI915Pri64.SubBatch
     $pTemp: Data
-    prepare $base, $temp, $work: DataLen, $index: 512 call Write(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base, $temp, $work: gpuI915Pri64.DataLen, $index: 512 call Write(_, base, temp, work, index, focus counter, slot, value, unit)
     goto_flag not_carry FailFree
         ->NoData
 
     // exec_object2 je Ziel: Qword 0 = handle, Qword 4 = Flags (4 = EXEC_OBJECT_WRITE), Rest 0
-    SubI: 0
-        ->ObjLoop
-    $index: SubI
-    compare ($index >= SubCount) goto_true ObjsDone
+    gpuI915Pri64.SubI: 0
+        ->ObjLoop->
+    $index: gpuI915Pri64.SubI
+    compare ($index >= gpuI915Pri64.SubCount) goto_true ObjsDone
     $unit: $index
     $unit *: 7
     $base: SubHandles[$index]
@@ -480,16 +450,16 @@ public methode Submit(_, base, temp, work, index, counter, slot, value, unit){
     $slot++
     SubObj[$slot]: 0
     $index++
-    SubI: $index
+    gpuI915Pri64.SubI: $index
     goto ObjLoop
 
         ->ObjsDone
     // der Stapel ist das letzte Objekt: handle, relocation_count (obere 32 Bit), Zeiger auf die Relocations
-    $unit: SubCount
+    $unit: gpuI915Pri64.SubCount
     $unit *: 7
-    $work: RelCount
+    $work: gpuI915Pri64.RelCount
     $work <<: 32
-    $work |: SubBatch
+    $work |: gpuI915Pri64.SubBatch
     SubObj[$unit]: $work
     $unit++
     $pTemp: SubReloc
@@ -506,17 +476,17 @@ public methode Submit(_, base, temp, work, index, counter, slot, value, unit){
     SubObj[$unit]: 0
 
     // relocation_entry: handle | delta << 32, Offset im Stapel, presumed_offset, read_domains | write_domain << 32
-    SubI: 0
-        ->RelLoop
-    $index: SubI
-    compare ($index >= RelCount) goto_true RelsDone
+    gpuI915Pri64.SubI: 0
+        ->RelLoop->
+    $index: gpuI915Pri64.SubI
+    compare ($index >= gpuI915Pri64.RelCount) goto_true RelsDone
     $unit: $index
     $unit <<: 2
     $work: RelH[$index]
     compare ($work = 0) goto_true SelfH
     goto HOk
         ->SelfH
-    $work: SubBatch
+    $work: gpuI915Pri64.SubBatch
         ->HOk
     $slot: RelDelta[$index]
     $slot <<: 32
@@ -534,39 +504,39 @@ public methode Submit(_, base, temp, work, index, counter, slot, value, unit){
     $work |: 2                      // read_domains = RENDER (2)
     SubReloc[$unit]: $work
     $index++
-    SubI: $index
+    gpuI915Pri64.SubI: $index
     goto RelLoop
 
         ->RelsDone
     $pTemp: SubObj
     ArgExec[0]: $temp
-    $work: SubCount
+    $work: gpuI915Pri64.SubCount
     $work++
     ArgExec[1]: $work               // Ziele plus Stapel
-    $work: CmdLen
+    $work: gpuI915Pri64.CmdLen
     $work <<: 2
     ArgExec[2]: $work               // batch_len in Byte
     ArgExec[3]: 0
     ArgExec[4]: 0
-    $work: SubRing
+    $work: gpuI915Pri64.SubRing
     ArgExec[5]: $work               // Ring
     ArgExec[6]: 0
     ArgExec[7]: 0
     $base: IOCTL_EXEC2
     $pTemp: ArgExec
-    call Ioc(_, base, temp, work, index, counter, slot, value, unit)
+    call Ioc(_, base, temp, work, index, focus counter, slot, value, unit)
     goto_flag not_carry FailFree
 
-    prepare $base: SubBatch call Wait(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: gpuI915Pri64.SubBatch call Wait(_, base, temp, work, index, focus counter, slot, value, unit)
     goto_flag not_carry FailFree
 
-    prepare $base: SubBatch call Free(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: gpuI915Pri64.SubBatch call Free(_, base, temp, work, index, focus counter, slot, value, unit)
     set_carry
     return
 
         ->FailFree
     $index: $counter
-    prepare $base: SubBatch call Free(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: gpuI915Pri64.SubBatch call Free(_, base, temp, work, index, focus counter, slot, value, unit)
     $counter: $index
 
         ->Failed
@@ -577,27 +547,27 @@ public methode Submit(_, base, temp, work, index, counter, slot, value, unit){
 // $base = handle des Ziels, $work = Breite in Punkten, $index = Höhe, $slot = Zeilenlänge in Byte (mindestens Breite mal 4, unter 32768), $value = Farbe.
 // Das Rechteck beginnt am Anfang des Objekts. Das Objekt muss mindestens Höhe mal Zeilenlänge Byte haben.
 prepare $base@Handle, $work@Width, $index@Height, $slot@Pitch, $value@Color
-public methode Fill(_, base, temp, work, index, counter, slot, value, unit){
-    BlitDst: $base
-    BlitW: $work
-    BlitH: $index
-    BlitPitch: $slot
-    BlitRop: $value
-    call CheckRect(_, base, temp, work, index, counter, slot, value, unit)
+public methode Fill(_, base, temp, work, index, focus counter, slot, value, unit){
+    gpuI915Pri64.BlitDst: $base
+    gpuI915Pri64.BlitW: $work
+    gpuI915Pri64.BlitH: $index
+    gpuI915Pri64.BlitPitch: $slot
+    gpuI915Pri64.BlitRop: $value
+    call CheckRect(_, base, temp, work, index, focus counter, slot, value, unit)
     goto_flag not_carry Failed
-    call Begin(_, base, temp, work, index, counter, slot, value, unit)
-    prepare $base: 1412431876 call Emit(_, base, temp, work, index, counter, slot, value, unit)
-    $base: BlitPitch
+    call Begin(_, base, temp, work, index, focus counter, slot, value, unit)
+    prepare $base: 1412431876 call Emit(_, base, temp, work, index, focus counter, slot, value, unit)
+    $base: gpuI915Pri64.BlitPitch
     $base |: 66060288               // 0x03F00000: 32 Bit je Punkt, ROP 0xF0 (Farbe setzen)
-    prepare $base call Emit(_, base, temp, work, index, counter, slot, value, unit)
-    prepare $base: 0 call Emit(_, base, temp, work, index, counter, slot, value, unit)
-    $base: BlitH
+    prepare $base call Emit(_, base, temp, work, index, focus counter, slot, value, unit)
+    prepare $base: 0 call Emit(_, base, temp, work, index, focus counter, slot, value, unit)
+    $base: gpuI915Pri64.BlitH
     $base <<: 16
-    $base |: BlitW                  // rechts unten (ausschließlich)
-    prepare $base call Emit(_, base, temp, work, index, counter, slot, value, unit)
-    prepare $base: BlitDst, $temp: 0, $work: 1 call Reloc(_, base, temp, work, index, counter, slot, value, unit)
-    prepare $base: BlitRop call Emit(_, base, temp, work, index, counter, slot, value, unit)
-    prepare $base: 3 call Submit(_, base, temp, work, index, counter, slot, value, unit)
+    $base |: gpuI915Pri64.BlitW                  // rechts unten (ausschließlich)
+    prepare $base call Emit(_, base, temp, work, index, focus counter, slot, value, unit)
+    prepare $base: gpuI915Pri64.BlitDst, $temp: 0, $work: 1 call Reloc(_, base, temp, work, index, focus counter, slot, value, unit)
+    prepare $base: gpuI915Pri64.BlitRop call Emit(_, base, temp, work, index, focus counter, slot, value, unit)
+    prepare $base: 3 call Submit(_, base, temp, work, index, focus counter, slot, value, unit)
     return
 
         ->Failed
@@ -608,32 +578,32 @@ public methode Fill(_, base, temp, work, index, counter, slot, value, unit){
 // $base = handle der Quelle, $temp = handle des Ziels, $work = Breite in Punkten, $index = Höhe, $slot = Zeilenlänge in Byte
 // (für beide gleich), $value = ROP_COPY, ROP_XOR, ROP_AND oder ROP_OR. Quelle und Ziel dürfen dasselbe Objekt sein, die Flächen sollten sich dann nicht überdecken.
 prepare $base@Source, $temp@Target, $work@Width, $index@Height, $slot@Pitch, $value@Rop
-public methode Blit(_, base, temp, work, index, counter, slot, value, unit){
-    BlitSrc: $base
-    BlitDst: $temp
-    BlitW: $work
-    BlitH: $index
-    BlitPitch: $slot
-    BlitRop: $value
-    call CheckRect(_, base, temp, work, index, counter, slot, value, unit)
+public methode Blit(_, base, temp, work, index, focus counter, slot, value, unit){
+    gpuI915Pri64.BlitSrc: $base
+    gpuI915Pri64.BlitDst: $temp
+    gpuI915Pri64.BlitW: $work
+    gpuI915Pri64.BlitH: $index
+    gpuI915Pri64.BlitPitch: $slot
+    gpuI915Pri64.BlitRop: $value
+    call CheckRect(_, base, temp, work, index, focus counter, slot, value, unit)
     goto_flag not_carry Failed
-    call Begin(_, base, temp, work, index, counter, slot, value, unit)
-    prepare $base: 1425014790 call Emit(_, base, temp, work, index, counter, slot, value, unit)
-    $base: BlitRop
+    call Begin(_, base, temp, work, index, focus counter, slot, value, unit)
+    prepare $base: 1425014790 call Emit(_, base, temp, work, index, focus counter, slot, value, unit)
+    $base: gpuI915Pri64.BlitRop
     $base <<: 16
-    $base |: BlitPitch
+    $base |: gpuI915Pri64.BlitPitch
     $base |: 50331648               // 0x03000000: 32 Bit je Punkt
-    prepare $base call Emit(_, base, temp, work, index, counter, slot, value, unit)
-    prepare $base: 0 call Emit(_, base, temp, work, index, counter, slot, value, unit)
-    $base: BlitH
+    prepare $base call Emit(_, base, temp, work, index, focus counter, slot, value, unit)
+    prepare $base: 0 call Emit(_, base, temp, work, index, focus counter, slot, value, unit)
+    $base: gpuI915Pri64.BlitH
     $base <<: 16
-    $base |: BlitW
-    prepare $base call Emit(_, base, temp, work, index, counter, slot, value, unit)
-    prepare $base: BlitDst, $temp: 0, $work: 1 call Reloc(_, base, temp, work, index, counter, slot, value, unit)
-    prepare $base: 0 call Emit(_, base, temp, work, index, counter, slot, value, unit)
-    prepare $base: BlitPitch call Emit(_, base, temp, work, index, counter, slot, value, unit)
-    prepare $base: BlitSrc, $temp: 0, $work: 0 call Reloc(_, base, temp, work, index, counter, slot, value, unit)
-    prepare $base: 3 call Submit(_, base, temp, work, index, counter, slot, value, unit)
+    $base |: gpuI915Pri64.BlitW
+    prepare $base call Emit(_, base, temp, work, index, focus counter, slot, value, unit)
+    prepare $base: gpuI915Pri64.BlitDst, $temp: 0, $work: 1 call Reloc(_, base, temp, work, index, focus counter, slot, value, unit)
+    prepare $base: 0 call Emit(_, base, temp, work, index, focus counter, slot, value, unit)
+    prepare $base: gpuI915Pri64.BlitPitch call Emit(_, base, temp, work, index, focus counter, slot, value, unit)
+    prepare $base: gpuI915Pri64.BlitSrc, $temp: 0, $work: 0 call Reloc(_, base, temp, work, index, focus counter, slot, value, unit)
+    prepare $base: 3 call Submit(_, base, temp, work, index, focus counter, slot, value, unit)
     return
 
         ->Failed
@@ -641,15 +611,15 @@ public methode Blit(_, base, temp, work, index, counter, slot, value, unit){
 }
 
 // CheckRect: prüft Breite, Höhe und Zeilenlänge aus BlitW, BlitH, BlitPitch. Bei einem Fehler: carry = 0, $counter = 22.
-private methode CheckRect(_, base, temp, work, index, counter, slot, value, unit){
-    $work: BlitW
+private methode CheckRect(_, base, temp, work, index, focus counter, slot, value, unit){
+    $work: gpuI915Pri64.BlitW
     compare ($work = 0) goto_true Bad
     compare ($work > 32767) goto_true Bad
-    $index: BlitH
+    $index: gpuI915Pri64.BlitH
     compare ($index = 0) goto_true Bad
     compare ($index > 32767) goto_true Bad
     $work <<: 2
-    $slot: BlitPitch
+    $slot: gpuI915Pri64.BlitPitch
     compare ($slot < $work) goto_true Bad
     compare ($slot > 32767) goto_true Bad
     set_carry
@@ -661,7 +631,7 @@ private methode CheckRect(_, base, temp, work, index, counter, slot, value, unit
 }
 
 // BuildCmds: die gemeinsame Befehlsfolge der Rechenstufen (45 Woerter, 3 Relocations auf den Stapel selbst). CompGroups = Gruppenzahl.
-private methode BuildCmds(_, base, temp, work, index, counter, slot, value, unit){
+private methode BuildCmds(_, base, temp, work, index, focus counter, slot, value, unit){
     $value: 2046820355
     Cmd[0]: $value
     $value: 1055789
@@ -720,7 +690,7 @@ private methode BuildCmds(_, base, temp, work, index, counter, slot, value, unit
     Cmd[30]: $value
     $value: 0
     Cmd[31]: $value
-    $value: CompGroups
+    $value: gpuI915Pri64.CompGroups
     Cmd[32]: $value
     $value: 0
     Cmd[33]: $value
@@ -747,7 +717,7 @@ private methode BuildCmds(_, base, temp, work, index, counter, slot, value, unit
 
     $value: 1761869824
     Cmd[44]: $value
-    CmdLen: 45
+    gpuI915Pri64.CmdLen: 45
     // Relocations: Oberflaechenbasis, Dynamikbasis, Instruktionsbasis zeigen auf den Stapel selbst (handle 0), Delta 1 = Aenderungsbit
     RelH[0]: 0
     RelDelta[0]: 1
@@ -764,7 +734,7 @@ private methode BuildCmds(_, base, temp, work, index, counter, slot, value, unit
     RelW[2]: 0
     $value: 44
     RelOff[2]: $value
-    RelCount: 3
+    gpuI915Pri64.RelCount: 3
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════
@@ -777,15 +747,15 @@ private methode BuildCmds(_, base, temp, work, index, counter, slot, value, unit
 // Ausgabepuffer: mindestens 32 mal Gruppenzahl Byte. Der Kernel (sechs EU-Befehle) liegt fertig kodiert im Stapelobjekt.
 // carry = 0: $counter = errno (22 = der Kernel hat den Stapel abgelehnt, 62 = Zeit abgelaufen, die Karte haengt oder rechnet falsch).
 prepare $base@Output, $temp@Size, $work@Groups, $index@Stage
-public methode Compute(_, base, temp, work, index, counter, slot, value, unit){
-    CompOut: $base
-    CompSize: $temp
-    CompGroups: $work
-    CompMode: $index
-    CmdLen: 0
-    RelCount: 0
-    DataOn: 1
-    DataLen: 416
+public methode Compute(_, base, temp, work, index, focus counter, slot, value, unit){
+    gpuI915Pri64.CompOut: $base
+    gpuI915Pri64.CompSize: $temp
+    gpuI915Pri64.CompGroups: $work
+    gpuI915Pri64.CompMode: $index
+    gpuI915Pri64.CmdLen: 0
+    gpuI915Pri64.RelCount: 0
+    gpuI915Pri64.DataOn: 1
+    gpuI915Pri64.DataLen: 416
 
     // Kernel, Interface Descriptor, Bindungstabelle, Oberflaechenzustand (Puffer RAW)
     $value: 6291969
@@ -848,10 +818,10 @@ public methode Compute(_, base, temp, work, index, counter, slot, value, unit){
     Data[96]: $value
     $value: 158793728
     Data[103]: $value
-    call BuildCmds(_, base, temp, work, index, counter, slot, value, unit)
+    call BuildCmds(_, base, temp, work, index, focus counter, slot, value, unit)
 
     // Oberflaechenzustand: Groesse minus 1 verteilt auf Breite (7 Bit), Hoehe (14 Bit), Tiefe (10 Bit)
-    $value: CompSize
+    $value: gpuI915Pri64.CompSize
     $value -: 1
     $index: $value
     $index &: 127
@@ -868,16 +838,16 @@ public methode Compute(_, base, temp, work, index, counter, slot, value, unit){
     Data[99]: $slot
 
     // die Adresse des Ausgabepuffers im Oberflaechenzustand (Byte 0x384 im Stapelobjekt)
-    $value: CompOut
+    $value: gpuI915Pri64.CompOut
     RelH[3]: $value
     RelDelta[3]: 0
     RelW[3]: 1
     RelOff[3]: 900
-    RelCount: 4
+    gpuI915Pri64.RelCount: 4
 
     // Diagnose-Stufen: 1 = nur Pipeline aufbauen (ohne Walker), 2 = Walker mit einem Kernel, der nur den Thread beendet, 0 = voller Kernel
     // Zusatzbit 4: VFE-Zustand mit URB-Eintraegen (2/2) und CURBE 1
-    $value: CompMode
+    $value: gpuI915Pri64.CompMode
     $value &: 4
     compare ($value = 0) goto_true NoVar
     $value: 4522692
@@ -885,7 +855,7 @@ public methode Compute(_, base, temp, work, index, counter, slot, value, unit){
     $value: 131073
     Cmd[20]: $value
         ->NoVar
-    $value: CompMode
+    $value: gpuI915Pri64.CompMode
     $value &: 3
     compare ($value = 1) goto_true ModeNoWalk
     compare ($value = 2) goto_true ModeTerm
@@ -901,7 +871,7 @@ public methode Compute(_, base, temp, work, index, counter, slot, value, unit){
     Cmd[32]: 0
     $value: 1761869824
     Cmd[33]: $value
-    CmdLen: 34
+    gpuI915Pri64.CmdLen: 34
     goto ModeGo
 
         ->ModeTerm
@@ -909,7 +879,7 @@ public methode Compute(_, base, temp, work, index, counter, slot, value, unit){
     Data[64]: $value
 
         ->ModeGo
-    prepare $base: RING_RENDER call Submit(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: RING_RENDER call Submit(_, base, temp, work, index, focus counter, slot, value, unit)
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════
@@ -921,27 +891,27 @@ public methode Compute(_, base, temp, work, index, counter, slot, value, unit){
 // Jede Gruppe ist ein Thread (SIMD8) und bearbeitet acht Zahlen. Lesen und Schreiben ueber den Datenport (OWORD-Block).
 // Beide Objekte muessen mindestens 4 mal $work Byte haben. carry = 0: $counter = 22 bei falschen Werten, sonst errno wie bei Submit.
 prepare $base@Input, $temp@Output, $work@Count, $index@Rounds
-public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
-    MixIn: $base
-    MixOut: $temp
-    MixRounds: $index
+public methode Mix(_, base, temp, work, index, focus counter, slot, value, unit){
+    gpuI915Pri64.MixIn: $base
+    gpuI915Pri64.MixOut: $temp
+    gpuI915Pri64.MixRounds: $index
     $value: $work
     $value &: 7
     compare ($value != 0) goto_true Bad
     compare ($work < 8) goto_true Bad
     compare ($index < 1) goto_true Bad
     compare ($index > 16) goto_true Bad
-    CompSize: $work
-    $value: CompSize
+    gpuI915Pri64.CompSize: $work
+    $value: gpuI915Pri64.CompSize
     $value *: 4
-    CompSize: $value
+    gpuI915Pri64.CompSize: $value
     $value: $work
     $value >>: 3
-    CompGroups: $value
-    CmdLen: 0
-    RelCount: 0
-    DataOn: 1
-    DataLen: 2304
+    gpuI915Pri64.CompGroups: $value
+    gpuI915Pri64.CmdLen: 0
+    gpuI915Pri64.RelCount: 0
+    gpuI915Pri64.DataOn: 1
+    gpuI915Pri64.DataLen: 2304
 
     // Kopf (Header, Versatz, Lesen) und die erste Runde
     $value: 6291969
@@ -1026,15 +996,15 @@ public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
     Data[39]: $value
 
     // weitere Runden: die erste Runde (Woerter 12 bis 39) wird kopiert
-    MixR: 1
-        ->NextRound
-    $value: MixR
-    compare ($value >= MixRounds) goto_true RoundsDone
+    gpuI915Pri64.MixR: 1
+        ->NextRound->
+    $value: gpuI915Pri64.MixR
+    compare ($value >= gpuI915Pri64.MixRounds) goto_true RoundsDone
     $unit: $value
     $unit *: 28
     $unit +: 12
     $slot: 0
-        ->CopyRound
+        ->CopyRound->
     $index: $slot
     $index +: 12
     $value: Data[$index]
@@ -1043,9 +1013,9 @@ public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
     Data[$index]: $value
     $slot++
     compare ($slot < 28) goto_true CopyRound
-    $value: MixR
+    $value: gpuI915Pri64.MixR
     $value++
-    MixR: $value
+    gpuI915Pri64.MixR: $value
     goto NextRound
 
         ->RoundsDone
@@ -1099,11 +1069,11 @@ public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
     $value: 2181038096
     MixTail[23]: $value
 
-    $unit: MixRounds
+    $unit: gpuI915Pri64.MixRounds
     $unit *: 28
     $unit +: 12
     $slot: 0
-        ->CopyTail
+        ->CopyTail->
     $value: MixTail[$slot]
     $index: $unit
     $index +: $slot
@@ -1130,7 +1100,7 @@ public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
     $value: 158793728
     Data[551]: $value
     Data[567]: $value
-    $value: CompSize
+    $value: gpuI915Pri64.CompSize
     $value -: 1
     $index: $value
     $index &: 127
@@ -1148,24 +1118,24 @@ public methode Mix(_, base, temp, work, index, counter, slot, value, unit){
     Data[547]: $slot
     Data[563]: $slot
 
-    call BuildCmds(_, base, temp, work, index, counter, slot, value, unit)
+    call BuildCmds(_, base, temp, work, index, focus counter, slot, value, unit)
     $value: 2560
     Cmd[27]: $value
-    $value: MixIn
+    $value: gpuI915Pri64.MixIn
     RelH[3]: $value
     RelDelta[3]: 0
     RelW[3]: 0
     $value: 2692
     RelOff[3]: $value
-    $value: MixOut
+    $value: gpuI915Pri64.MixOut
     RelH[4]: $value
     RelDelta[4]: 0
     RelW[4]: 1
     $value: 2756
     RelOff[4]: $value
-    RelCount: 5
+    gpuI915Pri64.RelCount: 5
 
-    prepare $base: RING_RENDER call Submit(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: RING_RENDER call Submit(_, base, temp, work, index, focus counter, slot, value, unit)
     return
 
         ->Bad

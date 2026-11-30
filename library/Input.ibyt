@@ -1,0 +1,222 @@
+// Input - Tastenzustand fuer BareMetal-Spiele, unabhaengig vom Bildtakt (nur mit ibyt_bare, Keyboard und Clock)
+//
+// Aufgabe:    Merkt sich je Taste (links, rechts, hoch, runter, Leertaste) den echten Zustand "gedrueckt / losgelassen" samt Zeit
+//             (Clock.Ms) und liefert dem Spiel sofort die richtige Richtung. Die Zeichen der Tastatur-Wiederholung zaehlen nicht:
+//             Sobald die Taste losgelassen wird, ist sie weg, es laufen keine alten Tastenfolgen nach.
+//             Ein Antippen zwischen zwei Abfragen geht nicht verloren (Druckmerker), es gibt dann genau einen Schritt.
+//             Sample darf beliebig oft aufgerufen werden, auch mitten im Warten auf das naechste Bild (siehe Game.Due).
+// Benutzen:   import <BasicBare.ibyt> <Keyboard.ibyt> <Bios.ibyt> <Paging.ibyt> <Vbe.ibyt> <Gfx.ibyt> <Clock.ibyt> <Game.ibyt> <Input.ibyt>
+//             Spielschleife:   call Input.Sample(...)                  Tastatur lesen, Zustand und Zeit nachfuehren (so oft wie moeglich)
+//                              call Input.Take(...)                    → $base = Ereignisse seit dem letzten Take (Bits wie Game.Poll), $counter = letztes Zeichen
+//                              call Input.Dir(...)                     → $base = -1 (links), 0, +1 (rechts); bei beiden Tasten gewinnt die neuere
+//                              call Input.Held(...)                    → $base = gehaltene Tasten (Bits wie Game.Held)
+//             Warten:          prepare $base: 60 call Game.Tick(...)  statt Game.Frame, dann
+//                              ->Wait   call Input.Sample(...)   call Clock.Pump(...)   call Game.Due(...)   compare ( $counter = 0 ) goto_true Wait
+// Bits:       1 links, 2 rechts, 4 hoch, 8 runter, 16 Leertaste, 32 Esc, 64 Enter, 128 P, 256 B oder 0.
+//             Take liefert fuer links/rechts keine Druckmerker (die gehoeren Dir), fuer hoch/runter/Leertaste den Druck seit dem letzten Take.
+
+needs ibyt_bare
+
+private int64 inputPri64{ Mask: 0, Latch: 0, Last: 0, Chars: 0, Presses: 0, Releases: 0, MaxBatch: 0, Batch: 0, RepAny: 0, Timeouts: 0, Mark: 0 }
+private byte Cur[8]
+private int64 Stamp[8]
+private int64 Sig[8]                // Zeit des letzten Zeichens dieser Taste (Druck oder Wiederholung)
+private byte Seen[8]               // seit dem letzten Scan ist ein Zeichen dieser Taste gekommen
+private byte Reps[8]               // so viele Wiederholungen (hoechstens 2) sind in diesem Druck gekommen
+
+// Sample: Tastatur leeren, Zustand der fuenf Spieltasten mit Zeit nachfuehren.
+public asm methode Sample(_, base, item, admin){
+    movzx eax, byte [Keyboard_keyboardPri8+7]   ; Stand des Rohbyte-Rings: zeigt, ob TryKey etwas gelesen hat
+    mov  [Input_inputPri64+80], rax
+.Input_Sample_next:
+    call Keyboard_TryKey
+    jc   .Input_Sample_char
+    movzx eax, byte [Keyboard_keyboardPri8+7]
+    cmp  rax, [Input_inputPri64+80]
+    je   .Input_Sample_scan             ; seit dem letzten Mal kein Byte gekommen: fertig
+    mov  [Input_inputPri64+80], rax
+    mov  ecx, 1500                      ; Bytes kommen etwa im Abstand von 1 ms: kurz auf das naechste warten (sonst bleiben Reste liegen)
+.Input_Sample_w:
+    in   al, 0x64
+    test al, 1
+    jnz  .Input_Sample_next
+    dec  ecx
+    jnz  .Input_Sample_w
+    jmp  .Input_Sample_scan
+.Input_Sample_char:
+    mov  [Input_inputPri64+16], r14
+    inc  qword [Input_inputPri64+24]
+    inc  qword [Input_inputPri64+56]
+    xor  ecx, ecx
+    cmp  r14, 27
+    jne  .Input_Sample_c1
+    mov  ecx, 32
+.Input_Sample_c1:
+    cmp  r14, 10
+    jne  .Input_Sample_c2
+    mov  ecx, 64
+.Input_Sample_c2:
+    mov  eax, r14d
+    or   eax, 0x20
+    cmp  eax, 'p'
+    jne  .Input_Sample_c3
+    mov  ecx, 128
+.Input_Sample_c3:
+    cmp  eax, 'b'
+    jne  .Input_Sample_c4
+    mov  ecx, 256
+.Input_Sample_c4:
+    cmp  r14, '0'
+    jne  .Input_Sample_c5
+    mov  ecx, 256
+.Input_Sample_c5:
+    or   [Input_inputPri64+8], rcx
+    mov  edx, 2                         ; Zeichen einer Spieltaste → Platz (fuer Antippen, das in einem Zug kommt und geht)
+    cmp  r14, 256
+    je   .Input_Sample_tap
+    mov  edx, 3
+    cmp  r14, 257
+    je   .Input_Sample_tap
+    xor  edx, edx
+    cmp  r14, 258
+    je   .Input_Sample_tap
+    inc  edx
+    cmp  r14, 259
+    je   .Input_Sample_tap
+    mov  edx, 4
+    cmp  r14, 32
+    jne  .Input_Sample_next
+.Input_Sample_tap:
+    mov  byte [Input_Seen + rdx], 1
+    cmp  byte [Input_Cur + rdx], 0      ; nur wenn die Taste vorher nicht schon gehalten war (Wiederholungen zaehlen nicht)
+    jne  .Input_Sample_next
+    bts  qword [Input_inputPri64+8], rdx
+    jmp  .Input_Sample_next
+.Input_Sample_scan:
+    mov  rax, [Input_inputPri64+56]
+    cmp  rax, [Input_inputPri64+48]
+    jbe  .Input_Sample_nomax
+    mov  [Input_inputPri64+48], rax
+.Input_Sample_nomax:
+    mov  qword [Input_inputPri64+56], 0
+    call Clock_Ms
+    mov  r14, rax                       ; jetzt
+    mov  r11, 0x39D0C8CDCB              ; Scancodes: 203 links, 205 rechts, 200 hoch, 208 runter, 57 Leertaste
+    xor  esi, esi
+.Input_Sample_key:
+    movzx edi, r11b
+    shr  r11, 8
+    movzx eax, byte [Keyboard_Down + rdi]
+    cmp  al, [Input_Cur + rsi]
+    je   .Input_Sample_same
+    mov  [Input_Cur + rsi], al
+    mov  [Input_Stamp + rsi*8], r14
+    test al, al
+    jz   .Input_Sample_up
+    inc  qword [Input_inputPri64+32]
+    bts  qword [Input_inputPri64+0], rsi
+    bts  qword [Input_inputPri64+8], rsi
+    mov  [Input_Sig + rsi*8], r14
+    mov  byte [Input_Reps + rsi], 0
+    mov  byte [Input_Seen + rsi], 0
+    jmp  .Input_Sample_nextkey
+.Input_Sample_up:
+    inc  qword [Input_inputPri64+40]
+    btr  qword [Input_inputPri64+0], rsi
+    jmp  .Input_Sample_nextkey
+.Input_Sample_same:
+    test al, al
+    jz   .Input_Sample_nextkey
+    cmp  byte [Input_Seen + rsi], 0     ; Taste gehalten: kam ein Zeichen (Wiederholung)?
+    je   .Input_Sample_quiet
+    mov  byte [Input_Seen + rsi], 0
+    mov  [Input_Sig + rsi*8], r14
+    cmp  byte [Input_Reps + rsi], 2
+    jae  .Input_Sample_nextkey
+    inc  byte [Input_Reps + rsi]
+    cmp  byte [Input_Reps + rsi], 2
+    jb   .Input_Sample_nextkey
+    mov  qword [Input_inputPri64+64], 1 ; diese Tastatur wiederholt
+    jmp  .Input_Sample_nextkey
+.Input_Sample_quiet:
+    cmp  qword [Input_inputPri64+64], 0 ; ohne Wiederholung (z. B. USB) gilt nur das Loslassen-Signal
+    je   .Input_Sample_nextkey
+    mov  rax, r14
+    sub  rax, [Input_Sig + rsi*8]
+    mov  ecx, 1100                      ; vor der ersten Wiederholung darf es lange still sein
+    cmp  byte [Input_Reps + rsi], 2
+    jb   .Input_Sample_lim
+    mov  ecx, 150                       ; in der Wiederholphase kommt alle 30 ms ein Zeichen
+.Input_Sample_lim:
+    cmp  rax, rcx
+    jbe  .Input_Sample_nextkey
+    mov  byte [Keyboard_Down + rdi], 0  ; Loslassen ging verloren: Taste als losgelassen werten
+    mov  byte [Input_Cur + rsi], 0
+    mov  [Input_Stamp + rsi*8], r14
+    btr  qword [Input_inputPri64+0], rsi
+    inc  qword [Input_inputPri64+72]
+.Input_Sample_nextkey:
+    inc  esi
+    cmp  esi, 5
+    jb   .Input_Sample_key
+    ret
+}
+
+// Dir: $base = -1 (links), 0 oder +1 (rechts). Gehalten oder angetippt; bei beiden gewinnt die neuere Taste. Verbraucht den Druckmerker links/rechts.
+public asm methode Dir(_, focus base){
+    mov  rax, [Input_inputPri64+0]
+    mov  rcx, [Input_inputPri64+8]
+    and  rcx, 3
+    or   rax, rcx
+    and  eax, 3
+    and  qword [Input_inputPri64+8], -4
+    xor  r14d, r14d
+    cmp  eax, 1
+    jne  .Input_Dir_r
+    mov  r14, -1
+    ret
+.Input_Dir_r:
+    cmp  eax, 2
+    jne  .Input_Dir_b
+    mov  r14d, 1
+    ret
+.Input_Dir_b:
+    cmp  eax, 3
+    jne  .Input_Dir_end
+    mov  r14d, 1
+    mov  rcx, [Input_Stamp+0]
+    cmp  [Input_Stamp+8], rcx
+    jae  .Input_Dir_end
+    mov  r14, -1
+.Input_Dir_end:
+    ret
+}
+
+// Take: $base = Ereignisse seit dem letzten Take, $counter = letztes Zeichen (0 = keines).
+public asm methode Take(_, focus base, focus counter){
+    mov  r14, [Input_inputPri64+8]
+    mov  r12, [Input_inputPri64+16]
+    and  qword [Input_inputPri64+8], 3
+    mov  qword [Input_inputPri64+16], 0
+    ret
+}
+
+// Held: $base = gerade gehaltene Tasten.
+public asm methode Held(_, focus base){
+    mov  r14, [Input_inputPri64+0]
+    ret
+}
+
+// Clear: alles vergessen (z. B. nach einem Menue).
+public asm methode Clear(_){
+    mov  qword [Input_inputPri64+8], 0
+    mov  qword [Input_inputPri64+16], 0
+    ret
+}
+
+// Stat: Messwerte fuer die Anzeige. $base = Nummer (0 Zeichen, 1 Druecke, 2 Loslassen, 3 groesster Stapel je Sample, 5 Tastatur wiederholt, 6 Sicherungen: verlorenes Loslassen ersetzt), Ergebnis in $base.
+prepare $base@Number
+public asm methode Stat(_, focus base){
+    mov  r14, [Input_inputPri64 + 24 + r14*8]
+    ret
+}

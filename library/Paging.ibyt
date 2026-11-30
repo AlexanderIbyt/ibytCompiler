@@ -10,8 +10,8 @@
 //             liest. Die erste Seite (0 bis 2 MiB: BIOS-Bereiche, VGA, Stack, Programm) bleibt immer normal.
 //             Pro GiB braucht es eine Tabellenseite (4096 Byte). Die oberen Ebenen (PML4, PDPT) liegen schon bei 0x1000 und
 //             0x2000; MapAll liest sie ueber CR3 und traegt nur die neuen Tabellen im PDPT ein.
-// Benutzen:   call Paging.Need(focus counter)                        → $counter = Bytes, die der Platz fuer die Tabellen haben muss
-//             prepare $base: Platz call Paging.MapAll(solid base, focus counter)         → Carry = 1: fertig, $counter = oberste abgebildete Adresse (exklusiv)
+// Benutzen:   call Paging.Need(focus counter, item)                        → $counter = Bytes, die der Platz fuer die Tabellen haben muss
+//             prepare $base: Platz call Paging.MapAll(keep base, focus counter, item, admin)         → Carry = 1: fertig, $counter = oberste abgebildete Adresse (exklusiv)
 //                                                         Carry = 0: nichts geaendert (Platz nicht 4096-ausgerichtet oder
 //                                                         keine Speicherkarte)
 //             Platz: eine 4096-ausgerichtete Adresse im ersten GiB (also schon erreichbar), mit Need() Bytes frei, die weder
@@ -23,7 +23,7 @@
 // Need: wie viel Platz MapAll braucht → $counter (r12) = Bytes (4096 je GiB). Verändert: rax, rcx, rdx, rsi.
 needs ibyt_bare
 
-public asm methode Need(focus counter){
+public asm methode Need(focus counter, item){
     mov  rax, 0x100000000               ; mindestens 4 GiB (Loch fuer Geraete unter 4 GiB)
     cmp  dword [0x4000], 0x30323845
     jne  .Paging_Need_done
@@ -61,7 +61,7 @@ public asm methode Need(focus counter){
 // Carry = 1: ok, $counter (r12) = oberste abgebildete Adresse (exklusiv). Carry = 0: nichts geaendert.
 // Verändert: rax, rcx, rdx, rsi, rdi, r11, CR3.
 prepare $base@Space
-public asm methode MapAll(solid base, focus counter){
+public asm methode MapAll(keep base, focus counter, item, admin){
 %macro PG_LIMIT 0
     mov  rax, 0x100000000
     cmp  dword [0x4000], 0x30323845
@@ -163,11 +163,11 @@ public asm methode MapAll(solid base, focus counter){
 
 // Wc: Grafikspeicher beschreiben wird viel schneller, wenn die CPU Schreibzugriffe sammelt (Write-Combining) statt jeden einzeln
 // zu senden. Wc stellt die 2-MiB-Seiten von Adresse bis Adresse + Laenge darauf um (PAT-Eintrag 4 = Write-Combining).
-// Aufruf nach Paging.MapAll bzw. Gfx.Open, fuer den Bildspeicher: prepare $base: Frame, $work: Pitch * Hoehe call Paging.Wc(solid base, solid work)
+// Aufruf nach Paging.MapAll bzw. Gfx.Open, fuer den Bildspeicher: prepare $base: Frame, $work: Pitch * Hoehe call Paging.Wc(keep base, keep work, item, admin)
 // Carry = 1: umgestellt. Carry = 0: die CPU hat kein PAT, nichts geaendert. Verändert: rax, rcx, rdx, rsi, rdi, r11, CR3, MSR 0x277.
 // Auf echter Hardware nur mit Vorsicht benutzen: Aenderungen am Speichertyp wirken sofort fuer den ganzen Bereich.
 prepare $base@Address, $work@Bytes
-public asm methode Wc(solid base, solid work){
+public asm methode Wc(keep base, keep work, item, admin){
     mov  r11, rbx                       ; Laenge merken (cpuid ueberschreibt rbx)
     mov  eax, 1
     push rbx
