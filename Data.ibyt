@@ -1,0 +1,1576 @@
+// Data.ibyt — all tables and data areas of the compiler
+//
+// Task:      Shared memory of lexer, code generator and reports. The lexer writes into it, the code generator reads.
+//             The sizes of the tables come from INI.ibyt.
+// Contents:     Stream             StreamData (token + number), source line and module per entry
+//             Names              variables, defines, enums, methods, labels, jump targets (each pool with a fixed step)
+//             Assignments        XUser tables (target, operator, value), array indices, conditions, if, loop, compare
+//             Methods         method table, register lists, prepare arguments, asm bodies, dead-code tables
+//             Duplicate check   hash table: names are unique per module (DupCheck, DupLookup)
+//             Search methods       FindVariable, FindMethode, FindModulID, FindEnumType, FindEnumField, FindDefine2, ...
+//             Import             Import_AddModul enters a module with name and path
+// Notes:   Reports about the content are written by Report.ibyt (ibyt_print), not by Data.ibyt.
+//             Pools have a fixed step per entry (16, 32, 64, 128 or 256 bytes), index << step = address in the pool.
+
+// Module type
+public enum ModulTyp{
+    Nothing,
+    Library,
+    User,
+    Main
+}
+
+
+// Interface variables
+public int16 DataPub16{ Value16: 0, PowerCount: 0, RodataIndex: 0, VariableArrayIndex: 0, HeapIndex: 0, FreeIndex: 0, OperatorIndex: 0, XuserValueArrayIdxIndex: 0, XuserTargetArrayIdxIndex: 0, XuserRegisterLabelIndex: 0, EnumTypeIndex: 0, EnumFieldIndex: 0, DefineIndex: 0, MethodeIndex: 0, MethodeDCIndex: 0, MethodeRegisterListIndex: 0, JumpIndex: 0, JumpRLIndex: 0, PrepareIndex: 0, CoreIndex: 0, ConditionIndex: 0, AsmMethodeIndex: 0, AsmCodeIndex: 0, LoopIndex: 0, CompareIndex: 0, IfIndex: 0, DebugIndex: 0, VariableIndex: 0, XuserIndex: 0, MethodePrepareIndex: 0, LabelIndex: 0 }
+
+
+// Stream data for Compiler/ASM
+public byte StreamData[STREAM_FILE_MAX]
+
+// Stream positions - line for Error_Message in ASM.ibyt
+public bit24 StreamSourceLine[STREAM_FILE_MAX]   // Line up to 16.7 million: 3 instead of 4 bytes per entry
+public byte StreamSourceModulID[STREAM_FILE_MAX]
+
+// DebugSign-Modus On/Off
+public flag Modus{
+    isDebugSign,
+    isPrint,
+    isMultiCore,   // Switches to true automatically when a worker is used
+    isRegCheck,   // ibyt_regcheck: check and report register lists
+    isPower,   // true by the directive ibyt_power: PowerInit and the power core are written
+    isPowerTwin,   // ibyt_power_twin: the partner is the hyperthread twin (no other-core search)
+    isPowerDirective,   // ibyt_power is in Main.ibyt (power: and power_start are allowed)
+    isASMOnly,
+    isDeadCode,
+    AsmCallHasModul,   // Name begins with "Module_" (known module)
+    isBare,   // ibyt_bare: program without operating system (boot sector, flat image)
+    isApp,   // ibyt_app: program for ibytBMS (flat image without boot code, loaded by ibytBMS); applies together with isBare
+    isRegFree,   // ibyt_reglist_free
+    isBounds   // ibyt_bounds: pins before index accesses, trace in Debug/Bound.txt: do not enforce register lists (findings A/B do not abort)
+}
+
+// Power regions (Iron-80): per region the registers that are transferred to the sibling
+// Bit = register number of RegCheck (0 _, 1 base, 2 temp, 3 work, 4 index, 5 counter, 6 slot, 7 value, 9..22 xmm2..xmm15),
+// 23..30 = rcx rdx rsi rdi r11 rbp xmm0 xmm1 (only with "transfer everything")
+public int32 PowerMask[POWER_MAX]
+public byte PowerUnit[POWER_MAX]     // Unit register of the region (RegCheck number: base 1 ... unit 8, item 23, admin 24, peta 25); 0 = r9 (power_start)
+public int32 PowerPoison[POWER_MAX]   // GPR bits: registers that the region writes first (poison value in the solo branch)
+public byte PowerPipeN[POWER_MAX]       // Number of registers with | per region (at most 4)
+public byte PowerPipeR[4096]            // Register (RC number), 4 per region
+public int32 PowerPipeA[4096]           // Start value unit 0
+public int32 PowerPipeB[4096]           // Start value unit 1
+public define POWER_FULL: 2147483391   // transfer everything (31 bits without unit)
+public define POWER_NONE: 65535        // Stream value: region without a table entry = transfer everything
+
+// Counts entries, is used in PreProcess
+
+// Size of the source texts: largest module (bytes, $slot at the end of the lexer) and its module number
+// ibyt_print selection (module or Module.Method); length 0 = everything
+public define PRINT_FILTER_MAX: 63
+public byte PrintFilter[64]
+public byte DataPub8{ PrintFilterLen: 0, SourceBytesModul: 0, RegisterAliasIndex: 0, AsmCallIsJump: 0, ImportModulIndex: 0, AutoImportOn: 0, LibraryRootLen: 0, ExternCount: 0 }
+public int32 DataPub32{ SourceBytesMax: 0, AsmScanPos: 0, AsmCallNameStart: 0, AsmCallNameLen: 0, AsmCallMethodStart: 0, StreamIndex: 0 }
+
+// Variables ***************************************************
+public byte VariableTokenID[VARIABLE_MODUL_MAX]
+public byte VariableModulID[VARIABLE_MODUL_MAX]
+public int32 VariableLine[VARIABLE_MODUL_MAX]   // Source line of the declaration (for error messages in the code generator)
+public byte VariableName_Pool[VARIABLE_POOL]
+public int64 VariableArrayTotalSize[VARIABLE_MODUL_MAX] // Dimension size array index
+public byte VariableArrayAutoSize[VARIABLE_MODUL_MAX]
+public int16 VariableArrayID[VARIABLE_MODUL_MAX]  // ArrayID index in the pool
+
+// Own table with counter
+public byte VariableArrayIndexName_Pool[500000]
+
+// Assigned value (init)
+public byte VariableReadValue_Pool[VARIABLE_VALUE_POOL]
+public byte VariableReadTokenID[VARIABLE_MODUL_MAX]
+public bit1 VariableValueIsSigned[VARIABLE_MODUL_MAX]
+
+// Flags Variable Eigenschaften
+public bit1 VariableIsInit[VARIABLE_MODUL_MAX]
+public bit1 VariableIsPublic[VARIABLE_MODUL_MAX]
+public bit1 VariableIsConst[VARIABLE_MODUL_MAX]
+public bit1 VariableIsArray[VARIABLE_MODUL_MAX]
+public bit1 VariableIsString[VARIABLE_MODUL_MAX]
+public bit1 VariableIsUsing[VARIABLE_MODUL_MAX]
+public bit1 VariableIsAlias[VARIABLE_MODUL_MAX]       // Name for a container field (Cont+offset) as index: takes no memory
+public bit1 VariableIsHeap[VARIABLE_MODUL_MAX]
+public bit1 VariableIsBitpack[VARIABLE_MODUL_MAX]
+public bit1 VariableIsFlagContainer[VARIABLE_MODUL_MAX]   // flag Name{...}: int16 with named bits
+
+
+//********************************************************
+// HEAP
+
+public byte HeapName_Pool[HEAP_NAME_POOL]
+public byte HeapTokenID[HEAP_MAX]
+public byte HeapModulID[HEAP_MAX]               // Module in which the array is declared
+public byte HeapArrayIndex_Pool[HEAP_NAME_POOL]
+public bit1 HeapArrayIndexIsRegister[HEAP_MAX]
+public byte HeapArrayIndexTokenID[HEAP_MAX]
+public byte HeapArrayIndexModulID[HEAP_MAX]
+
+
+//********************************************************
+// FREE
+
+public byte FreeName_Pool[HEAP_NAME_POOL]
+public byte FreeModulID[HEAP_MAX]               // Module in which the array is declared
+public byte FreeArrayIndex_Pool[HEAP_NAME_POOL]
+public bit1 FreeArrayIndexIsRegister[HEAP_MAX]
+public byte FreeArrayIndexTokenID[HEAP_MAX]
+public byte FreeArrayIndexModulID[HEAP_MAX]
+
+//********************************************************
+
+// Operator table
+public byte OperatorTokenID[OPERATOR_MAX]
+
+// RegisterTypen in Tabelle
+public byte RegisterAliasType[REGISTER_MAX]
+public byte RegisterAliasName_Pool[1025]
+//********************************************************
+
+
+// XUser Target ***********************************
+public byte XuserTargetName_Pool[XUSER_NAME_POOL]
+public int32 XuserTargetArrayStart[XUSER_MAX]    // Start position in the pool
+public byte XuserTargetArrayDim[XUSER_MAX]     // Number of dimensions
+//public byte XuserTargetArrayIsPartial[XUSER_MAX]
+public byte XuserTargetTokenID[XUSER_MAX]
+public byte XuserValueLeaScale[XUSER_MAX]      // a + b * S + N : factor S (0 = none), at the first entry of the pair
+public byte XuserValueLeaTail[XUSER_MAX]       // a + b * S + N : 0 none, 1 plus, 2 minus
+public byte XuserValueLeaDone[XUSER_MAX]       // applied by the codegen (otherwise ArrayDisp_Check reports an error)
+public byte XuserValueLeaTailName_Pool[XUSER_VALUENAME2_POOL]
+public byte XuserTargetCurrentModulID[XUSER_MAX] // If no module prefix, stores the current module
+public byte XuserTargetHomeModulID[XUSER_MAX] // If module prefix, stores the ID
+public bit1 XuserTargetIsArray[XUSER_MAX]
+public byte XuserTargetWatchDebugID[XUSER_MAX]
+public bit1 XuserTargetIsPointer[XUSER_MAX]
+public bit1 XuserValueIsBool[XUSER_MAX]   // Value was true/false (text "1"/"0"), distinguishes Sys: true from Sys: 1
+public bit1 XuserTargetIsFlagField[XUSER_MAX]   // Target Container.Field: name = container, field name in XuserTargetField_Pool
+public byte XuserTargetField_Pool[XUSER_VALUENAME2_POOL]   // 32 bytes per entry
+public bit1 XuserTargetIsDummy[XUSER_MAX]
+public int16 XuserCmovCond[XUSER_MAX]     // cmov: condition ID of the entry (target). Entry+1 = then value, entry+2 = else value
+public bit1 XuserTargetIsRegister[XUSER_MAX]
+public int16 XuserTargetRodataID[XUSER_MAX]
+
+// Value
+public byte XuserValueName_Pool[XUSER_VALUENAME_POOL]
+private int32 FcdHead[4096]     // Hash chain of the names (entry+1, 0 = empty)
+private int32 FcdNext[XUSER_MAX]
+private int64 FcdPri64{ Done: 0 }
+public byte XuserValueTokenID[XUSER_MAX]
+public byte XuserValueIsArray[XUSER_MAX]
+public byte XuserValueIsPointer[XUSER_MAX]
+public byte XuserValueIsRegister[XUSER_MAX]
+public byte XuserValueIsSigned[XUSER_MAX]
+public byte XuserPtrWidth[XUSER_MAX]        // Width word before pointer register: 0 = byte, otherwise Token.ID.Int16/Int32/Int64 (applies to this statement)
+public byte XuserValueFunc[XUSER_MAX]       // Word before the value: 1 sqrt, 2 round, 3 mask, 4 lane list [3 2 1 0]
+public byte XuserValueShufN[XUSER_MAX]      // Number of entries of the lane list
+public byte XuserShufLane[240000]           // 4 lanes per entry (XUSER_MAX * 4)
+public bit1 XuserSignedLoad[XUSER_MAX]      // 'signed' before a prepare/cmov value: load variable sign-extended
+public bit1 XuserTargetIsSigned[XUSER_MAX]    // 'signed' before the target: signed $work >>: 2 (sar), load variable target sign-correctly
+public byte XuserValueArrayIsPartial[XUSER_MAX]
+public byte XuserValueName2_Pool[XUSER_VALUENAME2_POOL]
+public int32 XuserValueArrayStart[XUSER_MAX]
+public byte XuserValueHomeModulID[XUSER_MAX]	// Stores ID if module prefix
+public byte XuserValueCurrentModulID[XUSER_MAX] // Stores current module if not
+public byte XuserValueIsArith[XUSER_MAX]
+public byte XuserValueArithOp[XUSER_MAX]
+
+public int16 XuserOperatorID[XUSER_MAX]
+
+// Globaler Index-Pool — Read-Seite
+public byte XuserValueArrayIdxName_Pool[ARRAYIDX_POOL]
+public byte XuserValueArrayIdxTokenID[ARRAYIDX_MAX]
+public byte XuserValueArrayIdxModulID[ARRAYIDX_MAX]
+public int32 XuserValueArrayIdxLine[ARRAYIDX_MAX]     // Source line (for errors when resolving Enum.Field)
+public byte XuserValueArrayIdxOffKind[ARRAYIDX_MAX]   // Offset behind the register: 0 none, 1 plus, 2 minus (value is in entry +1)
+public int16 XuserValueArrayIdxOwner[ARRAYIDX_MAX]    // Statement (XUser entry) to which the index belongs
+
+// Globaler Index-Pool — Write-Seite
+public byte XuserTargetArrayIdxName_Pool[ARRAYIDX_POOL]
+public byte XuserTargetArrayIdxTokenID[ARRAYIDX_MAX]
+public byte XuserTargetArrayIdxModulID[ARRAYIDX_MAX]
+public int32 XuserTargetArrayIdxLine[ARRAYIDX_MAX]
+public byte XuserTargetArrayIdxOffKind[ARRAYIDX_MAX]
+public int16 XuserTargetArrayIdxOwner[ARRAYIDX_MAX]
+
+// RegisterLabel
+public byte XuserRegisterLabelNamePool[REGISTERLABEL_POOL]
+public byte XuserRegisterLabelTokenID[REGISTERLABEL_MAX]
+public int16 XuserRegisterLabelMethodeID[REGISTERLABEL_MAX]
+
+// Prepare parameters
+public bit1 XuserIsParameter[JUMP_MAX]
+
+
+// Enum type table
+public byte EnumTypeName_Pool[ENUM_TYPE_POOL]
+public byte EnumTypeBit[ENUM_MAX]
+public byte EnumTypeModulID[ENUM_MAX]
+public bit1 EnumTypeIsUsing[ENUM_MAX]
+public bit1 EnumTypeIsPublic[ENUM_MAX]
+public int16 EnumTypeFieldStart[ENUM_MAX] 
+public byte EnumTypeFieldCount[ENUM_MAX]
+public bit1 EnumTypeIsFlag[ENUM_MAX]    // Type belongs to a flag container (field value = bit number)
+public bit1 EnumTypeIsData[ENUM_MAX]    // Type belongs to a data container
+public int32 EnumTypeVarIdx[ENUM_MAX]   // Container type: index of the variable of the same name (used mark, asm search)
+public int32 EnumTypeLine[ENUM_MAX]     // Line of the declaration
+
+// Enum field table
+public byte EnumFieldName_Pool[ENUM_FIELD_POOL]
+public byte EnumFieldTypeID[ENUM_FIELD_MAX]
+public int64 EnumFieldValue[ENUM_FIELD_MAX]
+public bit1 EnumFieldUsed[ENUM_FIELD_MAX]   // Field was addressed by name somewhere (FindEnumField)
+public bit1 EnumTypeHit[ENUM_MAX]           // at least one field of the type was addressed by name
+
+// Define ///////////////////////////////////////
+public byte DefineName_Pool[DEFINE_NAME_POOL]
+public byte DefineValue_Pool[DEFINE_VALUE_POOL]
+public bit1 DefineIsPublic[DEFINE_MAX]
+public byte DefineModulID[DEFINE_MAX]
+public bit1 DefineIsUsed[DEFINE_MAX]
+public bit1 DefineIsString[DEFINE_MAX]
+public int16 DefineRoDataID[DEFINE_MAX]
+/////////////////////////////////////////////////
+
+
+// Method table *********************************
+public byte MethodeName_Pool[METH_NAME_POOL]
+public int32 MethodeStreamID[METH_MAX]
+public bit1 MethodeIsPublic[METH_MAX]
+public byte MethodeCoreID[METH_MAX]
+public bit1 MethodeIsCodeblock[METH_MAX]
+public bit1 MethodeIsASM[METH_MAX]
+public bit1 MethodeIsNoReturn[METH_MAX]
+public bit1 MethodeListRax[METH_MAX]          // Declaration names "_" in the register list (Debug/Lists.txt)
+public int32 MethodeLine[METH_MAX]                // Line of the declaration (for messages)
+public byte MethodeIModulID[METH_MAX]
+public int16 MethodeIDCID[METH_MAX]  // A link to the DC table, contains the ID
+public int16 MethodeRegisterListStart[METH_MAX]
+public byte MethodeRegisterListCount[METH_MAX]
+public int16 MethodePrepareStartID[METH_MAX]
+public byte MethodePrepareCount[METH_MAX]
+
+public byte MethodePrepareName_Pool[METH_PREPARE_POOL]
+
+// Duplicate check: hash table (open addressing), key = kind + ModulID + name
+// Kind: 0 = variable, 1 = define, 2 = enum/container, 3 = method
+public int32 DupHash[DUP_TABLE_SIZE]
+public int64 DupName[DUP_TABLE_SIZE]      // Pointer to the name in the pool, 0 = slot free
+public int16 DupModul[DUP_TABLE_SIZE]
+public byte DupKind[DUP_TABLE_SIZE]
+public int16 DupRef[DUP_TABLE_SIZE]       // Entry number in the respective table
+private int64 DataPri64{ DupNamePtr: 0, DupHashVal: 0, DupSaveUnit2: 0, DupSaveValue: 0, DupSaveTemp: 0, DupSaveWork: 0, DupSaveCounter: 0, DupCrossSave: 0, DupSlotNr: 0 }
+public int64 DataPub64{ DupArgKind: 0, DupArgModul: 0, DupArgIndex: 0, AsmScanBodyAdr, DupStrict: 0, Val1: 0 }
+
+// For the dead code remover, methods get their own table
+public byte MethodeDCName_Pool[METH_DC_POOL]
+public byte MethodeDCModulID[METH_MAX]
+public byte MethodeDCIsUse[METH_MAX]
+public byte MethodeDCCalled[METH_MAX]   // 1 = at least one call (or asm call): a methode that is only placed with inline is not written alone (1.37)
+
+// ASM body: search for "call Name" (dead code remover and output)
+public byte AsmCallBuf[VARIABLE_NAME_LENGTH]  // Name, 0-terminated
+private byte AsmModulBuf[VARIABLE_NAME_LENGTH]
+
+// Register list declaration, own table
+public byte MethodeRegisterListTokenID[METH_RL_MAX]
+public byte MethodeRegisterListProperty[METH_RL_MAX]
+
+// Jump: Goto, Goto_if, Call
+public byte JumpModulID[JUMP_MAX]
+public int32 JumpSourceLine[JUMP_MAX]   // Line in the source (for error messages, e.g. unknown label)
+public int16 JumpMethodeID[JUMP_MAX] // Only for jump & call
+public byte JumpCurrentModulID[JUMP_MAX]
+public byte JumpFlagTokenID[JUMP_MAX]
+public bit1 JumpIsCore[JUMP_MAX]
+public byte JumpTokenID[JUMP_MAX]
+public int16 JumpRegisterListStart[JUMP_MAX]
+public byte JumpRegisterListCount[JUMP_MAX]
+public bit1 JumpListMuted[JUMP_MAX]          // call/inline Name(=): list muted, the declaration applies
+public byte JumpTargetName_Pool[JUMP_POOL]
+
+// Register list declaration, own table
+public byte JumpRLTokenID[JUMP_RL_MAX]
+public byte JumpRLProperty[JUMP_RL_MAX]
+
+// Jump Parameter
+public byte JumpParameterName_Pool[250000]
+public byte JumpParameterTokenID[JUMP_MAX]
+public int16 JumpParameterRodataID[JUMP_MAX]
+public byte JumpIsParameter[JUMP_MAX]
+
+// Prepare call bound
+//public byte PrepareName_Pool[250000]
+//public byte PrepareTokenID[JUMP_MAX]
+//public byte PrepareModulID[JUMP_MAX]
+public int16 PrepareXuserID[JUMP_MAX]
+public int16 PrepareCallID[JUMP_MAX]
+public byte PrepareIsAssign[JUMP_MAX]      // 1 = assignment form: prepare $reg: value
+
+// Multi-core system
+public int16 CoreMethID[CORE_MAX]   // Method
+public byte CoreID[CORE_MAX]        // CPU core
+
+// Label / local codeblocks
+public byte LabelName_Pool[LABEL_POOL]
+public byte LabelModulID[LABEL_MAX]
+public bit1 LabelIsJump[LABEL_MAX]     // Label was written as ->Name-> (target of a loop)
+public bit1 LabelUsed[LABEL_MAX]       // a goto follows after the label and jumps back (loop)
+public int32 LabelLine[LABEL_MAX]      // Line of the declaration
+
+// Importe Module *******************************
+public byte ImportModulTyp[MODULE_MAX]
+// Marker for AutoImport (AutoImportOn: only during PreProcess.General, i.e. as long as the modules are scanned)
+public byte ImportModulName_Pool[IMPORT_NAME_POOL]
+public byte ImportModulPath_Pool[IMPORT_PATH_POOL]
+public byte LibraryRoot[128]          // ibyt_library: folder of the library, always ends with "/" (empty = default "library/")
+public byte ExternLibs[1200]          // extern: names of the system libraries, each 0-terminated one after another, end = empty entry
+public byte ExternTmp[200]            // extern: the name just read
+
+
+// Condition / operators
+public byte ConditionLeftName_Pool[CONDITION_NAME_POOL]
+public byte ConditionRightName_Pool[CONDITION_NAME_POOL]
+public byte ConditionLeftTokenID[CONDITION_MAX] // Number/string/variable/array/register
+public byte ConditionRightTokenID[CONDITION_MAX] // the same
+public byte ConditionOperatorTokenID[CONDITION_MAX]
+public int16 ConditionLeftRoDataID[CONDITION_MAX]
+public byte ConditionLeftModulID[CONDITION_MAX]
+public int16 ConditionRightRoDataID[CONDITION_MAX]
+public byte ConditionRightModulID[CONDITION_MAX]
+public byte ConditionRightCurrentModulID[CONDITION_MAX]
+public byte ConditionRightName2_Pool[CONDITION_NAME_POOL]
+public bit1 ConditionIsSigned[CONDITION_MAX]        // compare(signed ...): signed jumps, load variables sign-extended
+public bit1 ConditionRightNeg[CONDITION_MAX]         // right number with minus: compare($reg > -5)
+public bit1 ConditionRightIsPtr[CONDITION_MAX]       // right $pReg[index]: a byte from memory
+public byte ConditionRightArrayIndex_Pool[CONDITION_NAME_POOL]
+public byte ConditionLeftIdxReg[CONDITION_MAX]       // left $pReg[$reg]: token of the index register (0 = number or define)
+public byte ConditionRightIdxReg[CONDITION_MAX]      // the same on the right
+public int16 ConditionTrueTo[CONDITION_MAX]       // and/or: jump target if true (index of the next sub-condition or COND_BODY)
+public int16 ConditionFalseTo[CONDITION_MAX]      // and/or: jump target if false (index or COND_END)
+public byte ConditionIsLast[CONDITION_MAX]        // 1 = last sub-condition of a condition (simple condition: always 1)
+public bit1 ConditionIsTest[CONDITION_MAX]          // compare($reg & mask): test instead of cmp, true = at least one bit set
+public bit1 ConditionRightIsArray[CONDITION_MAX]
+public byte ConditionRightDcModul[CONDITION_MAX]     // Mod.Name.Field on the right, module not yet read: module ID + 1 (0 = no), ASM then checks data container or enum
+public bit1 ConditionRightIsDcField[CONDITION_MAX]   // right Name.Field of a data container: name = container, field name in ConditionRightName2_Pool
+public byte ConditionLeftArrayIndex_Pool[CONDITION_NAME_POOL]
+public bit1 ConditionLeftIsArray[CONDITION_MAX]
+public bit1 ConditionLeftIsFlagField[CONDITION_MAX]   // Container.Feld, Feldname in ConditionLeftArrayIndex_Pool
+public bit1 ConditionFlagNot[CONDITION_MAX]         // Flag negated in condition: (flag = false) or (flag != true), bt + cmc
+public int32 ConditionLeftArrayStart[CONDITION_MAX]   // named array in condition: start in the XUser index pool (value side)
+public bit1 ConditionLeftIsVarArray[CONDITION_MAX]    // F[index] as condition (bit1), not a pointer array
+
+public int32 ConditionRightArrayStart[CONDITION_MAX]
+
+// ASM method
+public byte AsmMethodeBody_Pool[ASM_BODY_POOL]
+public int32 AsmMethodeBodyStart[ASM_METHODE_MAX]
+public int16 AsmMethodeMeth[ASM_METHODE_MAX]     // Associated method number (for the dead code follow-up)
+public byte AsmMethodeModul[ASM_METHODE_MAX]     // Module of the asm method
+public byte AsmMethodeScanned[ASM_METHODE_MAX]   // 1 = body already searched for calls
+
+// ASM Code
+public byte AsmCode_Pool[ASM_CODE_POOL]
+
+
+// Loop
+public int16 LoopConditionID[LOOP_MAX]
+public byte LoopSplitStep[LOOP_MAX]  // split N step S: split only at multiples of S (for example 16 with SIMD), 0 = 1
+public byte LoopSplit[LOOP_MAX]    // 1 = loop($reg < split N) im power-Block: Grenze je Einheit
+
+// Compare
+public int16 CompareConditionID[COMPARE_MAX]
+
+// If
+public int16 IfConditionID[IF_MAX]
+public byte IfFlagTokenID[IF_MAX] // Special for IfFlag
+
+// Debug
+public byte DebugName_Pool[100000]
+public byte DebugTokenID[DEBUG_MAX]
+public int32 DebugLine[DEBUG_MAX]
+public byte DebugModulID[DEBUG_MAX]
+public byte DebugIsWatch[DEBUG_MAX]
+
+
+/////////////////////////////////////////////////////////////////
+// Method area
+
+public asm methode WriteValue{
+    movzx eax, word [Data_DataPub16+0]
+    lea r9, [Data_StreamData]
+    mov ecx, dword [Data_DataPub32+20]
+    mov byte [r9 + rcx], al
+    inc dword [Data_DataPub32+20]
+    shr eax, 8
+    mov ecx, dword [Data_DataPub32+20]
+    mov byte [r9 + rcx], al
+    inc dword [Data_DataPub32+20]
+    ret
+}
+
+
+/#worker public methode TestDruck{
+    $pBase: "Hallo" call Basic.$Out()
+}
+
+
+// Is called at the beginning of Main.
+public methode InitRegister(base, temp, work, index, slot, item, admin){
+    // Create name table
+    
+
+    // All GP registers
+    $index: 0
+    $slot: 0
+   
+    RegisterAliasType[$index]: Token.ID.TempRegister 
+    $pBase: RegisterAliasName_Pool[0]
+    $pTemp: TEMP_REGISTER
+    prepare $base, $temp, $work: SMALL_VALUE_LENGTH call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.TempRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: TEMP_REG_POINTER2, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.IndexRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: INDEX_REGISTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.IndexRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: INDEX_REG_POINTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.SlotRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: SLOT_REGISTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.SlotRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: SLOT_REG_POINTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.BaseRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: BASE_REGISTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.BaseRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: BASE_REG_POINTER2, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.CounterRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: COUNTER_REGISTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.CounterRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: COUNTER_REG_POINTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.WorkRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: WORK_REGISTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.WorkRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: WORK_REG_POINTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.ValueRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: VALUE_REGISTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.ValueRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: VALUE_REG_POINTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.UnitRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: UNIT_REGISTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.UnitRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: UNIT_REG_POINTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.ItemRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: ITEM_REGISTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.ItemRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: ITEM_REG_POINTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.AdminRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: ADMIN_REGISTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.AdminRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: ADMIN_REG_POINTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.PetaRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: PETA_REGISTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.PetaRegister
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: PETA_REG_POINTER, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister2
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm2", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister3
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm3", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister4
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm4", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister5
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm5", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister6
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm6", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister7
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm7", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister8
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm8", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister9
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm9", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister10
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm10", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister11
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm11", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister12
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm12", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister13
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm13", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister14
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm14", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    $index++
+    RegisterAliasType[$index]: Token.ID.XmmRegister15
+    $slot+: SMALL_VALUE_LENGTH
+    prepare $pBase: RegisterAliasName_Pool[$slot], $pTemp: "xmm15", $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+
+    $index++
+    DataPub8.RegisterAliasIndex: $index
+}
+
+
+
+// In Data.ibyt, next to FindVariable.
+// Searches a heap array by name and module.
+// Input: $pBase = name searched (0-terminated), $unit = ModulID
+// Output: carry = found, $counter = heap index
+prepare $base@InBase, $unit@InUnit
+public methode FindHeap(_, keep base, temp, work, value, keep unit, focus counter, admin){
+
+    $value: DataPub16.HeapIndex
+    $work: VARIABLE_NAME_LENGTH
+    $counter: 0
+    loop ($counter < $value){
+        _: $counter << BS_LENGTH_32
+        prepare $base, $pTemp: HeapName_Pool[_], $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Success
+
+        ->Resum->
+            $counter++
+    }
+    unset_carry
+    return
+
+    ->Success
+        // Check module: heap arrays belong to the module in which they are declared
+        _: HeapModulID[ $counter ]
+        compare (_ != $unit) goto_true Resum↑
+
+        set_carry
+}
+
+
+prepare $base@InBase, $unit@DupArgModul
+public methode FindVariable(_, keep base, temp, work, value, keep unit, focus counter, admin, item, peta){
+
+    // Hash search: first in the module, then among the system variables (without module, e.g. pDebug)
+    DataPub64.DupArgKind: 0
+    DataPub64.DupArgModul: $unit
+    call DupLookup(_, keep base, temp, work, focus counter, value, keep unit, admin)
+    goto_flag carry Found
+    DataPub64.DupArgModul: NO_MODULE_PREFIX
+    call DupLookup(_, keep base, temp, work, focus counter, value, keep unit, admin)
+    goto_flag carry Found
+
+    ->Miss->
+        unset_carry
+        return
+
+    ->Found
+        // Only fully declared entries count (the entry being parsed is not yet counted)
+        $value: DataPub16.VariableIndex
+        compare ($counter >= $value) goto_true Miss↑
+
+        _: VariableModulID[ $counter ]
+        compare (_ = NO_MODULE_PREFIX) goto_true Done
+
+        // Encapsulation: private variables are only visible in the own module
+        // (applies to all types: byte, int16/32/64, float, flag, bit1/2/4/12/24, arrays, pointers)
+        $work: _                                    // Home module of the variable
+        _: VariableIsPublic[ $counter ]
+        compare (_ = true) goto_true Done
+        _: Lexer.LexerPub8.CurrentModulID                     // Module that is currently being translated
+        compare (_ != $work) goto_true ErrorPrivate
+
+        ->Done
+            VariableIsUsing[ $counter ]: true
+            // Set carry flag anew
+            set_carry
+            return
+
+    ->ErrorPrivate
+        $pItem: Message.Variable_Private
+        $pPeta: $base
+        $admin: 0
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+}
+
+
+
+// Searches for a module by module prefix
+// Module prefix must be preloaded via $pBase
+// ═══════════════════════════════════════════════════════════════
+// Name table (hash). One table for all kinds, key = kind + ModulID + name
+//   Kind 0 = variable   (ModulID)      kind 3 = method (ModulID)
+//   Kind 1 = define     (ModulID)      kind 4 = define by name alone (first entry wins)
+//   Kind 2 = enum       (ModulID)      kind 5 = enum by name alone (first entry wins)
+// Input always: $pBase = name (0-terminated), Data.DupArgKind, Data.DupArgModul
+// ═══════════════════════════════════════════════════════════════
+
+// Internal: searches the key. Carry = found. DupSlotNr = slot (found or the free slot)
+// Erhalten: $base, $unit. Veraendert: $temp, $work, $value, $counter, _
+prepare $base@DupNamePtr, $unit@DupSaveUnit2
+private methode DupFind(_, keep base, temp, work, value, keep unit, admin){
+    DataPri64.DupNamePtr: $base
+    DataPri64.DupSaveUnit2: $unit
+
+    // Hash: start value from kind and module, then over the name (Basic.HashString_Inline, result in r8)
+    $value: DataPub64.DupArgKind
+    $unit: DataPub64.DupArgModul
+    $value *: 31
+    $value +: $unit
+    inline Basic.HashString_Inline()
+    $value %: 2147483647
+    DataPri64.DupHashVal: $value
+
+    $work: $value
+    $work %: DUP_TABLE_SIZE
+
+    ->Probe->
+        _: DupName[ $work ]
+        compare (_ = 0) goto_true Free
+        _: DupHash[ $work ]
+        compare (_ != $value) goto_true Next
+        _: DupKind[ $work ]
+        compare (_ != DataPub64.DupArgKind) goto_true Next
+        _: DupModul[ $work ]
+        compare (_ != $unit) goto_true Next
+
+        // Same hash, same kind, same module: compare strings
+        _: DupName[ $work ]
+        $temp: _
+        $base: DataPri64.DupNamePtr
+        DataPri64.DupSlotNr: $work
+        prepare $base, $temp, $work: VARIABLE_NAME_LENGTH call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        goto_flag carry Found
+        $work: DataPri64.DupSlotNr
+
+    ->Next
+        $work++
+        $work %: DUP_TABLE_SIZE
+        goto Probe↑
+
+    ->Found
+        $base: DataPri64.DupNamePtr
+        $unit: DataPri64.DupSaveUnit2
+        set_carry
+        return
+
+    ->Free
+        DataPri64.DupSlotNr: $work
+        $base: DataPri64.DupNamePtr
+        $unit: DataPri64.DupSaveUnit2
+        unset_carry
+}
+
+// Internal: writes the key into the slot that DupFind reported
+private methode DupInsert(_, temp, work){
+    $work: DataPri64.DupSlotNr
+    $temp: DataPri64.DupNamePtr
+    DupName[ $work ]: $temp
+    _: DataPri64.DupHashVal
+    DupHash[ $work ]: _
+    _: DataPub64.DupArgModul
+    DupModul[ $work ]: _
+    _: DataPub64.DupArgKind
+    DupKind[ $work ]: _
+    _: DataPub64.DupArgIndex
+    DupRef[ $work ]: _
+}
+
+// Internal: name conflict between define and variable/enum/method in the same module.
+// Input as DupCheck. Carry = conflict. DupArgKind is kept.
+private methode DupCross(_, keep base, temp, work, value, keep unit, admin){
+    _: DataPub64.DupArgKind
+    DataPri64.DupCrossSave: _
+    compare (_ = 1) goto_true DefineSide
+    compare (_ > 3) goto_true Miss
+
+    DataPub64.DupArgKind: 1
+    prepare $base, $unit
+    call DupFind(_, keep base, temp, work, value, keep unit, admin)
+    goto_flag carry Hit
+    goto Miss
+
+    ->DefineSide
+        DataPub64.DupArgKind: 0
+        prepare $base, $unit
+        call DupFind(_, keep base, temp, work, value, keep unit, admin)
+        goto_flag carry Hit
+        DataPub64.DupArgKind: 2
+        prepare $base, $unit
+        call DupFind(_, keep base, temp, work, value, keep unit, admin)
+        goto_flag carry Hit
+        DataPub64.DupArgKind: 3
+        prepare $base, $unit
+        call DupFind(_, keep base, temp, work, value, keep unit, admin)
+        goto_flag carry Hit
+
+    ->Miss
+        _: DataPri64.DupCrossSave
+        DataPub64.DupArgKind: _
+        unset_carry
+        return
+
+    ->Hit
+        _: DataPri64.DupCrossSave
+        DataPub64.DupArgKind: _
+        set_carry
+}
+
+// Duplicate check while parsing. Enters the name if it does not yet occur in this module.
+// Additionally: defines/enums are entered under their name alone (for the search), the first wins.
+// Input: $pBase = name, DupArgKind (0 variable, 1 define, 2 enum, 3 method), DupArgModul, DupArgIndex (entry number)
+// Output: carry set = name already exists in this module (nothing entered), otherwise entered
+// All registers except rax (_) are preserved, the caller does not need to save anything.
+prepare $temp@DupSaveTemp, $work@DupSaveWork
+public methode DupCheck(_, keep base, keep temp, keep work, keep counter, keep value, keep unit, admin){
+    DataPri64.DupSaveValue: $value
+    DataPri64.DupSaveTemp: $temp
+    DataPri64.DupSaveWork: $work
+    DataPri64.DupSaveCounter: $counter
+
+    // A define must not have the same name as a variable, an enum or a method in the same module
+    call DupCross(_, keep base, temp, work, value, keep unit, admin)
+    goto_flag carry Duplicate
+
+    prepare $base, $unit
+    call DupFind(_, keep base, temp, work, value, keep unit, admin)
+    goto_flag carry Duplicate
+    call DupInsert(_, temp, work)
+
+    _: DataPub64.DupArgKind
+    compare (_ = 1) goto_true AddAnyDefine
+    compare (_ = 2) goto_true AddAnyEnum
+    goto Done
+
+    ->AddAnyDefine
+        DataPub64.DupArgKind: 4
+        goto AddAny
+
+    ->AddAnyEnum
+        DataPub64.DupArgKind: 5
+
+    ->AddAny
+        DataPub64.DupArgModul: 0
+        prepare $base, $unit
+        call DupFind(_, keep base, temp, work, value, keep unit, admin)
+        goto_flag carry Present             // already present: the first wins (with containers this is an error)
+        call DupInsert(_, temp, work)
+        goto Done
+
+    ->Present
+        _: DataPub64.DupStrict
+        compare (_ = 0) goto_true Done
+        goto Duplicate
+
+    ->Done
+        $value: DataPri64.DupSaveValue
+        $temp: DataPri64.DupSaveTemp
+        $work: DataPri64.DupSaveWork
+        $counter: DataPri64.DupSaveCounter
+        unset_carry
+        return
+
+    ->Duplicate
+        $value: DataPri64.DupSaveValue
+        $temp: DataPri64.DupSaveTemp
+        $work: DataPri64.DupSaveWork
+        $counter: DataPri64.DupSaveCounter
+        set_carry
+}
+
+// Search: carry = found, $counter = entry number
+// Erhalten: $base, $unit. Veraendert: $temp, $work, $value, _
+public methode DupLookup(_, keep base, temp, work, focus counter, value, keep unit, admin){
+    prepare $base, $unit
+    call DupFind(_, keep base, temp, work, value, keep unit, admin)
+    goto_flag not_carry NotFound
+    $counter: DataPri64.DupSlotNr
+    _: DupRef[ $counter ]
+    $counter: _
+    set_carry
+    return
+
+    ->NotFound
+        unset_carry
+}
+
+
+prepare $base@InBase
+public methode FindModulID(keep base, temp, work, focus counter, value, unit, admin, item){
+    
+    $value: Data.DataPub8.ImportModulIndex
+    $work: VARIABLE_NAME_LENGTH
+    $counter: 0
+    loop ($counter < $value){
+        
+        $unit: $counter << 5
+        $pTemp: ImportModulName_Pool[ $unit ]
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        goto_flag carry ModulFound
+        $counter++
+    }
+
+    // Not found: if a library module calls a library module that is not included, it is loaded afterwards
+    _: DataPub8.AutoImportOn
+    compare (_ = 0) goto_true NotFound
+    prepare $base
+    call AutoImport(keep base, temp, work, focus counter, value, unit, item, admin)
+    return
+
+    ->NotFound
+        unset_carry
+        return
+
+    ->ModulFound
+   
+}
+
+// AutoImport: library modules may call each other without the user including them (Ibyt-115).
+// <library folder>/<Name>.ibyt is searched. If the file exists, the module is entered like an import <Name.ibyt>
+// and scanned later by PreProcess.General. Only while a library module (import <...>) is being scanned;
+// calls from Main.ibyt and from own modules ("...") still depend on the explicit import.
+// $base points to the 0-terminated name (is kept). Result: carry = 1 loaded afterwards, $counter = module ID.
+prepare $base@InBase
+public methode AutoImport(keep base, temp, work, focus counter, value, unit, item, admin){
+
+    $counter: DataPub8.ImportModulIndex
+    compare ($counter >= IMPORT_MAX) goto_true Miss
+    _: Lexer.LexerPub8.CurrentModulID
+    _: ImportModulTyp[ _ ]
+    compare (_ != ModulTyp.Library) goto_true Miss
+
+    // Path = library folder (ibyt_library or "library/")
+    $unit: $counter << 7
+    $pTemp: ImportModulPath_Pool[ $unit ]
+    $pValue: LibraryRoot
+    $work: DataPub8.LibraryRootLen
+    compare ($work != 0) goto_true RootCopy
+    $pValue: "library/"
+    $work: 8
+
+    ->RootCopy
+        $unit: 0
+        loop ($unit < $work){
+            _: $pValue[$unit]
+            $pTemp[$unit]: _
+            $unit++
+        }
+
+    // + name
+    $work: 0
+    ->NameLoop->
+        _: $pBase[$work]
+        compare (_ = 0) goto_true NameDone
+        compare ($work >= 31) goto_true Miss
+        compare ($unit >= 120) goto_true Miss
+        $pTemp[$unit]: _
+        $unit++
+        $work++
+        goto NameLoop
+
+    ->NameDone
+        // + ".ibyt"
+        $pTemp[$unit]: 46
+        $unit++
+        $pTemp[$unit]: 105
+        $unit++
+        $pTemp[$unit]: 98
+        $unit++
+        $pTemp[$unit]: 121
+        $unit++
+        $pTemp[$unit]: 116
+        $unit++
+        $pTemp[$unit]: 0
+
+    // Does the file exist?
+    IO.ioPub64.FilePathAdr: $pTemp
+    IO.ioPub32.Flag: 0
+    IO.ioPub32.Mode: 0
+    call IO.Open(_, item, admin)
+    goto_flag carry Miss
+    call IO.Close(_, admin)
+
+    // Enter: name, type library
+    $counter: DataPub8.ImportModulIndex
+    $unit: $counter << 5
+    $pTemp: ImportModulName_Pool[ $unit ]
+    $work: 0
+    ->NameStore->
+        _: $pBase[$work]
+        $pTemp[$work]: _
+        $work++
+        compare (_ != 0) goto_true NameStore
+    ImportModulTyp[ $counter ]: ModulTyp.Library
+    DataPub8.ImportModulIndex++
+    set_carry
+    return
+
+    ->Miss
+        unset_carry
+}
+
+
+// ══════════════════════════════════════════════════════
+// FindEnumType
+// Searches an enum type name.
+// Interface:
+//   Basic.þTwo → enum type name searched (e.g. "ScanTopLevel")
+// Result:
+//   Carry set = found, Data.LoopIdx = EnumTypeIndex
+// ══════════════════════════════════════════════════════
+public methode FindEnumType(_, keep base, temp, work, focus counter, value, keep unit, admin){
+    DataPub64.DupArgKind: 5
+    DataPub64.DupArgModul: 0
+    call DupLookup(_, keep base, temp, work, focus counter, value, keep unit, admin)
+    goto_flag not_carry Miss
+    $value: DataPub16.EnumTypeIndex
+    compare ($counter >= $value) goto_true Miss
+    set_carry
+    return
+
+    ->Miss
+        unset_carry
+}
+
+// Like FindEnumType, but only the enum type from a specific module (set Data.DupArgModul beforehand).
+// Needed for flag containers: two containers of the same name in different modules stay separate.
+public methode FindEnumTypeIn(_, keep base, temp, work, focus counter, value, keep unit, admin){
+    DataPub64.DupArgKind: 2
+    call DupLookup(_, keep base, temp, work, focus counter, value, keep unit, admin)
+    goto_flag not_carry Miss
+    $value: DataPub16.EnumTypeIndex
+    compare ($counter >= $value) goto_true Miss
+    set_carry
+    return
+
+    ->Miss
+        unset_carry
+}
+
+// ══════════════════════════════════════════════════════
+// FindEnumField
+// Searches a field of a specific enum type.
+// Interface:
+//   Basic.þOne → field name searched (e.g. "Methode")
+//           → EnumTypeIndex (determined beforehand with FindEnumType)
+// Result:
+//   Carry set = found, $counter = EnumFieldIndex
+// ══════════════════════════════════════════════════════
+prepare $base@InBase, $temp@InTemp, $unit@InUnit
+public methode FindEnumField(keep base, temp, work, focus counter, slot, keep unit, xmm4, admin){
+    $xmm4: $unit
+    DataPri64.DupSaveUnit2: $temp
+
+    $counter: Data.EnumTypeFieldStart[ $temp ]
+    
+    $work: Data.EnumTypeFieldCount[ $temp ]
+    $slot: $counter + $work
+    
+    $work: VARIABLE_NAME_LENGTH // Load max count, param3
+    loop ($counter < $slot){
+
+        $unit: $counter << 5
+        $pTemp: EnumFieldName_Pool[$unit] // Load param2
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Success
+        $counter++
+    }
+    $unit: $xmm4
+    unset_carry
+    return
+    
+    ->Success
+        EnumFieldUsed[$counter]: true
+        $work: DataPri64.DupSaveUnit2
+        EnumTypeHit[$work]: true
+        $unit: $xmm4 
+        set_carry //- carry already set!
+}
+
+
+public methode FindDefine2(_, keep base, temp, work, focus counter, value, keep unit, admin){
+    DataPub64.DupArgKind: 4
+    DataPub64.DupArgModul: 0
+    call DupLookup(_, keep base, temp, work, focus counter, value, keep unit, admin)
+    goto_flag not_carry Miss
+    $value: DataPub16.DefineIndex
+    compare ($counter >= $value) goto_true Miss
+    set_carry
+    return
+
+    ->Miss
+        unset_carry
+}
+
+
+
+// Like FindDefine2, but a private define from a foreign module is an error (encapsulation).
+// The current module is in Lexer.CurrentModulID (the compiler sets it per stream entry).
+prepare $base@InBase
+public methode FindDefineVis(_, keep base, temp, work, focus counter, value, keep unit, admin, item, peta){
+    call FindDefine2(_, keep base, temp, work, focus counter, value, keep unit, admin)
+    goto_flag not_carry Miss
+
+    _: DefineIsPublic[ $counter ]
+    compare (_ = true) goto_true Found
+    $temp: DefineModulID[ $counter ]
+    _: Lexer.LexerPub8.CurrentModulID
+    compare (_ != $temp) goto_true ErrorPrivate
+
+    ->Found
+        set_carry
+        return
+
+    ->Miss
+        unset_carry
+        return
+
+    ->ErrorPrivate
+        $pItem: Message.Identifier_Private
+        $pPeta: $base
+        $admin: 0
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+}
+
+// out: $counter
+prepare $slot@DupArgModul
+public methode FindMethode(_, keep base, temp, work, focus counter, keep slot, value, keep unit, admin){
+    DataPub64.DupArgKind: 3
+    DataPub64.DupArgModul: $slot
+    call DupLookup(_, keep base, temp, work, focus counter, value, keep unit, admin)
+    goto_flag not_carry Miss
+    $value: DataPub16.MethodeIndex
+    compare ($counter >= $value) goto_true Miss
+    set_carry
+    return
+
+    ->Miss
+        unset_carry
+}
+
+
+
+prepare $base@InBase
+public methode FindRegister(keep base, temp, work, unit, value, focus counter, admin){
+
+    $unit: DataPub8.RegisterAliasIndex
+    $work: SMALL_VALUE_LENGTH
+    $counter: 0
+    loop ($counter < $unit){
+        
+        // $pBase: already loaded
+        $value: $counter << 4
+        $pTemp: RegisterAliasName_Pool[ $value ]
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry RegisterFound
+        $counter++
+    }
+    unset_carry
+    return
+
+    ->RegisterFound
+    
+        set_carry
+}
+
+
+public methode WriteStreamLine(_){
+    _: Lexer.LexerPub32.CurrentLine
+    StreamSourceLine[ DataPub32.StreamIndex ]: _
+    StreamSourceModulID[ DataPub32.StreamIndex ]: Lexer.LexerPub8.CurrentModulID
+}
+
+
+///////////////////////////////////////////////////
+// Path: IO.þFilePath
+// Length: IO.FilePathLength
+public methode Import_AddModul(_, base, temp, work, index, slot, value, unit, item, admin, peta)
+{
+    // Check Length
+    _: IO.ioPub8.FilePathLength
+    compare (_ = 0) goto_true ErrorLengthNull
+    compare (_ >= UNI_NAME_LENGTH) goto_true ErrorLengthNull
+
+    $index: Lexer.LexerPub8.CurrentModulID
+
+    // Check .ibyt
+    prepare $pBase: IBYT_PREFIX_FILE call IO.CheckEndsWith(_, keep base, unit) // Method sets zero flag if false
+    goto_flag not_carry ErrorEnds // Flag not set? Error!
+   
+    // Extract file name -> is the module name
+    call IO.GetFileName(_, slot, value, unit) // Remembers FileName and FileNameLength
+
+    // Write module name into the table
+    _: $index << 5 // 32 name length
+    $pBase: ImportModulName_Pool[_] // Pointer to table
+    $pTemp: IO.FileName // Source
+    prepare $base, $temp, $work: IO.ioPub8.FileNameLength call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+    $pBase[$work]: 0
+
+
+    // Store PathModul
+    _: $index << 7
+    $pBase: ImportModulPath_Pool[_] // Pointer to table
+    $temp: IO.ioPub64.FilePathAdr
+    prepare $base, $temp, $work: IO.ioPub8.FilePathLength call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+ 
+    return
+
+    ->ErrorLengthNull
+        $pItem: Message.Import_TooShort
+        $peta: IO.ioPub64.FilePathAdr
+        $admin: 0
+        prepare $item, $admin, $peta
+        call Error.Fatal(=) 
+        
+
+    ->ErrorLengthMax
+        $pItem: Message.Import_TooLong
+        $peta: IO.ioPub64.FilePathAdr
+        $admin: 0
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+        
+
+    ->ErrorCounts     
+        $pItem: Message.Import_TooMany
+        $peta: IO.ioPub64.FilePathAdr
+        $admin: 0
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+        
+    
+    ->ErrorEnds
+        $pItem: Message.Import_NoIron
+        $peta: IO.ioPub64.FilePathAdr
+        $admin: 0
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+        
+    
+    ->ErrorDuplicate
+        $pItem: Message.Import_Duplicate
+        $peta: IO.ioPub64.FilePathAdr
+        $admin: 0
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+        
+}
+
+
+// DebugPrintGeneral moved to Report.General (Report.ibyt)
+
+
+// All DebugPrint methods moved to Report.ibyt (Report.Run, ibyt-31)
+
+
+
+// Important to keep rodata slim
+// Interface in: $pBase as the string searched
+// out: _ rax
+prepare $base@InBase
+public methode FindConstantDuplicate(focus _, keep base, temp, work, counter, value, unit, admin){
+
+    $value: DataPub16.XuserIndex
+    $counter: FcdPri64.Done
+    compare ($counter <= $value) goto_true Fill
+    // Entries were taken back: rebuild hash chains
+    $work: 0
+    loop ($work < 4096){
+        FcdHead[$work]: 0
+        $work++
+    }
+    $counter: 0
+
+    // Add new entries (Done .. XuserIndex-1) to the chains
+    ->Fill->
+        compare ($counter >= $value) goto_true Look
+        $unit: $counter << BS_LENGTH_256
+        $admin: $unit
+        $admin +: UNIVERSAL_STRING_LENGTH
+        $work: $unit
+        $temp: 0
+        ->FH->
+            compare ($work >= $admin) goto_true FHd
+            _: XuserValueName_Pool[ $work ]
+            compare (_ = 0) goto_true FHd
+            $temp *: 33
+            $temp +: _
+            $work++
+            goto FH↑
+        ->FHd
+        $temp &: 4095
+        $work: FcdHead[ $temp ]
+        FcdNext[ $counter ]: $work
+        $work: $counter
+        $work++
+        FcdHead[ $temp ]: $work
+        $counter++
+        goto Fill↑
+
+    ->Look
+    FcdPri64.Done: $counter
+    // Hash of the string searched ($pBase) - same rule as above
+    $work: 0
+    $temp: 0
+    ->LH->
+        compare ($work >= UNIVERSAL_STRING_LENGTH) goto_true LHd
+        _: $pBase[$work]
+        compare (_ = 0) goto_true LHd
+        $temp *: 33
+        $temp +: _
+        $work++
+        goto LH↑
+    ->LHd
+    $temp &: 4095
+    $counter: FcdHead[ $temp ]
+    ->Chain->
+        compare ($counter = 0) goto_true NotFound
+        $counter--
+        _: XuserValueTokenID[ $counter ]
+        compare (_ = Token.ID.String) goto_true Cand
+        ->Nxt->
+            $counter: FcdNext[ $counter ]
+            goto Chain↑
+
+    ->Cand
+        $unit: $counter << BS_LENGTH_256
+        $work: UNIVERSAL_STRING_LENGTH
+        // $pBase: already loaded
+        prepare $base, $pTemp: XuserValueName_Pool[ $unit ], $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            // Found
+            _: XuserTargetRodataID[ $counter ] // Take over rodata ID
+            set_carry
+            return
+        }
+        goto Nxt↑
+
+    ->NotFound
+    unset_carry
+}
+
+
+
+// Searches in an ASM body (pAsmScanBody, 0-terminated) from AsmScanPos for the next "call Name".
+// Rule: call in asm methods is private, the name has no module prefix.
+// The old notation Module_Name stays allowed (AsmCallHasModul).
+// Ignored are local labels (.name), [memory], numbers and $...
+// Result: carry = found. AsmCallBuf = name, AsmCallMethodStart = offset of the method name,
+//           AsmCallNameStart/Len = position in the body, AsmScanPos is behind the name.
+public methode AsmNextCall(_, base, temp, work, counter, value, unit, admin, item){
+    $base: DataPub64.AsmScanBodyAdr
+    $counter: DataPub32.AsmScanPos
+
+    ->Next->
+        _: $pBase[ $counter ]
+        compare (_ = 0) goto_true NotFound
+        compare (_ = 99) goto_true Boundary             // 'c' = call
+        compare (_ != 106) goto_true Skip               // 'j' = jmp / jcc
+
+        // Word boundary before: start, space, tab, newline or ':'
+    ->Boundary
+        compare ($counter = 0) goto_true CheckWord
+        $temp: $counter - 1
+        _: $pBase[ $temp ]
+        compare (_ = 32) goto_true CheckWord
+        compare (_ = 9) goto_true CheckWord
+        compare (_ = 10) goto_true CheckWord
+        compare (_ = 58) goto_true CheckWord
+        goto Skip
+
+    ->CheckWord
+        DataPub8.AsmCallIsJump: 0
+        _: $pBase[ $counter ]
+        compare (_ != 106) goto_true CheckCall
+
+    // Jump: j + 1..4 lowercase letters (jmp, je, jnz, jrcxz ...), then space/tab and the name.
+    // Counted only if the name has a module prefix (Module_Name): only that is a reference to a method.
+        DataPub8.AsmCallIsJump: 1
+        $temp: $counter + 1
+        $work: 0
+
+    ->JumpLetters->
+        _: $pBase[ $temp ]
+        compare (_ = 32) goto_true JumpBlank
+        compare (_ = 9) goto_true JumpBlank
+        compare (_ < 97) goto_true Skip
+        compare (_ > 122) goto_true Skip
+        $temp++
+        $work++
+        compare ($work > 4) goto_true Skip
+        goto JumpLetters
+
+    ->JumpBlank
+        compare ($work = 0) goto_true Skip
+        goto SkipBlank
+
+    ->CheckCall
+        $temp: $counter + 1
+        _: $pBase[ $temp ]
+        compare (_ != 97) goto_true Skip                // 'a'
+        $temp++
+        _: $pBase[ $temp ]
+        compare (_ != 108) goto_true Skip               // 'l'
+        $temp++
+        _: $pBase[ $temp ]
+        compare (_ != 108) goto_true Skip               // 'l'
+        $temp++
+        _: $pBase[ $temp ]
+        compare (_ = 32) goto_true SkipBlank
+        compare (_ != 9) goto_true Skip                 // after call a space/tab must follow
+
+    ->SkipBlank->
+        $temp++
+        _: $pBase[ $temp ]
+        compare (_ = 32) goto_true SkipBlank
+        compare (_ = 9) goto_true SkipBlank
+
+        // Name start: letter or '_'
+        compare (_ = 95) goto_true ReadName
+        compare (_ < 65) goto_true Skip
+        compare (_ <= 90) goto_true ReadName
+        compare (_ < 97) goto_true Skip
+        compare (_ <= 122) goto_true ReadName
+        goto Skip
+
+    ->ReadName
+        DataPub32.AsmCallNameStart: $temp
+        $work: $temp
+
+    ->NameLoop->
+        _: $pBase[ $work ]
+        compare (_ = 95) goto_true NameNext
+        compare (_ < 48) goto_true NameEnd
+        compare (_ <= 57) goto_true NameNext
+        compare (_ < 65) goto_true NameEnd
+        compare (_ <= 90) goto_true NameNext
+        compare (_ < 97) goto_true NameEnd
+        compare (_ <= 122) goto_true NameNext
+        goto NameEnd
+
+    ->NameNext
+        $work++
+        goto NameLoop
+
+    ->NameEnd
+        DataPub32.AsmScanPos: $work                               // continue searching behind the name
+        $work -: DataPub32.AsmCallNameStart
+        DataPub32.AsmCallNameLen: $work
+        compare ($work >= VARIABLE_NAME_LENGTH) goto_true TooLong
+
+        // Copy name into the buffer
+        $unit: DataPub32.AsmCallNameStart
+        $value: $work                                   // Length
+        $work: 0
+
+    ->CopyName->
+        compare ($work = $value) goto_true NameCopied
+        _: $pBase[ $unit ]
+        AsmCallBuf[ $work ]: _
+        $unit++
+        $work++
+        goto CopyName
+
+    ->NameCopied
+        AsmCallBuf[ $work ]: 0
+
+        // Prefix "Module_"?
+        Modus.AsmCallHasModul: false
+        DataPub32.AsmCallMethodStart: 0
+        $work: 0
+
+    ->PrefixLoop->
+        _: AsmCallBuf[ $work ]
+        compare (_ = 0) goto_true Found
+        compare (_ = 95) goto_true PrefixFound
+        $work++
+        goto PrefixLoop
+
+    ->PrefixFound
+        compare ($work = 0) goto_true Found             // begins with '_' = no prefix
+        $unit: 0
+
+    ->PrefixCopy->
+        compare ($unit = $work) goto_true PrefixCopied
+        _: AsmCallBuf[ $unit ]
+        AsmModulBuf[ $unit ]: _
+        $unit++
+        goto PrefixCopy
+
+    ->PrefixCopied
+        AsmModulBuf[ $unit ]: 0
+        $work++
+        DataPub32.AsmCallMethodStart: $work                       // Method name begins behind '_'
+
+        $pBase: AsmModulBuf
+        prepare $base
+        call FindModulID(keep base, temp, work, focus counter, value, unit, admin, item)
+        if_flag carry{
+            Modus.AsmCallHasModul: true
+        }
+        else{
+            DataPub32.AsmCallMethodStart: 0                       // no known module: the whole name is the method name
+        }
+
+    ->Found
+        // Jump without a known module prefix: no method reference, continue searching
+        _: DataPub8.AsmCallIsJump
+        compare (_ = 0) goto_true FoundOk
+        compare (Modus.AsmCallHasModul) goto_flag not_carry Skip
+
+    ->FoundOk
+        set_carry
+        return
+
+    ->TooLong
+        // Too long a name cannot be a method: continue searching
+        $base: DataPub64.AsmScanBodyAdr
+        $counter: DataPub32.AsmScanPos
+        goto Next
+
+    ->Skip
+        $counter++
+        goto Next
+
+    ->NotFound
+        DataPub32.AsmScanPos: $counter
+        unset_carry
+}
+
+
+// Important to keep rodata slim
+// Interface in: Basic.þOne as the string searched
+prepare $base@InBase
+public methode FindMethUsed(keep base, temp, work, focus counter, value, unit, admin){
+
+    $value: DataPub16.MethodeDCIndex
+    $work: VARIABLE_NAME_LENGTH
+    $counter: 0 // Start method will play no role
+    loop($counter < $value){
+
+        // Compare the names
+        $unit: $counter << 5
+        $pTemp: MethodeDCName_Pool[$unit]
+        //already $pTemp: MethDCName[ $counter, … ]
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        goto_flag carry Found
+
+        $counter++
+    }
+    // Name does not exist yet, new entry
+    unset_carry
+    return
+
+    ->Found
+        // Entry present, set = used
+        //LoopIdx: $counter
+        MethodeDCIsUse[ $counter ]: true
+        set_carry
+        return
+
+}

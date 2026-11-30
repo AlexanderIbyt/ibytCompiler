@@ -1,0 +1,3547 @@
+// Asm2.ibyt - assembler: whole asm file of the ibyt compiler -> bytes of .data, .rodata, .text (byte-identical to nasm + ld).
+//
+// Usage:  fill Asm2.Src / Asm2.SrcLen, set Asm2.BaseSec[0..3] (addresses .data .rodata .bss .text),
+//             call EncRows.Init() once, then call Asm2.Run(). carry = ok.
+// Result:   Asm2.DatBuf/DatLen, Asm2.RodBuf/RodLen, Enc.Out/Enc.OutLen (= .text), Asm2.BssLen.
+// Errors:   Asm2.Err (1 unknown symbol, 2 instruction not encodable, 3 number, 4 tables full, 5 float number), Asm2.ErrItem.
+// Rules like nasm: jumps start long and are shortened until nothing changes any more; call = E8; symbol addresses absolute;
+//             [rel S] RIP-relative; mov r64, symbol = imm64; align fills with 0x90.
+
+needs not ibyt_bare
+
+public define SRC_MAX: 16777216
+private define POOL_MAX: 16777216
+private define ITEM_MAX: 262144
+private define SYM_MAX: 65536
+private define HASH_MAX: 65536
+private define BIG: 0x40000000
+private define PH: 0x7A5B3C1D
+
+public byte Src[SRC_MAX]
+public int64 Asm2Pub64{ SrcLen: 0, DatLen: 0, RodLen: 0, BssLen: 0, Err: 0, Opt: 0, ErrItem: 0 }
+public int64 BaseSec[4]
+public int64 SecAlign[4]
+public byte DatBuf[4194304]
+public byte RodBuf[4194304]
+private int64 Asm2Pri64{ BsPos: 0, OL: 0, OE: 0, ON: 0, BsCnt: 0, PoolLen: 0, LN: 0, QChar: 0, WLen: 0, WcH: 0, WcB: 0, PEnd: 0, CurSec: 9, LastGLen: 0, NameLen: 0, CurBits: 64, PokeN: 4, RunDelta: 0, TimN: 0, ItemN: 0, SymN: 0, FoundSym: 0, SBLen: 0, SubSrc: 0, SubEnd: 0, SubMode: 0, SubRelSym: 0, SubRelOn: 0, RelNow: 0, SubPrevRel: 0, DstSec: 0, DWPos: 0, DWN: 0, DWMode: 0, DWItem: 0, ES: 0, EE: 0, TextLong: 0, MsReg: 0, SecPos: 0, DigBuf: 0, WOffs: 0, InsStart: 0, W2Len: 0, DirP: 0, PnVal: 0, PnI: 0, PnStarted: 0, SCur: 0, SubIns: 0, ETrim: 0, DWVal: 0, DWN2: 0, RxPass: 0, RxChanged: 0, FoldOL: 0, FoldP: 0, FoldStart: 0, FoldVN: 0, FoldON: 0, FoldMin: 0, FoldEx: 0, FoldBin: 0, FoldRes: 0, FoldAcc: 0, FoldBase: 0, FoldCnt: 0, Pos: 0, WP: 0, Num: 0, DWTotal: 0, CurItem: 0 }
+private byte OB[64]
+
+private byte Pool[POOL_MAX]
+private byte Ln[4096]
+private byte W[256]
+private int64 WcKey[8192]
+private int64 WcInfo[8192]
+private byte WcTxt[262144]
+private byte LastG[256]
+private byte NameBuf[512]
+
+private int64 IKind[ITEM_MAX]
+private int64 ISec[ITEM_MAX]
+private int64 IPtr[ITEM_MAX]
+private int64 IArg[ITEM_MAX]
+private int64 IArg2[ITEM_MAX]
+private int64 ISize[ITEM_MAX]
+private int64 IPos[ITEM_MAX]
+private int64 IJLong[ITEM_MAX]
+private int64 IBits[ITEM_MAX]
+private int64 IDelta[ITEM_MAX]
+
+private int64 SymName[SYM_MAX]
+private int64 SymLen[SYM_MAX]
+private int64 SymVal[SYM_MAX]
+private int64 SymSec[SYM_MAX]
+private int64 SymItem[SYM_MAX]
+private int64 SymNext[SYM_MAX]
+private int64 Heads[HASH_MAX]
+
+private byte SB[1024]
+
+private byte N64[]: "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15"
+private byte CcName[]: "o no b c nae ae nb nc e z ne nz be na a nbe s ns p np l nge ge nl le ng g nle"
+private byte CcCode[]: {0, 1, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 12, 13, 13, 14, 14, 15, 15}
+private byte Skips[]: "global bits default extern"
+private byte Dirs[]: "db dw dd dq resb resw resd resq align alignb times alignz padto vbase vend"
+private byte DataDirs[]: "db dw dd dq resb resw resd resq"
+private byte Keys0[]: "rax rcx rdx rbx rsp rbp rsi rdi eax ecx edx ebx esp ebp esi edi ax cx dx bx sp bp si di al cl dl bl ah ch dh bh spl bpl sil dil r8 r9 r10 r11 r12 r13 r14 r15 r8d r9d r10d r11d r12d r13d r14d r15d r8w"
+private byte Keys1[]: "r9w r10w r11w r12w r13w r14w r15w r8b r9b r10b r11b r12b r13b r14b r15b xmm0 xmm1 xmm2 xmm3 xmm4 xmm5 xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15 byte word dword qword oword rel short near"
+private byte Keys2[]: "times db dw dd dq"
+private byte Keys3[]: "es cs ss ds fs gs cr0 cr2 cr3 cr4 far ptr fword tword strict"
+
+// ── Characters ──────────────────────────────────────────────────────────────
+
+private byte W2[256]
+private byte W3[256]
+private byte Secs[]: ".data .rodata .bss .text"
+private byte Dn[]: "db dw dd dq"
+private byte Rn[]: "resb resw resd resq"
+private int64 Pw[]: {1000000000000, 100000000000, 10000000000, 1000000000, 100000000, 10000000, 1000000, 100000, 10000, 1000, 100, 10, 1}
+
+
+
+// ── Konstante Ausdruecke (Fold): 512 / 2, (1 << 4) | 3, ~0xFF ... nasm-Rangfolge ──
+private byte FoldOut[1100]
+private int64 FoldV[40]
+private int64 FoldO[40]
+private byte FoldDig[24]
+// Stufe je Operator-Nummer: 1 |, 2 ^, 3 &, 4 <<, 5 >>, 6 +, 7 -, 8 *, 9 /, 10 %, 11 (, 12 Minus, 13 Plus, 14 ~
+private byte FoldPrec[]: {0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 0, 7, 7, 7}
+
+public byte ErrBuf[512]
+
+
+prepare $base@InBase
+private methode IdCh(keep _, keep base){
+    // Character in $base: identifier character? (0-9 A-Z a-z _ . $ # @ ~ ?) - most frequent ranges first
+    compare ($base < 48) goto_true Low
+    compare ($base <= 57) goto_true Yes
+    compare ($base < 65) goto_true Mid
+    compare ($base <= 90) goto_true Yes
+    compare ($base < 97) goto_true Hi
+    compare ($base <= 122) goto_true Yes
+    compare ($base = 126) goto_true Yes
+    ->No->
+        unset_carry
+        return
+    ->Low
+        compare ($base < 35) goto_true No
+        compare ($base <= 36) goto_true Yes
+        compare ($base = 46) goto_true Yes
+        goto No↑
+    ->Mid
+        compare ($base = 63) goto_true Yes
+        compare ($base = 64) goto_true Yes
+        goto No↑
+    ->Hi
+        compare ($base = 95) goto_true Yes
+        goto No↑
+    ->Yes
+        set_carry
+}
+
+prepare $base@InBase
+private methode IdSt(keep _, keep base){
+    // Character in $base: start of an identifier? (A-Z a-z _ .)
+    compare ($base = 46) goto_true Yes
+    compare ($base = 95) goto_true Yes
+    compare ($base < 65) goto_true No
+    compare ($base <= 90) goto_true Yes
+    compare ($base < 97) goto_true No
+    compare ($base <= 122) goto_true Yes
+    ->No
+        unset_carry
+        return
+    ->Yes
+        set_carry
+}
+
+// Skip from WP in Ln: blanks, tab -> WP
+private methode SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit){
+    ->Again->
+        $index: Asm2Pri64.WP
+        _: Ln[$index]
+        compare (_ = 32) goto_true Skip
+        compare (_ = 9) goto_true Skip
+        return
+    ->Skip
+        Asm2Pri64.WP++
+        goto Again↑
+}
+
+// Word from WP: W, WLen, PEnd (WP stays). Empty if there is no start of an identifier.
+private methode WordAt(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.WLen: 0
+    $slot: Asm2Pri64.WP
+    $index: Asm2Pri64.WP
+    $base: Ln[$index]
+    prepare $base
+    call IdSt(=)
+    goto_flag not_carry Done
+    ->More->
+        $index: Asm2Pri64.WLen
+        compare ($index >= 255) goto_true Done
+        $slot: Asm2Pri64.WP
+        $slot +: $index
+        $base: Ln[$slot]
+        prepare $base
+        call IdCh(=)
+        goto_flag not_carry Done
+        $index: Asm2Pri64.WLen
+        W[$index]: $base
+        $index++
+        Asm2Pri64.WLen: $index
+        goto More↑
+    ->Done
+    $index: Asm2Pri64.WLen
+    W[$index]: 0
+    $work: Asm2Pri64.WP
+    $work +: $index
+    Asm2Pri64.PEnd: $work
+}
+
+// W equal to the text in $pBase? carry = yes
+prepare $base@InBase
+private methode WIs(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: 0
+    ->Cmp->
+        $work: Asm2Pri64.WLen
+        compare ($slot = $work) goto_true AtEnd
+        _: $pBase[$slot]
+        compare (_ = 0) goto_true No
+        $work: W[$slot]
+        compare (_ != $work) goto_true No
+        $slot++
+        goto Cmp↑
+    ->AtEnd
+        _: $pBase[$slot]
+        compare (_ = 0) goto_true Yes
+    ->No
+        unset_carry
+        return
+    ->Yes
+        set_carry
+}
+
+// Word list in $pBase "a b c": number of the word W from character WOffs, otherwise 255 -> $counter
+prepare $base@InBase
+private methode ListScan(_, base, temp, work, index, focus counter, slot, value, unit){
+    $slot: 0
+    $counter: 0
+    $value: Asm2Pri64.WLen
+    $work: Asm2Pri64.WOffs
+    $value -: $work
+    ->NextWord->
+        _: $pBase[$slot]
+        compare (_ = 0) goto_true NotFound
+        $index: 0
+        ->Cmp->
+            $work: $slot
+            $work +: $index
+            $unit: $pBase[$work]
+            compare ($index = $value) goto_true AtEnd
+            $work: Asm2Pri64.WOffs
+            $work +: $index
+            _: W[$work]
+            compare (_ != $unit) goto_true Skip
+            $index++
+            goto Cmp↑
+        ->AtEnd
+            compare ($unit = 0) goto_true Found
+            compare ($unit = 32) goto_true Found
+        ->Skip
+            $slot +: $index
+            ->Walk->
+                _: $pBase[$slot]
+                compare (_ = 0) goto_true NotFound
+                $slot++
+                compare (_ != 32) goto_true Walk↑
+            $counter++
+            goto NextWord↑
+    ->Found
+        return
+    ->NotFound
+        $counter: 255
+}
+
+// Memo list: the same word in the same list always gives the same result (lists are fixed texts).
+// Hit = key (list address), length and characters match exactly; otherwise ListScan is asked.
+prepare $base@InBase
+private methode ListIdx(_, base, temp, work, index, focus counter, slot, value, unit){
+    $value: Asm2Pri64.WLen
+    $work: Asm2Pri64.WOffs
+    $value -: $work
+    compare ($value > 24) goto_true Scan
+    $slot: $base
+    $slot +: $value
+    $index: 0
+    loop ($index < $value){
+        $work: Asm2Pri64.WOffs
+        $work +: $index
+        _: W[$work]
+        $slot *: 33
+        $slot +: _
+        $index++
+    }
+    $slot &: 8191
+    $work: WcInfo[$slot]
+    $unit: $value
+    $unit++
+    $unit &: 255
+    $counter: $work
+    $counter &: 255
+    compare ($counter != $unit) goto_true Miss
+    $work: WcKey[$slot]
+    compare ($work != $base) goto_true Miss
+    $unit: $slot
+    $unit *: 32
+    $index: 0
+    ->V->
+        compare ($index >= $value) goto_true Hit
+        $work: Asm2Pri64.WOffs
+        $work +: $index
+        _: W[$work]
+        $work: $unit
+        $work +: $index
+        $counter: WcTxt[$work]
+        compare (_ != $counter) goto_true Miss
+        $index++
+        goto V↑
+    ->Hit
+    $work: WcInfo[$slot]
+    $counter: $work
+    $counter >>: 8
+    return
+    ->Miss
+    Asm2Pri64.WcH: $slot
+    Asm2Pri64.WcB: $base
+    prepare $base
+    call ListScan(_, base, temp, work, index, focus counter, slot, value, unit)
+    $value: Asm2Pri64.WLen
+    $work: Asm2Pri64.WOffs
+    $value -: $work
+    $slot: Asm2Pri64.WcH
+    $work: Asm2Pri64.WcB
+    WcKey[$slot]: $work
+    $work: $counter
+    $work <<: 8
+    $work +: $value
+    $work++
+    WcInfo[$slot]: $work
+    $unit: $slot
+    $unit *: 32
+    $index: 0
+    ->C->
+        compare ($index >= $value) goto_true Cd
+        $work: Asm2Pri64.WOffs
+        $work +: $index
+        _: W[$work]
+        $work: $unit
+        $work +: $index
+        WcTxt[$work]: _
+        $index++
+        goto C↑
+    ->Cd
+    return
+    ->Scan
+    prepare $base
+    call ListScan(_, base, temp, work, index, focus counter, slot, value, unit)
+}
+
+// ── Symbole ──────────────────────────────────────────────────────────────
+
+// NameBuf/NameLen -> Hash $counter
+private methode HashName(_, base, temp, work, index, focus counter, slot, value, unit){
+    $counter: 5381
+    $slot: 0
+    ->Nx->
+        $work: Asm2Pri64.NameLen
+        compare ($slot >= $work) goto_true Done
+        _: NameBuf[$slot]
+        $counter *: 33
+        $counter +: _
+        $slot++
+        goto Nx↑
+    ->Done
+    $counter &: 65535
+}
+
+// Search NameBuf: FoundSym = number or SYM_MAX
+private methode SymFind(_, base, temp, work, index, counter, slot, value, unit){
+    call HashName(_, base, temp, work, index, focus counter, slot, value, unit)
+    $work: Heads[$counter]
+    ->Next->
+        compare ($work = 0) goto_true None
+        $index: $work
+        $index--
+        $unit: SymLen[$index]
+        $value: Asm2Pri64.NameLen
+        compare ($unit != $value) goto_true Step
+        $slot: SymName[$index]
+        $unit: 0
+        ->Cmp->
+            compare ($unit >= $value) goto_true Hit
+            $counter: $slot
+            $counter +: $unit
+            _: Pool[$counter]
+            $counter: NameBuf[$unit]
+            compare (_ != $counter) goto_true Step
+            $unit++
+            goto Cmp↑
+        ->Hit
+            Asm2Pri64.FoundSym: $index
+            return
+        ->Step
+            $work: SymNext[$index]
+            goto Next↑
+    ->None
+        Asm2Pri64.FoundSym: SYM_MAX
+}
+
+// Enter NameBuf as a new symbol (value 0); FoundSym = number
+private methode SymAdd(_, base, temp, work, index, counter, slot, value, unit){
+    $work: Asm2Pri64.SymN
+    compare ($work >= SYM_MAX) goto_true Full
+    $slot: Asm2Pri64.PoolLen
+    $index: Asm2Pri64.NameLen
+    $counter: 0
+    ->Cp->
+        compare ($counter >= $index) goto_true Cpd
+        _: NameBuf[$counter]
+        $value: $slot
+        $value +: $counter
+        Pool[$value]: _
+        $counter++
+        goto Cp↑
+    ->Cpd
+    $value: $slot
+    $value +: $index
+    Pool[$value]: 0
+    $value++
+    Asm2Pri64.PoolLen: $value
+    $work: Asm2Pri64.SymN
+    SymName[$work]: $slot
+    SymLen[$work]: $index
+    SymVal[$work]: 0
+    SymSec[$work]: 9
+    SymItem[$work]: 0
+    call HashName(_, base, temp, work, index, focus counter, slot, value, unit)
+    $work: Asm2Pri64.SymN
+    $value: Heads[$counter]
+    SymNext[$work]: $value
+    $value: $work
+    $value++
+    Heads[$counter]: $value
+    Asm2Pri64.FoundSym: $work
+    $work++
+    Asm2Pri64.SymN: $work
+    return
+    ->Full
+    Asm2Pub64.Err: 4
+    Asm2Pri64.FoundSym: SYM_MAX
+}
+
+// ── Eintraege ────────────────────────────────────────────────────────────
+
+// new entry: kind in $base, section = CurSec -> CurItem
+prepare $base@IKind
+private methode ItemAdd(_, base, temp, work, index, counter, slot, value, unit){
+    $work: Asm2Pri64.ItemN
+    compare ($work >= ITEM_MAX) goto_true Full
+    IKind[$work]: $base
+    $index: Asm2Pri64.CurSec
+    ISec[$work]: $index
+    IPtr[$work]: 0
+    IArg[$work]: 0
+    IArg2[$work]: 0
+    ISize[$work]: 0
+    IPos[$work]: 0
+    IJLong[$work]: 0
+    $index: Asm2Pri64.CurBits
+    IBits[$work]: $index
+    Asm2Pri64.CurItem: $work
+    $work++
+    Asm2Pri64.ItemN: $work
+    return
+    ->Full
+    Asm2Pub64.Err: 4
+    Asm2Pri64.CurItem: ITEM_MAX
+    $work: ITEM_MAX
+    $work--
+    Asm2Pri64.CurItem: $work
+}
+
+// Name (label) from W; a local one (.x) gets the last global name in front. -> NameBuf/NameLen
+private methode MakeName(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.NameLen: 0
+    _: W[0]
+    compare (_ != 46) goto_true Global
+    _: W[1]
+    compare (_ = 46) goto_true Global
+    $slot: 0
+    ->G->
+        $work: Asm2Pri64.LastGLen
+        compare ($slot >= $work) goto_true Gd
+        _: LastG[$slot]
+        NameBuf[$slot]: _
+        $slot++
+        goto G↑
+    ->Gd
+    Asm2Pri64.NameLen: $slot
+    ->Global
+    $slot: 0
+    ->L->
+        $work: Asm2Pri64.WLen
+        compare ($slot >= $work) goto_true Ld
+        _: W[$slot]
+        $index: Asm2Pri64.NameLen
+        NameBuf[$index]: _
+        $index++
+        Asm2Pri64.NameLen: $index
+        $slot++
+        goto L↑
+    ->Ld
+    $index: Asm2Pri64.NameLen
+    NameBuf[$index]: 0
+}
+
+// Enter label W
+private methode LabelAdd(_, base, temp, work, index, counter, slot, value, unit){
+    _: W[0]
+    compare (_ = 46) goto_true Local
+    $slot: 0
+    loop ($slot < Asm2Pri64.WLen){
+        _: W[$slot]
+        LastG[$slot]: _
+        $slot++
+    }
+    Asm2Pri64.LastGLen: $slot
+    ->Local
+    call MakeName(_, base, temp, work, index, counter, slot, value, unit)
+    call SymFind(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.FoundSym
+    compare ($work != SYM_MAX) goto_true Dup
+    call SymAdd(_, base, temp, work, index, counter, slot, value, unit)
+    ->Dup
+    $base: 1
+    prepare $base
+    call ItemAdd(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.CurItem
+    $index: Asm2Pri64.FoundSym
+    IPtr[$work]: $index
+    $slot: Asm2Pri64.CurSec
+    SymSec[$index]: $slot
+    SymItem[$index]: $work
+}
+
+// ── Read lines ─────────────────────────────────────────────────────────
+
+// next line from Src from Pos into Ln (without comment, without edge blanks); advance Pos
+private methode CleanLine(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: 0
+    Asm2Pri64.QChar: 0
+    ->Ch->
+        $work: Asm2Pri64.Pos
+        $index: Asm2Pub64.SrcLen
+        compare ($work >= $index) goto_true Eol
+        _: Src[$work]
+        $work++
+        Asm2Pri64.Pos: $work
+        compare (_ = 10) goto_true Eol
+        $unit: Asm2Pri64.QChar
+        compare ($unit = 0) goto_true Free
+        compare (_ != $unit) goto_true Keep
+        Asm2Pri64.QChar: 0
+        goto Keep
+        ->Free
+        compare (_ = 34) goto_true OpenQ
+        compare (_ = 39) goto_true OpenQ
+        compare (_ = 59) goto_true Cut
+        goto Keep
+        ->OpenQ
+        Asm2Pri64.QChar: _
+        ->Keep
+        Ln[$slot]: _
+        $slot++
+        compare ($slot < 4000) goto_true Ch↑
+    ->Cut->
+        $work: Asm2Pri64.Pos
+        $index: Asm2Pub64.SrcLen
+        compare ($work >= $index) goto_true Eol
+        _: Src[$work]
+        $work++
+        Asm2Pri64.Pos: $work
+        compare (_ != 10) goto_true Cut↑
+    ->Eol
+    // trim on the right
+    ->Rt->
+        compare ($slot = 0) goto_true Lt
+        $work: $slot
+        $work--
+        _: Ln[$work]
+        compare (_ = 32) goto_true Rcut
+        compare (_ = 9) goto_true Rcut
+        compare (_ = 13) goto_true Rcut
+        goto Lt
+        ->Rcut
+        $slot: $work
+        goto Rt↑
+    ->Lt
+    Ln[$slot]: 0
+    Asm2Pri64.LN: $slot
+    // trim on the left
+    $index: 0
+    ->Ls->
+        compare ($index >= $slot) goto_true Lsd
+        _: Ln[$index]
+        compare (_ = 32) goto_true Lstep
+        compare (_ = 9) goto_true Lstep
+        goto Lsd
+        ->Lstep
+        $index++
+        goto Ls↑
+    ->Lsd
+    compare ($index = 0) goto_true Done
+    $counter: $index
+    $work: 0
+    loop ($index <= $slot){
+        _: Ln[$index]
+        Ln[$work]: _
+        $index++
+        $work++
+    }
+    $slot -: $counter
+    Asm2Pri64.LN: $slot
+    ->Done
+}
+
+// Decimal number from WP in Ln -> Num, WP behind it
+private methode DecAt(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.Num: 0
+    ->Dg->
+        $index: Asm2Pri64.WP
+        _: Ln[$index]
+        compare (_ < 48) goto_true Done
+        compare (_ > 57) goto_true Done
+        $work: Asm2Pri64.Num
+        $work *: 10
+        $work +: _
+        $work -: 48
+        Asm2Pri64.Num: $work
+        Asm2Pri64.WP++
+        goto Dg↑
+    ->Done
+}
+
+// Copy text from Ln from position $base (to the end) into the pool, extending local names (.x) with LastG.
+// Result: pool position in $counter
+prepare $base@InBase
+private methode PoolText(_, base, temp, work, index, focus counter, slot, value, unit){
+    $slot: $base
+    $counter: Asm2Pri64.PoolLen
+    ->Ch->
+        _: Ln[$slot]
+        compare (_ = 0) goto_true Done
+        compare (_ != 46) goto_true Plain
+        // '.' am Wortanfang?
+        compare ($slot = 0) goto_true Chk2
+        $work: $slot
+        $work--
+        $base: Ln[$work]
+        compare ($base = 95) goto_true Plain
+        compare ($base = 46) goto_true Plain
+        compare ($base < 48) goto_true Chk2
+        compare ($base <= 57) goto_true Plain
+        compare ($base < 65) goto_true Chk2
+        compare ($base <= 90) goto_true Plain
+        compare ($base < 97) goto_true Chk2
+        compare ($base <= 122) goto_true Plain
+        ->Chk2
+        $work: $slot
+        $work++
+        $base: Ln[$work]
+        compare ($base = 46) goto_true Plain0
+        prepare $base
+        call IdCh(=)
+        goto_flag not_carry Plain0
+        // Insert LastG
+        $unit: 0
+        $value: Asm2Pri64.PoolLen
+        ->Ins->
+            $work: Asm2Pri64.LastGLen
+            compare ($unit >= $work) goto_true Insd
+            _: LastG[$unit]
+            Pool[$value]: _
+            $value++
+            $unit++
+            goto Ins↑
+        ->Insd
+        Asm2Pri64.PoolLen: $value
+        ->Plain0
+        _: 46
+        ->Plain
+        $value: Asm2Pri64.PoolLen
+        Pool[$value]: _
+        $value++
+        Asm2Pri64.PoolLen: $value
+        $slot++
+        goto Ch↑
+    ->Done
+    $value: Asm2Pri64.PoolLen
+    Pool[$value]: 0
+    $value++
+    Asm2Pri64.PoolLen: $value
+}
+
+// Copy text from Ln from position $base unchanged into the pool -> pool position in $counter
+prepare $base@InBase
+private methode PoolRaw(_, base, temp, work, index, focus counter, slot, value, unit){
+    $slot: $base
+    $counter: Asm2Pri64.PoolLen
+    $value: Asm2Pri64.PoolLen
+    ->Ch->
+        _: Ln[$slot]
+        Pool[$value]: _
+        $value++
+        compare (_ = 0) goto_true Done
+        $slot++
+        goto Ch↑
+    ->Done
+    Asm2Pri64.PoolLen: $value
+}
+
+// Instruction W: kind -> $counter (7 call, 8 jmp, 9 jcc with condition in $value, 6 otherwise)
+private methode InsKind(_, base, temp, work, index, focus counter, slot, focus value, unit){
+    $pBase: "call"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IsCall
+    $pBase: "jmp"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IsJmp
+    $pBase: "loop"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IsLoop
+    $pBase: "loope"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IsLoope
+    $pBase: "loopne"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IsLoopne
+    _: W[0]
+    compare (_ != 106) goto_true Other
+    Asm2Pri64.WOffs: 1
+    $pBase: CcName
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true Other
+    $slot: $counter
+    $value: CcCode[$slot]
+    $counter: 9
+    return
+    ->IsLoop
+        $value: 0x72
+        $counter: 9
+        return
+    ->IsLoope
+        $value: 0x71
+        $counter: 9
+        return
+    ->IsLoopne
+        $value: 0x70
+        $counter: 9
+        return
+    ->IsCall
+        $counter: 7
+        return
+    ->IsJmp
+        $counter: 8
+        return
+    ->Other
+        $counter: 6
+}
+
+// 64-bit register name in W -> $counter (0..15) or 255
+private methode Reg64(_, base, temp, work, index, focus counter, slot, value, unit){
+    Asm2Pri64.WOffs: 0
+    $pBase: N64
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+}
+
+// Is W a register or a keyword? carry = yes
+private methode IsKey(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.WOffs: 0
+    $pBase: Keys0
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter != 255) goto_true Yes
+    $pBase: Keys1
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter != 255) goto_true Yes
+    $pBase: Keys2
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter != 255) goto_true Yes
+    $pBase: Keys3
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter != 255) goto_true Yes
+    unset_carry
+    return
+    ->Yes
+    set_carry
+}
+
+
+// $counter: 1 << $counter
+prepare $counter@InCounter
+private methode Pow2(_, base, temp, work, index, focus counter, slot, value, unit){
+    $work: 1
+    ->L->
+        compare ($counter = 0) goto_true D
+        $work *: 2
+        $counter--
+        goto L↑
+    ->D
+    $counter: $work
+}
+
+// Section line: W = section, then name
+private methode DoSection(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.WP: Asm2Pri64.PEnd
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    call WordAt(_, base, temp, work, index, counter, slot, value, unit)
+    Asm2Pri64.WOffs: 0
+    $pBase: Secs
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true Other
+    Asm2Pri64.CurSec: $counter
+    return
+    ->Other
+    Asm2Pri64.CurSec: 9
+}
+
+// Instruction from InsStart in Ln as an entry
+private methode DoInstruction(_, base, temp, work, index, counter, slot, value, unit){
+    $base: Asm2Pri64.InsStart
+    prepare $base
+    call PoolText(_, base, temp, work, index, focus counter, slot, value, unit)
+    Asm2Pri64.DWPos: $counter
+    Asm2Pri64.WP: Asm2Pri64.InsStart
+    call WordAt(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rep"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry Plain
+    call InsKind(_, base, temp, work, index, focus counter, slot, focus value, unit)
+    Asm2Pri64.DWN: $value
+    $base: $counter
+    goto Add
+    ->Plain
+    $base: 6
+    Asm2Pri64.DWN: 0
+    ->Add
+    prepare $base
+    call ItemAdd(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.CurItem
+    $index: Asm2Pri64.DWPos
+    IPtr[$work]: $index
+    $index: Asm2Pri64.DWN
+    IArg[$work]: $index
+}
+
+// Statement W (db dw dd dq resX align alignb times), PEnd behind it
+private methode DoDirective(_, base, temp, work, index, counter, slot, value, unit){
+    $pBase: "align"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IsAlign
+    $pBase: "alignb"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IsAlign
+    $pBase: "times"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IsTimes
+    $pBase: "alignz"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IsAlz
+    $pBase: "padto"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IsPad
+    $pBase: "vbase"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IsVb
+    $pBase: "vend"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IsVe
+    Asm2Pri64.WOffs: 0
+    $pBase: Dn
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true IsRes
+    // db dw dd dq
+    prepare $counter
+    call Pow2(_, base, temp, work, index, focus counter, slot, value, unit)
+    Asm2Pri64.DWN: $counter
+    Asm2Pri64.WP: Asm2Pri64.PEnd
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    $base: Asm2Pri64.WP
+    prepare $base
+    call PoolRaw(_, base, temp, work, index, focus counter, slot, value, unit)
+    Asm2Pri64.DWPos: $counter
+    $base: 4
+    prepare $base
+    call ItemAdd(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.CurItem
+    $index: Asm2Pri64.DWPos
+    IPtr[$work]: $index
+    $index: Asm2Pri64.DWN
+    IArg[$work]: $index
+    return
+    ->IsAlign
+    Asm2Pri64.WP: Asm2Pri64.PEnd
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    call DecAt(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 2
+    prepare $base
+    call ItemAdd(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.CurItem
+    $index: Asm2Pri64.Num
+    IArg[$work]: $index
+    $unit: Asm2Pri64.CurSec
+    $counter: SecAlign[$unit]
+    compare ($index <= $counter) goto_true AlnKeep
+    SecAlign[$unit]: $index
+    ->AlnKeep
+    return
+    ->IsAlz
+    $base: 11
+    goto NumItem
+    ->IsPad
+    $base: 10
+    goto NumItem
+    ->IsVb
+    $base: 12
+    goto NumItem
+    ->IsVe
+    $base: 13
+    prepare $base
+    call ItemAdd(_, base, temp, work, index, counter, slot, value, unit)
+    return
+    ->NumItem
+    Asm2Pri64.DWN: $base
+    Asm2Pri64.WP: Asm2Pri64.PEnd
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    call DecAt(_, base, temp, work, index, counter, slot, value, unit)
+    $base: Asm2Pri64.DWN
+    prepare $base
+    call ItemAdd(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.CurItem
+    $index: Asm2Pri64.Num
+    IArg[$work]: $index
+    // padto: fill byte (only there)
+    IArg2[$work]: 0
+    $index: Asm2Pri64.DWN
+    compare ($index != 10) goto_true NoFill
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    call DecAt(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.CurItem
+    $index: Asm2Pri64.Num
+    IArg2[$work]: $index
+    ->NoFill
+    return
+    ->IsTimes
+    Asm2Pri64.WP: Asm2Pri64.PEnd
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    call DecAt(_, base, temp, work, index, counter, slot, value, unit)
+    Asm2Pri64.DWMode: Asm2Pri64.Num
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    call WordAt(_, base, temp, work, index, counter, slot, value, unit)
+    Asm2Pri64.WOffs: 0
+    $pBase: Dn
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true Done
+    prepare $counter
+    call Pow2(_, base, temp, work, index, focus counter, slot, value, unit)
+    Asm2Pri64.DWN: $counter
+    Asm2Pri64.WP: Asm2Pri64.PEnd
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    $base: Asm2Pri64.WP
+    prepare $base
+    call PoolRaw(_, base, temp, work, index, focus counter, slot, value, unit)
+    Asm2Pri64.DWPos: $counter
+    $base: 3
+    prepare $base
+    call ItemAdd(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.CurItem
+    $index: Asm2Pri64.DWPos
+    IPtr[$work]: $index
+    $index: Asm2Pri64.DWN
+    IArg2[$work]: $index
+    $index: Asm2Pri64.DWMode
+    IArg[$work]: $index
+    return
+    ->IsRes
+    Asm2Pri64.WOffs: 0
+    $pBase: Rn
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true Done
+    prepare $counter
+    call Pow2(_, base, temp, work, index, focus counter, slot, value, unit)
+    Asm2Pri64.DWN: $counter
+    Asm2Pri64.WP: Asm2Pri64.PEnd
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    $pBase: Ln
+    $work: Asm2Pri64.WP
+    $pBase +: $work
+    prepare $base
+    call Enc.Eval(_, base, temp, work, index, focus counter, slot, value, unit)
+    $work: Asm2Pri64.DWN
+    $counter *: $work
+    Asm2Pri64.DWPos: $counter
+    $base: 5
+    prepare $base
+    call ItemAdd(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.CurItem
+    $index: Asm2Pri64.DWPos
+    IArg[$work]: $index
+    ->Done
+}
+
+// Evaluate one line from Ln
+// Line without a word at the start: preprocessor lines (%if, %define ...) are not supported by Asm2, so it is an error (fallback to nasm)
+private methode NoWordLine(_, base, temp, work, index, counter, slot, value, unit){
+    $index: Asm2Pri64.WP
+    _: Ln[$index]
+    compare (_ != 37) goto_true Done
+    Asm2Pub64.Err: 2
+    Asm2Pub64.ErrItem: 0xFFFFFFF
+    ->Done
+}
+
+private methode DoLine(_, base, temp, work, index, counter, slot, value, unit){
+    $work: Asm2Pri64.LN
+    compare ($work = 0) goto_true Done
+    Asm2Pri64.WP: 0
+    call WordAt(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.WLen
+    compare ($work = 0) goto_true NoWord
+    $pBase: "section"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry NotSec
+    call DoSection(_, base, temp, work, index, counter, slot, value, unit)
+    return
+    ->NotSec
+    $pBase: "bits"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry NotBits
+    $work: Asm2Pri64.PEnd
+    Asm2Pri64.WP: $work
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    Asm2Pri64.CurBits: 64
+    $index: Asm2Pri64.WP
+    _: Ln[$index]
+    compare (_ = 49) goto_true B16
+    compare (_ = 51) goto_true B32
+    return
+    ->B16
+    Asm2Pri64.CurBits: 16
+    return
+    ->B32
+    Asm2Pri64.CurBits: 32
+    return
+    ->NotBits
+    Asm2Pri64.WOffs: 0
+    $pBase: Skips
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter != 255) goto_true Done
+    $work: Asm2Pri64.CurSec
+    compare ($work = 9) goto_true Done
+    Asm2Pri64.InsStart: 0
+    $index: Asm2Pri64.PEnd
+    _: Ln[$index]
+    compare (_ != 58) goto_true NoColon
+    call LabelAdd(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.PEnd
+    $work++
+    Asm2Pri64.WP: $work
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    $index: Asm2Pri64.WP
+    _: Ln[$index]
+    compare (_ = 0) goto_true Done
+    Asm2Pri64.InsStart: $index
+    call WordAt(_, base, temp, work, index, counter, slot, value, unit)
+    Asm2Pri64.WOffs: 0
+    $pBase: Dirs
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true Ins
+    call DoDirective(_, base, temp, work, index, counter, slot, value, unit)
+    return
+    ->NoColon
+    Asm2Pri64.WOffs: 0
+    $pBase: Dirs
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true NotDir
+    call DoDirective(_, base, temp, work, index, counter, slot, value, unit)
+    return
+    ->NotDir
+    // "Name db ..." (label without colon)?
+    $slot: 0
+    ->Sv->
+        $work: Asm2Pri64.WLen
+        compare ($slot >= $work) goto_true Svd
+        _: W[$slot]
+        W2[$slot]: _
+        $slot++
+        goto Sv↑
+    ->Svd
+    Asm2Pri64.W2Len: $slot
+    $work: Asm2Pri64.PEnd
+    Asm2Pri64.WP: $work
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    call WordAt(_, base, temp, work, index, counter, slot, value, unit)
+    Asm2Pri64.WOffs: 0
+    $pBase: DataDirs
+    prepare $base
+    call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true Ins0
+    // Save the word of the statement, enter the label, execute the statement
+    Asm2Pri64.DirP: Asm2Pri64.PEnd
+    $slot: 0
+    ->Sv2->
+        $work: Asm2Pri64.WLen
+        compare ($slot >= $work) goto_true Sv2d
+        _: W[$slot]
+        W3[$slot]: _
+        $slot++
+        goto Sv2↑
+    ->Sv2d
+    Asm2Pri64.DWN: $slot
+    $slot: 0
+    ->Sv3->
+        $work: Asm2Pri64.W2Len
+        compare ($slot >= $work) goto_true Sv3d
+        _: W2[$slot]
+        W[$slot]: _
+        $slot++
+        goto Sv3↑
+    ->Sv3d
+    Asm2Pri64.WLen: $slot
+    call LabelAdd(_, base, temp, work, index, counter, slot, value, unit)
+    $slot: 0
+    ->Sv4->
+        $work: Asm2Pri64.DWN
+        compare ($slot >= $work) goto_true Sv4d
+        _: W3[$slot]
+        W[$slot]: _
+        $slot++
+        goto Sv4↑
+    ->Sv4d
+    Asm2Pri64.WLen: $slot
+    W[$slot]: 0
+    Asm2Pri64.PEnd: Asm2Pri64.DirP
+    call DoDirective(_, base, temp, work, index, counter, slot, value, unit)
+    return
+    ->Ins0
+    ->Ins
+    call DoInstruction(_, base, temp, work, index, counter, slot, value, unit)
+    ->NoWord
+    call NoWordLine(_, base, temp, work, index, counter, slot, value, unit)
+    ->Done
+}
+
+// ── Output: one byte ($base) into the section DstSec ────────────────────
+
+prepare $base@Out
+private methode Put(_, base, temp, work, index, counter, slot, value, unit){
+    $work: Asm2Pri64.DstSec
+    compare ($work = 1) goto_true Rod
+    compare ($work = 0) goto_true Dat
+    $index: Enc.EncPub64.OutLen
+    Enc.Out[$index]: $base
+    $index++
+    Enc.EncPub64.OutLen: $index
+    return
+    ->Rod
+    $index: Asm2Pub64.RodLen
+    RodBuf[$index]: $base
+    $index++
+    Asm2Pub64.RodLen: $index
+    return
+    ->Dat
+    $index: Asm2Pub64.DatLen
+    DatBuf[$index]: $base
+    $index++
+    Asm2Pub64.DatLen: $index
+}
+
+// ── Replace symbols in the text by numbers ────────────────────────────────
+
+// Append number $base as decimal text to SB (value < 10^13)
+prepare $base@PnVal
+private methode PutNum(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.PnVal: $base
+    Asm2Pri64.PnI: 0
+    Asm2Pri64.PnStarted: 0
+    ->Dg->
+        $counter: 0
+        $slot: Asm2Pri64.PnI
+        $unit: Pw[$slot]
+        ->Sub->
+            $work: Asm2Pri64.PnVal
+            compare ($work < $unit) goto_true Out
+            $work -: $unit
+            Asm2Pri64.PnVal: $work
+            $counter++
+            goto Sub↑
+        ->Out
+        compare ($slot = 12) goto_true Emit
+        compare ($counter != 0) goto_true Emit
+        $work: Asm2Pri64.PnStarted
+        compare ($work = 0) goto_true Next
+        ->Emit
+        Asm2Pri64.PnStarted: 1
+        $counter +: 48
+        $index: Asm2Pri64.SBLen
+        SB[$index]: $counter
+        $index++
+        Asm2Pri64.SBLen: $index
+        ->Next
+        $slot++
+        Asm2Pri64.PnI: $slot
+        compare ($slot < 13) goto_true Dg↑
+}
+
+
+// Copy blanks from SCur to SB
+private methode CopyBlank(_, base, temp, work, index, counter, slot, value, unit){
+    ->Again->
+        $slot: Asm2Pri64.SCur
+        _: Pool[$slot]
+        compare (_ = 32) goto_true Cp
+        compare (_ = 9) goto_true Cp
+        return
+    ->Cp
+        $index: Asm2Pri64.SBLen
+        SB[$index]: _
+        $index++
+        Asm2Pri64.SBLen: $index
+        $slot++
+        Asm2Pri64.SCur: $slot
+        goto Again↑
+}
+
+// Copy word from SCur (after blanks) to SB and W
+private methode CopyWord(_, base, temp, work, index, counter, slot, value, unit){
+    call CopyBlank(_, base, temp, work, index, counter, slot, value, unit)
+    $unit: 0
+    ->Wd->
+        $slot: Asm2Pri64.SCur
+        $work: Asm2Pri64.SubEnd
+        compare ($slot >= $work) goto_true Done
+        _: Pool[$slot]
+        $base: _
+        prepare $base
+        call IdCh(=)
+        goto_flag not_carry Done
+        $index: Asm2Pri64.SBLen
+        SB[$index]: _
+        $index++
+        Asm2Pri64.SBLen: $index
+        compare ($unit >= 250) goto_true Nx
+        W[$unit]: _
+        $unit++
+        ->Nx
+        $slot++
+        Asm2Pri64.SCur: $slot
+        goto Wd↑
+    ->Done
+    Asm2Pri64.WLen: $unit
+    W[$unit]: 0
+}
+
+// Pool[SubSrc..SubEnd) to SB: replace names by numbers. SubMode 0 = sizes (text labels = BIG), 1 = final.
+// Opt: post-process SB. cmp REG, 0 -> test REG, REG ;  lea R64, [rel number] -> mov R32, number
+private methode OptSB(_, base, temp, work, index, counter, slot, value, unit){
+    $work: Asm2Pub64.Opt
+    compare ($work = 0) goto_true Done
+    $work: Asm2Pri64.SBLen
+    compare ($work < 9) goto_true Done
+    _: SB[3]
+    compare (_ != 32) goto_true Done
+    _: SB[0]
+    compare (_ = 99) goto_true Cmp
+    compare (_ = 108) goto_true Lea
+    return
+    ->Cmp
+    _: SB[1]
+    compare (_ != 109) goto_true Done
+    _: SB[2]
+    compare (_ != 112) goto_true Done
+    goto Reg
+    ->Lea
+    _: SB[1]
+    compare (_ != 101) goto_true Done
+    _: SB[2]
+    compare (_ != 97) goto_true Done
+    ->Reg
+    // Register ab 4 bis ','
+    $slot: 4
+    _: SB[$slot]
+    compare (_ != 114) goto_true Done
+    ->Fc->
+        $slot++
+        compare ($slot >= 9) goto_true Done
+        _: SB[$slot]
+        compare (_ != 44) goto_true Fc↑
+    Asm2Pri64.OE: $slot
+    _: SB[0]
+    compare (_ = 108) goto_true LeaChk
+    // cmp: exactly " 0" follows
+    $work: Asm2Pri64.SBLen
+    $slot: Asm2Pri64.OE
+    $slot +: 3
+    compare ($work != $slot) goto_true Done
+    $slot: Asm2Pri64.OE
+    $slot++
+    _: SB[$slot]
+    compare (_ != 32) goto_true Done
+    $slot++
+    _: SB[$slot]
+    compare (_ != 48) goto_true Done
+    // test REG, REG
+    OB[0]: 116
+    OB[1]: 101
+    OB[2]: 115
+    OB[3]: 116
+    OB[4]: 32
+    Asm2Pri64.OL: 5
+    $slot: 4
+    ->Cr->
+        $work: Asm2Pri64.OE
+        compare ($slot >= $work) goto_true Cd
+        _: SB[$slot]
+        $index: Asm2Pri64.OL
+        OB[$index]: _
+        $index++
+        Asm2Pri64.OL: $index
+        $slot++
+        goto Cr↑
+    ->Cd
+    $index: Asm2Pri64.OL
+    OB[$index]: 44
+    $index++
+    OB[$index]: 32
+    $index++
+    Asm2Pri64.OL: $index
+    $slot: 4
+    ->Cr2->
+        $work: Asm2Pri64.OE
+        compare ($slot >= $work) goto_true Put
+        _: SB[$slot]
+        $index: Asm2Pri64.OL
+        OB[$index]: _
+        $index++
+        Asm2Pri64.OL: $index
+        $slot++
+        goto Cr2↑
+    ->LeaChk
+    // ", [rel " + Ziffern + "]"
+    $slot: Asm2Pri64.OE
+    $slot++
+    _: SB[$slot]
+    compare (_ != 32) goto_true Done
+    $slot++
+    _: SB[$slot]
+    compare (_ != 91) goto_true Done
+    $slot++
+    _: SB[$slot]
+    compare (_ != 114) goto_true Done
+    $slot++
+    _: SB[$slot]
+    compare (_ != 101) goto_true Done
+    $slot++
+    _: SB[$slot]
+    compare (_ != 108) goto_true Done
+    $slot++
+    _: SB[$slot]
+    compare (_ != 32) goto_true Done
+    $slot++
+    Asm2Pri64.ON: $slot
+    ->Dl->
+        $work: Asm2Pri64.SBLen
+        $work--
+        compare ($slot >= $work) goto_true Dd
+        _: SB[$slot]
+        compare (_ < 48) goto_true Done
+        compare (_ > 57) goto_true Done
+        $slot++
+        goto Dl↑
+    ->Dd
+    _: SB[$slot]
+    compare (_ != 93) goto_true Done
+    $work: Asm2Pri64.ON
+    compare ($slot = $work) goto_true Done
+    // Register: 64 bit? rax..rsp (3 characters) or r8..r15
+    $work: Asm2Pri64.OE
+    $work -: 4
+    $slot: 5
+    _: SB[$slot]
+    compare (_ < 48) goto_true Letter
+    compare (_ > 57) goto_true Letter
+    // r + Ziffern
+    $slot: 5
+    ->Rg->
+        $index: Asm2Pri64.OE
+        compare ($slot >= $index) goto_true Rgd
+        _: SB[$slot]
+        compare (_ < 48) goto_true Done
+        compare (_ > 57) goto_true Done
+        $slot++
+        goto Rg↑
+    ->Rgd
+    $unit: 100
+    goto Build
+    ->Letter
+    compare ($work != 3) goto_true Done
+    $unit: 101
+    ->Build
+    // "mov " + Register32 + ", "
+    OB[0]: 109
+    OB[1]: 111
+    OB[2]: 118
+    OB[3]: 32
+    Asm2Pri64.OL: 4
+    compare ($unit = 101) goto_true E32
+    // r8d: Register + 'd'
+    $slot: 4
+    ->Rr->
+        $work: Asm2Pri64.OE
+        compare ($slot >= $work) goto_true Rrd
+        _: SB[$slot]
+        $index: Asm2Pri64.OL
+        OB[$index]: _
+        $index++
+        Asm2Pri64.OL: $index
+        $slot++
+        goto Rr↑
+    ->Rrd
+    $index: Asm2Pri64.OL
+    OB[$index]: 100
+    $index++
+    Asm2Pri64.OL: $index
+    goto Comma
+    ->E32
+    OB[4]: 101
+    Asm2Pri64.OL: 5
+    $slot: 5
+    ->Re->
+        $work: Asm2Pri64.OE
+        compare ($slot >= $work) goto_true Red
+        _: SB[$slot]
+        $index: Asm2Pri64.OL
+        OB[$index]: _
+        $index++
+        Asm2Pri64.OL: $index
+        $slot++
+        goto Re↑
+    ->Red
+    ->Comma
+    $index: Asm2Pri64.OL
+    OB[$index]: 44
+    $index++
+    OB[$index]: 32
+    $index++
+    Asm2Pri64.OL: $index
+    // Number: in the final mode the symbol address, otherwise the digits present
+    $work: Asm2Pri64.SubRelSym
+    compare ($work = SYM_MAX) goto_true Digs
+    $work: Asm2Pri64.SubMode
+    compare ($work = 0) goto_true Digs
+    // Prefix to SB, then append the number
+    $slot: 0
+    ->Pc->
+        $work: Asm2Pri64.OL
+        compare ($slot >= $work) goto_true Pcd
+        _: OB[$slot]
+        SB[$slot]: _
+        $slot++
+        goto Pc↑
+    ->Pcd
+    Asm2Pri64.SBLen: $slot
+    $work: Asm2Pri64.SubRelSym
+    $base: SymVal[$work]
+    Asm2Pri64.SubRelSym: SYM_MAX
+    prepare $base
+    call PutNum(_, base, temp, work, index, counter, slot, value, unit)
+    $index: Asm2Pri64.SBLen
+    SB[$index]: 0
+    return
+    ->Digs
+    $slot: Asm2Pri64.ON
+    ->Dc->
+        $work: Asm2Pri64.SBLen
+        $work--
+        compare ($slot >= $work) goto_true Put
+        _: SB[$slot]
+        $index: Asm2Pri64.OL
+        OB[$index]: _
+        $index++
+        Asm2Pri64.OL: $index
+        $slot++
+        goto Dc↑
+    ->Put
+    $slot: 0
+    ->Pb->
+        $work: Asm2Pri64.OL
+        compare ($slot >= $work) goto_true Pbd
+        _: OB[$slot]
+        SB[$slot]: _
+        $slot++
+        goto Pb↑
+    ->Pbd
+    Asm2Pri64.SBLen: $slot
+    SB[$slot]: 0
+    ->Done
+}
+
+// Bracket from Pool[$slot]='[' : exactly one symbol, no register/keyword -> carry
+prepare $slot@InSlot
+private methode BracketScan(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.BsCnt: 0
+    $slot++
+    Asm2Pri64.BsPos: $slot
+    ->Lp->
+        $slot: Asm2Pri64.BsPos
+        $work: Asm2Pri64.SubEnd
+        compare ($slot >= $work) goto_true No
+        _: Pool[$slot]
+        compare (_ = 93) goto_true Fin
+        compare (_ = 58) goto_true No
+        $base: _
+        prepare $base
+        call IdSt(=)
+        goto_flag carry Id
+        $slot: Asm2Pri64.BsPos
+        $slot++
+        Asm2Pri64.BsPos: $slot
+        goto Lp↑
+        ->Id
+        $slot: Asm2Pri64.BsPos
+        $base: Pool[$slot]
+        compare ($base < 48) goto_true Rd
+        compare ($base > 57) goto_true Rd
+        // Skip number
+        ->Sk->
+            $slot: Asm2Pri64.BsPos
+            $base: Pool[$slot]
+            prepare $base
+            call IdCh(=)
+            goto_flag not_carry Lp↑
+            $slot: Asm2Pri64.BsPos
+            $slot++
+            Asm2Pri64.BsPos: $slot
+            goto Sk↑
+        ->Rd
+        $unit: 0
+        ->Rc->
+            $slot: Asm2Pri64.BsPos
+            $work: Asm2Pri64.SubEnd
+            compare ($slot >= $work) goto_true Rdd
+            _: Pool[$slot]
+            $base: _
+            prepare $base
+            call IdCh(=)
+            goto_flag not_carry Rdd
+            compare ($unit >= 250) goto_true No
+            W[$unit]: _
+            $unit++
+            $slot++
+            Asm2Pri64.BsPos: $slot
+            goto Rc↑
+        ->Rdd
+        Asm2Pri64.WLen: $unit
+        W[$unit]: 0
+        call IsKey(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag carry No
+        $work: Asm2Pri64.BsCnt
+        $work++
+        Asm2Pri64.BsCnt: $work
+        goto Lp↑
+    ->Fin
+    $work: Asm2Pri64.BsCnt
+    compare ($work != 1) goto_true No
+    set_carry
+    return
+    ->No
+    unset_carry
+}
+
+// ── Fold: replace constant expressions in SB by their value ───────────────────────────────────────
+
+// Apply the top element of the operator list. FoldCnt = 1 on error
+private methode FoldApply(_, base, temp, work, index, counter, slot, value, unit){
+    $index: Asm2Pri64.FoldON
+    compare ($index = 0) goto_true Bad
+    $index--
+    Asm2Pri64.FoldON: $index
+    $unit: FoldO[$index]
+    compare ($unit >= 12) goto_true Unary
+
+    $index: Asm2Pri64.FoldVN
+    compare ($index < 2) goto_true Bad
+    $index--
+    $value: FoldV[$index]
+    $index--
+    $work: FoldV[$index]
+    compare ($unit = 6) goto_true Add
+    compare ($unit = 7) goto_true Sub
+    compare ($unit = 8) goto_true Mul
+    compare ($unit = 9) goto_true Div
+    compare ($unit = 10) goto_true Mod
+    compare ($unit = 1) goto_true Or
+    compare ($unit = 2) goto_true Xor
+    compare ($unit = 3) goto_true And
+    compare ($unit = 4) goto_true Shl
+    goto Shr
+
+    ->Add
+        $work +: $value
+        goto Store
+    ->Sub
+        $work -: $value
+        goto Store
+    ->Mul
+        $work *: $value
+        goto Store
+    ->Div
+        compare ($value = 0) goto_true Bad
+        $work /: $value
+        goto Store
+    ->Mod
+        compare ($value = 0) goto_true Bad
+        $work %: $value
+        goto Store
+    ->Or
+        $work |: $value
+        goto Store
+    ->Xor
+        $work ^: $value
+        goto Store
+    ->And
+        $work &: $value
+        goto Store
+    ->Shl
+        compare ($value > 63) goto_true Bad
+        ->ShlLoop->
+            compare ($value = 0) goto_true Store
+            $work +: $work
+            $value--
+            goto ShlLoop↑
+    ->Shr
+        compare ($value > 63) goto_true Bad
+        ->ShrLoop->
+            compare ($value = 0) goto_true Store
+            $work >>: 1
+            $value--
+            goto ShrLoop↑
+
+    ->Store
+        $index: Asm2Pri64.FoldVN
+        $index -: 2
+        FoldV[$index]: $work
+        $index++
+        Asm2Pri64.FoldVN: $index
+        return
+
+    ->Unary
+        $index: Asm2Pri64.FoldVN
+        compare ($index = 0) goto_true Bad
+        $index--
+        $work: FoldV[$index]
+        compare ($unit = 13) goto_true UStore
+        compare ($unit = 14) goto_true Not
+        $value: 0
+        $value -: $work
+        $work: $value
+        goto UStore
+        ->Not
+        $work ^: -1
+        ->UStore
+        FoldV[$index]: $work
+        return
+
+    ->Bad
+        Asm2Pri64.FoldCnt: 1
+}
+
+// Put operator $base on the list; first apply everything that binds equally strong or stronger
+prepare $base@FoldAcc
+private methode FoldPush(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.FoldAcc: $base
+    compare ($base >= 12) goto_true Put
+    compare ($base = 11) goto_true Put
+    $index: Asm2Pri64.FoldAcc
+    $work: FoldPrec[$index]
+
+    ->Pop->
+        $index: Asm2Pri64.FoldON
+        compare ($index = 0) goto_true Put
+        $index--
+        $unit: FoldO[$index]
+        $slot: FoldPrec[$unit]
+        $work: Asm2Pri64.FoldAcc
+        $work: FoldPrec[$work]
+        compare ($slot < $work) goto_true Put
+        call FoldApply(_, base, temp, work, index, counter, slot, value, unit)
+        goto Pop↑
+
+    ->Put
+        $index: Asm2Pri64.FoldON
+        compare ($index >= 38) goto_true Over
+        $work: Asm2Pri64.FoldAcc
+        FoldO[$index]: $work
+        $index++
+        Asm2Pri64.FoldON: $index
+        return
+    ->Over
+        Asm2Pri64.FoldCnt: 1
+}
+
+// Read number at FoldP (decimal, 0x.., 0b.., with _). FoldAcc = value, FoldP behind it, carry = ok
+private methode FoldNumber(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.FoldAcc: 0
+    Asm2Pri64.FoldBase: 10
+    $slot: Asm2Pri64.FoldP
+    _: SB[$slot]
+    compare (_ != 48) goto_true Digits
+    $index: $slot
+    $index++
+    _: SB[$index]
+    compare (_ = 120) goto_true Hex
+    compare (_ = 88) goto_true Hex
+    compare (_ = 98) goto_true MaybeBin
+    goto Digits
+
+    ->MaybeBin
+        $index: $slot
+        $index +: 2
+        _: SB[$index]
+        compare (_ < 48) goto_true Digits
+        compare (_ > 49) goto_true Digits
+        Asm2Pri64.FoldBase: 2
+        $slot +: 2
+        goto Digits
+    ->Hex
+        Asm2Pri64.FoldBase: 16
+        $slot +: 2
+
+    ->Digits->
+        _: SB[$slot]
+        compare (_ = 95) goto_true Skip
+        compare (_ < 48) goto_true Done
+        compare (_ <= 57) goto_true Dec
+        $value: Asm2Pri64.FoldBase
+        compare ($value != 16) goto_true Done
+        compare (_ < 65) goto_true Done
+        compare (_ <= 70) goto_true UpperHex
+        compare (_ < 97) goto_true Done
+        compare (_ <= 102) goto_true LowerHex
+        goto Done
+
+        ->UpperHex
+            $value: _
+            $value -: 55
+            goto Acc
+        ->LowerHex
+            $value: _
+            $value -: 87
+            goto Acc
+        ->Dec
+            $value: _
+            $value -: 48
+        ->Acc
+            $index: Asm2Pri64.FoldBase
+            compare ($value >= $index) goto_true Fail
+            $work: Asm2Pri64.FoldAcc
+            $work *: $index
+            $work +: $value
+            Asm2Pri64.FoldAcc: $work
+        ->Skip
+        $slot++
+        goto Digits↑
+
+    ->Done
+        // directly behind the number there must be no name character (5h, 3f ...)
+        $base: _
+        prepare $base
+        call IdCh(=)
+        goto_flag carry Fail
+        Asm2Pri64.FoldP: $slot
+        set_carry
+        return
+    ->Fail
+        unset_carry
+}
+
+// Read expression from FoldP. carry = ok (FoldRes = value, FoldP behind the expression), FoldBin = 1 if an operator or a bracket occurred
+private methode FoldTry(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.FoldVN: 0
+    Asm2Pri64.FoldON: 0
+    Asm2Pri64.FoldEx: 1
+    Asm2Pri64.FoldBin: 0
+    Asm2Pri64.FoldCnt: 0
+
+    ->Next->
+        $slot: Asm2Pri64.FoldP
+        _: SB[$slot]
+        compare (_ != 32) goto_true NoSp
+        $slot++
+        Asm2Pri64.FoldP: $slot
+        goto Next↑
+
+        ->NoSp
+        $value: Asm2Pri64.FoldEx
+        compare ($value = 0) goto_true Operator
+
+        // Operand expected
+        compare (_ = 40) goto_true Open
+        compare (_ = 45) goto_true Minus
+        compare (_ = 43) goto_true Plus
+        compare (_ = 126) goto_true Tilde
+        compare (_ >= 48) goto_true MaybeNum
+        goto Fail
+
+        ->MaybeNum
+            compare (_ > 57) goto_true Fail
+            call FoldNumber(_, base, temp, work, index, counter, slot, value, unit)
+            goto_flag not_carry Fail
+            $index: Asm2Pri64.FoldVN
+            compare ($index >= 38) goto_true Fail
+            $work: Asm2Pri64.FoldAcc
+            FoldV[$index]: $work
+            $index++
+            Asm2Pri64.FoldVN: $index
+            Asm2Pri64.FoldEx: 0
+            goto Next↑
+        ->Open
+            $base: 11
+            prepare $base
+            call FoldPush(_, base, temp, work, index, counter, slot, value, unit)
+            Asm2Pri64.FoldBin: 1
+            goto Step
+        ->Minus
+            $base: 12
+            prepare $base
+            call FoldPush(_, base, temp, work, index, counter, slot, value, unit)
+            Asm2Pri64.FoldBin: 1
+            goto Step
+        ->Plus
+            $base: 13
+            prepare $base
+            call FoldPush(_, base, temp, work, index, counter, slot, value, unit)
+            Asm2Pri64.FoldBin: 1
+            goto Step
+        ->Tilde
+            $base: 14
+            prepare $base
+            call FoldPush(_, base, temp, work, index, counter, slot, value, unit)
+            Asm2Pri64.FoldBin: 1
+
+        ->Step
+            $slot: Asm2Pri64.FoldP
+            $slot++
+            Asm2Pri64.FoldP: $slot
+            $value: Asm2Pri64.FoldCnt
+            compare ($value != 0) goto_true Fail
+            goto Next↑
+
+    ->Operator
+        // Operator or end. $work = character, next character in $index
+        $index: $slot
+        $index++
+        $unit: SB[$index]
+        $work: 0
+        compare (_ = 41) goto_true Close
+        compare (_ = 124) goto_true OpOr
+        compare (_ = 94) goto_true OpXor
+        compare (_ = 38) goto_true OpAnd
+        compare (_ = 43) goto_true OpAdd
+        compare (_ = 45) goto_true OpSub
+        compare (_ = 42) goto_true OpMul
+        compare (_ = 37) goto_true OpMod
+        compare (_ = 47) goto_true OpDiv
+        compare (_ = 60) goto_true OpShl
+        compare (_ = 62) goto_true OpShr
+        goto Finish
+
+        ->OpOr
+            $base: 1
+            goto Bin1
+        ->OpXor
+            $base: 2
+            goto Bin1
+        ->OpAnd
+            $base: 3
+            goto Bin1
+        ->OpAdd
+            $base: 6
+            goto Bin1
+        ->OpSub
+            $base: 7
+            goto Bin1
+        ->OpMul
+            $base: 8
+            goto Bin1
+        ->OpMod
+            $base: 10
+            goto Bin1
+        ->OpDiv
+            $base: 9
+            compare ($unit = 47) goto_true Bin2       // // = signed: here like /
+            goto Bin1
+        ->OpShl
+            compare ($unit != 60) goto_true Finish
+            $base: 4
+            goto Bin2
+        ->OpShr
+            compare ($unit != 62) goto_true Finish
+            $base: 5
+            goto Bin2
+
+        ->Bin2
+            $work: 1
+        ->Bin1
+            // operator too weak for the start (expression behind + or -): it ends here
+            $slot: FoldPrec[$base]
+            $index: Asm2Pri64.FoldMin
+            compare ($slot < $index) goto_true Finish
+            prepare $base
+            call FoldPush(_, base, temp, work, index, counter, slot, value, unit)
+            Asm2Pri64.FoldBin: 1
+            Asm2Pri64.FoldEx: 1
+            $slot: Asm2Pri64.FoldP
+            $slot++
+            // second character of << >> //
+            $index: SB[$slot]
+            $unit: FoldO[0]
+            Asm2Pri64.FoldP: $slot
+            $work: Asm2Pri64.FoldAcc
+            goto Skip2
+
+        ->Skip2
+            // was a double character read? (<< >> //)
+            $index: Asm2Pri64.FoldP
+            _: SB[$index]
+            $unit: Asm2Pri64.FoldAcc
+            compare ($unit = 4) goto_true Two
+            compare ($unit = 5) goto_true Two
+            compare ($unit = 9) goto_true NineChk
+            goto Next↑
+            ->NineChk
+                compare (_ = 47) goto_true Two
+                goto Next↑
+            ->Two
+                $index++
+                Asm2Pri64.FoldP: $index
+                goto Next↑
+
+        ->Close
+            // ")" without a matching "(": belongs to the surrounding text
+            $index: Asm2Pri64.FoldON
+            ->FindOpen->
+                compare ($index = 0) goto_true Finish
+                $index--
+                $unit: FoldO[$index]
+                compare ($unit != 11) goto_true FindOpen↑
+            ->CloseApply->
+                $index: Asm2Pri64.FoldON
+                $index--
+                $unit: FoldO[$index]
+                compare ($unit = 11) goto_true CloseDone
+                call FoldApply(_, base, temp, work, index, counter, slot, value, unit)
+                $index: Asm2Pri64.FoldCnt
+                compare ($index != 0) goto_true Fail
+                goto CloseApply↑
+            ->CloseDone
+                Asm2Pri64.FoldON: $index
+                $slot: Asm2Pri64.FoldP
+                $slot++
+                Asm2Pri64.FoldP: $slot
+                goto Next↑
+
+    ->Finish
+        $value: Asm2Pri64.FoldEx
+        compare ($value != 0) goto_true Fail
+    ->Reduce->
+        $index: Asm2Pri64.FoldON
+        compare ($index = 0) goto_true Result
+        $index--
+        $unit: FoldO[$index]
+        compare ($unit = 11) goto_true Fail
+        call FoldApply(_, base, temp, work, index, counter, slot, value, unit)
+        $index: Asm2Pri64.FoldCnt
+        compare ($index != 0) goto_true Fail
+        goto Reduce↑
+    ->Result
+        $index: Asm2Pri64.FoldVN
+        compare ($index != 1) goto_true Fail
+        $work: FoldV[0]
+        Asm2Pri64.FoldRes: $work
+        set_carry
+        return
+    ->Fail
+        unset_carry
+}
+
+// Append character $base at the end of FoldOut
+prepare $base@FoldOut
+private methode FoldPut(_, base, temp, work, index, counter, slot, value, unit){
+    $index: Asm2Pri64.FoldOL
+    compare ($index >= 1090) goto_true Full
+    FoldOut[$index]: $base
+    $index++
+    Asm2Pri64.FoldOL: $index
+    return
+    ->Full
+    Asm2Pri64.FoldCnt: 1
+}
+
+// Append FoldRes as a decimal number (with sign)
+private methode FoldEmit(_, base, temp, work, index, counter, slot, value, unit){
+    $work: Asm2Pri64.FoldRes
+    compare (signed $work >= 0) goto_true Pos
+    $base: 45
+    prepare $base
+    call FoldPut(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.FoldRes
+    $value: 0
+    $value -: $work
+    $work: $value
+    ->Pos
+    $slot: 0
+    ->Dig->
+        $value: $work
+        $value %: 10
+        $value +: 48
+        FoldDig[$slot]: $value
+        $slot++
+        $work /: 10
+        compare ($work != 0) goto_true Dig↑
+    ->Out->
+        $slot--
+        Asm2Pri64.FoldCnt: $slot
+        $base: FoldDig[$slot]
+        prepare $base
+        call FoldPut(_, base, temp, work, index, counter, slot, value, unit)
+        $slot: Asm2Pri64.FoldCnt
+        compare ($slot != 0) goto_true Out↑
+}
+
+// May an expression begin at position FoldP? carry = yes; FoldMin = lowest level of the operators (6: only * / %, when + or - stands in front)
+private methode FoldCand(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.FoldMin: 0
+    $slot: Asm2Pri64.FoldP
+    _: SB[$slot]
+    compare (_ = 40) goto_true Start
+    compare (_ = 126) goto_true Start
+    compare (_ = 45) goto_true Start
+    compare (_ < 48) goto_true No
+    compare (_ > 57) goto_true No
+
+    ->Start
+    // last character before FoldP without blanks
+    $index: $slot
+    ->Back->
+        compare ($index = 0) goto_true Yes
+        $index--
+        _: SB[$index]
+        compare (_ = 32) goto_true Back↑
+    compare (_ = 44) goto_true Yes
+    compare (_ = 91) goto_true Yes
+    compare (_ = 43) goto_true Sign
+    compare (_ = 45) goto_true Sign
+    compare (_ = 40) goto_true Yes
+    compare (_ = 126) goto_true Yes
+    // Name character: only an instruction word at the start of the line or a size specification (byte, word, dword, qword)
+    $base: _
+    prepare $base
+    call IdCh(=)
+    goto_flag not_carry No
+    $work: $index
+    ->Word->
+        compare ($work = 0) goto_true Yes
+        $work--
+        $base: SB[$work]
+        prepare $base
+        call IdCh(=)
+        goto_flag carry Word↑
+    // $work = position before the word. Word begins at $work + 1
+    $work++
+    compare ($work = 0) goto_true Yes
+    // End of word = $index (inclusive), check length: ends in "byte" or "word"
+    $value: $index
+    $value -: $work
+    compare ($value < 3) goto_true No
+    $value: $index
+    _: SB[$value]
+    compare (_ != 101) goto_true EndWord
+    $value--
+    _: SB[$value]
+    compare (_ != 116) goto_true No
+    $value--
+    _: SB[$value]
+    compare (_ != 121) goto_true No
+    $value--
+    _: SB[$value]
+    compare (_ = 98) goto_true Yes
+    goto No
+    ->EndWord
+        compare (_ != 100) goto_true No
+        $value--
+        _: SB[$value]
+        compare (_ != 114) goto_true No
+        $value--
+        _: SB[$value]
+        compare (_ != 111) goto_true No
+        $value--
+        _: SB[$value]
+        compare (_ = 119) goto_true Yes
+        goto No
+    ->Sign
+        Asm2Pri64.FoldMin: 6
+    ->Yes
+        set_carry
+        return
+    ->No
+        unset_carry
+}
+
+// SB: replace constant expressions by decimal numbers (only if an operator or a bracket is present)
+private methode Fold(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.FoldOL: 0
+    Asm2Pri64.FoldP: 0
+    Asm2Pri64.FoldCnt: 0
+
+    ->Scan->
+        $slot: Asm2Pri64.FoldP
+        _: SB[$slot]
+        compare (_ = 0) goto_true Fin
+        compare (_ = 39) goto_true Quote
+        compare (_ = 34) goto_true Quote
+        call FoldCand(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag not_carry Copy
+        Asm2Pri64.FoldStart: Asm2Pri64.FoldP
+        call FoldTry(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag not_carry Restore
+        $work: Asm2Pri64.FoldBin
+        compare ($work = 0) goto_true Restore
+        call FoldEmit(_, base, temp, work, index, counter, slot, value, unit)
+        goto Scan↑
+        ->Restore
+        Asm2Pri64.FoldP: Asm2Pri64.FoldStart
+        $slot: Asm2Pri64.FoldP
+        _: SB[$slot]
+
+    ->Copy
+        $slot: Asm2Pri64.FoldP
+        $base: SB[$slot]
+        prepare $base
+        call FoldPut(_, base, temp, work, index, counter, slot, value, unit)
+        $slot: Asm2Pri64.FoldP
+        $slot++
+        Asm2Pri64.FoldP: $slot
+        goto Scan↑
+
+    ->Quote
+        // Text in quotation marks unchanged
+        $unit: _
+        Asm2Pri64.FoldAcc: $unit
+        $base: _
+        prepare $base
+        call FoldPut(_, base, temp, work, index, counter, slot, value, unit)
+        $slot: Asm2Pri64.FoldP
+        $slot++
+        Asm2Pri64.FoldP: $slot
+        ->Qc->
+            $slot: Asm2Pri64.FoldP
+            _: SB[$slot]
+            compare (_ = 0) goto_true Fin
+            $base: _
+            prepare $base
+            call FoldPut(_, base, temp, work, index, counter, slot, value, unit)
+            $slot: Asm2Pri64.FoldP
+            _: SB[$slot]
+            $slot++
+            Asm2Pri64.FoldP: $slot
+            $unit: Asm2Pri64.FoldAcc
+            compare (_ != $unit) goto_true Qc↑
+            goto Scan↑
+
+    ->Fin
+        // on an error (buffer full) SB stays as it is
+        $work: Asm2Pri64.FoldCnt
+        compare ($work != 0) goto_true Done
+        $index: 0
+        loop ($index < Asm2Pri64.FoldOL){
+            _: FoldOut[$index]
+            SB[$index]: _
+            $index++
+        }
+        Asm2Pri64.SBLen: $index
+        SB[$index]: 0
+    ->Done
+}
+
+// "rel Name": im Endmodus Platzhalter PH, SubRelSym = Symbol
+private methode Subst(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.SBLen: 0
+    Asm2Pri64.SubRelSym: SYM_MAX
+    Asm2Pri64.SubPrevRel: 0
+    Asm2Pri64.SCur: Asm2Pri64.SubSrc
+    $work: Asm2Pri64.SubIns
+    compare ($work = 0) goto_true Start
+    call CopyWord(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rep"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry HasPfx
+    $pBase: "repe"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry HasPfx
+    $pBase: "repz"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry HasPfx
+    $pBase: "repne"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry HasPfx
+    $pBase: "repnz"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry HasPfx
+    $pBase: "lock"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry Start
+    ->HasPfx
+    call CopyBlank(_, base, temp, work, index, counter, slot, value, unit)
+    call CopyWord(_, base, temp, work, index, counter, slot, value, unit)
+    ->Start
+    $slot: Asm2Pri64.SCur
+    ->Nx->
+        $work: Asm2Pri64.SubEnd
+        compare ($slot >= $work) goto_true Done
+        _: Pool[$slot]
+        compare (_ = 39) goto_true Quote
+        $base: _
+        prepare $base
+        call IdSt(=)
+        goto_flag carry Ident
+        // Number: whole word unchanged
+        compare ($base < 48) goto_true Plain
+        compare ($base > 57) goto_true Plain
+        Asm2Pri64.SubPrevRel: 0
+        ->NumCh->
+            _: Pool[$slot]
+            $base: _
+            prepare $base
+            call IdCh(=)
+            goto_flag not_carry Nx↑
+            $index: Asm2Pri64.SBLen
+            SB[$index]: _
+            $index++
+            Asm2Pri64.SBLen: $index
+            $slot++
+            $work: Asm2Pri64.SubEnd
+            compare ($slot < $work) goto_true NumCh↑
+            goto Done
+    ->Plain
+        _: Pool[$slot]
+        compare (_ != 91) goto_true PlainB
+        $work: Asm2Pub64.Opt
+        compare ($work = 0) goto_true PlainB
+        $work: Asm2Pri64.SubIns
+        compare ($work = 0) goto_true PlainB
+        Asm2Pri64.SCur: $slot
+        prepare $slot
+        call BracketScan(_, base, temp, work, index, counter, slot, value, unit)
+        $slot: Asm2Pri64.SCur
+        goto_flag not_carry PlainB
+        $index: Asm2Pri64.SBLen
+        SB[$index]: 91
+        $index++
+        Asm2Pri64.SBLen: $index
+        $index: Asm2Pri64.SBLen
+        SB[$index]: 114
+        $index++
+        Asm2Pri64.SBLen: $index
+        $index: Asm2Pri64.SBLen
+        SB[$index]: 101
+        $index++
+        Asm2Pri64.SBLen: $index
+        $index: Asm2Pri64.SBLen
+        SB[$index]: 108
+        $index++
+        Asm2Pri64.SBLen: $index
+        $index: Asm2Pri64.SBLen
+        SB[$index]: 32
+        $index++
+        Asm2Pri64.SBLen: $index
+        Asm2Pri64.SubPrevRel: 1
+        $slot++
+        goto Nx↑
+        ->PlainB
+        _: Pool[$slot]
+        $index: Asm2Pri64.SBLen
+        SB[$index]: _
+        $index++
+        Asm2Pri64.SBLen: $index
+        $slot++
+        compare (_ = 32) goto_true Nx↑
+        Asm2Pri64.SubPrevRel: 0
+        goto Nx↑
+    ->Quote
+        // 'x' unchanged
+        $index: Asm2Pri64.SBLen
+        SB[$index]: _
+        $index++
+        Asm2Pri64.SBLen: $index
+        $slot++
+        Asm2Pri64.SubPrevRel: 0
+        ->Qc->
+            $work: Asm2Pri64.SubEnd
+            compare ($slot >= $work) goto_true Done
+            _: Pool[$slot]
+            $index: Asm2Pri64.SBLen
+            SB[$index]: _
+            $index++
+            Asm2Pri64.SBLen: $index
+            $slot++
+            compare (_ != 39) goto_true Qc↑
+            goto Nx↑
+    ->Ident
+        // Read word into W and NameBuf
+        $unit: 0
+        ->Rd->
+            $work: Asm2Pri64.SubEnd
+            compare ($slot >= $work) goto_true Rdd
+            _: Pool[$slot]
+            $base: _
+            prepare $base
+            call IdCh(=)
+            goto_flag not_carry Rdd
+            compare ($unit >= 250) goto_true Rdd
+            W[$unit]: _
+            NameBuf[$unit]: _
+            $unit++
+            $slot++
+            goto Rd↑
+        ->Rdd
+        Asm2Pri64.WLen: $unit
+        Asm2Pri64.NameLen: $unit
+        W[$unit]: 0
+        NameBuf[$unit]: 0
+        Asm2Pri64.DigBuf: $slot
+        Asm2Pri64.RelNow: Asm2Pri64.SubPrevRel
+        call IsKey(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag carry Keyword
+        call SymFind(_, base, temp, work, index, counter, slot, value, unit)
+        $work: Asm2Pri64.FoundSym
+        Asm2Pri64.SubPrevRel: 0
+        compare ($work != SYM_MAX) goto_true Known
+        // unknown
+        $unit: Asm2Pri64.SubMode
+        compare ($unit = 0) goto_true UseBig
+        Asm2Pub64.Err: 1
+        goto UseBig
+        ->Known
+        $unit: Asm2Pri64.SubMode
+        compare ($unit = 1) goto_true Final
+        $index: SymSec[$work]
+        compare ($index = 3) goto_true UseBig
+        $base: SymVal[$work]
+        goto Num
+        ->Final
+        $unit: Asm2Pri64.RelNow
+        compare ($unit = 0) goto_true FinalVal
+        Asm2Pri64.SubRelSym: $work
+        $base: PH
+        goto Num
+        ->FinalVal
+        $base: SymVal[$work]
+        goto Num
+        ->UseBig
+        $base: BIG
+        ->Num
+        prepare $base
+        call PutNum(_, base, temp, work, index, counter, slot, value, unit)
+        $slot: Asm2Pri64.DigBuf
+        goto Nx↑
+    ->Keyword
+        $unit: 0
+        loop ($unit < Asm2Pri64.WLen){
+            _: W[$unit]
+            $index: Asm2Pri64.SBLen
+            SB[$index]: _
+            $index++
+            Asm2Pri64.SBLen: $index
+            $unit++
+        }
+        $slot: Asm2Pri64.DigBuf
+        $pBase: "rel"
+        prepare $base
+        call WIs(_, base, temp, work, index, counter, slot, value, unit)
+        $slot: Asm2Pri64.DigBuf
+        goto_flag carry IsRel
+        Asm2Pri64.SubPrevRel: 0
+        goto Nx↑
+        ->IsRel
+        Asm2Pri64.SubPrevRel: 1
+        goto Nx↑
+    ->Done
+    $index: Asm2Pri64.SBLen
+    SB[$index]: 0
+    call Fold(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// ── Data: elements of a db/dw/dd/dq list ──────────────────────────────
+
+
+// Entry DWItem (kind 3 times / 4 data): DWMode 0 = size only, 1 = bytes to DstSec. -> DWTotal
+private methode DataWalk(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.DWTotal: 0
+    $work: Asm2Pri64.DWItem
+    $index: IKind[$work]
+    compare ($index = 3) goto_true Times
+    $index: IArg[$work]
+    Asm2Pri64.DWN: $index
+    goto Go
+    ->Times
+    $index: IArg2[$work]
+    Asm2Pri64.DWN: $index
+    ->Go
+    $index: IPtr[$work]
+    Asm2Pri64.DWPos: $index
+    ->Elem->
+        $slot: Asm2Pri64.DWPos
+        ->Sb->
+            _: Pool[$slot]
+            compare (_ = 32) goto_true SbN
+            compare (_ = 9) goto_true SbN
+            goto Sbd
+            ->SbN
+            $slot++
+            goto Sb↑
+        ->Sbd
+        compare (_ = 0) goto_true Done
+        Asm2Pri64.ES: $slot
+        Asm2Pri64.QChar: 0
+        ->Fe->
+            _: Pool[$slot]
+            compare (_ = 0) goto_true Fed
+            $unit: Asm2Pri64.QChar
+            compare ($unit = 0) goto_true Fr
+            compare (_ != $unit) goto_true Fnx
+            Asm2Pri64.QChar: 0
+            goto Fnx
+            ->Fr
+            compare (_ = 44) goto_true Fed
+            compare (_ = 34) goto_true Fq
+            compare (_ = 39) goto_true Fq
+            goto Fnx
+            ->Fq
+            Asm2Pri64.QChar: _
+            ->Fnx
+            $slot++
+            goto Fe↑
+        ->Fed
+        Asm2Pri64.EE: $slot
+        Asm2Pri64.DWPos: $slot
+        compare (_ != 44) goto_true Trim
+        $slot++
+        Asm2Pri64.DWPos: $slot
+        ->Trim
+        // trim on the right
+        $slot: Asm2Pri64.EE
+        ->Tr->
+            $work: Asm2Pri64.ES
+            compare ($slot <= $work) goto_true Trd
+            $index: $slot
+            $index--
+            _: Pool[$index]
+            compare (_ = 32) goto_true TrN
+            compare (_ = 9) goto_true TrN
+            goto Trd
+            ->TrN
+            $slot: $index
+            goto Tr↑
+        ->Trd
+        Asm2Pri64.ETrim: $slot
+        $slot: Asm2Pri64.ES
+        _: Pool[$slot]
+        compare (_ = 34) goto_true Str
+        compare (_ = 39) goto_true Str
+        // Float? (begins with a digit or '-', contains '.')
+        compare (_ = 45) goto_true FChk
+        compare (_ < 48) goto_true Numeric
+        compare (_ > 57) goto_true Numeric
+        ->FChk
+        $slot: Asm2Pri64.ES
+        ->Fc->
+            $work: Asm2Pri64.ETrim
+            compare ($slot >= $work) goto_true Numeric
+            _: Pool[$slot]
+            compare (_ = 46) goto_true IsFloat
+            $slot++
+            goto Fc↑
+        ->IsFloat
+        Asm2Pub64.Err: 5
+        goto Numeric
+        ->Numeric
+        $work: Asm2Pri64.DWTotal
+        $index: Asm2Pri64.DWN
+        $work +: $index
+        Asm2Pri64.DWTotal: $work
+        $work: Asm2Pri64.DWMode
+        compare ($work = 0) goto_true Elem↑
+        Asm2Pri64.SubSrc: Asm2Pri64.ES
+        $work: Asm2Pri64.ETrim
+        Asm2Pri64.SubEnd: $work
+        Asm2Pri64.SubMode: 1
+        Asm2Pri64.SubRelOn: 0
+        Asm2Pri64.SubIns: 0
+        call Subst(_, base, temp, work, index, counter, slot, value, unit)
+        $pBase: SB
+        prepare $base
+        call Enc.Eval(_, base, temp, work, index, focus counter, slot, value, unit)
+        Asm2Pri64.DWVal: $counter
+        $unit: Asm2Pri64.DWN
+        Asm2Pri64.DWN2: $unit
+        ->Wb->
+            $unit: Asm2Pri64.DWN2
+            compare ($unit = 0) goto_true Elem↑
+            $unit--
+            Asm2Pri64.DWN2: $unit
+            $base: Asm2Pri64.DWVal
+            $base &: 255
+            $work: Asm2Pri64.DWVal
+            $work >>: 8
+            Asm2Pri64.DWVal: $work
+            prepare $base
+            call Put(_, base, temp, work, index, counter, slot, value, unit)
+            goto Wb↑
+        ->Str
+        // "text": Laenge = ETrim - ES - 2
+        $work: Asm2Pri64.ETrim
+        $work -: Asm2Pri64.ES
+        $work -: 2
+        compare (signed $work >= 0) goto_true Lenok
+        $work: 0
+        ->Lenok
+        Asm2Pri64.DWVal: $work
+        $index: Asm2Pri64.DWTotal
+        $index +: $work
+        $counter: Asm2Pri64.DWN
+        compare ($counter = 1) goto_true NoPad
+        $unit: 0
+        $unit -: $work
+        $counter--
+        $unit &: $counter
+        $index +: $unit
+        ->NoPad
+        Asm2Pri64.DWTotal: $index
+        $work: Asm2Pri64.DWMode
+        compare ($work = 0) goto_true Elem↑
+        $slot: Asm2Pri64.ES
+        $slot++
+        $unit: 0
+        ->Sc->
+            $work: Asm2Pri64.DWVal
+            compare ($unit >= $work) goto_true Scd
+            $index: $slot
+            $index +: $unit
+            $base: Pool[$index]
+            Asm2Pri64.DWN2: $unit
+            prepare $base
+            call Put(_, base, temp, work, index, counter, slot, value, unit)
+            $unit: Asm2Pri64.DWN2
+            $unit++
+            goto Sc↑
+        ->Scd
+        // Fill with 0
+        $work: Asm2Pri64.DWN
+        compare ($work = 1) goto_true Elem↑
+        $work--
+        $counter: Asm2Pri64.DWVal
+        $counter &: $work
+        $unit: Asm2Pri64.DWN
+        $unit -: $counter
+        $unit &: $work
+        ->Pd->
+            compare ($unit = 0) goto_true Elem↑
+            $base: 0
+            Asm2Pri64.DWN2: $unit
+            prepare $base
+            call Put(_, base, temp, work, index, counter, slot, value, unit)
+            $unit: Asm2Pri64.DWN2
+            $unit--
+            goto Pd↑
+    ->Done
+}
+
+// ── Durchgaenge ──────────────────────────────────────────────────────────
+
+private methode ParseAll(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.Pos: 0
+    Asm2Pri64.CurSec: 9
+    Asm2Pri64.CurBits: 64
+    Asm2Pri64.LastGLen: 0
+    ->Next->
+        $work: Asm2Pri64.Pos
+        $index: Asm2Pub64.SrcLen
+        compare ($work >= $index) goto_true Done
+        call CleanLine(_, base, temp, work, index, counter, slot, value, unit)
+        call DoLine(_, base, temp, work, index, counter, slot, value, unit)
+        $work: Asm2Pub64.Err
+        compare ($work = 0) goto_true Next↑
+    ->Done
+}
+
+// Pool text of entry $base to Ln, LN
+prepare $base@InBase
+private methode LoadItem(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: IPtr[$base]
+    $index: 0
+    ->Cp->
+        _: Pool[$slot]
+        Ln[$index]: _
+        compare (_ = 0) goto_true Done
+        $slot++
+        $index++
+        compare ($index < 4000) goto_true Cp↑
+        Ln[$index]: 0
+    ->Done
+    Asm2Pri64.LN: $index
+}
+
+// End (NUL) of the pool text from position $base -> $counter
+prepare $base@InBase
+private methode PoolEnd(_, base, temp, work, index, focus counter, slot, value, unit){
+    $counter: $base
+    ->L->
+        _: Pool[$counter]
+        compare (_ = 0) goto_true D
+        $counter++
+        goto L↑
+    ->D
+}
+
+// Jumps: determine the target symbol (IArg2); entries without a label as target become normal instructions
+private methode ResolveJumps(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.CurItem: 0
+    ->Next->
+        $work: Asm2Pri64.CurItem
+        $index: Asm2Pri64.ItemN
+        compare ($work >= $index) goto_true Done
+        $index: IKind[$work]
+        compare ($index < 7) goto_true Step
+        compare ($index > 9) goto_true Step
+        $base: Asm2Pri64.CurItem
+        prepare $base
+        call LoadItem(_, base, temp, work, index, counter, slot, value, unit)
+        Asm2Pri64.WP: 0
+        call WordAt(_, base, temp, work, index, counter, slot, value, unit)
+        Asm2Pri64.WP: Asm2Pri64.PEnd
+        call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+        call WordAt(_, base, temp, work, index, counter, slot, value, unit)
+        $work: Asm2Pri64.WLen
+        compare ($work = 0) goto_true Plain
+        call IsKey(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag carry Plain
+        $slot: 0
+        ->Cn->
+            $work: Asm2Pri64.WLen
+            compare ($slot >= $work) goto_true Cnd
+            _: W[$slot]
+            NameBuf[$slot]: _
+            $slot++
+            goto Cn↑
+        ->Cnd
+        Asm2Pri64.NameLen: $slot
+        NameBuf[$slot]: 0
+        call SymFind(_, base, temp, work, index, counter, slot, value, unit)
+        $work: Asm2Pri64.FoundSym
+        compare ($work = SYM_MAX) goto_true Bad
+        $index: SymSec[$work]
+        compare ($index != 3) goto_true Bad
+        $index: Asm2Pri64.CurItem
+        IArg2[$index]: $work
+        goto Step
+        ->Plain
+        $index: Asm2Pri64.CurItem
+        IKind[$index]: 6
+        goto Step
+        ->Bad
+        Asm2Pub64.Err: 1
+        $index: Asm2Pri64.CurItem
+        Asm2Pub64.ErrItem: $index
+        return
+        ->Step
+        $work: Asm2Pri64.CurItem
+        $work++
+        Asm2Pri64.CurItem: $work
+        goto Next↑
+    ->Done
+}
+
+// Sizes of the data entries
+private methode ItemSizes(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.CurItem: 0
+    ->Next->
+        $work: Asm2Pri64.CurItem
+        $index: Asm2Pri64.ItemN
+        compare ($work >= $index) goto_true Done
+        $index: IKind[$work]
+        compare ($index = 5) goto_true Res
+        compare ($index < 3) goto_true Step
+        compare ($index > 4) goto_true Step
+        Asm2Pri64.DWItem: $work
+        Asm2Pri64.DWMode: 0
+        call DataWalk(_, base, temp, work, index, counter, slot, value, unit)
+        $work: Asm2Pri64.CurItem
+        $index: IKind[$work]
+        $counter: Asm2Pri64.DWTotal
+        compare ($index != 3) goto_true Set
+        $unit: IArg[$work]
+        $counter *: $unit
+        ->Set
+        ISize[$work]: $counter
+        goto Step
+        ->Res
+        $counter: IArg[$work]
+        ISize[$work]: $counter
+        ->Step
+        $work: Asm2Pri64.CurItem
+        $work++
+        Asm2Pri64.CurItem: $work
+        goto Next↑
+    ->Done
+}
+
+// Sections other than .text: position of the labels and size
+private methode LayoutNonText(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.CurSec: 0
+    ->NextSec->
+        $work: Asm2Pri64.CurSec
+        compare ($work = 3) goto_true Skip
+        Asm2Pri64.SecPos: 0
+        Asm2Pri64.CurItem: 0
+        ->Next->
+            $work: Asm2Pri64.CurItem
+            $index: Asm2Pri64.ItemN
+            compare ($work >= $index) goto_true SecDone
+            $index: ISec[$work]
+            $unit: Asm2Pri64.CurSec
+            compare ($index != $unit) goto_true Step
+            $index: IKind[$work]
+            compare ($index = 1) goto_true Lab
+            compare ($index = 2) goto_true Aln
+            compare ($index = 6) goto_true BadIns
+            compare ($index > 9) goto_true Step
+            $counter: ISize[$work]
+            $index: Asm2Pri64.SecPos
+            $index +: $counter
+            Asm2Pri64.SecPos: $index
+            goto Step
+            ->Lab
+            $index: IPtr[$work]
+            $counter: BaseSec[$unit]
+            $unit: Asm2Pri64.SecPos
+            $counter +: $unit
+            SymVal[$index]: $counter
+            goto Step
+            ->Aln
+            $counter: IArg[$work]
+            $counter--
+            $index: 0
+            $unit: Asm2Pri64.SecPos
+            $index -: $unit
+            $index &: $counter
+            $unit +: $index
+            Asm2Pri64.SecPos: $unit
+            goto Step
+            ->BadIns
+            Asm2Pub64.Err: 2
+            Asm2Pub64.ErrItem: $work
+            return
+            ->Step
+            $work: Asm2Pri64.CurItem
+            $work++
+            Asm2Pri64.CurItem: $work
+            goto Next↑
+        ->SecDone
+        $work: Asm2Pri64.CurSec
+        $index: Asm2Pri64.SecPos
+        compare ($work = 2) goto_true Bss
+        compare ($work = 1) goto_true Skip
+        goto Skip
+        ->Bss
+        Asm2Pub64.BssLen: $index
+        ->Skip
+        $work: Asm2Pri64.CurSec
+        $work++
+        Asm2Pri64.CurSec: $work
+        compare ($work < 4) goto_true NextSec↑
+}
+
+// Ln = "mov r64, Name": MsReg, Name in NameBuf. carry = ja
+private methode MovSym(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.WP: 0
+    call WordAt(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov"
+    prepare $base
+    call WIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry No
+    Asm2Pri64.WP: Asm2Pri64.PEnd
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    call WordAt(_, base, temp, work, index, counter, slot, value, unit)
+    call Reg64(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true No
+    Asm2Pri64.MsReg: $counter
+    Asm2Pri64.WP: Asm2Pri64.PEnd
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    $index: Asm2Pri64.WP
+    _: Ln[$index]
+    compare (_ != 44) goto_true No
+    $index++
+    Asm2Pri64.WP: $index
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    call WordAt(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.WLen
+    compare ($work = 0) goto_true No
+    call IsKey(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry No
+    Asm2Pri64.WP: Asm2Pri64.PEnd
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    $index: Asm2Pri64.WP
+    _: Ln[$index]
+    compare (_ != 0) goto_true No
+    $slot: 0
+    ->Cn->
+        $work: Asm2Pri64.WLen
+        compare ($slot >= $work) goto_true Cnd
+        _: W[$slot]
+        NameBuf[$slot]: _
+        $slot++
+        goto Cn↑
+    ->Cnd
+    Asm2Pri64.NameLen: $slot
+    NameBuf[$slot]: 0
+    set_carry
+    return
+    ->No
+    unset_carry
+}
+
+// Size of the normal instructions in the text (with labels = BIG)
+private methode SizeText(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.CurItem: 0
+    ->Next->
+        $work: Asm2Pri64.CurItem
+        $index: Asm2Pri64.ItemN
+        compare ($work >= $index) goto_true Done
+        $index: ISec[$work]
+        compare ($index != 3) goto_true Step
+        $index: IKind[$work]
+        compare ($index != 6) goto_true Step
+        $base: $work
+        prepare $base
+        call LoadItem(_, base, temp, work, index, counter, slot, value, unit)
+        call MovSym(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag not_carry Enc
+        $work: Asm2Pri64.CurItem
+        ISize[$work]: 10
+        goto Step
+        ->Enc
+        $work: Asm2Pri64.CurItem
+        $base: IPtr[$work]
+        Asm2Pri64.SubSrc: $base
+        prepare $base
+        call PoolEnd(_, base, temp, work, index, focus counter, slot, value, unit)
+        Asm2Pri64.SubEnd: $counter
+        Asm2Pri64.SubMode: 0
+        Asm2Pri64.SubIns: 1
+        call Subst(_, base, temp, work, index, counter, slot, value, unit)
+        call OptSB(_, base, temp, work, index, counter, slot, value, unit)
+        Enc.EncPub64.OutLen: 0
+        $work: Asm2Pri64.CurItem
+        $index: IBits[$work]
+        Enc.EncPub64.Bits: $index
+        $pBase: SB
+        prepare $base
+        call Enc.Line(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag carry Sized
+        Asm2Pub64.Err: 2
+        $work: Asm2Pri64.CurItem
+        Asm2Pub64.ErrItem: $work
+        return
+        ->Sized
+        $work: Asm2Pri64.CurItem
+        $index: Enc.EncPub64.OutLen
+        ISize[$work]: $index
+        Enc.EncPub64.OutLen: 0
+        ->Step
+        $work: Asm2Pri64.CurItem
+        $work++
+        Asm2Pri64.CurItem: $work
+        goto Next↑
+    ->Done
+}
+
+// Layout in the text like nasm: passes; in the 1st pass unknown (forward) jump targets are short (optimistic);
+// later the result of the previous pass counts for forward, that of the current pass for backward.
+// Done when no label moves any more.
+private methode Relax(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pri64.RxPass: 0
+    ->Pass->
+    $work: Asm2Pri64.RxPass
+    $work++
+    Asm2Pri64.RxPass: $work
+    Asm2Pri64.RxChanged: 0
+    Asm2Pri64.SecPos: 0
+    Asm2Pri64.RunDelta: 0
+    Asm2Pri64.CurItem: 0
+    ->Lay->
+        $work: Asm2Pri64.CurItem
+        $index: Asm2Pri64.ItemN
+        compare ($work >= $index) goto_true Laid
+        $index: ISec[$work]
+        compare ($index != 3) goto_true LStep
+        $unit: IPos[$work]
+        $index: Asm2Pri64.SecPos
+        IPos[$work]: $index
+        $index: Asm2Pri64.RunDelta
+        $counter: IDelta[$work]
+        IDelta[$work]: $index
+        compare ($index = $counter) goto_true DeltaSame
+        $index: Asm2Pri64.RxPass
+        compare ($index = 1) goto_true DeltaSame
+        Asm2Pri64.RxChanged: 1
+        ->DeltaSame
+        $index: IKind[$work]
+        compare ($index = 1) goto_true LLab
+        compare ($index = 2) goto_true LAln
+        compare ($index = 10) goto_true LPad
+        compare ($index = 11) goto_true LAlz
+        compare ($index = 12) goto_true LVb
+        compare ($index = 13) goto_true LVe
+        compare ($index = 7) goto_true LCall
+        compare ($index = 8) goto_true LJump
+        compare ($index = 9) goto_true LJump
+        $counter: ISize[$work]
+        goto LAdd
+        ->LLab
+        $counter: Asm2Pri64.SecPos
+        compare ($unit = $counter) goto_true LStep
+        $index: Asm2Pri64.RxPass
+        compare ($index = 1) goto_true LStep
+        Asm2Pri64.RxChanged: 1
+        goto LStep
+        ->LPad
+        $counter: IArg[$work]
+        $index: Asm2Pri64.SecPos
+        $counter -: $index
+        compare (signed $counter < 0) goto_true LPadBad
+        ISize[$work]: $counter
+        goto LAdd
+        ->LPadBad
+        Asm2Pub64.Err: 2
+        Asm2Pub64.ErrItem: $work
+        $counter: 0
+        goto LAdd
+        ->LAlz
+        $counter: IArg[$work]
+        $counter--
+        $index: 0
+        $unit: Asm2Pri64.SecPos
+        $index -: $unit
+        $index &: $counter
+        $counter: $index
+        ISize[$work]: $counter
+        goto LAdd
+        ->LVb
+        $counter: IArg[$work]
+        $index: BaseSec[3]
+        $counter -: $index
+        $index: Asm2Pri64.SecPos
+        $counter -: $index
+        Asm2Pri64.RunDelta: $counter
+        $counter: 0
+        goto LAdd
+        ->LVe
+        Asm2Pri64.RunDelta: 0
+        $counter: 0
+        goto LAdd
+        ->LCall
+        $counter: 5
+        $index: IBits[$work]
+        compare ($index != 16) goto_true LAdd
+        $counter: 3
+        goto LAdd
+        ->LJump
+        $index: IArg2[$work]
+        $index: SymItem[$index]
+        $unit: Asm2Pri64.RxPass
+        $counter: 2
+        compare ($unit != 1) goto_true LKnown
+        compare ($index <= $work) goto_true LKnown
+        goto LShort
+        ->LKnown
+        // Like nasm a jump may become short again; to make sure it ends, it stays long after the 30th pass as soon as it is long
+        $unit: Asm2Pri64.RxPass
+        compare ($unit <= 30) goto_true LFree
+        $unit: IJLong[$work]
+        compare ($unit != 0) goto_true LLong
+        ->LFree
+        $unit: IPos[$index]
+        $slot: IDelta[$index]
+        $unit +: $slot
+        $counter: Asm2Pri64.SecPos
+        $slot: Asm2Pri64.RunDelta
+        $counter +: 2
+        $counter +: $slot
+        $unit -: $counter
+        compare (signed $unit < -128) goto_true LLong
+        compare (signed $unit > 127) goto_true LLong
+        ->LShort
+        IJLong[$work]: 0
+        $counter: 2
+        goto LAdd
+        ->LLong
+        $index: IKind[$work]
+        compare ($index != 9) goto_true LLongOk
+        $index: IArg[$work]
+        compare ($index < 32) goto_true LLongOk
+        Asm2Pub64.Err: 2
+        Asm2Pub64.ErrItem: $work
+        ->LLongOk
+        IJLong[$work]: 1
+        $index: IKind[$work]
+        $counter: 5
+        compare ($index = 8) goto_true LLb
+        $counter: 6
+        ->LLb
+        $index: IBits[$work]
+        compare ($index != 16) goto_true LAdd
+        $counter -: 2
+        goto LAdd
+        ->LAln
+        $counter: IArg[$work]
+        $counter--
+        $index: 0
+        $unit: Asm2Pri64.SecPos
+        $index -: $unit
+        $index &: $counter
+        $counter: $index
+        ->LAdd
+        $index: Asm2Pri64.SecPos
+        $index +: $counter
+        Asm2Pri64.SecPos: $index
+        ->LStep
+        $work: Asm2Pri64.CurItem
+        $work++
+        Asm2Pri64.CurItem: $work
+        goto Lay↑
+    ->Laid
+    Asm2Pri64.TextLong: Asm2Pri64.SecPos
+    $work: Asm2Pri64.RxPass
+    compare ($work < 2) goto_true Pass↑
+    compare ($work < 120) goto_true RxMore
+    Asm2Pub64.Err: 2
+    Asm2Pub64.ErrItem: 0xFFFFFFE
+    return
+    ->RxMore
+    $work: Asm2Pri64.RxChanged
+    compare ($work != 0) goto_true Pass↑
+}
+
+// Labels in the text get their addresses
+private methode TextSyms(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: 0
+    ->Nx->
+        $work: Asm2Pri64.SymN
+        compare ($slot >= $work) goto_true Done
+        $index: SymSec[$slot]
+        compare ($index != 3) goto_true Step
+        $index: SymItem[$slot]
+        $counter: IPos[$index]
+        $unit: BaseSec[3]
+        $counter +: $unit
+        $unit: IDelta[$index]
+        $counter +: $unit
+        SymVal[$slot]: $counter
+        ->Step
+        $slot++
+        goto Nx↑
+    ->Done
+}
+
+// Write 4 bytes (value $base) little-endian into Enc.Out at position $index
+prepare $base@InBase, $index@InIndex
+private methode Poke32(_, base, temp, work, focus index, counter, slot, value, unit){
+    $unit: Asm2Pri64.PokeN
+    ->L->
+        $work: $base
+        $work &: 255
+        Enc.Out[$index]: $work
+        $base >>: 8
+        $index++
+        $unit--
+        compare ($unit != 0) goto_true L↑
+}
+
+// Encode the instruction (kind 6) in the text for good
+private methode EmitIns(_, base, temp, work, index, counter, slot, value, unit){
+    $base: Asm2Pri64.CurItem
+    prepare $base
+    call LoadItem(_, base, temp, work, index, counter, slot, value, unit)
+    call MovSym(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry Plain
+    call SymFind(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.FoundSym
+    compare ($work = SYM_MAX) goto_true Plain
+    // REX.W B8+r imm64
+    $base: 0x48
+    $work: Asm2Pri64.MsReg
+    $work >>: 3
+    $base |: $work
+    Asm2Pri64.DstSec: 3
+    prepare $base
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0xB8
+    $work: Asm2Pri64.MsReg
+    $work &: 7
+    $base +: $work
+    prepare $base
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.FoundSym
+    $slot: SymVal[$work]
+    Asm2Pri64.DWVal: $slot
+    $unit: 8
+    Asm2Pri64.DWN2: $unit
+    ->Q->
+        $unit: Asm2Pri64.DWN2
+        compare ($unit = 0) goto_true Done
+        $unit--
+        Asm2Pri64.DWN2: $unit
+        $base: Asm2Pri64.DWVal
+        $base &: 255
+        $work: Asm2Pri64.DWVal
+        $work >>: 8
+        Asm2Pri64.DWVal: $work
+        prepare $base
+        call Put(_, base, temp, work, index, counter, slot, value, unit)
+        goto Q↑
+    ->Plain
+    $work: Asm2Pri64.CurItem
+    $base: IPtr[$work]
+    Asm2Pri64.SubSrc: $base
+    prepare $base
+    call PoolEnd(_, base, temp, work, index, focus counter, slot, value, unit)
+    Asm2Pri64.SubEnd: $counter
+    Asm2Pri64.SubMode: 1
+    Asm2Pri64.SubIns: 1
+    Asm2Pri64.SubRelOn: 0
+    $work: Enc.EncPub64.OutLen
+    Asm2Pri64.DWPos: $work
+    call Subst(_, base, temp, work, index, counter, slot, value, unit)
+    call OptSB(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.CurItem
+    $index: IBits[$work]
+    Enc.EncPub64.Bits: $index
+    $pBase: SB
+    prepare $base
+    call Enc.Line(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry Coded
+    Asm2Pub64.Err: 2
+    $work: Asm2Pri64.CurItem
+    Asm2Pub64.ErrItem: $work
+    return
+    ->Coded
+    $work: Asm2Pri64.SubRelSym
+    compare ($work = SYM_MAX) goto_true Done
+    // RIP-relative: find the placeholder and replace it by the distance to the end of the instruction
+    $index: Asm2Pri64.DWPos
+    ->Fnd->
+        $work: Enc.EncPub64.OutLen
+        $slot: $index
+        $slot +: 4
+        compare ($slot > $work) goto_true Done
+        $work: Enc.Out[$index]
+        $unit: $work
+        $slot: $index
+        $slot++
+        $work: Enc.Out[$slot]
+        $work <<: 8
+        $unit |: $work
+        $slot++
+        $work: Enc.Out[$slot]
+        $work <<: 16
+        $unit |: $work
+        $slot++
+        $work: Enc.Out[$slot]
+        $work <<: 24
+        $unit |: $work
+        $unit -: PH
+        compare ($unit = 0) goto_true Found
+        $work: Asm2Pub64.Opt
+        compare ($work = 0) goto_true FN
+        compare (signed $unit < -16777216) goto_true FN
+        compare (signed $unit > 16777216) goto_true FN
+        goto Found
+        ->FN
+        $index++
+        goto Fnd↑
+    ->Found
+    $work: Asm2Pri64.SubRelSym
+    $base: SymVal[$work]
+    $unit: 0
+    $work: Asm2Pub64.Opt
+    compare ($work = 0) goto_true NoAdd
+    // Summand: Dword - PH
+    $work: Enc.Out[$index]
+    $unit: $work
+    $slot: $index
+    $slot++
+    $work: Enc.Out[$slot]
+    $work <<: 8
+    $unit |: $work
+    $slot++
+    $work: Enc.Out[$slot]
+    $work <<: 16
+    $unit |: $work
+    $slot++
+    $work: Enc.Out[$slot]
+    $work <<: 24
+    $unit |: $work
+    $unit -: PH
+    ->NoAdd
+    $base +: $unit
+    $work: Enc.EncPub64.OutLen
+    $unit: BaseSec[3]
+    $work +: $unit
+    $unit: Asm2Pri64.CurItem
+    $slot: IDelta[$unit]
+    $work +: $slot
+    $base -: $work
+    prepare $base, $index
+    call Poke32(_, base, temp, work, focus index, counter, slot, value, unit)
+    ->Done
+}
+
+// current length of the output section DstSec -> $counter
+private methode SecLenNow(_, base, temp, work, index, focus counter, slot, value, unit){
+    $work: Asm2Pri64.DstSec
+    compare ($work = 1) goto_true Rod
+    compare ($work = 0) goto_true Dat
+    $counter: Enc.EncPub64.OutLen
+    return
+    ->Rod
+    $counter: Asm2Pub64.RodLen
+    return
+    ->Dat
+    $counter: Asm2Pub64.DatLen
+}
+
+// output everything
+private methode EmitAll(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pub64.DatLen: 0
+    Asm2Pub64.RodLen: 0
+    Enc.EncPub64.OutLen: 0
+    Asm2Pri64.CurItem: 0
+    ->Next->
+        $work: Asm2Pri64.CurItem
+        $index: Asm2Pri64.ItemN
+        compare ($work >= $index) goto_true Done
+        $index: ISec[$work]
+        compare ($index = 2) goto_true Step
+        compare ($index = 9) goto_true Step
+        Asm2Pri64.DstSec: $index
+        $index: IKind[$work]
+        compare ($index = 1) goto_true Step
+        compare ($index = 2) goto_true Aln
+        compare ($index = 3) goto_true Times
+        compare ($index = 4) goto_true Dat
+        compare ($index = 5) goto_true Res
+        compare ($index = 6) goto_true Ins
+        compare ($index = 7) goto_true Call
+        compare ($index = 8) goto_true Jmp
+        compare ($index = 10) goto_true PadF
+        compare ($index = 11) goto_true Res
+        compare ($index = 12) goto_true Step
+        compare ($index = 13) goto_true Step
+        goto Jcc
+        ->Aln
+        // Fuellbytes: (-Laenge) & (N-1)
+        call SecLenNow(_, base, temp, work, index, focus counter, slot, value, unit)
+        $unit: 0
+        $unit -: $counter
+        $work: Asm2Pri64.CurItem
+        $counter: IArg[$work]
+        $counter--
+        $unit &: $counter
+        ->AlnL->
+            compare ($unit = 0) goto_true Step
+            $base: 0x90
+            Asm2Pri64.DWN2: $unit
+            prepare $base
+            call Put(_, base, temp, work, index, counter, slot, value, unit)
+            $unit: Asm2Pri64.DWN2
+            $unit--
+            goto AlnL↑
+        ->PadF
+        $unit: ISize[$work]
+        ->PadL->
+            compare ($unit = 0) goto_true Step
+            $base: IArg2[$work]
+            Asm2Pri64.DWN2: $unit
+            prepare $base
+            call Put(_, base, temp, work, index, counter, slot, value, unit)
+            $unit: Asm2Pri64.DWN2
+            $unit--
+            $work: Asm2Pri64.CurItem
+            goto PadL↑
+        ->Res
+        $unit: ISize[$work]
+        ->ResL->
+            compare ($unit = 0) goto_true Step
+            $base: 0
+            Asm2Pri64.DWN2: $unit
+            prepare $base
+            call Put(_, base, temp, work, index, counter, slot, value, unit)
+            $unit: Asm2Pri64.DWN2
+            $unit--
+            goto ResL↑
+        ->Dat
+        Asm2Pri64.DWItem: $work
+        Asm2Pri64.DWMode: 1
+        call DataWalk(_, base, temp, work, index, counter, slot, value, unit)
+        goto Step
+        ->Times
+        $unit: IArg[$work]
+        ->TimL->
+            compare ($unit = 0) goto_true Step
+            Asm2Pri64.TimN: $unit
+            $work: Asm2Pri64.CurItem
+            Asm2Pri64.DWItem: $work
+            Asm2Pri64.DWMode: 1
+            call DataWalk(_, base, temp, work, index, counter, slot, value, unit)
+            $unit: Asm2Pri64.TimN
+            $unit--
+            goto TimL↑
+        ->Ins
+        call EmitIns(_, base, temp, work, index, counter, slot, value, unit)
+        $work: Asm2Pub64.Err
+        compare ($work != 0) goto_true Done
+        goto Step
+        ->Call
+        $base: 0xE8
+        Asm2Pri64.DstSec: 3
+        prepare $base
+        call Put(_, base, temp, work, index, counter, slot, value, unit)
+        $work: Asm2Pri64.CurItem
+        $index: IBits[$work]
+        Asm2Pri64.PokeN: 4
+        compare ($index != 16) goto_true PN1
+        Asm2Pri64.PokeN: 2
+        ->PN1
+        $index: IArg2[$work]
+        $base: SymVal[$index]
+        $unit: Enc.EncPub64.OutLen
+        $counter: Asm2Pri64.PokeN
+        $unit +: $counter
+        $counter: BaseSec[3]
+        $unit +: $counter
+        $work: Asm2Pri64.CurItem
+        $counter: IDelta[$work]
+        $unit +: $counter
+        $base -: $unit
+        $index: Enc.EncPub64.OutLen
+        prepare $base, $index
+        call Poke32(_, base, temp, work, focus index, counter, slot, value, unit)
+        Enc.EncPub64.OutLen: $index
+        Asm2Pri64.PokeN: 4
+        goto Step
+        ->Jmp
+        $unit: IJLong[$work]
+        compare ($unit = 0) goto_true JmpS
+        $base: 0xE9
+        $counter: 4
+        goto JLong
+        ->JmpS
+        $base: 0xEB
+        $counter: 0
+        goto JShort
+        ->Jcc
+        $unit: IJLong[$work]
+        compare ($unit = 0) goto_true JccS
+        $base: 0x0F
+        Asm2Pri64.DstSec: 3
+        prepare $base
+        call Put(_, base, temp, work, index, counter, slot, value, unit)
+        $work: Asm2Pri64.CurItem
+        $base: IArg[$work]
+        $base +: 0x80
+        $counter: 4
+        goto JLong
+        ->JccS
+        $base: IArg[$work]
+        $base +: 0x70
+        $counter: 0
+        goto JShort
+        ->JLong
+        Asm2Pri64.DstSec: 3
+        prepare $base
+        call Put(_, base, temp, work, index, counter, slot, value, unit)
+        $work: Asm2Pri64.CurItem
+        $index: IBits[$work]
+        Asm2Pri64.PokeN: 4
+        compare ($index != 16) goto_true PN2
+        Asm2Pri64.PokeN: 2
+        ->PN2
+        $index: IArg2[$work]
+        $base: SymVal[$index]
+        $unit: Enc.EncPub64.OutLen
+        $counter: Asm2Pri64.PokeN
+        $unit +: $counter
+        $counter: BaseSec[3]
+        $unit +: $counter
+        $work: Asm2Pri64.CurItem
+        $counter: IDelta[$work]
+        $unit +: $counter
+        $base -: $unit
+        $index: Enc.EncPub64.OutLen
+        prepare $base, $index
+        call Poke32(_, base, temp, work, focus index, counter, slot, value, unit)
+        Enc.EncPub64.OutLen: $index
+        Asm2Pri64.PokeN: 4
+        goto Step
+        ->JShort
+        Asm2Pri64.DstSec: 3
+        prepare $base
+        call Put(_, base, temp, work, index, counter, slot, value, unit)
+        $work: Asm2Pri64.CurItem
+        $index: IArg2[$work]
+        $base: SymVal[$index]
+        $unit: Enc.EncPub64.OutLen
+        $unit +: 1
+        $counter: BaseSec[3]
+        $unit +: $counter
+        $work: Asm2Pri64.CurItem
+        $counter: IDelta[$work]
+        $unit +: $counter
+        $base -: $unit
+        $base &: 255
+        Asm2Pri64.DstSec: 3
+        prepare $base
+        call Put(_, base, temp, work, index, counter, slot, value, unit)
+        ->Step
+        $work: Asm2Pri64.CurItem
+        $work++
+        Asm2Pri64.CurItem: $work
+        goto Next↑
+    ->Done
+}
+
+// All: Src/SrcLen and BaseSec[] set. carry = ok
+public methode Run(_, base, temp, work, index, counter, slot, value, unit){
+    Asm2Pub64.Err: 0
+    Asm2Pub64.ErrItem: 0
+    Asm2Pri64.ItemN: 0
+    Asm2Pri64.SymN: 0
+    Asm2Pri64.PoolLen: 1
+    $slot: 0
+    ->ClrH->
+        Heads[$slot]: 0
+        $slot++
+        compare ($slot < HASH_MAX) goto_true ClrH↑
+    SecAlign[0]: 4
+    SecAlign[1]: 16
+    SecAlign[2]: 4
+    SecAlign[3]: 16
+    Asm2Pub64.DatLen: 0
+    Asm2Pub64.RodLen: 0
+    Asm2Pub64.BssLen: 0
+    Enc.EncPub64.OutLen: 0
+    call ParseAll(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pub64.Err
+    compare ($work != 0) goto_true Bad
+    call ResolveJumps(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pub64.Err
+    compare ($work != 0) goto_true Bad
+    call ItemSizes(_, base, temp, work, index, counter, slot, value, unit)
+    call LayoutNonText(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pub64.Err
+    compare ($work != 0) goto_true Bad
+    call SizeText(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pub64.Err
+    compare ($work != 0) goto_true Bad
+    call Relax(_, base, temp, work, index, counter, slot, value, unit)
+    call TextSyms(_, base, temp, work, index, counter, slot, value, unit)
+    call EmitAll(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pub64.Err
+    compare ($work != 0) goto_true Bad
+    set_carry
+    return
+    ->Bad
+    unset_carry
+}
+
+// Text of the faulty entry to ErrBuf
+public methode ErrText(_, base, temp, work, index, counter, slot, value, unit){
+    $base: Asm2Pub64.ErrItem
+    $index: 0
+    compare ($base = 0xFFFFFFF) goto_true FromLine
+    $slot: IPtr[$base]
+    ->Cp->
+        _: Pool[$slot]
+        ErrBuf[$index]: _
+        compare (_ = 0) goto_true Done
+        $slot++
+        $index++
+        compare ($index < 500) goto_true Cp↑
+        ErrBuf[$index]: 0
+        return
+
+    ->FromLine->
+        _: Ln[$index]
+        ErrBuf[$index]: _
+        compare (_ = 0) goto_true Done
+        $index++
+        compare ($index < 500) goto_true FromLine↑
+        ErrBuf[$index]: 0
+    ->Done
+}
+
+// Search symbol $pBase (after Run): value in $counter, carry = found
+prepare $base@InBase
+public methode Lookup(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: 0
+    ->Cp->
+        _: $pBase[$slot]
+        NameBuf[$slot]: _
+        compare (_ = 0) goto_true Cpd
+        $slot++
+        goto Cp↑
+    ->Cpd
+    Asm2Pri64.NameLen: $slot
+    call SymFind(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.FoundSym
+    compare ($work = SYM_MAX) goto_true No
+    $counter: SymVal[$work]
+    set_carry
+    return
+    ->No
+    unset_carry
+}

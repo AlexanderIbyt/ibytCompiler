@@ -1,0 +1,919 @@
+// Flat.ibyt - flat image for ibyt_bare / ibyt_app (like nasm -f bin), without nasm.
+//
+// Transform reads the (preprocessed) text in Asm2.Src: head "bits / org / section ... follows= vstart= align= nobits",
+// arranges the sections in image order and makes a single stream for Asm2 from them:
+//   alignz N       zero bytes up to alignment N        padto N     zero bytes up to position N in the image (times N - ($ - $$) db 0)
+//   vbase V/vend   labels in between have the address V + position in the section (vstart=V)
+//   section..X.start:  label at the start of section X;  section..X.vstart is replaced by the number
+//   jmp $-1        becomes the bytes EB FD
+// Build sets the addresses (org) and lets Asm2 run twice. Result: Enc.Out / Enc.OutLen.
+// What Flat cannot do (other "$" expressions, times with another expression, ...) is reported by Flat.ErrMsg; the caller takes nasm.
+
+needs not ibyt_bare
+
+private define SEC_MAX: 8
+private define CH_MAX: 4096
+private define FOUT_MAX: 16777216
+
+public byte ErrMsg[256]
+public int64 FlatPub64{ Org: 0 }
+private byte FOut[FOUT_MAX]
+private int64 FlatPri64{ OLen: 0, SecN: 0, ChN: 0, Bits: 16, CStart: 0, CBits: 16, E: 0, Lim: 0, NP: 0, Failed: 0, SecI: 0, QS: 0, TN: 0, SfP: 0, ChI: 0, CI: 0, TokS: 0, TokE: 0, TextEnd: 0, Cur: 0, R: 0, Val: 0 }
+private byte SecName[128]
+private int64 SecAlign[SEC_MAX]
+private int64 SecVst[SEC_MAX]
+private int64 SecNo[SEC_MAX]
+private int64 ChSec[CH_MAX]
+private int64 ChStart[CH_MAX]
+private int64 ChEnd[CH_MAX]
+private int64 ChBits[CH_MAX]
+private byte Digs[24]
+
+prepare $base@InBase
+private methode Fail(_, base, temp, work, index, counter, slot, value, unit){
+    FlatPri64.Failed: 1
+    $slot: 0
+    ->Cp->
+        _: $pBase[$slot]
+        ErrMsg[$slot]: _
+        compare (_ = 0) goto_true Done
+        $slot++
+        compare ($slot < 200) goto_true Cp↑
+        ErrMsg[$slot]: 0
+    ->Done
+}
+
+// Text $pBase an Src-Stelle $index (bis Lim)? carry = ja
+prepare $base@InBase, $index@InIndex
+private methode Match(_, base, temp, work, keep index, counter, slot, value, unit){
+    $slot: 0
+    ->M->
+        $value: $pBase[$slot]
+        compare ($value = 0) goto_true Yes
+        $work: $index
+        $work +: $slot
+        $counter: FlatPri64.Lim
+        compare ($work >= $counter) goto_true No
+        $counter: Asm2.Src[$work]
+        compare ($counter != $value) goto_true No
+        $slot++
+        goto M↑
+    ->Yes
+    set_carry
+    return
+    ->No
+    unset_carry
+}
+
+// Skip blanks from NP (up to Lim)
+private methode SkipB(_, base, temp, work, index, counter, slot, value, unit){
+    $index: FlatPri64.NP
+    ->L->
+        $counter: FlatPri64.Lim
+        compare ($index >= $counter) goto_true D
+        $work: Asm2.Src[$index]
+        compare ($work = 32) goto_true N
+        compare ($work != 9) goto_true D
+        ->N
+        $index++
+        goto L↑
+    ->D
+    FlatPri64.NP: $index
+}
+
+// Number from NP (decimal or 0x...) -> Val, NP onward; carry = it was a number
+private methode Num(_, base, temp, work, index, counter, slot, value, unit){
+    $index: FlatPri64.NP
+    $base: 0
+    $slot: 0
+    $work: Asm2.Src[$index]
+    compare ($work != 48) goto_true Dec
+    $counter: $index
+    $counter++
+    $work: Asm2.Src[$counter]
+    compare ($work = 120) goto_true Hex
+    compare ($work = 88) goto_true Hex
+    ->Dec
+    ->Dl->
+        $counter: FlatPri64.Lim
+        compare ($index >= $counter) goto_true Dd
+        $work: Asm2.Src[$index]
+        compare ($work < 48) goto_true Dd
+        compare ($work > 57) goto_true Dd
+        $work -: 48
+        $base *: 10
+        $base +: $work
+        $slot++
+        $index++
+        goto Dl↑
+    ->Dd
+    goto Fin
+    ->Hex
+    $index +: 2
+    ->Hl->
+        $counter: FlatPri64.Lim
+        compare ($index >= $counter) goto_true Fin
+        $work: Asm2.Src[$index]
+        compare ($work < 48) goto_true Fin
+        compare ($work <= 57) goto_true Hd
+        $work |: 32
+        compare ($work < 97) goto_true Fin
+        compare ($work > 102) goto_true Fin
+        $work -: 39
+        ->Hd
+        $work -: 48
+        $base <<: 4
+        $base +: $work
+        $slot++
+        $index++
+        goto Hl↑
+    ->Fin
+    FlatPri64.Val: $base
+    FlatPri64.NP: $index
+    compare ($slot = 0) goto_true No
+    set_carry
+    return
+    ->No
+    unset_carry
+}
+
+// Find or create the section with the name Src[TokS .. TokE) -> Cur; carry = ok
+private methode SecFind(_, base, temp, work, index, counter, slot, value, unit){
+    $value: 0
+    ->Nx->
+        $work: FlatPri64.SecN
+        compare ($value >= $work) goto_true New
+        $slot: 0
+        $counter: $value
+        $counter <<: 4
+        ->Cm->
+            $index: FlatPri64.TokS
+            $index +: $slot
+            $work: FlatPri64.TokE
+            compare ($index >= $work) goto_true Tail
+            $base: Asm2.Src[$index]
+            $index: $counter
+            $index +: $slot
+            $temp: SecName[$index]
+            compare ($base != $temp) goto_true Next
+            $slot++
+            goto Cm↑
+        ->Tail
+        $index: $counter
+        $index +: $slot
+        $temp: SecName[$index]
+        compare ($temp = 0) goto_true Have
+        ->Next
+        $value++
+        goto Nx↑
+    ->Have
+    FlatPri64.Cur: $value
+    set_carry
+    return
+    ->New
+    $work: FlatPri64.SecN
+    compare ($work >= SEC_MAX) goto_true Bad
+    $counter: FlatPri64.TokE
+    $counter -: FlatPri64.TokS
+    compare ($counter > 14) goto_true Bad
+    $value: $work
+    $value <<: 4
+    $slot: 0
+    ->Cp->
+        $index: FlatPri64.TokS
+        $index +: $slot
+        $base: Asm2.Src[$index]
+        $index: $value
+        $index +: $slot
+        SecName[$index]: $base
+        $slot++
+        compare ($slot < $counter) goto_true Cp↑
+    $index: $value
+    $index +: $slot
+    SecName[$index]: 0
+    // Defaults like nasm: .text 16, .bss, .data and .rodata 4, otherwise 8 (measured with nasm -f bin)
+    $slot: 8
+    $index: $value
+    $base: SecName[$index]
+    $index++
+    $temp: SecName[$index]
+    compare ($temp = 116) goto_true A16
+    compare ($temp = 98) goto_true Ab
+    compare ($temp = 100) goto_true A4
+    compare ($temp = 114) goto_true A4
+    goto ASet
+    ->Ab
+    $index: $value
+    $index +: 2
+    $temp: SecName[$index]
+    compare ($temp = 115) goto_true A4
+    goto ASet
+    ->A16
+    $slot: 16
+    goto ASet
+    ->A4
+    $slot: 4
+    ->ASet
+    $work: FlatPri64.SecN
+    SecAlign[$work]: $slot
+    $slot: -1
+    SecVst[$work]: $slot
+    SecNo[$work]: 0
+    $work++
+    FlatPri64.SecN: $work
+    $work--
+    FlatPri64.Cur: $work
+    set_carry
+    return
+    ->Bad
+    unset_carry
+}
+
+prepare $base@InBase
+private methode CloseChunk(_, base, temp, work, index, counter, slot, value, unit){
+    // Stream up to $base (end) as a piece of the current section
+    $work: FlatPri64.CStart
+    compare ($base <= $work) goto_true Done
+    $index: FlatPri64.ChN
+    compare ($index >= CH_MAX) goto_true Full
+    $temp: FlatPri64.Cur
+    ChSec[$index]: $temp
+    ChStart[$index]: $work
+    ChEnd[$index]: $base
+    $temp: FlatPri64.CBits
+    ChBits[$index]: $temp
+    $index++
+    FlatPri64.ChN: $index
+    ->Done
+    return
+    ->Full
+    $pBase: "flat: too many pieces"
+    prepare $base
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// Evaluate line R .. E of the head/stream: section, org, bits
+private methode HeadLine(_, base, temp, work, index, counter, slot, value, unit){
+    FlatPri64.NP: FlatPri64.R
+    FlatPri64.Lim: FlatPri64.E
+    call SkipB(_, base, temp, work, index, counter, slot, value, unit)
+    $index: FlatPri64.NP
+    $pBase: "section "
+    prepare $base, $index
+    call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+    goto_flag not_carry NotSec
+    ->IsSec
+    $base: FlatPri64.R
+    prepare $base
+    call CloseChunk(_, base, temp, work, index, counter, slot, value, unit)
+    $index: FlatPri64.NP
+    $index +: 7
+    FlatPri64.NP: $index
+    call SkipB(_, base, temp, work, index, counter, slot, value, unit)
+    $index: FlatPri64.NP
+    FlatPri64.TokS: $index
+    ->Tn->
+        $work: FlatPri64.Lim
+        compare ($index >= $work) goto_true Tnd
+        $work: Asm2.Src[$index]
+        compare ($work = 32) goto_true Tnd
+        compare ($work = 9) goto_true Tnd
+        compare ($work = 59) goto_true Tnd
+        compare ($work = 13) goto_true Tnd
+        $index++
+        goto Tn↑
+    ->Tnd
+    FlatPri64.TokE: $index
+    FlatPri64.NP: $index
+    call SecFind(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry SecOk
+    $pBase: "flat: too many sections"
+    prepare $base
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    return
+    ->SecOk
+    // Optionen
+    ->Opt->
+        call SkipB(_, base, temp, work, index, counter, slot, value, unit)
+        $index: FlatPri64.NP
+        $work: FlatPri64.Lim
+        compare ($index >= $work) goto_true OptD
+        $work: Asm2.Src[$index]
+        compare ($work = 59) goto_true OptD
+        compare ($work = 13) goto_true OptD
+        $pBase: "nobits"
+        prepare $base, $index
+        call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+        goto_flag not_carry NotNb
+        $work: FlatPri64.Cur
+        SecNo[$work]: 1
+        FlatPri64.NP: $index
+        $index +: 6
+        FlatPri64.NP: $index
+        goto Opt↑
+        ->NotNb
+        $index: FlatPri64.NP
+        $pBase: "vstart="
+        prepare $base, $index
+        call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+        goto_flag not_carry NotVs
+        $index: FlatPri64.NP
+        $index +: 7
+        FlatPri64.NP: $index
+        call Num(_, base, temp, work, index, counter, slot, value, unit)
+        $work: FlatPri64.Cur
+        $index: FlatPri64.Val
+        SecVst[$work]: $index
+        goto Opt↑
+        ->NotVs
+        $index: FlatPri64.NP
+        $pBase: "align="
+        prepare $base, $index
+        call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+        goto_flag not_carry NotAl
+        $index: FlatPri64.NP
+        $index +: 6
+        FlatPri64.NP: $index
+        call Num(_, base, temp, work, index, counter, slot, value, unit)
+        $work: FlatPri64.Cur
+        $index: FlatPri64.Val
+        SecAlign[$work]: $index
+        goto Opt↑
+        ->NotAl
+        // follows=... and others: skip the word
+        $index: FlatPri64.NP
+        ->Sw->
+            $work: FlatPri64.Lim
+            compare ($index >= $work) goto_true SwD
+            $work: Asm2.Src[$index]
+            compare ($work = 32) goto_true SwD
+            compare ($work = 9) goto_true SwD
+            compare ($work = 59) goto_true SwD
+            compare ($work = 13) goto_true SwD
+            $index++
+            goto Sw↑
+        ->SwD
+        FlatPri64.NP: $index
+        goto Opt↑
+    ->OptD
+    $base: FlatPri64.E
+    $base++
+    FlatPri64.CStart: $base
+    $work: FlatPri64.Bits
+    FlatPri64.CBits: $work
+    return
+    ->NotSec
+    $index: FlatPri64.NP
+    $pBase: "org "
+    prepare $base, $index
+    call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+    goto_flag not_carry NotOrg
+    $base: FlatPri64.R
+    prepare $base
+    call CloseChunk(_, base, temp, work, index, counter, slot, value, unit)
+    $index: FlatPri64.NP
+    $index +: 3
+    FlatPri64.NP: $index
+    call SkipB(_, base, temp, work, index, counter, slot, value, unit)
+    call Num(_, base, temp, work, index, counter, slot, value, unit)
+    $work: FlatPri64.Val
+    FlatPub64.Org: $work
+    $base: FlatPri64.E
+    $base++
+    FlatPri64.CStart: $base
+    $work: FlatPri64.Bits
+    FlatPri64.CBits: $work
+    return
+    ->NotOrg
+    $index: FlatPri64.NP
+    $pBase: "bits "
+    prepare $base, $index
+    call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+    goto_flag not_carry Done
+    $index: FlatPri64.NP
+    $index +: 4
+    FlatPri64.NP: $index
+    call SkipB(_, base, temp, work, index, counter, slot, value, unit)
+    call Num(_, base, temp, work, index, counter, slot, value, unit)
+    $work: FlatPri64.Val
+    FlatPri64.Bits: $work
+    ->Done
+}
+
+// Append text $pBase to FOut
+prepare $base@InBase
+private methode PutS(_, base, temp, work, index, counter, slot, value, unit){
+    $index: FlatPri64.OLen
+    $slot: 0
+    ->L->
+        $value: $pBase[$slot]
+        compare ($value = 0) goto_true D
+        FOut[$index]: $value
+        $index++
+        $slot++
+        goto L↑
+    ->D
+    FlatPri64.OLen: $index
+}
+
+// Append byte $base to FOut
+prepare $base@FOut
+private methode PutB(_, base, temp, work, index, counter, slot, value, unit){
+    $index: FlatPri64.OLen
+    FOut[$index]: $base
+    $index++
+    FlatPri64.OLen: $index
+}
+
+// Append number $base as decimal to FOut
+prepare $base@InBase
+private methode PutN(_, base, temp, work, index, counter, slot, value, unit){
+    $value: $base
+    $slot: 0
+    ->D->
+        $work: $value
+        $work %: 10
+        $work +: 48
+        Digs[$slot]: $work
+        $slot++
+        $value /: 10
+        compare ($value != 0) goto_true D↑
+    $index: FlatPri64.OLen
+    ->W->
+        $slot--
+        $work: Digs[$slot]
+        FOut[$index]: $work
+        $index++
+        compare ($slot != 0) goto_true W↑
+    FlatPri64.OLen: $index
+}
+
+// Output one line Src[R .. E) (E points to the line end), with the replacements
+private methode EmitLine(_, base, temp, work, index, counter, slot, value, unit){
+    FlatPri64.NP: FlatPri64.R
+    FlatPri64.Lim: FlatPri64.E
+    call SkipB(_, base, temp, work, index, counter, slot, value, unit)
+    $index: FlatPri64.NP
+    $pBase: "times "
+    prepare $base, $index
+    call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+    goto_flag not_carry NotTimes
+    // times N - ($ - $$) db 0
+    $index: FlatPri64.NP
+    $index +: 6
+    FlatPri64.NP: $index
+    call SkipB(_, base, temp, work, index, counter, slot, value, unit)
+    call Num(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry NotTimes
+    $base: FlatPri64.Val
+    FlatPri64.TN: $base
+    call SkipB(_, base, temp, work, index, counter, slot, value, unit)
+    $index: FlatPri64.NP
+    $pBase: "- ($ - $$)"
+    prepare $base, $index
+    call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+    goto_flag not_carry Plain
+    $index: FlatPri64.NP
+    $index +: 10
+    FlatPri64.NP: $index
+    call SkipB(_, base, temp, work, index, counter, slot, value, unit)
+    $index: FlatPri64.NP
+    $pBase: "db "
+    prepare $base, $index
+    call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+    goto_flag carry PadDb
+    $pBase: "flat: unsupported times expression"
+    prepare $base
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    return
+    ->PadDb
+    $index: FlatPri64.NP
+    $index +: 3
+    FlatPri64.NP: $index
+    call SkipB(_, base, temp, work, index, counter, slot, value, unit)
+    call Num(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry PadOk
+    $pBase: "flat: unsupported times fill"
+    prepare $base
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    return
+    ->PadOk
+    $pBase: "padto "
+    prepare $base
+    call PutS(_, base, temp, work, index, counter, slot, value, unit)
+    $base: FlatPri64.TN
+    prepare $base
+    call PutN(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 32
+    prepare $base
+    call PutB(_, base, temp, work, index, counter, slot, value, unit)
+    $base: FlatPri64.Val
+    prepare $base
+    call PutN(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 10
+    prepare $base
+    call PutB(_, base, temp, work, index, counter, slot, value, unit)
+    return
+    ->NotTimes
+    FlatPri64.NP: FlatPri64.R
+    call SkipB(_, base, temp, work, index, counter, slot, value, unit)
+    $index: FlatPri64.NP
+    $pBase: "jmp $-1"
+    prepare $base, $index
+    call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+    goto_flag not_carry Plain
+    $pBase: "db 235, 253\n"
+    prepare $base
+    call PutS(_, base, temp, work, index, counter, slot, value, unit)
+    return
+    ->Plain
+    // copy character by character: replace section..X.vstart, report "$" outside text/comment
+    $index: FlatPri64.R
+    FlatPri64.CI: $index
+    FlatPri64.QS: 0
+    ->Ch->
+        $index: FlatPri64.CI
+        $work: FlatPri64.E
+        compare ($index >= $work) goto_true NlOut
+        $work: Asm2.Src[$index]
+        $counter: FlatPri64.QS
+        compare ($counter != 0) goto_true InQ
+        compare ($work = 59) goto_true Rest
+        compare ($work = 34) goto_true OpenQ
+        compare ($work = 39) goto_true OpenQ
+        compare ($work = 36) goto_true Dollar
+        compare ($work != 115) goto_true Copy
+        FlatPri64.Lim: FlatPri64.E
+        $pBase: "section.."
+        prepare $base, $index
+        call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+        goto_flag not_carry Copy
+        call SecRef(_, base, temp, work, index, counter, slot, value, unit)
+        goto Ch↑
+        ->OpenQ
+        FlatPri64.QS: $work
+        goto Copy
+        ->InQ
+        compare ($work != $counter) goto_true Copy
+        FlatPri64.QS: 0
+        ->Copy
+        $index: FlatPri64.CI
+        $base: Asm2.Src[$index]
+        prepare $base
+        call PutB(_, base, temp, work, index, counter, slot, value, unit)
+        $index: FlatPri64.CI
+        $index++
+        FlatPri64.CI: $index
+        goto Ch↑
+        ->Dollar
+        $pBase: "flat: unsupported $ expression"
+        prepare $base
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+        return
+    ->Rest->
+        // Comment: the rest of the line stays as it is
+        $index: FlatPri64.CI
+        $work: FlatPri64.E
+        compare ($index >= $work) goto_true NlOut
+        $base: Asm2.Src[$index]
+        prepare $base
+        call PutB(_, base, temp, work, index, counter, slot, value, unit)
+        $index: FlatPri64.CI
+        $index++
+        FlatPri64.CI: $index
+        goto Rest↑
+    ->NlOut
+    $base: 10
+    prepare $base
+    call PutB(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// At CI there is "section..": read the name; ".vstart" -> number, otherwise copy unchanged
+private methode SecRef(_, base, temp, work, index, counter, slot, value, unit){
+    // Word up to a character that is not a name
+    $index: FlatPri64.CI
+    $index +: 8
+    FlatPri64.TokS: $index
+    ->W->
+        $work: FlatPri64.E
+        compare ($index >= $work) goto_true Wd
+        $work: Asm2.Src[$index]
+        compare ($work = 46) goto_true Wn
+        compare ($work = 95) goto_true Wn
+        compare ($work < 48) goto_true Wd
+        compare ($work <= 57) goto_true Wn
+        compare ($work < 65) goto_true Wd
+        compare ($work <= 90) goto_true Wn
+        compare ($work < 97) goto_true Wd
+        compare ($work > 122) goto_true Wd
+        ->Wn
+        $index++
+        goto W↑
+    ->Wd
+    FlatPri64.TokE: $index
+    // last dot
+    $slot: FlatPri64.TokE
+    ->Lp->
+        $slot--
+        $work: Asm2.Src[$slot]
+        compare ($work != 46) goto_true Lp↑
+    // Suffix ab $slot+1 ".vstart"?
+    $index: $slot
+    $index++
+    FlatPri64.Lim: FlatPri64.TokE
+    FlatPri64.SfP: $slot
+    $pBase: "vstart"
+    prepare $base, $index
+    call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+    goto_flag not_carry CopyW
+    $index: FlatPri64.SfP
+    $index +: 7
+    compare ($index != FlatPri64.TokE) goto_true CopyW
+    // Name: TokS .. SI
+    $index: FlatPri64.SfP
+    FlatPri64.TokE: $index
+    call SecFind(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry CopyW
+    $work: FlatPri64.Cur
+    $base: SecVst[$work]
+    compare (signed $base < 0) goto_true CopyW
+    prepare $base
+    call PutN(_, base, temp, work, index, counter, slot, value, unit)
+    $index: FlatPri64.SfP
+    $index +: 7
+    FlatPri64.CI: $index
+    return
+    ->CopyW
+    // unchanged: "section.." plus word
+    $index: FlatPri64.CI
+    $slot: FlatPri64.TokS
+    $slot--
+    loop ($index <= $slot){
+        $base: Asm2.Src[$index]
+        prepare $base
+        call PutB(_, base, temp, work, index, counter, slot, value, unit)
+        $index: FlatPri64.CI
+        $index++
+        FlatPri64.CI: $index
+        $slot: FlatPri64.TokS
+        $slot--
+    }
+}
+
+// Output part of Src[$base .. $temp) line by line
+prepare $base@R, $temp@TextEnd
+private methode EmitRange(_, base, temp, work, index, counter, slot, value, unit){
+    FlatPri64.R: $base
+    FlatPri64.TextEnd: $temp
+    ->Ln->
+        $work: FlatPri64.R
+        $index: FlatPri64.TextEnd
+        compare ($work >= $index) goto_true Done
+        ->Ef->
+            compare ($work >= $index) goto_true Efd
+            $counter: Asm2.Src[$work]
+            compare ($counter = 10) goto_true Efd
+            $work++
+            goto Ef↑
+        ->Efd
+        FlatPri64.E: $work
+        call EmitLine(_, base, temp, work, index, counter, slot, value, unit)
+        $work: FlatPri64.Failed
+        compare ($work != 0) goto_true Done
+        $work: FlatPri64.E
+        $work++
+        FlatPri64.R: $work
+        goto Ln↑
+    ->Done
+}
+
+private methode EmitSection(_, base, temp, work, index, counter, slot, value, unit){
+    // SecI = Abschnitt
+    $work: FlatPri64.SecI
+    $index: SecAlign[$work]
+    compare ($index <= 1) goto_true NoAl
+    $index: SecNo[$work]
+    compare ($index != 0) goto_true NoAl
+    $pBase: "alignz "
+    prepare $base
+    call PutS(_, base, temp, work, index, counter, slot, value, unit)
+    $work: FlatPri64.SecI
+    $base: SecAlign[$work]
+    prepare $base
+    call PutN(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 10
+    prepare $base
+    call PutB(_, base, temp, work, index, counter, slot, value, unit)
+    ->NoAl
+    $pBase: "section.."
+    prepare $base
+    call PutS(_, base, temp, work, index, counter, slot, value, unit)
+    // Name without the first dot
+    $work: FlatPri64.SecI
+    $work <<: 4
+    $work++
+    $index: FlatPri64.OLen
+    ->Nm->
+        $value: SecName[$work]
+        compare ($value = 0) goto_true Nmd
+        FOut[$index]: $value
+        $work++
+        $index++
+        goto Nm↑
+    ->Nmd
+    FlatPri64.OLen: $index
+    $pBase: ".start:\n"
+    prepare $base
+    call PutS(_, base, temp, work, index, counter, slot, value, unit)
+    $work: FlatPri64.SecI
+    $base: SecVst[$work]
+    compare (signed $base < 0) goto_true NoVb
+    $pBase: "vbase "
+    prepare $base
+    call PutS(_, base, temp, work, index, counter, slot, value, unit)
+    $work: FlatPri64.SecI
+    $base: SecVst[$work]
+    prepare $base
+    call PutN(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 10
+    prepare $base
+    call PutB(_, base, temp, work, index, counter, slot, value, unit)
+    ->NoVb
+    FlatPri64.ChI: 0
+    ->Chk->
+        $work: FlatPri64.ChI
+        $index: FlatPri64.ChN
+        compare ($work >= $index) goto_true Chd
+        $index: ChSec[$work]
+        $counter: FlatPri64.SecI
+        compare ($index != $counter) goto_true ChNext
+        $pBase: "bits "
+        prepare $base
+        call PutS(_, base, temp, work, index, counter, slot, value, unit)
+        $work: FlatPri64.ChI
+        $base: ChBits[$work]
+        prepare $base
+        call PutN(_, base, temp, work, index, counter, slot, value, unit)
+        $base: 10
+        prepare $base
+        call PutB(_, base, temp, work, index, counter, slot, value, unit)
+        $work: FlatPri64.ChI
+        $base: ChStart[$work]
+        $temp: ChEnd[$work]
+        prepare $base, $temp
+        call EmitRange(_, base, temp, work, index, counter, slot, value, unit)
+        $work: FlatPri64.Failed
+        compare ($work != 0) goto_true Chd
+        ->ChNext
+        $work: FlatPri64.ChI
+        $work++
+        FlatPri64.ChI: $work
+        goto Chk↑
+    ->Chd
+    $work: FlatPri64.SecI
+    $base: SecVst[$work]
+    compare (signed $base < 0) goto_true Done
+    $pBase: "vend\n"
+    prepare $base
+    call PutS(_, base, temp, work, index, counter, slot, value, unit)
+    ->Done
+}
+
+// Rebuild Asm2.Src. carry = ok (otherwise Flat.ErrMsg)
+public methode Transform(_, base, temp, work, index, counter, slot, value, unit){
+    FlatPri64.Failed: 0
+    ErrMsg[0]: 0
+    FlatPub64.Org: 0
+    FlatPri64.SecN: 0
+    FlatPri64.ChN: 0
+    FlatPri64.OLen: 0
+    FlatPri64.Bits: 16
+    FlatPri64.CBits: 16
+    FlatPri64.CStart: 0
+    // Vorgabe-Abschnitt .text
+    $pBase: ".text"
+    FlatPri64.TokS: 0
+    FlatPri64.TokE: 0
+    $index: 0
+    SecName[0]: 46
+    SecName[1]: 116
+    SecName[2]: 101
+    SecName[3]: 120
+    SecName[4]: 116
+    SecName[5]: 0
+    SecAlign[0]: 16
+    SecVst[0]: -1
+    SecNo[0]: 0
+    FlatPri64.SecN: 1
+    FlatPri64.Cur: 0
+    FlatPri64.R: 0
+    ->Ln->
+        $work: FlatPri64.R
+        $index: Asm2.Asm2Pub64.SrcLen
+        compare ($work >= $index) goto_true Fin
+        ->Ef->
+            compare ($work >= $index) goto_true Efd
+            $counter: Asm2.Src[$work]
+            compare ($counter = 10) goto_true Efd
+            $work++
+            goto Ef↑
+        ->Efd
+        FlatPri64.E: $work
+        call HeadLine(_, base, temp, work, index, counter, slot, value, unit)
+        $work: FlatPri64.Failed
+        compare ($work != 0) goto_true Bad
+        $work: FlatPri64.E
+        $work++
+        FlatPri64.R: $work
+        goto Ln↑
+    ->Fin
+    $base: Asm2.Asm2Pub64.SrcLen
+    prepare $base
+    call CloseChunk(_, base, temp, work, index, counter, slot, value, unit)
+    $work: FlatPri64.Failed
+    compare ($work != 0) goto_true Bad
+    $work: FlatPub64.Org
+    compare ($work = 0) goto_true NoOrg
+    // Build the stream: first all sections with content in the image, then nobits
+    $pBase: "section .text\n"
+    prepare $base
+    call PutS(_, base, temp, work, index, counter, slot, value, unit)
+    FlatPri64.SecI: 0
+    ->Se->
+        $work: FlatPri64.SecI
+        $index: FlatPri64.SecN
+        compare ($work >= $index) goto_true Sed
+        $index: SecNo[$work]
+        compare ($index != 0) goto_true SeNext
+        call EmitSection(_, base, temp, work, index, counter, slot, value, unit)
+        $work: FlatPri64.Failed
+        compare ($work != 0) goto_true Bad
+        ->SeNext
+        $work: FlatPri64.SecI
+        $work++
+        FlatPri64.SecI: $work
+        goto Se↑
+    ->Sed
+    FlatPri64.SecI: 0
+    ->Sb->
+        $work: FlatPri64.SecI
+        $index: FlatPri64.SecN
+        compare ($work >= $index) goto_true Sbd
+        $index: SecNo[$work]
+        compare ($index = 0) goto_true SbNext
+        $pBase: "section .bss\n"
+        prepare $base
+        call PutS(_, base, temp, work, index, counter, slot, value, unit)
+        call EmitSection(_, base, temp, work, index, counter, slot, value, unit)
+        $work: FlatPri64.Failed
+        compare ($work != 0) goto_true Bad
+        ->SbNext
+        $work: FlatPri64.SecI
+        $work++
+        FlatPri64.SecI: $work
+        goto Sb↑
+    ->Sbd
+    // back to Asm2.Src
+    $slot: 0
+    ->Cb->
+        $work: FlatPri64.OLen
+        compare ($slot >= $work) goto_true Cbd
+        $value: FOut[$slot]
+        Asm2.Src[$slot]: $value
+        $slot++
+        goto Cb↑
+    ->Cbd
+    Asm2.Asm2Pub64.SrcLen: $slot
+    set_carry
+    return
+    ->NoOrg
+    $pBase: "flat: no org line"
+    prepare $base
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    ->Bad
+    unset_carry
+}
+
+// Set the addresses and run Asm2 twice. carry = ok. Result: Enc.Out / Enc.OutLen
+public methode Build(_, base, temp, work, index, counter, slot, value, unit){
+    $base: FlatPub64.Org
+    Asm2.BaseSec[3]: $base
+    $base +: 0x100000
+    Asm2.BaseSec[0]: $base
+    Asm2.BaseSec[1]: $base
+    Asm2.BaseSec[2]: $base
+    call Asm2.Run(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry Second
+    unset_carry
+    return
+    ->Second
+    $base: FlatPub64.Org
+    $work: Enc.EncPub64.OutLen
+    $base +: $work
+    $base +: 3
+    $base &: -4
+    Asm2.BaseSec[0]: $base
+    Asm2.BaseSec[1]: $base
+    Asm2.BaseSec[2]: $base
+    call Asm2.Run(_, base, temp, work, index, counter, slot, value, unit)
+}

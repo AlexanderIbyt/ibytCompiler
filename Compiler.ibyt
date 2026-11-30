@@ -1,0 +1,976 @@
+// Compiler.ibyt — control of the code generator
+//
+// Task:      CompileDataStream opens MyProgram.asm, writes the sections .data, .rodata, .bss, .text
+//             and then runs once over the stream (Data.StreamData, groups of three: token / number low / high).
+//             For every token the matching ASM. method is called.
+// Flow:      1. ASM.ArrayIndex_Enum_Resolve (Arr[Enum.Field] to numbers), with ibyt_print the array reports afterwards
+//             2. open file, write sections (WriteDataSection, WriteRoDataSection, WriteBssSection, WriteTextSection)
+//             3. Process the stream: method, XUser, call, if, loop, ... up to the token Finish
+//             4. close file (Build.Run then starts nasm and ld, see Main.ibyt)
+// Notes:     Codeblocks (inline) are built in here with their own counting (CodeblockID, InlineDepth, Inline*Stack).
+//             Methods that are dead code are not written by the generator.
+
+//public int16 LoopIdx
+public int32 CompilerPub32{ LoopIdxMemory: 0 }
+public byte CompilerPub8{ Val1: 0, Val2: 0 }
+public int16 CompilerPub16{ CodeblockID: 0, CodeblockCounter: 0, InlineDepth: 0, Index: 0, LastConditionToken: 0 }
+public int32 InlineRetStack[32]
+public int16 InlineIDStack[32]
+public int16 InlineMethStack[32]
+public int16 InlineLabelIdx[32]
+public byte InlineLabelValid[32]
+public byte InlineEndUsed[32]
+
+public flag CompState{
+    isInlineCodeblock
+}
+
+// makes an int16 from two bytes
+public methode GetConvertStreamToNumber(_){
+    _: CompilerPub8.Val2
+    _ <<: 8
+    _ |: CompilerPub8.Val1
+    CompilerPub16.Index: _
+}
+
+
+public methode CompileDataStream(_, base, temp, work, index, keep counter, slot, value, unit, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm15, item, admin, peta){
+    
+    // Turn Arr[Enum.Field] into numbers. Before opening the asm file: the debug output
+    // uses the same buffer as the asm file.
+    call ASM.ArrayIndex_Enum_Resolve(_, base, temp, work, index, counter, slot, value, unit, xmm4, item, admin, peta)  // Turn Arr[Enum.Field] into numbers
+    call ASM.VariableArrayTotalSize_Resolve(_, base, temp, work, index, counter, slot, value, unit, admin, item, peta)    // Resolve array sizes with define/enum (before writing the data areas)
+    call ASM.ArrayRange_Check(_, base, temp, work, index, counter, slot, value, unit, xmm4, admin, item, peta)         // fixed number behind the end of the array: error
+    if (Data.Modus.isPrint){
+        call Report.XUserArrayTarget(base, work, index, counter, slot, unit, item, admin)   // State after resolving
+        call Report.XUserArrayValue(base, work, index, counter, slot, unit, item, admin)
+    }
+
+    // Prepare the file for writing
+    $pItem: "./MyProgram.asm"
+    IO.ioPub64.FilePathAdr: $item
+    call IO.GetLength(_)		// Get the path length and remember it in FilePathLength
+
+    // Open in write mode
+    IO.ioPub32.Flag: 577
+    IO.ioPub32.Mode: 420
+    call IO.Open(_, item, admin)
+	
+    // ibyt_bare: head for the flat image (boot code, sections)
+    if (Data.Modus.isBare){
+        call ASM.BareHeader(base, item, admin)
+    }
+
+    call ASM.WriteHead(base, item, admin)
+
+    // Bare: fixed order .data .rodata .bss .text. Normal: .text first, the data sections
+    // follow at the end, when the compiler knows which variables are used.
+    if (Data.Modus.isBare){
+        call ASM.WriteDataSection(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        call ASM.WriteRoDataSection(_, base, temp, work, index, counter, slot, unit, item, admin)
+        call ASM.WriteBssSection(base, temp, work, index, value, unit, item, admin, peta)
+    }
+    else{
+        // .rodata must come before the code (sets the numbers of the texts); .data/.bss follow at the end
+        call ASM.WriteSectionStubs(base, item, admin)
+        call ASM.WriteRoDataSection(_, base, temp, work, index, counter, slot, unit, item, admin)
+        call ASM.WriteBssStub(base, item, admin)
+    }
+    call ASM.WriteTextSection(base, item, admin) // Main program with Start and all other methods
+
+    ->DataStream
+
+
+        
+        _: 0
+        $xmm15: _
+
+        // Codeblocks: running number
+        CompilerPub16.CodeblockID: 0
+        CompilerPub16.CodeblockCounter: 0
+        CompilerPub16.InlineDepth: 0
+        CompState.isInlineCodeblock: false
+        
+        ->Resum->
+
+        	$index: $xmm15
+          
+            _: ASM.ASMPub64.PrevExit
+            ASM.ASMPub64.LastExit: _
+            ASM.ASMPub64.PrevExit: 0
+            _: Data.StreamData[ $index ]
+            compare(_ = Token.ID.Finish)goto_flag zero Finish
+            compare(_ = Token.ID.Methode)goto_flag zero Methode
+            compare(_ = Token.ID.Methode_End)goto_flag zero Methode_End
+            compare(_ = Token.ID.AsmMethode)goto_flag zero AsmMethode
+            compare(_ = Token.ID.XUser)goto_flag zero XUser
+            compare(_ = Token.ID.PrepareArg)goto_true PrepareArg
+            compare(_ = Token.ID.Cmov)goto_true Cmov
+            compare(_ = Token.ID.Mask)goto_true Mask
+            compare(_ = Token.ID.PowerStart)goto_true PowerStart
+            compare(_ = Token.ID.PowerEnd)goto_true PowerEnd
+            compare(_ = Token.ID.PowerJoin)goto_true PowerJoin
+            compare(_ = Token.ID.Call)goto_flag zero Call
+            compare(_ = Token.ID.Goto)goto_flag zero Goto
+            compare(_ = Token.ID.GotoFlag)goto_flag zero GotoFlag
+            compare(_ = Token.ID.CallFlag)goto_flag zero GotoFlag // Gleicher asm Code
+            compare(_ = Token.ID.Label)goto_flag zero Label
+            compare(_ = Token.ID.LabelExt)goto_flag zero LabelExt
+            compare(_ = Token.ID.Loop)goto_flag zero Loop
+            compare(_ = Token.ID.Loop_End)goto_flag zero LoopEnd
+            compare(_ = Token.ID.If)goto_flag zero If // Also handles if_flag
+            compare(_ = Token.ID.If_End)goto_flag zero IfEnd
+            compare(_ = Token.ID.Else)goto_flag zero Else
+            compare(_ = Token.ID.Else_End)goto_flag zero ElseEnd
+            compare(_ = Token.ID.Compare)goto_flag zero Compare
+            compare(_ = Token.ID.Return)goto_flag zero Return
+            compare(_ = Token.ID.DebugSign)goto_flag zero DebugSign
+            compare(_ = Token.ID.AsmCode)goto_flag zero AsmCode
+            compare(_ = Token.ID.Carry_Set)goto_flag zero CarrySet
+            compare(_ = Token.ID.Carry_Unset)goto_flag zero CarryUnset
+            compare(_ = Token.ID.End)goto_flag zero End
+            compare(_ = Token.ID.Inline)goto_flag zero Inline
+            compare(_ = Token.ID.Heap)goto_flag zero Heap
+            compare(_ = Token.ID.Free)goto_flag zero Free
+            compare(_ = Token.ID.Exit)goto_flag zero Exit
+            compare(_ = Token.ID.LaneDecl)goto_flag zero LaneDecl
+
+    ->Finish
+        
+        // At the end call the debug methods that are written into the program
+        // ONLY if debug mode was activated. The check happens in the methods
+        if (Data.Modus.isDebugSign ){
+            call ASM.Debug_PrintChar(base, item, admin)
+            call ASM.Debug_PrintString(base, item, admin)
+            call ASM.Debug_PrintInt(base, item, admin)
+        }
+
+        // ibyt_bounds: the pin routine at the end of the code
+        call ASM.Bound_Routine(base, item, admin)
+
+        // Check whether multi-core is requested; if yes, additional methods are written
+        call ASM.WorkerCore(base, temp, index, counter, slot, unit, item, admin)
+
+        // Power regions used? Then write the core (PowerInit, PowerWait, data)
+        if (Data.Modus.isPower){
+            call ASM.PowerCore(base, item, admin)
+        }
+
+        // Write xmm constants (pool) to .rodata
+        call ASM.Xmm_PoolEmit(base, temp, work, counter, unit, item, admin)
+
+        call ASM.ArrayDisp_Check(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+        // Check whether a heap is requested; if yes, HeapRuntime is written
+        call ASM.HeapRuntime(_, base, item, admin)
+        call Warn.LimitCheck(=)
+
+        // ibyt_bare: padding and end of .bss
+        if (Data.Modus.isBare){
+            call ASM.BareFooter(base, item, admin)
+        }
+
+        // Normal: data sections at the end, without the variables that occur nowhere
+        if (Data.Modus.isBare){ goto NoDataTail }
+        call Warn.UnusedScan(_, base, temp, work, index, counter, slot, value, unit)
+        call ASM.WriteDataSection(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        call ASM.WriteBssSection(base, temp, work, index, value, unit, item, admin, peta)
+        ->NoDataTail
+
+        // Write the rest of the buffer into the file, then close it
+        call IO.SetBuf(_, item, admin)
+    	call IO.Close(_, admin)
+        
+        return
+
+    ->Heap
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+
+        call ASM.Heap(_, base, temp, work, index, counter, value, unit, item, admin, peta)
+        goto Resum↑
+
+    ->Free
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+
+        call ASM.Free(_, base, temp, work, index, counter, value, unit, item, admin, peta)
+        goto Resum↑
+
+    ->Inline
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+
+        // Inline leaves the ordinary stream, so remember it
+        CompilerPub32.LoopIdxMemory: $index
+        $index: Compiler.CompilerPub16.Index
+
+        // We look for the codeblock
+        _: $index << BS_LENGTH_32
+        $pBase: Data.JumpTargetName_Pool[ _ ] // We fetch the target name
+        $slot: Data.JumpModulID[ $index ]
+        prepare $slot
+        call Data.FindMethode(_, keep base, temp, work, focus counter, keep slot, value, keep unit, admin)
+        goto_flag not_carry ErrorInline
+
+        // Private/Public Check
+        _: Data.MethodeIsPublic[ $counter ]
+        compare (_ = true) goto_true InlineVisible
+        _: Data.JumpCurrentModulID[ $index ]
+        compare (_ != $slot) goto_true ErrorInlinePrivate
+        
+        ->InlineVisible
+
+            // Error: the codeblock declares prepare, but the call has no prepare value
+            _: Data.MethodePrepareCount[ $counter ]
+            compare (_ = 0) goto_true InlinePrepOk
+            $work: ASM.ASMPub32.PrepSeenCall
+            compare ($work = $index) goto_true InlinePrepOk
+            $pItem: Message.Prepare_Missing
+            $pAdmin: Message.Prepare_Missing_Hint
+            $temp: $index << BS_LENGTH_32
+            $pPeta: Data.JumpTargetName_Pool[ $temp ]
+            prepare $item, $admin, $peta
+            call Error.Fatal(=)
+
+        ->InlinePrepOk
+
+            // The register list of the inline call against the declaration of the codeblock: the same check as for call
+            // (call Name(=) / inline Name(=): the declaration counts, no check)
+            _: Data.JumpListMuted[ $index ]
+            compare (_ = true) goto_true InlineListOk
+            $xmm5: $index
+            $xmm6: $counter
+            $xmm7: $slot
+            prepare $index, $counter
+            call ASM.RegisterList_Check(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+            $index: $xmm5
+            $counter: $xmm6
+            $slot: $xmm7
+
+        ->InlineListOk
+
+            // asm codeblock: no stream jump, the body is written directly at this place
+            _: Data.MethodeIsASM[ $counter ]
+            compare (_ = true) goto_true InlineAsm
+
+            _: Data.MethodeStreamID[ $counter ]
+            _ +: 3
+            $xmm15: _ // Skip the method header
+            // Nesting: put the return jump and the ID of the outer block on the stack
+            $index: CompilerPub16.InlineDepth
+            compare ($index >= 32) goto_true ErrorInlineDepth
+
+            // A methode that places itself with inline (directly or through other methods) would never end
+            $work: 0
+            ->RecursionScan->
+                compare ($work >= $index) goto_true RecursionScanDone
+                _: InlineMethStack[ $work ]
+                compare (_ = $counter) goto_true ErrorInlineRecursive
+                $work++
+                goto RecursionScan↑
+
+            ->RecursionScanDone
+            _: CompilerPub32.LoopIdxMemory
+            InlineRetStack[ $index ]: _
+            _: CompilerPub16.CodeblockID
+            InlineIDStack[ $index ]: _
+            InlineEndUsed[ $index ]: 0
+            InlineMethStack[ $index ]: $counter
+            _: ASM.ASMPub16.LastLabelIdx
+            InlineLabelIdx[ $index ]: _
+            _: ASM.ASMPub8.LastLabelValid
+            InlineLabelValid[ $index ]: _
+            ASM.ASMPub8.LastLabelValid: false
+            CompilerPub16.InlineDepth++
+            CompState.isInlineCodeblock: true
+            CompilerPub16.CodeblockCounter++ // unique number
+            CompilerPub16.CodeblockID: CompilerPub16.CodeblockCounter
+        
+            goto Resum↑
+
+        ->InlineAsm
+            // Behind the method header (3 entries) comes the AsmMethode entry, then its number
+            $xmm3: $counter                      // Remember the method number
+            $index: Data.MethodeStreamID[ $counter ]
+            $index +: 4
+            CompilerPub8.Val1: Data.StreamData[ $index ]
+            $index++
+            CompilerPub8.Val2: Data.StreamData[ $index ]
+            call GetConvertStreamToNumber(_)      // Compiler.Index = AsmMethodeIndex
+
+            // Calls in the body belong to the module of the codeblock
+            $counter: $xmm3
+            $work: Lexer.LexerPub8.CurrentModulID
+            $xmm4: $work
+            Lexer.LexerPub8.CurrentModulID: Data.MethodeIModulID[ $counter ]
+            call ASM.MethodeAsmInline(_, base, temp, work, counter, slot, value, unit, item, admin)
+            $work: $xmm4
+            Lexer.LexerPub8.CurrentModulID: $work
+            goto Resum↑
+
+    ->Methode
+
+        call ASM.LaneReset() // A lane declaration applies only inside one method
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+
+        // Codeblock: a pure inline island (without a jump target) is NEVER written on its own
+        $slot: CompilerPub16.Index
+        _: Data.MethodeIsCodeblock[ $slot ]
+        compare (_ = false) goto_true NoCodeblock
+        goto DeadMethodSkipLoop                        // Island: consume the body, write nothing
+
+        ->NoCodeblock
+
+            // DeadCode Entferner ************************
+
+            // If dead-code mode is active, everything is skipped = dead code is allowed
+            compare(Data.Modus.isDeadCode) goto_flag carry ResumMethode
+
+       
+            // The start method in Main.ibyt is always written
+            _: Lexer.LexerPub8.StartMethodeID
+            compare (_ = $slot) goto_true ResumMethode
+
+
+            // Track down dead methods and consume the whole body
+            // ... but only if there is no multi-core!
+            _: Data.MethodeCoreID[ $slot ]
+            compare(_ > 0) goto_true ResumMethode
+
+            $temp: Data.MethodeIDCID[ $slot ]
+            _: Data.MethodeDCIsUse[ $temp ]
+            compare (_ = false) goto_true DeadMethodSkipLoop
+            // Only placed with inline (never called): the standalone copy is not needed (1.37)
+            _: Data.MethodeDCCalled[ $temp ]
+            compare (_ = false) goto_true DeadMethodSkipLoop
+
+        ->ResumMethode
+
+            call ASM.MethodeHeader(_, base, temp, work, index, item, admin)
+        
+            goto Resum↑
+    
+    ->Methode_End
+        
+        call ASM.LaneReset() // End of the method: discard the lane information
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+
+        // If inline codeblock mode is on, footers are skipped,
+        // because the block was placed inline
+        compare(CompState.isInlineCodeblock)
+        if_flag carry{
+            CompilerPub16.InlineDepth--
+            $index: CompilerPub16.InlineDepth
+            _: InlineEndUsed[ $index ]
+            if (_ = true){
+                call ASM.InlineEndLabel(base, unit, item, admin)   // Target for "end" in the inline block
+            }
+            $index: CompilerPub16.InlineDepth
+            _: InlineIDStack[ $index ]
+            CompilerPub16.CodeblockID: _
+            _: InlineLabelIdx[ $index ]
+            ASM.ASMPub16.LastLabelIdx: _
+            _: InlineLabelValid[ $index ]
+            ASM.ASMPub8.LastLabelValid: _
+            _: InlineRetStack[ $index ]
+            $xmm15: _ // It continues at this place
+            _: CompilerPub16.InlineDepth
+            if (_ = 0){
+                CompState.isInlineCodeblock: false
+            }
+            goto Resum↑
+        }
+
+        call GetConvertStreamToNumber(_)
+
+        call ASM.MethodeFooter(_, base, temp, index, item, admin)
+        
+        goto Resum↑
+
+    
+    ->AsmMethode
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        
+        call ASM.MethodeAsm(_, base, temp, work, counter, slot, value, unit, item, admin)
+
+        goto Resum↑
+
+    ->XUser
+        
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        
+        call ASM.XUser(_, base, temp, work, index, counter, slot, value, unit, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, item, admin, peta)
+        goto Resum↑
+
+
+    ->PrepareArg
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+
+        call ASM.PrepareArg(_, base, temp, work, index, counter, slot, value, unit, xmm2, xmm4, xmm5, item, admin, peta)
+
+        goto Resum↑
+
+    ->LaneDecl
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+
+        $index++ // consume token
+        CompilerPub8.Val1: Data.StreamData[$index] // Typ (Token.ID.Byte/Int16/Int32/Int64)
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index] // Register: 0 = $work, otherwise xmm number - 1
+        $index++
+        $xmm15: $index
+        // applies from here in the stream, until the end of the method or a new declaration
+        _: CompilerPub8.Val2
+        compare (_ = 0) goto_true LaneWork
+        ASM.XmmLaneType[ CompilerPub8.Val2 ]: CompilerPub8.Val1
+        goto Resum↑
+
+        ->LaneWork
+            ASM.ASMPub8.LaneType: CompilerPub8.Val1
+            goto Resum↑
+
+    ->Mask
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+
+        $index++ // consume
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+
+        call ASM.Mask(_, base, temp, work, keep index, counter, slot, value, unit, xmm2, xmm4, xmm5, item, admin, peta)
+
+        goto Resum↑
+
+    ->Cmov
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+
+        call ASM.Cmov(_, base, temp, work, keep index, counter, slot, value, unit, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, item, admin, peta)
+
+        goto Resum↑
+
+    ->Call
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        
+        call ASM.Call(_, base, temp, work, keep index, keep counter, keep slot, value, unit, xmm2, xmm3, xmm4, item, admin, peta)
+
+        goto Resum↑
+
+    ->DebugSign
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+
+        if(Data.Modus.isDebugSign )
+        {
+            call GetConvertStreamToNumber(_)   
+            call ASM.DebugSign(_, base, temp, work, index, counter, value, unit, item, admin, peta) // § Platzieren
+        }
+        
+        goto Resum↑
+
+
+    ->Loop
+        
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        
+        call ASM.Loop(_, base, temp, work, index, counter, slot, value, unit, xmm4, item, admin, peta)
+        goto Resum↑
+
+    ->LoopEnd
+       
+        
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        call ASM.LoopEnd(base, temp, unit, item, admin)
+        goto Resum↑
+
+    ->Goto
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+
+        call ASM.Goto(base, temp, slot, unit, item, admin)
+        goto Resum↑
+
+    ->Label
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        
+        call ASM.Label(base, temp, index, unit, item, admin)
+        goto Resum↑
+        
+
+    ->LabelExt
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        
+        call ASM.LabelExtern(_, base, temp, index, item, admin)
+        goto Resum↑
+
+    ->Compare
+        
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        CompilerPub16.LastConditionToken: CompilerPub16.Index // Remembers the ID set last
+
+        call ASM.Compare(_, base, temp, work, index, counter, slot, value, unit, xmm4, item, admin, peta)
+        goto Resum↑
+
+     ->GotoFlag // Also CallFlag, since it is asm code itself
+        
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        
+        call ASM.GotoCallFlag(base, temp, index, unit, item, admin)
+        goto Resum↑
+
+    ->If
+        
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+
+        call ASM.If(_, base, temp, work, index, counter, slot, value, unit, xmm4, item, admin, peta)
+        goto Resum↑
+
+
+    ->IfEnd
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        
+        call ASM.IfEnd(base, temp, unit, keep xmm15, item, admin)
+        goto Resum↑
+        
+    ->Else
+        
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        
+        call ASM.Else(base, temp, unit, item, admin)
+        goto Resum↑
+        
+    ->ElseEnd
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        
+        call ASM.ElseEnd(base, unit, item, admin)
+        goto Resum↑
+        
+    ->AsmCode
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        
+        call ASM.AsmCode(_, base, item, admin)
+        goto Resum↑
+
+    ->Return
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        call ASM.Return(_, base, temp, unit, item, admin)
+        goto Resum↑
+
+    ->End
+        
+        $index++ // consume
+        // fetch the number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        call ASM.End(base, temp, unit, item, admin, peta)
+        goto Resum↑
+
+    ->PowerStart
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+
+        $index++ // consume
+        // Get the region number
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        ASM.ASMPub16.PowerRegionNo: CompilerPub16.Index
+        call ASM.PowerStart(base, work, unit, item, admin)
+        goto Resum↑
+
+    ->PowerEnd
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+
+        $index++ // consume
+        // join register (token) or 0
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        ASM.ASMPub16.PowerRegionNo: CompilerPub16.Index
+        call ASM.PowerEnd(_, base, temp, work, unit, item, admin, peta)
+        goto Resum↑
+
+    ->PowerJoin
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+
+        $index++ // consume
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+        call GetConvertStreamToNumber(_)
+        ASM.ASMPub16.PowerRegionNo: CompilerPub16.Index
+        call ASM.PowerJoin(_, base, temp, work, unit, item, admin, peta)
+        goto Resum↑
+
+    ->CarrySet
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+
+        $index +: 3 // consume
+        $xmm15: $index
+        call ASM.CarrySet(base, item, admin)
+        goto Resum↑
+
+    ->CarryUnset
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        $index +: 3 // consume
+        $xmm15: $index
+        call ASM.CarryUnset(base, item, admin)
+        goto Resum↑
+
+    ->Exit
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+        $index +: 3 // consume
+        $xmm15: $index
+
+        call ASM.Exit(base, item, admin)
+        ASM.ASMPub64.PrevExit: 1
+        goto Resum↑
+
+    ->DeadMethodSkipLoop->
+        
+        compare ($index > Data.DataPub32.StreamIndex) goto_true ErrorStreamCorrupt
+
+        _: Data.StreamData[$index]
+        compare (_ = Token.ID.Methode_End) goto_true EndDead
+        compare (_ = Token.ID.AsmMethode) goto_true EndDead
+
+        $index +: 3
+        goto DeadMethodSkipLoop↑
+
+        ->EndDead
+            $index +: 3 //$index
+            $xmm15: $index // Write back
+            goto Resum↑
+
+    ->CodeBlockInline->
+
+        // A codeblock without a return address is treated differently.
+        // It can only be placed inline, so the whole stream is jumped over at this place
+        compare ($index > Data.DataPub32.StreamIndex) goto_true ErrorStreamCorruptBlock
+
+        _: Data.StreamData[$index]
+        compare (_ = Token.ID.Methode_End) goto_true EndBlock
+        compare (_ = Token.ID.AsmMethode) goto_true EndBlock
+
+        $index +: 3
+        goto CodeBlockInline↑
+
+        ->EndBlock
+            $index +: 3 //$index
+            $xmm15: $index // Write back
+            goto Resum↑
+
+        ->ErrorStreamCorruptBlock
+            $pItem: Message.Internal_StreamCorrupt
+            $pAdmin: Message.Internal_StreamCorrupt_Hint
+            $pPeta: " "
+            prepare $item, $admin, $peta
+            call Error.Fatal(=)
+
+    // ── Fehlerbehandlung ─────────────────────────────────────────
+
+        ->ErrorInlineDepth
+            $pItem: Message.Inline_TooDeep
+            $pAdmin: Message.Inline_TooDeep_Hint
+            $pPeta: " "
+            prepare $item, $admin, $peta
+            call Error.Fatal(=)
+
+        ->ErrorInlineRecursive
+            $pItem: Message.Inline_Recursive
+            $pAdmin: Message.Inline_Recursive_Hint
+            $pPeta: " "
+            prepare $item, $admin, $peta
+            call Error.Fatal(=)
+
+        ->ErrorInline
+            $pItem: Message.Inline_NotFound
+            $pAdmin: Message.Inline_NotFound_Hint
+            $temp: $index << BS_LENGTH_32
+            $pPeta: Data.JumpTargetName_Pool[ $temp ]
+            prepare $item, $admin, $peta
+            call Error.Fatal(=)
+
+        ->ErrorInlinePrivate
+            $pItem: Message.Methode_Private
+            $pAdmin: Message.Methode_Private_Hint
+            $temp: $index << BS_LENGTH_32
+            $pPeta: Data.JumpTargetName_Pool[ $temp ]
+            prepare $item, $admin, $peta
+            call Error.Fatal(=)
+
+        ->ErrorStreamCorrupt
+            $pItem: Message.Internal_StreamCorrupt
+            $pAdmin: Message.Internal_StreamCorrupt_Hint
+            $pPeta: " "
+            prepare $item, $admin, $peta
+            call Error.Fatal(=)
+}
+

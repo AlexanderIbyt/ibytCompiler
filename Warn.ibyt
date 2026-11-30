@@ -1,0 +1,813 @@
+// Warn.ibyt — collect warnings. The compiler keeps running; at the end ONE sentence appears on the screen,
+//             the details are in Debug/Warnings.txt (no screen full of messages).
+//
+// Usage:  prepare $pBase: Message.Text, $pTemp: Message.Text_Hint, $pValue: Word   (hint, word: 0 = none; the word is copied at once)
+//             call Warn.Add(=)
+//             Location: Lexer.CurrentModulID / Lexer.CurrentLine (set by the compiler before every statement)
+// End:       Main calls Warn.Finish() before the success message.
+
+public define WARN_MAX: 20000         // more warnings are only counted
+public define WARN_STMT: 48           // characters per statement
+
+public int64 WarnPub64{ HayAdr: 0, NeedleAdr: 0, FixAdr: 0, FixCol: 0 }
+//   WarnPub32.Count  all warnings, including those above WARN_MAX
+public int32 WarnPub32{ UnusedCount: 0, SkipUnused: 0, UnusedStored: 0, ScanVar: 0, ScanIdx: 0, StrictCount: 0, StrictFirst: 0, FixCount: 0, DcNear: 0, DcNearLine: 0, DcNearMod: 0, FieldCount: 0, FieldStored: 0, FieldNow: 0, Count: 0 }
+public int32 UnusedIdx[4096]
+public int32 FieldIdx[4096]
+private byte SymBuf[96]
+private int32 WarnPri32{ LS_I: 0, LS_J: 0, LS_Meth: 0, LS_Start: 0, LS_N: 0, LS_Tok: 0, LS_K: 0, LS_Sep: 0 }
+public int32 WarnLine[WARN_MAX]
+public byte WarnModul[WARN_MAX]
+public int64 WarnMessage[WARN_MAX]
+public int64 WarnHint[WARN_MAX]
+public byte WarnStmt[960000]          // WARN_MAX * WARN_STMT
+public int64 WarnFix[WARN_MAX]
+public int32 WarnCol[WARN_MAX]
+
+
+// Adds one warning at the current line / module of the Lexer. Input: message $base, hint $temp, statement $value
+// (pointers to 0-terminated texts; hint and statement may be 0). index and counter of the caller stay untouched.
+prepare $base@Msg, $temp@Hint, $value@Stmt
+public methode Add(_, base, temp, work, keep index, keep counter, slot, value, unit){
+    $slot@Entry: WarnPub32.Count
+    WarnPub32.Count++
+    compare ($slot >= WARN_MAX) goto_true Done
+
+    $work: Lexer.LexerPub32.CurrentLine
+    WarnLine[$slot]: $work
+    $work: Lexer.LexerPub8.CurrentModulID
+    WarnModul[$slot]: $work
+    WarnMessage[$slot]: $base
+    WarnHint[$slot]: $temp
+
+    // Suggestion for the netiquette (Debug/Fixes.txt)
+    $base: WarnPub64.FixAdr
+    WarnFix[$slot]: $base
+    $work: WarnPub64.FixCol
+    WarnCol[$slot]: $work
+    WarnPub64.FixAdr: 0
+    compare ($base = 0) goto_true NoFix
+    WarnPub32.FixCount++
+
+    ->NoFix
+
+    // Copy the statement into the own buffer (the pointer may point into the source buffer)
+    $work: $slot
+    $work *: 48
+    $pTemp: WarnStmt
+    $pTemp +: $work
+    $slot@CopyPos: 0
+    compare ($value = 0) goto_true CopyEnd
+
+    ->Copy->
+        $unit: $pValue[$slot]
+        compare ($unit = 0) goto_true CopyEnd
+        compare ($slot >= 47) goto_true CopyEnd
+        $pTemp[$slot]: $unit
+        $slot++
+        goto Copy↑
+
+    ->CopyEnd
+        $pTemp[$slot]: 0
+
+    ->Done
+}
+
+
+// Searches the name pNeedle as a whole word in the text pHay (0-terminated). Carry = found.
+// Word = letters, digits, underscore. Changes only rax, rcx, rdx, rsi, rdi, r11.
+public asm methode WordFind{
+    mov rsi, [Warn_WarnPub64]
+    mov rdi, [Warn_WarnPub64+8]
+    mov r11, rsi
+.Find_Next:
+    mov al, byte [r11]
+    test al, al
+    jz .Find_No
+    xor ecx, ecx
+.Find_Cmp:
+    mov dl, byte [rdi + rcx]
+    test dl, dl
+    jz .Find_Matched
+    cmp dl, byte [r11 + rcx]
+    jne .Find_Step
+    inc rcx
+    jmp .Find_Cmp
+.Find_Matched:
+    mov al, byte [r11 + rcx]
+    cmp al, 95
+    je .Find_Step
+    cmp al, 48
+    jb .Find_AfterOk
+    cmp al, 57
+    jbe .Find_Step
+    cmp al, 65
+    jb .Find_AfterOk
+    cmp al, 90
+    jbe .Find_Step
+    cmp al, 97
+    jb .Find_AfterOk
+    cmp al, 122
+    jbe .Find_Step
+.Find_AfterOk:
+    cmp r11, rsi
+    je .Find_Yes
+    mov al, byte [r11 - 1]
+    cmp al, 95
+    je .Find_Step
+    cmp al, 48
+    jb .Find_Yes
+    cmp al, 57
+    jbe .Find_Step
+    cmp al, 65
+    jb .Find_Yes
+    cmp al, 90
+    jbe .Find_Step
+    cmp al, 97
+    jb .Find_Yes
+    cmp al, 122
+    jbe .Find_Step
+.Find_Yes:
+    stc
+    ret
+.Find_Step:
+    inc r11
+    jmp .Find_Next
+.Find_No:
+    clc
+    ret
+}
+
+// Warning if types or fields of the containers use more than 80 percent of the compiler space (ENUM_MAX, ENUM_FIELD_MAX).
+public methode LimitCheck(_, base, temp, work, index, counter, slot, value, unit){
+    _: WarnPub32.DcNear
+    compare (_ = 0) goto_true NoDc
+    _: WarnPub32.DcNearLine
+    Lexer.LexerPub32.CurrentLine: _
+    _: WarnPub32.DcNearMod
+    Lexer.LexerPub8.CurrentModulID: _
+    prepare $pBase: Message.DcField_Limit_Near, $pTemp: Message.DcField_Limit_Near_Hint, $value: 0
+    call Add(=)
+
+    ->NoDc
+    $base: Data.DataPub16.EnumTypeIndex
+    $base *: 5
+    $work: ENUM_MAX
+    $work *: 4
+    compare ($base >= $work) goto_true Near
+    $base: Data.DataPub16.EnumFieldIndex
+    $base *: 5
+    $work: ENUM_FIELD_MAX
+    $work *: 4
+    compare ($base < $work) goto_true Done
+
+    ->Near
+        _: 0
+        Lexer.LexerPub32.CurrentLine: _
+        Lexer.LexerPub8.CurrentModulID: _
+        prepare $pBase: Message.Container_Limit_Near, $pTemp: Message.Container_Limit_Near_Hint, $value: 0
+        call Add(=)
+
+    ->Done
+}
+
+// Which variables do not occur in the program at all? Runs after the code is written.
+// Variables that appear only in asm text (Module_Name) count as used.
+// The rest are left out of the data sections; variables from own modules
+// (not from <libraries>) end up in Debug/Unused.txt and in the sentence at the end.
+public methode UnusedScan(_, base, temp, work, index, counter, slot, value, unit){
+    WarnPub32.UnusedCount: 0
+    WarnPub32.UnusedStored: 0
+    WarnPub32.ScanVar: 0
+
+    ->VarLoop->
+        $counter: WarnPub32.ScanVar
+        $work: Data.DataPub16.VariableIndex
+        compare ($counter >= $work) goto_true Done
+        _: Data.VariableIsUsing[$counter]
+        compare (_ = true) goto_true NextVar
+        _: Data.VariableIsConst[$counter]
+        compare (_ = true) goto_true NextVar
+        _: Data.VariableIsHeap[$counter]
+        compare (_ = true) goto_true NextVar
+        _: Data.VariableIsBitpack[$counter]
+        compare (_ = true) goto_true NextVar
+        _: Data.VariableIsFlagContainer[$counter]
+        compare (_ = true) goto_true NextVar
+
+        // System variables (without module) are written into the code by the compiler itself: they always stay
+        $index: Data.VariableModulID[$counter]
+        compare ($index = NO_MODULE_PREFIX) goto_true Found
+
+        // Symbol Modul_Name in SymBuf
+        $pTemp: SymBuf
+        $slot: 0
+        $work: $index << 5
+        $pBase: Data.ImportModulName_Pool[$work]
+        $value: 0
+        ->CopyMod->
+            _: $pBase[$value]
+            compare (_ = 0) goto_true ModDone
+            $pTemp[$slot]: _
+            $slot++
+            $value++
+            goto CopyMod↑
+        ->ModDone
+        $pTemp[$slot]: 95
+        $slot++
+
+        ->NameOnly
+        $work: $counter << 5
+        $pBase: Data.VariableName_Pool[$work]
+        $value: 0
+        ->CopyName->
+            _: $pBase[$value]
+            compare (_ = 0) goto_true NameDone
+            $pTemp[$slot]: _
+            $slot++
+            $value++
+            goto CopyName↑
+        ->NameDone
+        $pTemp[$slot]: 0
+
+        $pBase: SymBuf
+        WarnPub64.NeedleAdr: $base
+
+        // 1. inline asm "..."
+        $index: 0
+        ->CodeLoop->
+            $work: Data.DataPub16.AsmCodeIndex
+            compare ($index >= $work) goto_true CodeDone
+            $work: $index << 6
+            $pBase: Data.AsmCode_Pool[$work]
+            WarnPub64.HayAdr: $base
+            call WordFind()
+            goto_flag carry Found
+            $index++
+            goto CodeLoop↑
+        ->CodeDone
+
+        // 2. asm-Methoden
+        $index: 0
+        ->BodyLoop->
+            $work: Data.DataPub16.AsmMethodeIndex
+            compare ($index >= $work) goto_true BodyDone
+            $work: Data.AsmMethodeBodyStart[$index]
+            $pBase: Data.AsmMethodeBody_Pool[$work]
+            WarnPub64.HayAdr: $base
+            call WordFind()
+            goto_flag carry Found
+            $index++
+            goto BodyLoop↑
+        ->BodyDone
+
+        // Really unused: report if from an own module
+        $counter: WarnPub32.ScanVar
+        $index: Data.VariableModulID[$counter]
+        compare ($index = NO_MODULE_PREFIX) goto_true NextVar
+        _: Data.ImportModulTyp[$index]
+        compare (_ = Data.ModulTyp.Library) goto_true NextVar
+        $work: WarnPub32.UnusedCount
+        WarnPub32.UnusedCount++
+        compare ($work >= 4096) goto_true NextVar
+        UnusedIdx[$work]: $counter
+        WarnPub32.UnusedStored++
+        goto NextVar
+
+        ->Found
+            $counter: WarnPub32.ScanVar
+            Data.VariableIsUsing[$counter]: true
+
+    ->NextVar
+        WarnPub32.ScanVar++
+        goto VarLoop↑
+
+    ->Done
+        WarnPub32.SkipUnused: 1
+        call FieldScan(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// Does the variable $counter (index) occur as the symbol Module_Name in the asm text? carry = yes
+prepare $counter@VarIndex
+private methode VarInAsm(_, base, temp, work, index, counter, slot, value, unit){
+    $index: Data.VariableModulID[$counter]
+    $pTemp: SymBuf
+    $slot: 0
+    $work: $index << 5
+    $pBase: Data.ImportModulName_Pool[$work]
+    $value: 0
+    ->CopyMod->
+        _: $pBase[$value]
+        compare (_ = 0) goto_true ModDone
+        $pTemp[$slot]: _
+        $slot++
+        $value++
+        goto CopyMod↑
+    ->ModDone
+    $pTemp[$slot]: 95
+    $slot++
+
+    $work: $counter << 5
+    $pBase: Data.VariableName_Pool[$work]
+    $value: 0
+    ->CopyName->
+        _: $pBase[$value]
+        compare (_ = 0) goto_true NameDone
+        $pTemp[$slot]: _
+        $slot++
+        $value++
+        goto CopyName↑
+    ->NameDone
+    $pTemp[$slot]: 0
+
+    $pBase: SymBuf
+    WarnPub64.NeedleAdr: $base
+
+    $index: 0
+    ->CodeLoop->
+        $work: Data.DataPub16.AsmCodeIndex
+        compare ($index >= $work) goto_true CodeDone
+        $work: $index << 6
+        $pBase: Data.AsmCode_Pool[$work]
+        WarnPub64.HayAdr: $base
+        call WordFind()
+        goto_flag carry Found
+        $index++
+        goto CodeLoop↑
+    ->CodeDone
+
+    $index: 0
+    ->BodyLoop->
+        $work: Data.DataPub16.AsmMethodeIndex
+        compare ($index >= $work) goto_true BodyDone
+        $work: Data.AsmMethodeBodyStart[$index]
+        $pBase: Data.AsmMethodeBody_Pool[$work]
+        WarnPub64.HayAdr: $base
+        call WordFind()
+        goto_flag carry Found
+        $index++
+        goto BodyLoop↑
+    ->BodyDone
+        unset_carry
+        return
+
+    ->Found
+        set_carry
+}
+
+// Container fields that occur nowhere by name (FindEnumField never found them).
+// Data containers that are completely unused are already in the list as variables. Containers in asm text
+// (Module_Name) count as used with all their fields, as do containers of which not a single field
+// occurs by name (they are used only as a whole). Limit: a container that is reached via its
+// address or a numeric index (\$pBase: Name, Name[2]) in addition to named fields can report fields that are only used that way.
+// Fields from library modules are not reported.
+private methode FieldScan(_, base, temp, work, index, counter, slot, value, unit){
+    WarnPub32.FieldCount: 0
+    WarnPub32.FieldStored: 0
+    $index: 0
+
+    ->Each->
+        $work: Data.DataPub16.EnumFieldIndex
+        compare ($index >= $work) goto_true Done
+        _: Data.EnumFieldUsed[$index]
+        compare (_ = true) goto_true Next
+        $counter: Data.EnumFieldTypeID[$index]
+        // Type without a single named field: the container is used as a whole (address, numeric index, Name: true)
+        _: Data.EnumTypeHit[$counter]
+        compare (_ = false) goto_true Next
+        _: Data.EnumTypeIsFlag[$counter]
+        compare (_ = true) goto_true FlagType
+        _: Data.EnumTypeIsData[$counter]
+        compare (_ = false) goto_true Next
+        $work: Data.EnumTypeVarIdx[$counter]
+        _: Data.VariableIsUsing[$work]
+        compare (_ = false) goto_true Next
+
+    ->FlagType
+    ->Own
+        $slot: Data.EnumTypeModulID[$counter]
+        _: Data.ImportModulTyp[$slot]
+        compare (_ = Data.ModulTyp.Library) goto_true Next
+        WarnPub32.FieldNow: $index
+        $work: Data.EnumTypeVarIdx[$counter]
+        $counter: $work
+        prepare $counter
+        call VarInAsm(_, base, temp, work, index, counter, slot, value, unit)
+        $index: WarnPub32.FieldNow
+        goto_flag carry Next
+        $work: WarnPub32.FieldCount
+        WarnPub32.FieldCount++
+        compare ($work >= 4096) goto_true Next
+        FieldIdx[$work]: $index
+        WarnPub32.FieldStored++
+
+    ->Next
+        $index++
+        goto Each↑
+
+    ->Done
+}
+
+private methode WriteUnused(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    $pItem: DEBUG_DIR
+    IO.ioPub64.FilePathAdr: $item
+    call IO.MakeDir(_, item, admin)
+    IO.ioPub32.Flag: 577
+    IO.ioPub32.Mode: 420
+    prepare $pBase: "Debug/Unused.txt" call IO.Open2(keep base, item, admin)
+
+    prepare $pBase: "Variables that are declared but never used (they are not written to the program):\n\n" call IO.AddBuf(keep base, item, admin)
+
+    $index: 0
+    ->Each->
+        $work: WarnPub32.UnusedStored
+        compare ($index >= $work) goto_true Fin
+        WarnPub32.ScanIdx: $index
+        $counter: UnusedIdx[$index]
+        $work: Data.VariableModulID[$counter]
+        $work: $work << 5
+        prepare $pBase: Data.ImportModulName_Pool[$work] call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "." call IO.AddBuf(keep base, item, admin)
+        $counter: UnusedIdx[$index]
+        $work: $counter << 5
+        prepare $pBase: Data.VariableName_Pool[$work] call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "   (line " call IO.AddBuf(keep base, item, admin)
+        $counter: UnusedIdx[$index]
+        prepare $base: Data.VariableLine[$counter] call IO.AddBufInt(keep base, focus unit, admin)
+        prepare $pBase: ")\n" call IO.AddBuf(keep base, item, admin)
+        $index: WarnPub32.ScanIdx
+        $index++
+        goto Each↑
+
+    ->Fin
+        $work: WarnPub32.FieldStored
+        compare ($work = 0) goto_true NoFields
+        prepare $pBase: "\nContainer fields that are never named in the program (nothing reads or writes them by name):\n\n" call IO.AddBuf(keep base, item, admin)
+        $index: 0
+
+    ->FieldEach->
+        $work: WarnPub32.FieldStored
+        compare ($index >= $work) goto_true NoFields
+        WarnPub32.ScanIdx: $index
+        $counter: FieldIdx[$index]
+        $work: Data.EnumFieldTypeID[$counter]
+        $work: Data.EnumTypeModulID[$work]
+        $work: $work << 5
+        prepare $pBase: Data.ImportModulName_Pool[$work] call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "." call IO.AddBuf(keep base, item, admin)
+        $index: WarnPub32.ScanIdx
+        $counter: FieldIdx[$index]
+        $work: Data.EnumFieldTypeID[$counter]
+        $work: $work << 5
+        prepare $pBase: Data.EnumTypeName_Pool[$work] call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "." call IO.AddBuf(keep base, item, admin)
+        $index: WarnPub32.ScanIdx
+        $counter: FieldIdx[$index]
+        $work: $counter << 5
+        prepare $pBase: Data.EnumFieldName_Pool[$work] call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "   (container in line " call IO.AddBuf(keep base, item, admin)
+        $index: WarnPub32.ScanIdx
+        $counter: FieldIdx[$index]
+        $work: Data.EnumFieldTypeID[$counter]
+        prepare $base: Data.EnumTypeLine[$work] call IO.AddBufInt(keep base, focus unit, admin)
+        prepare $pBase: ")\n" call IO.AddBuf(keep base, item, admin)
+        $index: WarnPub32.ScanIdx
+        $index++
+        goto FieldEach↑
+
+    ->NoFields
+        call IO.SetBuf(_, item, admin)
+        call IO.Close(_, admin)
+}
+
+// Delete a file of an earlier run (a missing file is fine). The path is in $pBase.
+// rdi (admin) is saved around the syscall, so the caller keeps its admin register.
+prepare $pBase@Path
+private asm methode RemoveOld(_, keep base, keep admin){
+    push   rdi
+    mov    rdi, r14
+    mov    eax, 87
+    syscall
+    pop    rdi
+    ret
+}
+
+// Write Debug/Warnings.txt and print the one sentence
+public methode Finish(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    call WriteLists(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+
+    $base: WarnPub32.Count
+    $work: WarnPub32.UnusedCount
+    $base +: $work
+    $work: WarnPub32.FieldCount
+    $base +: $work
+    compare ($base = 0) goto_true Quiet
+
+    _: WarnPub32.Count
+    compare (_ = 0) goto_true NoFile
+    call WriteFile(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+
+    ->NoFile
+        _: WarnPub32.FixCount
+        compare (_ = 0) goto_true NoFixFile
+        call WriteFixes(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+
+    ->NoFixFile
+        $work: WarnPub32.UnusedCount
+        $work +: WarnPub32.FieldCount
+        compare ($work = 0) goto_true NoUnusedFile
+        call WriteUnused(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+
+    ->NoUnusedFile
+        prepare $pBase: "ibyt: " call Basic.Print(keep base, item, admin)
+        _: WarnPub32.Count
+        compare (_ = 0) goto_true OnlyUnused
+        prepare $base: WarnPub32.Count call Basic.PrintInt(keep base, item, admin)
+        prepare $pBase: " warning(s), details in Debug/Warnings.txt" call Basic.Print(keep base, item, admin)
+        $work: WarnPub32.UnusedCount
+        $work +: WarnPub32.FieldCount
+        compare ($work = 0) goto_true SentenceEnd
+        prepare $pBase: "; " call Basic.Print(keep base, item, admin)
+
+    ->OnlyUnused
+        _: WarnPub32.UnusedCount
+        compare (_ = 0) goto_true FieldPart
+        prepare $base: WarnPub32.UnusedCount call Basic.PrintInt(keep base, item, admin)
+        prepare $pBase: " unused variable(s)" call Basic.Print(keep base, item, admin)
+        _: WarnPub32.FieldCount
+        compare (_ = 0) goto_true UnusedDetails
+        prepare $pBase: ", " call Basic.Print(keep base, item, admin)
+
+    ->FieldPart
+        _: WarnPub32.FieldCount
+        compare (_ = 0) goto_true UnusedDetails
+        prepare $base: WarnPub32.FieldCount call Basic.PrintInt(keep base, item, admin)
+        prepare $pBase: " unused container field(s)" call Basic.Print(keep base, item, admin)
+
+    ->UnusedDetails
+        prepare $pBase: ", list in Debug/Unused.txt" call Basic.Print(keep base, item, admin)
+
+    ->SentenceEnd
+        prepare $pBase: ".\n" call Basic.Print(keep base, item, admin)
+
+    ->Quiet
+        // N-018: a file from an earlier run must not stay behind when this run has nothing to list
+        _: WarnPub32.Count
+        compare (_ != 0) goto_true KeepWarnFile
+        prepare $pBase: "Debug/Warnings.txt" call RemoveOld(=)
+
+    ->KeepWarnFile
+        _: WarnPub32.FixCount
+        compare (_ != 0) goto_true KeepFixFile
+        prepare $pBase: "Debug/Fixes.txt" call RemoveOld(=)
+
+    ->KeepFixFile
+        $work: WarnPub32.UnusedCount
+        $work +: WarnPub32.FieldCount
+        compare ($work != 0) goto_true KeepUnusedFile
+        prepare $pBase: "Debug/Unused.txt" call RemoveOld(=)
+
+    ->KeepUnusedFile
+}
+
+
+private methode WriteFile(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    $pItem: DEBUG_DIR
+    IO.ioPub64.FilePathAdr: $item
+    call IO.MakeDir(_, item, admin)
+    IO.ioPub32.Flag: 577
+    IO.ioPub32.Mode: 420
+    prepare $pBase: "Debug/Warnings.txt" call IO.Open2(keep base, item, admin)
+
+    $index: 0
+    ->Each->
+        compare ($index >= WARN_MAX) goto_true Rest
+        $work: WarnPub32.Count
+        compare ($index >= $work) goto_true Rest
+
+        _: WarnModul[$index]
+        _: _ << 5
+        prepare $pBase: Data.ImportModulName_Pool[ _ ] call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: ", line " call IO.AddBuf(keep base, item, admin)
+        prepare $base: WarnLine[$index] call IO.AddBufInt(keep base, focus unit, admin)
+        prepare $pBase: ": " call IO.AddBuf(keep base, item, admin)
+        prepare $base: WarnMessage[$index] call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+        $base: WarnHint[$index]
+        compare ($base = 0) goto_true NoHint
+        prepare $pBase: "    Hint: " call IO.AddBuf(keep base, item, admin)
+        prepare $base: WarnHint[$index] call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+        ->NoHint
+        $work: $index
+        $work *: 48
+        $pBase: WarnStmt[$work]
+        _: $pBase[0]
+        compare (_ = 0) goto_true NoStmt
+        prepare $pBase: "    Statement: " call IO.AddBuf(keep base, item, admin)
+        $work: $index
+        $work *: 48
+        prepare $pBase: WarnStmt[$work] call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+        ->NoStmt
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        $index++
+        goto Each↑
+
+    ->Rest
+        _: WarnPub32.Count
+        compare (_ <= WARN_MAX) goto_true Finish
+        prepare $pBase: "... more warnings were found, only the first 20000 are listed.\n" call IO.AddBuf(keep base, item, admin)
+
+    ->Finish
+        call IO.SetBuf(_, item, admin)
+        call IO.Close(_, admin)
+}
+
+// Debug/Fixes.txt: one line per "Module|Line|Column|Label" (suggestions for the netiquette, see LabelCheck)
+private methode WriteFixes(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    $pItem: DEBUG_DIR
+    IO.ioPub64.FilePathAdr: $item
+    call IO.MakeDir(_, item, admin)
+    IO.ioPub32.Flag: 577
+    IO.ioPub32.Mode: 420
+    prepare $pBase: "Debug/Fixes.txt" call IO.Open2(keep base, item, admin)
+
+    $index: 0
+
+    ->Each->
+        compare ($index >= WARN_MAX) goto_true Finish
+        $work: WarnPub32.Count
+        compare ($index >= $work) goto_true Finish
+
+        $base: WarnFix[$index]
+        compare ($base = 0) goto_true Step
+
+        _: WarnModul[$index]
+        _: _ << 5
+        prepare $pBase: Data.ImportModulName_Pool[ _ ] call IO.AddBuf(keep base, item, admin)
+        prepare $base: 124 call IO.AddBufChar(keep base, item, admin)
+        prepare $base: WarnLine[$index] call IO.AddBufInt(keep base, focus unit, admin)
+        prepare $base: 124 call IO.AddBufChar(keep base, item, admin)
+        prepare $base: WarnCol[$index] call IO.AddBufInt(keep base, focus unit, admin)
+        prepare $base: 124 call IO.AddBufChar(keep base, item, admin)
+        prepare $base: WarnFix[$index] call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+        ->Step
+        $index++
+        goto Each↑
+
+    ->Finish
+        call IO.SetBuf(_, item, admin)
+        call IO.Close(_, admin)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Debug/Lists.txt: one line per call/inline call "Module|Line|Method|List" (for the netiquette).
+// The declaration is the boss: list = register list of the method as it is declared.
+// ---------------------------------------------------------------------------------------------
+
+// Register name for the token LS_Tok (first alias of this kind), _ for rax
+private methode ListRegName(_, base, work, index, item, admin){
+    _: WarnPri32.LS_Tok
+    compare (_ = Token.ID.Rax) goto_true Under
+    WarnPri32.LS_K: 0
+
+    ->AliasLoop->
+        $index: WarnPri32.LS_K
+        $work: Data.DataPub8.RegisterAliasIndex
+        compare ($index >= $work) goto_true Unknown
+        _: Data.RegisterAliasType[ $index ]
+        $work: WarnPri32.LS_Tok
+        compare (_ = $work) goto_true Found
+        WarnPri32.LS_K++
+        goto AliasLoop↑
+
+    ->Found
+        $index: WarnPri32.LS_K
+        _: $index << 4
+        prepare $pBase: Data.RegisterAliasName_Pool[ _ ] call IO.AddBuf(keep base, item, admin)
+        return
+
+    ->Under
+        prepare $pBase: "_" call IO.AddBuf(keep base, item, admin)
+        return
+
+    ->Unknown
+        prepare $pBase: "?" call IO.AddBuf(keep base, item, admin)
+}
+
+// Register list of the method LS_Meth without brackets, exactly as declared (with "_" if named there)
+private methode ListText(_, base, work, index, item, admin){
+    WarnPri32.LS_Sep: 0
+    $index: WarnPri32.LS_Meth
+    _: Data.MethodeListRax[ $index ]
+    compare (_ = 0) goto_true NoRax
+    prepare $pBase: "_" call IO.AddBuf(keep base, item, admin)
+    WarnPri32.LS_Sep: 1
+
+    ->NoRax
+        $index: WarnPri32.LS_Meth
+        _: Data.MethodeRegisterListCount[ $index ]
+        compare (_ = 0) goto_true Done
+        WarnPri32.LS_N: _
+        _: Data.MethodeRegisterListStart[ $index ]
+        WarnPri32.LS_Start: _
+        WarnPri32.LS_J: 0
+
+    ->Loop->
+        $index: WarnPri32.LS_J
+        $work: WarnPri32.LS_Start
+        $work +: $index
+        _: Data.MethodeRegisterListTokenID[ $work ]
+        compare (_ = Token.ID.Rax) goto_true Step
+        WarnPri32.LS_Tok: _
+        _: WarnPri32.LS_Sep
+        compare (_ = 0) goto_true NoSep
+        prepare $pBase: ", " call IO.AddBuf(keep base, item, admin)
+
+        ->NoSep
+        WarnPri32.LS_Sep: 1
+        $index: WarnPri32.LS_J
+        $work: WarnPri32.LS_Start
+        $work +: $index
+        _: Data.MethodeRegisterListProperty[ $work ]
+        compare (_ = RL_SOLID) goto_true IsSolid
+        compare (_ = RL_FOCUS) goto_true IsFocus
+        goto Reg
+
+        ->IsSolid
+            prepare $pBase: "keep " call IO.AddBuf(keep base, item, admin)
+            goto Reg
+
+        ->IsFocus
+            prepare $pBase: "focus " call IO.AddBuf(keep base, item, admin)
+
+        ->Reg
+            call ListRegName(_, base, work, index, item, admin)
+
+    ->Step
+        WarnPri32.LS_J++
+        _: WarnPri32.LS_J
+        $work: WarnPri32.LS_N
+        compare (_ >= $work) goto_true Done
+        goto Loop↑
+
+    ->Done
+}
+
+private methode WriteLists(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    $pItem: DEBUG_DIR
+    IO.ioPub64.FilePathAdr: $item
+    call IO.MakeDir(_, item, admin)
+    IO.ioPub32.Flag: 577
+    IO.ioPub32.Mode: 420
+    prepare $pBase: "Debug/Lists.txt" call IO.Open2(keep base, item, admin)
+
+    WarnPri32.LS_I: 0
+
+    ->Each->
+        _: WarnPri32.LS_I
+        $work: Data.DataPub16.JumpIndex
+        compare (_ >= $work) goto_true Finish
+        $index: WarnPri32.LS_I
+        _: Data.JumpTokenID[ $index ]
+        compare (_ = Token.ID.Call) goto_true IsCall
+        compare (_ != Token.ID.Inline) goto_true Step
+
+        ->IsCall
+            $temp: $index << 5
+            $pBase: Data.JumpTargetName_Pool[ $temp ]
+            $slot: Data.JumpModulID[ $index ]
+            prepare $slot
+            call Data.FindMethode(_, keep base, temp, work, focus counter, keep slot, value, keep unit, admin)
+            goto_flag not_carry Step
+            WarnPri32.LS_Meth: $counter
+
+            $index: WarnPri32.LS_I
+            _: Data.JumpCurrentModulID[ $index ]
+            _: _ << 5
+            prepare $pBase: Data.ImportModulName_Pool[ _ ] call IO.AddBuf(keep base, item, admin)
+            prepare $base: 124 call IO.AddBufChar(keep base, item, admin)
+            $index: WarnPri32.LS_I
+            prepare $base: Data.JumpSourceLine[ $index ] call IO.AddBufInt(keep base, focus unit, admin)
+            prepare $base: 124 call IO.AddBufChar(keep base, item, admin)
+            $index: WarnPri32.LS_I
+            $temp: $index << 5
+            prepare $pBase: Data.JumpTargetName_Pool[ $temp ] call IO.AddBuf(keep base, item, admin)
+            prepare $base: 124 call IO.AddBufChar(keep base, item, admin)
+            call ListText(_, base, work, index, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+        ->Step
+        WarnPri32.LS_I++
+        goto Each↑
+
+    ->Finish
+        call IO.SetBuf(_, item, admin)
+        call IO.Close(_, admin)
+}

@@ -1,0 +1,4009 @@
+// ChangeTo.ibyt — explicit register mapping: "call Name(_, keep base, focus counter change_to index)" (Ibyt-170, compiler 1.36, inline since 1.37)
+//
+// Purpose:    The programmer says in the call list which of HIS registers a register of the called method is mapped to
+//             ("work change_to index"). The compiler makes an INSTANCE of the method: a copy in which the register
+//             names are exchanged (ibyt and asm). The call is rewritten to the instance. Nothing changes without the
+//             words "change_to": the compiler output stays byte for byte the same.
+// Syntax:     call Hash(_, keep base, focus counter change_to index, work change_to slot)
+//             prepare $base: 56 change_to $work     (the prepare line names the NEW registers)
+// Where:      Text pass before the lexer. File.Read_All and PreProcess.General call it. It works on source text only:
+//             it reads the user modules, finds the called methods in their module files, writes the instances at the end
+//             of the module of the callee and rewrites the calls (line numbers do not change).
+// Rules:      - A register of the called method that is not "keep" and is held gets a free register: not held, not in
+//               the method's list, not used in its body, not used in a call inside the body (fixed order).
+//             - "focus" register that is held: error (the result would be lost). The register list of the instance
+//               carries the new names, so ibyt_regcheck finds every later read of a register the instance changed.
+//             - asm bodies are renamed only when the scan finds nothing that uses registers silently (call, syscall, rep ...).
+// Buffers:    HSrc/HMsk/HOut = text of the calling module (original, masked, result); HCal/HCMk/HCMa = text of the
+//             called module (original, masked, masked with ';' comments); HCln = the instance that is being built;
+//             HStore = result files by path (the overrides that File.Read_All uses instead of the disk).
+
+private define HB_SIZE: 2_100_000
+private define HS_SIZE: 8_000_000
+private define HE_MAX: 8192
+private define HF_MAX: 64
+private define HI_MAX: 256
+private define HRP_SIZE: 262_144
+
+private byte HSrc[HB_SIZE]
+private byte HMsk[HB_SIZE]
+private byte HOut[HB_SIZE]
+private byte HCal[HB_SIZE]
+private byte HCMk[HB_SIZE]
+private byte HCMa[HB_SIZE]
+private byte HCln[262_144]
+private byte HStore[HS_SIZE]
+private byte HRep[HRP_SIZE]
+
+// Edit list of the calling module: replace [start, end) by HRep[repOff, repOff + repLen)
+private int32 HEStart[HE_MAX]
+private int32 HEEnd[HE_MAX]
+private int32 HEOff[HE_MAX]
+private int32 HELen[HE_MAX]
+
+// Result files: path, offset and length in HStore
+private byte  HFPath[8192]                 // HF_MAX paths of 128 bytes
+private int32 HFOff[HF_MAX]
+private int32 HFLen[HF_MAX]
+// Clones that are waiting for a module: per path an own text area in HRep is too small, so clones go to HClStore
+private byte  HClStore[2_000_000]
+
+// Module table of the program: name (32 bytes) and path (128 bytes) from the import lines of Main.ibyt
+private byte  HModName[2048]               // 64 * 32
+private byte  HModPath[8192]               // 64 * 128
+private byte  HModUser[64]                 // 1 = own module (import "..."), 0 = library
+
+// Instances that exist already: path index and instance name (64 bytes)
+private byte  HInstName[16384]             // HI_MAX * 64
+private int32 HInstPath[HI_MAX]
+
+// Parsed register list of the callee: kind (0 none, 1 keep, 2 focus) and register number (0..10, 255 = other)
+private byte  HLKind[64]
+private byte  HLReg[64]
+private byte  HWordBuf[64]
+private byte  HMap[16]                     // register number -> new register number (255 = unchanged)
+private byte  HMapX[16]                    // the pairs written by the programmer: register change_to register (255 = none)
+private int32 HSilPos[16]                  // per register: the first word in an asm body that uses it silently (position in HCal)
+private int32 HSilLen[16]
+private int64 HY{ I: 0, W: 0, Prev: 0, Dst: 0, A: 0, Mp: 0, Ml: 0, Fi: 0 }
+private byte  HRmap[16]                    // the map of one inner call: only the registers of its list
+private byte  HSuf2[160]                   // the suffix of an inner call
+private byte  HQName[4096]                 // the queue of inner instances: name (64), file, map (16)
+private int32 HQFile[64]
+private byte  HQMap[1024]
+private byte  HMsgNoInnerStr[]: "A method that is called inside the moved method could not be found or copied."
+private byte  HHintNoInnerStr[]: "The method named below is called in the body of a method that was moved to other registers."
+
+
+private int64 HP{ SrcLen: 0, CalLen: 0, Len: 0, ModCount: 0, FileCount: 0, EditCount: 0, RepLen: 0, InstCount: 0, ClUsed: 0, Active: 0, CalFile: -1, ClnLen: 0, StoreUsed: 0, ClCount: 0, LibLen: 0, MaskAdr: 0, WS: 0, WE: 0, WMode: 0, WAsm: 0, SrcAdr: 0, Used: 0, Inner: 0, Forb: -1, ForbLen: 0, Alias: 0, CallerFile: 0, SufLen: 0, WLen: 0, Silent: 0, InnerEq: 0, QCnt: 0, QDone: 0, Suf2Len: 0 }
+private int64 HQ{ A: 0, B: 0, C: 0, D: 0, E: 0, F: 0, G: 0, H: 0, I: 0, J: 0, K: 0, L: 0, M: 0, N: 0, O: 0, P: 0, Q: 0, R: 0, S: 0, T: 0 }
+// The method that was found in the callee (positions in HCal)
+private int64 HM{ Start: 0, Brace: 0, End: 0, IsAsm: 0, ListS: 0, ListE: 0, HasList: 0, NameS: 0, NameE: 0, LCount: 0, Listed: 0 }
+private int64 HC{ CS: 0, NS: 0, NE: 0, LS: 0, LE: 0, Held: 0, PS: 0, PE: 0, Need: 0, FIdx: 0, Dot: 0, MS: 0, ML: 0, Expl: 0, Built: 0 }
+private byte  HFOver[HF_MAX]
+private byte  HSuf[160]
+private byte  HWanted[64]
+private byte  HKey[96]
+private byte  HLib[128]
+private byte  HStmt[256]
+private int32 HCRFile[HI_MAX]
+private int32 HCROff[HI_MAX]
+private int32 HCRLen[HI_MAX]
+private int16 HHwPos[48]
+private byte  HHwLn[48]
+private int16 HFoPos[64]
+private byte  HFoLn[64]
+
+// Register names in a row: "base temp work index counter slot value unit item admin peta"
+private byte  HRegStr[]: "base temp work index counter slot value unit item admin peta"
+private byte  HRegOff[]: {0, 5, 10, 15, 21, 29, 34, 40, 45, 50, 56}
+private byte  HRegLen[]: {4, 4, 4, 5, 7, 4, 5, 4, 4, 5, 4}
+
+private byte  HKwCall[]: "call"
+private byte  HKwImport[]: "import"
+private byte  HKwLibrary[]: "ibyt_library"
+private byte  HKwPrepare[]: "prepare"
+private byte  HKwMethode[]: "methode"
+private byte  HKwInline[]: "inline"
+private byte  HKwKeep[]: "keep"
+private byte  HKwFocus[]: "focus"
+private byte  HKwChange[]: "change_to"
+
+// Hardware names of the registers, four per register (64, 32, 16, 8 bit), in the order of HRegStr
+private byte  HHwStr[]: "r14 r14d r14w r14b r15 r15d r15w r15b rbx ebx bx bl r13 r13d r13w r13b r12 r12d r12w r12b r10 r10d r10w r10b r8 r8d r8w r8b r9 r9d r9w r9b rsi esi si sil rdi edi di dil rbp ebp bp bpl"
+
+// Words in an asm body that use registers without naming them (or change the meaning of a name): such a body is not renamed
+private byte  HFoStr1[]: "call syscall sysenter cpuid rdmsr wrmsr xlat xlatb loop loope loopne loopz loopnz jrcxz jecxz rep repe repne repz repnz movsb movsw movsd movsq stosb stosw stosd stosq lodsb lodsw lodsd lodsq scasb "
+private byte  HFoStr2[]: "scasw scasd scasq cmpsb cmpsw cmpsd cmpsq insb insw insd outsb outsw outsd in out int int3 iret iretq cmpxchg8b cmpxchg16b ah bh ch dh"
+private byte  HFoBuf[400]            // both parts, joined at the start of Run
+
+// Short register names for instance names: "b t w i c s v u it a pe" (same order as HRegStr)
+private byte  HShStr[]: "b t w i c s v u it a pe"
+private byte  HShOff[]: {0, 2, 4, 6, 8, 10, 12, 14, 16, 19, 21}
+private byte  HShLen[]: {1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 2}
+
+// Texts of the messages and the notes
+private byte  HMsgFocus[]: "A held register is the result of the called method (focus): the result would land in a register that is not yours."
+private byte  HHintFocus[]: "Map that register to a free register, or let the method give its result in another register."
+private byte  HMsgAsm[]: "The method uses this register without naming it (syscall, rep, call, ...): it cannot be moved from or to it."
+private byte  HHintAsm[]: "The word named below is the reason. Choose other registers for this call, or use another method."
+private byte  HMsgInner[]: "This method cannot be moved: the register is also used in a call inside the method."
+private byte  HHintInner[]: "Do not map that register for this call."
+private byte  HMsgFree[]: "No free register is left for the instance: every other register is held, listed or used by the method."
+private byte  HHintFree[]: "Free a register or map fewer registers in this call."
+private byte  HMsgLabel[]: "The method uses an @alias for a register: it cannot be renamed."
+private byte  HHintLabel[]: "Write the register with its name (for example $work) in this method."
+private byte  HMsgMany[]: "Too many instances or edits in one program."
+private byte  HHintMany[]: "Use fewer change_to calls or move work into a method."
+private byte  HNoteInst[]: "change_to: instance "
+private byte  HMsgLong[]: "The name of the instance would be longer than 31 characters."
+private byte  HHintLong[]: "Move fewer registers in one call, or give the method a shorter name."
+private byte  HMsgCollide[]: "Two registers of the method would end up in the same register after change_to."
+private byte  HHintCollide[]: "Name a target the method does not use, or move both (base change_to work, work change_to base)."
+private byte  HMsgNotIn[]: "A register in change_to is not in the list of the method."
+private byte  HHintNotIn[]: "Name only registers that the method lists in its header."
+private byte  HMsgChange[]: "change_to needs this form: register change_to register."
+private byte  HHintChange[]: "Example: call Name(_, keep base change_to work, focus counter change_to index)"
+private byte  HChunk[528]
+private byte  HDumpHead[]: "==== "
+private byte  HDumpTail[]: " ====\n"
+private byte  HMarker[]: "\n\n// ---- change_to instances ----\n"
+private int64 HX{ Kw: 4, Pos: 0, WLen: 0, Q: 0, Next: 0, F: 0, R: 0, O: 0, M: 0, PathSave: 0, ReadSave: 0 }
+
+// NameChar: _ = character. Result: carry = letter, digit or '_'
+private methode NameChar(_){
+    compare (_ = 95) goto_true Yes
+    compare (_ < 48) goto_true No
+    compare (_ <= 57) goto_true Yes
+    compare (_ < 65) goto_true No
+    compare (_ <= 90) goto_true Yes
+    compare (_ < 97) goto_true No
+    compare (_ <= 122) goto_true Yes
+
+    ->No
+        unset_carry
+        return
+
+    ->Yes
+        set_carry
+}
+
+// Mask: copies base (source, work bytes) to temp with comments, texts and characters turned into blanks.
+// The quote characters stay, a newline stays. value = 1: asm text, a ';' starts a comment too.
+// Mode: 0 code, 1 line comment, 2 block comment, 3 text, 4 character
+prepare $base@Source, $temp@Target, $work@Length, $value@AsmMode
+private methode Mask(_, keep base, keep temp, keep work, index, counter, slot, keep value, unit){
+    $index: 0
+    $counter: 0                                         // mode
+
+    ->Next->
+        compare ($index >= $work) goto_true Done
+        _: $pBase[$index]
+        $slot: _
+        compare ($counter = 1) goto_true InLine
+        compare ($counter = 2) goto_true InBlock
+        compare ($counter = 3) goto_true InQuote
+        compare ($counter = 4) goto_true InQuote
+
+        // code
+        compare ($slot = 34) goto_true StartText
+        compare ($slot = 39) goto_true StartChar
+        compare ($slot = 47) goto_true Slash
+        compare ($slot != 59) goto_true Copy
+        compare ($value = 0) goto_true Copy
+        $counter: 1                                     // ';' in asm: comment
+        goto Blank
+
+        ->StartText
+            $counter: 3
+            goto Copy
+
+        ->StartChar
+            $counter: 4
+            goto Copy
+
+        ->Slash
+            $unit: $index + 1
+            _: $pBase[$unit]
+            compare (_ = 47) goto_true StartLine
+            compare (_ = 42) goto_true StartBlock
+            goto Copy
+
+        ->StartLine
+            $counter: 1
+            goto Blank
+
+        ->StartBlock
+            $counter: 2
+            goto Blank
+
+    ->InLine
+        compare ($slot = 10) goto_true EndLine
+        goto Blank
+
+        ->EndLine
+            $counter: 0
+            goto Copy
+
+    ->InBlock
+        compare ($slot = 10) goto_true Copy
+        compare ($slot != 42) goto_true Blank
+        $unit: $index + 1
+        _: $pBase[$unit]
+        compare (_ != 47) goto_true Blank
+        // "*/": blank both and leave the comment
+        $pTemp[$index]: 32
+        $index++
+        $counter: 0
+        goto Blank
+
+    ->InQuote
+        compare ($slot = 10) goto_true QuoteNl
+        compare ($slot = 92) goto_true QuoteEsc
+        $unit: 34
+        compare ($counter = 4) goto_true QuoteWhich
+        goto QuoteCmp
+
+        ->QuoteWhich
+            $unit: 39
+
+        ->QuoteCmp
+            compare ($slot = $unit) goto_true QuoteClose
+            goto Blank
+
+        ->QuoteClose
+            $counter: 0
+            goto Copy
+
+        ->QuoteNl
+            $counter: 0
+            goto Copy
+
+        ->QuoteEsc
+            // blank the backslash and the next character (a newline stays)
+            $pTemp[$index]: 32
+            $index++
+            compare ($index >= $work) goto_true Done
+            _: $pBase[$index]
+            compare (_ = 10) goto_true EscNl
+            goto Blank
+
+        ->EscNl
+            $slot: 10
+            goto Copy
+
+    ->Copy
+        $pTemp[$index]: $slot
+        $index++
+        goto Next↑
+
+    ->Blank
+        $pTemp[$index]: 32
+        $index++
+        goto Next↑
+
+    ->Done
+        $pTemp[$index]: 0
+}
+
+
+// SkipBlank: base = text, index = position. Moves index over spaces and tabs.
+prepare $base@Text, $index@Position
+private methode SkipBlank(_, keep base, focus index){
+    ->Next->
+        _: $pBase[$index]
+        compare (_ = 32) goto_true Step
+        compare (_ != 9) goto_true Done
+
+        ->Step
+        $index++
+        goto Next↑
+
+    ->Done
+}
+
+// SkipWs: like SkipBlank, also over line breaks.
+prepare $base@Text, $index@Position
+private methode SkipWs(_, keep base, focus index){
+    ->Next->
+        _: $pBase[$index]
+        compare (_ = 32) goto_true Step
+        compare (_ = 9) goto_true Step
+        compare (_ = 10) goto_true Step
+        compare (_ != 13) goto_true Done
+
+        ->Step
+        $index++
+        goto Next↑
+
+    ->Done
+}
+
+// WordLen: base = text at the start of a word. Result: counter = number of name characters (0 = none).
+prepare $base@Word
+private methode WordLen(_, keep base, focus counter){
+    $counter: 0
+
+    ->Next->
+        _: $pBase[$counter]
+        call NameChar(_)
+        goto_flag not_carry Done
+        $counter++
+        goto Next↑
+
+    ->Done
+}
+
+// NextWord: base = text, index = start position. Result: index = start of the next word that does not follow
+// '.', '$' or '@', counter = its length (0 = the text is over).
+prepare $base@Text, $index@Position
+private methode NextWord(_, keep base, focus index, focus counter, slot){
+
+    ->Next->
+        _: $pBase[$index]
+        compare (_ = 0) goto_true End
+        call NameChar(_)
+        goto_flag carry InWord
+        $index++
+        goto Next↑
+
+    ->InWord
+        $counter: 0
+
+        ->Len->
+            $slot: $index + $counter
+            _: $pBase[$slot]
+            call NameChar(_)
+            goto_flag not_carry LenDone
+            $counter++
+            goto Len↑
+
+        ->LenDone
+        compare ($index = 0) goto_true Ok
+        $slot: $index
+        $slot--
+        _: $pBase[$slot]
+        compare (_ = 46) goto_true Skip
+        compare (_ = 36) goto_true Skip
+        compare (_ = 64) goto_true Skip
+
+        ->Ok
+        return
+
+        ->Skip
+        $index +: $counter
+        goto Next↑
+
+    ->End
+        $counter: 0
+}
+
+// WordEq: base = text, counter = its length, temp = constant text, work = its length. Result: carry = equal.
+prepare $base@Text, $temp@Constant, $work@ConstantLength, $counter@TextLength
+private methode WordEq(_, keep base, keep temp, keep work, keep counter, admin){
+    compare ($counter != $work) goto_true No
+    prepare $base, $temp, $work
+    call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    return
+
+    ->No
+        unset_carry
+}
+
+// KwCallInline: base = text, counter = its length. Result: carry = "call" or "inline"; unit = keyword length (4 or 6).
+prepare $base@Text, $counter@TextLength
+private methode KwCallInline(_, keep base, keep counter, focus unit, temp, work, admin){
+    $pTemp: HKwCall
+    $work: 4
+    prepare $base, $temp, $work, $counter
+    call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+    goto_flag not_carry TryInline
+    $unit: 4
+    set_carry
+    return
+
+    ->TryInline
+    $pTemp: HKwInline
+    $work: 6
+    prepare $base, $temp, $work, $counter
+    call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+    goto_flag not_carry NoKw
+    $unit: 6
+    set_carry
+    return
+
+    ->NoKw
+    unset_carry
+}
+
+// RegLookup: base = word, counter = its length. Result: value = register number 0..10 (HRegStr order) or 255.
+prepare $base@Word, $counter@Length
+private methode RegLookup(_, keep base, keep counter, focus value, temp, work, index, slot, admin){
+    $index: 0
+
+    ->Next->
+        compare ($index >= 11) goto_true None
+        _: HRegLen[$index]
+        compare (_ != $counter) goto_true Skip
+        $slot: HRegOff[$index]
+        $pTemp: HRegStr[$slot]
+        $work: $counter
+        prepare $base, $temp, $work
+        call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        goto_flag carry Hit
+
+        ->Skip
+        $index++
+        goto Next↑
+
+    ->Hit
+        $value: $index
+        return
+
+    ->None
+        $value: 255
+}
+
+// ShortLookup: base = word, counter = its length. Result: value = register number or 255 (b t w i c s v u it a pe).
+prepare $base@Word, $counter@Length
+private methode ShortLookup(_, keep base, keep counter, focus value, temp, work, index, slot, admin){
+    $index: 0
+
+    ->Next->
+        compare ($index >= 11) goto_true None
+        _: HShLen[$index]
+        compare (_ != $counter) goto_true Skip
+        $slot: HShOff[$index]
+        $pTemp: HShStr[$slot]
+        $work: $counter
+        prepare $base, $temp, $work
+        call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        goto_flag carry Hit
+
+        ->Skip
+        $index++
+        goto Next↑
+
+    ->Hit
+        $value: $index
+        return
+
+    ->None
+        $value: 255
+}
+
+// DollarReg: base = the word behind a '$', counter = its length. Result: value = register number or 255,
+// unit = 1 when the word is the pointer form (pBase), else 0.
+prepare $base@Word, $counter@Length
+private methode DollarReg(_, base, counter, focus value, focus unit, temp, work, index, slot, admin){
+    $unit: 0
+    HQ.G: $counter
+    HQ.H: $base
+
+    // plain name: $work
+    prepare $base, $counter
+    call RegLookup(_, keep base, keep counter, focus value, temp, work, index, slot, admin)
+    compare ($value != 255) goto_true Done
+
+    // pointer form: p + capital + rest: $pWork
+    $counter: HQ.G
+    $base: HQ.H
+    compare ($counter < 5) goto_true No
+    _: $pBase[0]
+    compare (_ != 112) goto_true No
+    _: $pBase[1]
+    compare (_ < 65) goto_true No
+    compare (_ > 90) goto_true No
+
+    // lower-case copy of the rest into HWordBuf
+    $slot: _
+    $slot +: 32
+    HWordBuf[0]: $slot
+    $index: 2
+    ->Cp->
+        compare ($index >= $counter) goto_true CpDone
+        _: $pBase[$index]
+        $slot: $index
+        $slot--
+        HWordBuf[$slot]: _
+        $index++
+        goto Cp↑
+
+    ->CpDone
+    $counter--
+    $pBase: HWordBuf
+    prepare $base, $counter
+    call RegLookup(_, keep base, keep counter, focus value, temp, work, index, slot, admin)
+    $unit: 1
+    compare ($value != 255) goto_true Done
+
+    ->No
+        $value: 255
+        $unit: 0
+
+    ->Done
+}
+
+// LineOf: base = text, work = position. Result: counter = line number (1 = first line).
+prepare $base@Text, $work@Position
+private methode LineOf(_, keep base, keep work, focus counter, index){
+    $counter: 1
+    $index: 0
+
+    ->Next->
+        compare ($index >= $work) goto_true Done
+        _: $pBase[$index]
+        compare (_ != 10) goto_true Step
+        $counter++
+
+        ->Step
+        $index++
+        goto Next↑
+
+    ->Done
+}
+
+// InitTables: joins the two parts of the asm word list and notes where every token of the register names and of
+// the asm word list starts and how long it is.
+private methode InitTables(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    // HFoBuf = part 1 + part 2 (part 1 ends with a blank)
+    $pBase: HFoBuf
+    $pTemp: HFoStr1
+    $work: 198
+    prepare $base, $temp, $work
+    call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+    $pBase: HFoBuf[198]
+    $pTemp: HFoStr2
+    $work: 134
+    prepare $base, $temp, $work
+    call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+    HFoBuf[332]: 0
+
+    // asm words
+    $index: 0
+    $counter: 0
+
+    ->FoNext->
+        _: HFoBuf[$index]
+        compare (_ = 0) goto_true FoDone
+        compare (_ = 32) goto_true FoBlank
+        $slot: $index
+        $unit: 0
+
+        ->FoLen->
+            _: HFoBuf[$index]
+            compare (_ = 0) goto_true FoEnd
+            compare (_ = 32) goto_true FoEnd
+            $unit++
+            $index++
+            goto FoLen↑
+
+        ->FoEnd
+        HFoPos[$counter]: $slot
+        HFoLn[$counter]: $unit
+        $counter++
+        goto FoNext↑
+
+        ->FoBlank
+        $index++
+        goto FoNext↑
+
+    ->FoDone
+    HQ.A: $counter                                      // number of asm words
+
+    // hardware register names
+    $index: 0
+    $counter: 0
+
+    ->HwNext->
+        _: HHwStr[$index]
+        compare (_ = 0) goto_true HwDone
+        compare (_ = 32) goto_true HwBlank
+        $slot: $index
+        $unit: 0
+
+        ->HwLen->
+            _: HHwStr[$index]
+            compare (_ = 0) goto_true HwEnd
+            compare (_ = 32) goto_true HwEnd
+            $unit++
+            $index++
+            goto HwLen↑
+
+        ->HwEnd
+        HHwPos[$counter]: $slot
+        HHwLn[$counter]: $unit
+        $counter++
+        goto HwNext↑
+
+        ->HwBlank
+        $index++
+        goto HwNext↑
+
+    ->HwDone
+    HQ.B: $counter                                      // number of hardware names
+}
+
+// HwLookup: base = word, counter = its length. Result: value = token number 0..43 (register * 4 + width) or 255.
+prepare $base@Word, $counter@Length
+private methode HwLookup(_, keep base, keep counter, focus value, temp, work, index, slot, admin){
+    $index: 0
+
+    ->Next->
+        compare ($index >= 44) goto_true None
+        _: HHwLn[$index]
+        compare (_ != $counter) goto_true Skip
+        $slot: HHwPos[$index]
+        $pTemp: HHwStr[$slot]
+        $work: $counter
+        prepare $base, $temp, $work
+        call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        goto_flag carry Hit
+
+        ->Skip
+        $index++
+        goto Next↑
+
+    ->Hit
+        $value: $index
+        return
+
+    ->None
+        $value: 255
+}
+
+// FoLookup: base = word, counter = its length. Result: carry = the word is in the asm word list, value = bit mask of the
+// registers (bit = number in HRegStr order) that the word uses without naming them.
+prepare $base@Word, $counter@Length
+private methode FoLookup(_, keep base, keep counter, focus value, temp, work, index, slot, admin){
+    $index: 0
+
+    ->Next->
+        compare ($index >= 62) goto_true None
+        _: HFoLn[$index]
+        compare (_ != $counter) goto_true Skip
+        $slot: HFoPos[$index]
+        $pTemp: HFoBuf[$slot]
+        $work: $counter
+        prepare $base, $temp, $work
+        call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        goto_flag carry Hit
+
+        ->Skip
+        $index++
+        goto Next↑
+
+    ->Hit
+        // the order of the words in HFoStr1 / HFoStr2
+        $value: 2047
+        compare ($index = 0) goto_true Found                 // call
+        $value: 992
+        compare ($index <= 2) goto_true Found                // syscall sysenter: item admin slot value unit
+        $value: 4
+        compare ($index = 3) goto_true Found                 // cpuid: work
+        $value: 0
+        compare ($index <= 5) goto_true Found                // rdmsr wrmsr
+        $value: 4
+        compare ($index <= 7) goto_true Found                // xlat xlatb: work
+        $value: 0
+        compare ($index <= 14) goto_true Found               // loop jrcxz
+        $value: 768
+        compare ($index <= 23) goto_true Found               // rep movs: item admin
+        $value: 512
+        compare ($index <= 27) goto_true Found               // stos: admin
+        $value: 256
+        compare ($index <= 31) goto_true Found               // lods: item
+        $value: 512
+        compare ($index <= 35) goto_true Found               // scas: admin
+        $value: 768
+        compare ($index <= 39) goto_true Found               // cmps: item admin
+        $value: 512
+        compare ($index <= 42) goto_true Found               // ins: admin
+        $value: 256
+        compare ($index <= 45) goto_true Found               // outs: item
+        $value: 0
+        compare ($index <= 47) goto_true Found               // in out
+        $value: 2047
+        compare ($index <= 51) goto_true Found               // int iret
+        $value: 4
+        compare ($index <= 53) goto_true Found               // cmpxchg8b cmpxchg16b: work
+        $value: 0
+        compare ($index = 54) goto_true Found                // ah
+        $value: 4
+        compare ($index = 55) goto_true Found                // bh: work
+        $value: 0
+
+        ->Found
+        set_carry
+        return
+
+    ->None
+        $value: 0
+        unset_carry
+}
+
+// SilentAdd: $value = registers that a word uses silently, $base / $counter = position and length of the word. Notes the first word per register.
+prepare $value@Mask, $base@Pos, $counter@Len
+private methode SilentAdd(_, keep base, work, index, keep counter, keep value, unit){
+    $index: 0
+
+    ->Loop->
+        compare ($index >= 11) goto_true Done
+        $work: 1
+        $work <<: $index
+        $unit: $value
+        $unit &: $work
+        compare ($unit = 0) goto_true Next
+        $unit: HP.Silent
+        $unit &: $work
+        compare ($unit != 0) goto_true Next
+        $unit: HP.Silent
+        $unit |: $work
+        HP.Silent: $unit
+        HSilPos[$index]: $base
+        HSilLen[$index]: $counter
+
+        ->Next
+        $index++
+        goto Loop↑
+
+    ->Done
+}
+
+// PutChar: _ = character. Appends it to HCln.
+private methode PutChar(_, work){
+    $work: HP.ClnLen
+    HCln[$work]: _
+    $work++
+    HP.ClnLen: $work
+}
+
+// PutN: base = text, work = length. Appends the bytes to HCln.
+prepare $base@Text, $work@Length
+private methode PutN(_, keep base, keep work, index, counter){
+    $counter: HP.ClnLen
+    $index: 0
+
+    ->Next->
+        compare ($index >= $work) goto_true Done
+        _: $pBase[$index]
+        HCln[$counter]: _
+        $counter++
+        $index++
+        goto Next↑
+
+    ->Done
+        HP.ClnLen: $counter
+}
+
+// PutReg: work = register number. Appends its name; value = 1: with 'p' and a capital letter (pointer form).
+prepare $work@Register, $value@Pointer
+private methode PutReg(_, keep work, keep value, base, index, counter, slot){
+    $slot: HRegOff[$work]
+    $pBase: HRegStr[$slot]
+    $counter: HRegLen[$work]
+    $index: HP.ClnLen
+    compare ($value = 0) goto_true Plain
+    HCln[$index]: 112
+    $index++
+    _: $pBase[0]
+    $slot: _
+    $slot -: 32
+    HCln[$index]: $slot
+    $index++
+    $slot: 1
+    goto Rest
+
+    ->Plain
+        $slot: 0
+
+    ->Rest->
+        compare ($slot >= $counter) goto_true Done
+        _: $pBase[$slot]
+        HCln[$index]: _
+        $index++
+        $slot++
+        goto Rest↑
+
+    ->Done
+        HP.ClnLen: $index
+}
+
+// MatchBrace: base = text (masked), index = position of '{'. Result: index = position of the matching '}'
+// (the text end when it is missing).
+prepare $base@Text, $index@Brace
+private methode MatchBrace(_, keep base, focus index, counter){
+    $counter: 0
+
+    ->Next->
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Done
+        compare (_ = 123) goto_true Open
+        compare (_ != 125) goto_true Step
+        $counter--
+        compare ($counter = 0) goto_true Done
+        goto Step
+
+        ->Open
+        $counter++
+
+        ->Step
+        $index++
+        goto Next↑
+
+    ->Done
+}
+
+// Fail: stops the compiler with a change_to message. item = message, admin = hint, peta = extra word (0 = none);
+// HQ.R = position in HSrc (the line of the calling module), HP.CallerFile = file number of the calling module.
+prepare $item@Message, $admin@Hint, $peta@Word
+private methode Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    HQ.A: $item
+    HQ.B: $admin
+    HQ.C: $peta
+
+    // Statement text: "<path>, line N" and the extra word
+    $pBase: HSrc
+    $work: HQ.R
+    prepare $base, $work
+    call LineOf(_, keep base, keep work, focus counter, index)
+    HQ.D: $counter
+
+    $index: HP.CallerFile
+    $index <<: 7
+    $pTemp: HFPath[$index]
+    $pBase: HStmt
+    $work: 120
+    prepare $base, $temp, $work
+    call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+    // find the end of the path text
+    $index: 0
+    ->PathEnd->
+        _: HStmt[$index]
+        compare (_ = 0) goto_true PathDone
+        $index++
+        goto PathEnd↑
+    ->PathDone
+    $pBase: HStmt[$index]
+    $pTemp: ", line "
+    $work: 7
+    prepare $base, $temp, $work
+    call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+    $index +: 7
+
+    // the line number as digits
+    $work: HQ.D
+    $counter: 0
+    $slot: $work
+    ->Digits->
+        $slot /: 10
+        $counter++
+        compare ($slot != 0) goto_true Digits↑
+    $slot: $index
+    $slot +: $counter
+    HStmt[$slot]: 0
+    $slot--
+    ->Fill->
+        $unit: $work
+        $unit %: 10
+        $unit +: 48
+        HStmt[$slot]: $unit
+        $work /: 10
+        $slot--
+        $counter--
+        compare ($counter != 0) goto_true Fill↑
+    $index: 0
+    ->Skip->
+        _: HStmt[$index]
+        compare (_ = 0) goto_true SkipDone
+        $index++
+        goto Skip↑
+    ->SkipDone
+
+    // extra word behind the line number
+    $peta: HQ.C
+    compare ($peta = 0) goto_true Report
+    HStmt[$index]: 58
+    $index++
+    HStmt[$index]: 32
+    $index++
+    $pBase: HStmt[$index]
+    $pTemp: $peta
+    $work: 100
+    $counter: 0
+    ->Copy->
+        _: $pTemp[$counter]
+        $pBase[$counter]: _
+        compare (_ = 0) goto_true Report
+        $counter++
+        compare ($counter < 100) goto_true Copy↑
+    $pBase[$counter]: 0
+
+    ->Report
+        $item: HQ.A
+        $admin: HQ.B
+        $pPeta: HStmt
+        Lexer.LexerPub32.CurrentLine: 0
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+}
+
+// LoadFile: item = path. Reads the file into IO.Source (line ends and short register names normalized, as File.Read_All
+// does first). Result: carry = loaded, HP.Len = number of bytes.
+prepare $item@Path
+private methode LoadFile(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    IO.ioPub64.FilePathAdr: $item
+    call IO.GetLength(_)
+    IO.ioPub32.Flag: 0
+    IO.ioPub32.Mode: 0
+    call IO.Open(_, item, admin)
+    goto_flag carry NotThere
+
+    call IO.Read(_, item, admin)
+    goto_flag carry ReadFailed
+
+    call IO.Close(_, admin)
+    call File.StripCR(_, base, temp, work, index, counter, slot, value, unit)
+    call Short.Run(_, base, temp, work, index, counter, slot, value, unit)
+
+    $index: 0
+    ->Count->
+        _: IO.Source[$index]
+        compare (_ = 0) goto_true Counted
+        $index++
+        goto Count↑
+    ->Counted
+    HP.Len: $index
+    set_carry
+    return
+
+    ->ReadFailed
+        call IO.Close(_, admin)
+
+    ->NotThere
+        unset_carry
+}
+
+// FileIndex: item = path. Result: value = the number of the file in the table of files (new entries have no text yet).
+prepare $item@Path
+private methode FileIndex(_, base, temp, work, index, counter, slot, focus value, unit, item, admin, peta){
+    HQ.A: $item
+    $index: 0
+
+    ->Next->
+        compare ($index >= HP.FileCount) goto_true NewEntry
+        $slot: $index
+        $slot <<: 7
+        $pBase: HFPath[$slot]
+        $temp: HQ.A
+        $work: 128
+        HQ.B: $index
+        prepare $base, $temp, $work
+        call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        $index: HQ.B
+        goto_flag carry Found
+        $index++
+        goto Next↑
+
+    ->NewEntry
+        compare ($index >= HF_MAX) goto_true TooMany
+        $slot: $index
+        $slot <<: 7
+        $pBase: HFPath[$slot]
+        $temp: HQ.A
+        $work: 120
+        HQ.B: $index
+        prepare $base, $temp, $work
+        call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+        $index: HQ.B
+        $slot: $index
+        $slot <<: 7
+        $slot +: 119
+        HFPath[$slot]: 0
+        HFOff[$index]: 0
+        HFLen[$index]: 2_147_483_647
+        HP.FileCount: $index + 1
+        goto Found
+
+    ->TooMany
+        $pItem: HMsgMany
+        $pAdmin: HHintMany
+        $peta: 0
+        prepare $item, $admin, $peta
+        call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->Found
+        $value: $index
+}
+
+// ParseImports: reads the import lines (and ibyt_library) of Main.ibyt (HSrc/HMsk) into the module table.
+private methode ParseImports(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    HP.ModCount: 0
+    HP.LibLen: 0
+    HQ.I: 0
+
+    ->Next->
+        $pBase: HMsk
+        $index: HQ.I
+        prepare $base, $index
+        call NextWord(_, keep base, focus index, focus counter, slot)
+        compare ($counter = 0) goto_true Done
+        HQ.I: $index
+        HQ.J: $counter
+
+        // import
+        $pBase: HMsk[$index]
+        $pTemp: HKwImport
+        $work: 6
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag carry Import
+
+        // ibyt_library
+        $index: HQ.I
+        $counter: HQ.J
+        $pBase: HMsk[$index]
+        $pTemp: HKwLibrary
+        $work: 12
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag carry Library
+
+        ->Advance->
+        $index: HQ.I
+        $counter: HQ.J
+        $index +: $counter
+        HQ.I: $index
+        goto Next↑
+
+    ->Library
+        // ibyt_library "path": copy the text
+        $index: HQ.I
+        $index +: 12
+        $pBase: HMsk
+        prepare $base, $index
+        call SkipBlank(_, keep base, focus index)
+        _: HMsk[$index]
+        compare (_ != 34) goto_true Advance
+        $index++
+        $counter: 0
+        ->LibCopy->
+            _: HSrc[$index]
+            compare (_ = 34) goto_true LibEnd
+            compare (_ = 0) goto_true LibEnd
+            compare ($counter >= 120) goto_true LibEnd
+            HLib[$counter]: _
+            $counter++
+            $index++
+            goto LibCopy↑
+        ->LibEnd
+        compare ($counter = 0) goto_true Advance
+        $slot: $counter
+        $slot--
+        _: HLib[$slot]
+        compare (_ = 47) goto_true LibSlash
+        HLib[$counter]: 47
+        $counter++
+        ->LibSlash
+        HP.LibLen: $counter
+        goto Advance
+
+    ->Import
+        $index: HQ.I
+        $index +: 6
+        $pBase: HMsk
+        prepare $base, $index
+        call SkipBlank(_, keep base, focus index)
+        _: HMsk[$index]
+        HQ.K: _                                         // '<' or '"'
+        compare (_ = 60) goto_true ImpStart
+        compare (_ != 34) goto_true Advance
+        ->ImpStart
+        $index++
+        HQ.L: $index                                    // start of the file name
+        ->ImpEnd->
+            _: HSrc[$index]
+            compare (_ = 62) goto_true ImpFound
+            compare (_ = 34) goto_true ImpFound
+            compare (_ = 0) goto_true Advance
+            compare (_ = 10) goto_true Advance
+            $index++
+            goto ImpEnd↑
+        ->ImpFound
+        HQ.M: $index                                    // end of the file name
+        _: HP.ModCount
+        compare (_ >= 64) goto_true Advance
+
+        // path: library root + name, or the name as written
+        $slot: HP.ModCount
+        $slot <<: 7
+        HQ.N: $slot
+        $counter: 0
+        _: HQ.K
+        compare (_ = 34) goto_true UserPath
+        $work: HP.LibLen
+        compare ($work != 0) goto_true RootCopy
+        // default root
+        $pBase: HModPath[$slot]
+        $pTemp: "library/"
+        $work: 8
+        prepare $base, $temp, $work
+        call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+        $counter: 8
+        goto UserPath
+        ->RootCopy
+        $pBase: HModPath[$slot]
+        $pTemp: HLib
+        prepare $base, $temp, $work
+        call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+        $counter: HP.LibLen
+
+        ->UserPath
+        HQ.O: $counter                                  // length of the root part (0 for a user module)
+        $index: HQ.L
+        $slot: HQ.N
+        ->PathCopy->
+            $unit: HQ.M
+            compare ($index >= $unit) goto_true PathEnd
+            compare ($counter >= 120) goto_true PathEnd
+            $unit: $slot + $counter
+            _: HSrc[$index]
+            HModPath[$unit]: _
+            $counter++
+            $index++
+            goto PathCopy↑
+        ->PathEnd
+        $unit: $slot + $counter
+        HModPath[$unit]: 0
+
+        // module name: file name without folder and without the extension
+        $index: HQ.L
+        $counter: HQ.L
+        ->Stem->
+            $unit: HQ.M
+            compare ($index >= $unit) goto_true StemDone
+            _: HSrc[$index]
+            compare (_ != 47) goto_true StemStep
+            $counter: $index + 1
+            ->StemStep
+            $index++
+            goto Stem↑
+        ->StemDone
+        $slot: HP.ModCount
+        $slot <<: 5
+        $work: 0
+        ->NameCopy->
+            $unit: HQ.M
+            compare ($counter >= $unit) goto_true NameEnd
+            _: HSrc[$counter]
+            compare (_ = 46) goto_true NameEnd
+            compare ($work >= 30) goto_true NameEnd
+            $unit: $slot + $work
+            HModName[$unit]: _
+            $work++
+            $counter++
+            goto NameCopy↑
+        ->NameEnd
+        $unit: $slot + $work
+        HModName[$unit]: 0
+        $slot: HP.ModCount
+        $unit: 1
+        _: HQ.K
+        compare (_ = 34) goto_true UserFlag
+        $unit: 0
+        ->UserFlag
+        HModUser[$slot]: $unit
+        HP.ModCount++
+        $index: HQ.M
+        HQ.I: $index
+        goto Next↑
+
+    ->Done
+}
+
+// FindMethod: looks for the methode named HWanted (length HP.WLen) in the callee text (HCal, HCMk, HCMa).
+// Result: carry = found; HM.* = positions of the method: Start (first prepare line above, or the line of the keyword),
+// Brace ('{'), End (behind '}'), IsAsm, ListS/ListE (inside the brackets), HasList, NameS/NameE.
+private methode FindMethod(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    HQ.I: 0
+
+    ->Scan->
+        $pBase: HCMk
+        $index: HQ.I
+        prepare $base, $index
+        call NextWord(_, keep base, focus index, focus counter, slot)
+        compare ($counter = 0) goto_true NotFound
+        HQ.I: $index
+        HQ.J: $counter
+        $pBase: HCMk[$index]
+        $pTemp: HKwMethode
+        $work: 7
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag carry IsMethode
+
+        ->Next->
+        $index: HQ.I
+        $counter: HQ.J
+        $index +: $counter
+        HQ.I: $index
+        goto Scan↑
+
+    ->IsMethode
+        // the name behind the word "methode"
+        $index: HQ.I
+        $index +: 7
+        $pBase: HCMk
+        prepare $base, $index
+        call SkipBlank(_, keep base, focus index)
+        HQ.K: $index
+        $pBase: HCMk[$index]
+        prepare $base
+        call WordLen(_, keep base, focus counter)
+        HQ.L: $counter
+        $pTemp: HWanted
+        $work: HP.WLen
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag not_carry Next
+
+        $index: HQ.K
+        HM.NameS: $index
+        $counter: HQ.L
+        $index +: $counter
+        HM.NameE: $index
+
+        // register list in brackets (asm methods may have none)
+        $pBase: HCMk
+        prepare $base, $index
+        call SkipWs(_, keep base, focus index)
+        _: HCMk[$index]
+        compare (_ != 40) goto_true NoList
+        HM.HasList: 1
+        $index++
+        HM.ListS: $index
+
+        ->ListEnd->
+            _: HCMk[$index]
+            compare (_ = 41) goto_true ListClose
+            compare (_ = 0) goto_true NotFound
+            $index++
+            goto ListEnd↑
+
+        ->ListClose
+        HM.ListE: $index
+        $index++
+        $pBase: HCMk
+        prepare $base, $index
+        call SkipWs(_, keep base, focus index)
+        goto Brace
+
+        ->NoList
+        HM.HasList: 0
+        HM.ListS: 0
+        HM.ListE: 0
+
+        ->Brace
+        _: HCMk[$index]
+        compare (_ != 123) goto_true Next
+        HM.Brace: $index
+
+    // asm: the word before "methode" (not counting blanks) is "asm"
+    HM.IsAsm: 0
+    $slot: HQ.I
+    ->Back->
+        compare ($slot = 0) goto_true BackDone
+        $slot--
+        _: HCMk[$slot]
+        compare (_ = 32) goto_true Back↑
+        compare (_ = 9) goto_true Back↑
+        compare ($slot < 2) goto_true BackDone
+        compare (_ != 109) goto_true BackDone               // 'm'
+        $unit: $slot - 1
+        _: HCMk[$unit]
+        compare (_ != 115) goto_true BackDone               // 's'
+        $unit--
+        _: HCMk[$unit]
+        compare (_ != 97) goto_true BackDone                // 'a'
+        compare ($unit = 0) goto_true IsAsm
+        $unit--
+        _: HCMk[$unit]
+        call NameChar(_)
+        goto_flag carry BackDone
+
+        ->IsAsm
+        HM.IsAsm: 1
+
+    ->BackDone
+    // start of the method: the line of the keyword, and every prepare line directly above it
+    $slot: HQ.I
+    ->LineStart->
+        compare ($slot = 0) goto_true LineFound
+        $unit: $slot - 1
+        _: HCMk[$unit]
+        compare (_ = 10) goto_true LineFound
+        $slot--
+        goto LineStart↑
+
+    ->LineFound
+    ->Above->
+        compare ($slot = 0) goto_true StartDone
+        // the line above: from ps to slot - 1
+        $unit: $slot - 1
+        $counter: $unit
+        ->PrevStart->
+            compare ($counter = 0) goto_true PrevFound
+            $work: $counter - 1
+            _: HCMk[$work]
+            compare (_ = 10) goto_true PrevFound
+            $counter--
+            goto PrevStart↑
+
+        ->PrevFound
+        HQ.A: $counter
+        $pBase: HCMk
+        $index: $counter
+        prepare $base, $index
+        call SkipBlank(_, keep base, focus index)
+        $pBase: HCMk[$index]
+        prepare $base
+        call WordLen(_, keep base, focus counter)
+        $pTemp: HKwPrepare
+        $work: 7
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag not_carry StartDone
+        $slot: HQ.A
+        goto Above↑
+
+    ->StartDone
+    HM.Start: $slot
+
+    // end of the body (asm bodies are matched with the ';' comments blanked)
+    $index: HM.Brace
+    $pBase: HCMk
+    _: HM.IsAsm
+    compare (_ = 0) goto_true Match
+    $pBase: HCMa
+
+    ->Match
+    prepare $base, $index
+    call MatchBrace(_, keep base, focus index, counter)
+    $index++
+    HM.End: $index
+    set_carry
+    return
+
+    ->NotFound
+        unset_carry
+}
+
+// ParseList: reads the register list of the method (HM.ListS to HM.ListE in HCMk) into HLKind / HLReg.
+// HM.LCount = number of entries, HM.Listed = bit mask of the listed registers (bit = register number).
+private methode ParseList(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    HM.LCount: 0
+    HM.Listed: 0
+    _: HM.HasList
+    compare (_ = 0) goto_true Done
+    $index: HM.ListS
+
+    ->Entry->
+        $pBase: HCMk
+        prepare $base, $index
+        call SkipWs(_, keep base, focus index)
+        $work: HM.ListE
+        compare ($index >= $work) goto_true Done
+        HQ.I: $index
+        HQ.G: 0                                          // kind: 0 none, 1 keep, 2 focus
+        $pBase: HCMk[$index]
+        prepare $base
+        call WordLen(_, keep base, focus counter)
+        compare ($counter = 0) goto_true Skip
+        HQ.J: $counter
+
+        // keep / focus before the register
+        $pTemp: HKwKeep
+        $work: 4
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag carry IsKeep
+        $index: HQ.I
+        $counter: HQ.J
+        $pBase: HCMk[$index]
+        $pTemp: HKwFocus
+        $work: 5
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag carry IsFocus
+        goto Reg
+
+        ->IsKeep
+        HQ.G: 1
+        goto Modifier
+
+        ->IsFocus
+        HQ.G: 2
+
+        ->Modifier
+        $index: HQ.I
+        $counter: HQ.J
+        $index +: $counter
+        $pBase: HCMk
+        prepare $base, $index
+        call SkipBlank(_, keep base, focus index)
+        HQ.I: $index
+
+        ->Reg
+        $index: HQ.I
+        $pBase: HCMk[$index]
+        prepare $base
+        call WordLen(_, keep base, focus counter)
+        prepare $base, $counter
+        call RegLookup(_, keep base, keep counter, focus value, temp, work, index, slot, admin)
+        $slot: HM.LCount
+        _: HQ.G
+        HLKind[$slot]: _
+        HLReg[$slot]: $value
+        compare ($value = 255) goto_true Counted
+        $work: 1
+        $work <<: $value
+        $unit: HM.Listed
+        $unit |: $work
+        HM.Listed: $unit
+
+        ->Counted
+        $slot++
+        HM.LCount: $slot
+        compare ($slot >= 60) goto_true Done
+
+        ->Skip
+        // to the next comma
+        $index: HQ.I
+        ->ToComma->
+            $work: HM.ListE
+            compare ($index >= $work) goto_true Done
+            _: HCMk[$index]
+            $index++
+            compare (_ != 44) goto_true ToComma↑
+        goto Entry↑
+
+    ->Done
+}
+
+// ListWords: base = mask text, index = start of a register list, work = end (the ')'). Scan: marks the listed registers in
+// HP.Inner. Rename (HP.WMode = 1): copies the list to HCln with the register names exchanged (HMap).
+// The text of the list is HCal at the same positions.
+prepare $index@Start, $work@End
+private methode ListWords(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    HQ.O: $index
+    HQ.P: $work
+
+    ->Next->
+        $index: HQ.O
+        $work: HQ.P
+        compare ($index >= $work) goto_true Done
+        $base: HP.MaskAdr
+        _: $pBase[$index]
+        call NameChar(_)
+        goto_flag carry Word
+
+        // a character of the list that is no word: copy
+        // scan: "(=)" takes the list of the declaration of the inner callee, which is not known here: every register counts as used
+        $base: HP.MaskAdr
+        $index: HQ.O
+        _: $pBase[$index]
+        compare (_ != 61) goto_true NotEqual
+        _: HP.WMode
+        compare (_ != 0) goto_true NotEqual
+        HP.InnerEq: 1
+        ->NotEqual
+        _: HP.WMode
+        compare (_ = 0) goto_true Step
+        $index: HQ.O
+        $base: HP.SrcAdr
+        _: $pBase[$index]
+        call PutChar(_, work)
+
+        ->Step
+        $index: HQ.O
+        $index++
+        HQ.O: $index
+        goto Next↑
+
+    ->Word
+        $base: HP.MaskAdr
+        $pBase +: $index
+        prepare $base
+        call WordLen(_, keep base, focus counter)
+        HQ.Q: $counter
+        $index: HQ.O
+        $base: HP.MaskAdr
+        $pBase +: $index
+        prepare $base, $counter
+        call RegLookup(_, keep base, keep counter, focus value, temp, work, index, slot, admin)
+        _: HP.WMode
+        compare (_ != 0) goto_true Rename
+
+        // scan: remember the register
+        compare ($value = 255) goto_true Skip
+        $work: 1
+        $work <<: $value
+        $unit: HP.Inner
+        $unit |: $work
+        HP.Inner: $unit
+        goto Skip
+
+        ->Rename
+        compare ($value = 255) goto_true CopyIt
+        $unit: HMap[$value]
+        compare ($unit = 255) goto_true CopyIt
+        $work: $unit
+        $value: 0
+        prepare $work, $value
+        call PutReg(_, keep work, keep value, base, index, counter, slot)
+        goto Skip
+
+        ->CopyIt
+        $index: HQ.O
+        $base: HP.SrcAdr
+        $base +: $index
+        $work: HQ.Q
+        prepare $base, $work
+        call PutN(_, keep base, keep work, index, counter)
+
+        ->Skip
+        $index: HQ.O
+        $counter: HQ.Q
+        $index +: $counter
+        HQ.O: $index
+        // rename: "register change_to register" becomes the new register only
+        _: HP.WMode
+        compare (_ = 0) goto_true Next↑
+        $base: HP.MaskAdr
+        prepare $base, $index
+        call SkipBlank(_, keep base, focus index)
+        $base: HP.MaskAdr
+        $base +: $index
+        prepare $base
+        call WordLen(_, keep base, focus counter)
+        compare ($counter != 9) goto_true Next↑
+        $pTemp: HKwChange
+        $work: 9
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag not_carry Next↑
+        $index +: 9
+        $base: HP.MaskAdr
+        prepare $base, $index
+        call SkipBlank(_, keep base, focus index)
+        $base: HP.MaskAdr
+        $base +: $index
+        prepare $base
+        call WordLen(_, keep base, focus counter)
+        $index +: $counter
+        HQ.O: $index
+        goto Next↑
+
+    ->Done
+}
+
+// Walk: goes over HCal from HP.WS to HP.WE with the mask at HP.MaskAdr.
+// HP.WMode = 0 (scan): HP.Used = registers named in the text ($reg, $pReg, hardware names), HP.Inner = registers in the
+//   lists of calls, HP.Forb / HP.ForbLen = first word that uses registers silently (asm: HP.WAsm = 1; inline) 
+//   HP.Alias = a lone @Name.
+// HP.WMode = 1 (rename): writes the text to HCln; the registers of HMap are exchanged, the name of the method gets HSuf.
+private methode Walk(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    HQ.I: HP.WS
+    $pBase: HCal
+    HP.SrcAdr: $base
+
+    ->Next->
+        $index: HQ.I
+        $work: HP.WE
+        compare ($index >= $work) goto_true Done
+        $base: HP.MaskAdr
+        _: $pBase[$index]
+        compare (_ = 36) goto_true Dollar
+        call NameChar(_)
+        goto_flag carry Word
+
+    ->Single->
+        // one character that needs no look: copy it
+        _: HP.WMode
+        compare (_ = 0) goto_true Step1
+        $index: HQ.I
+        _: HCal[$index]
+        call PutChar(_, work)
+
+        ->Step1
+        $index: HQ.I
+        $index++
+        HQ.I: $index
+        goto Next↑
+
+    // ---- $reg or $pReg ----
+    ->Dollar
+        $index: HQ.I
+        $slot: $index + 1
+        $base: HP.MaskAdr
+        $base +: $slot
+        prepare $base
+        call WordLen(_, keep base, focus counter)
+        HQ.J: $counter
+        compare ($counter = 0) goto_true Single
+        $index: HQ.I
+        $slot: $index + 1
+        $base: HP.MaskAdr
+        $base +: $slot
+        $counter: HQ.J
+        prepare $base, $counter
+        call DollarReg(_, base, counter, focus value, focus unit, temp, work, index, slot, admin)
+        HQ.K: $value
+        HQ.L: $unit
+        compare ($value = 255) goto_true Single
+        _: HP.WMode
+        compare (_ != 0) goto_true DollarRename
+
+        // scan: the register is used
+        $work: 1
+        $work <<: $value
+        $unit: HP.Used
+        $unit |: $work
+        HP.Used: $unit
+        goto Single
+
+        ->DollarRename
+        $value: HQ.K
+        $unit: HMap[$value]
+        compare ($unit = 255) goto_true Single
+        _: 36
+        call PutChar(_, work)
+        $work: HMap[HQ.K]
+        $value: HQ.L
+        prepare $work, $value
+        call PutReg(_, keep work, keep value, base, index, counter, slot)
+        // the '$' and the word are done
+        $index: HQ.I
+        $counter: HQ.J
+        $index +: $counter
+        $index++
+        HQ.I: $index
+        goto Next↑
+
+    // ---- a word ----
+    ->Word
+        $index: HQ.I
+        $base: HP.MaskAdr
+        $base +: $index
+        prepare $base
+        call WordLen(_, keep base, focus counter)
+        HQ.J: $counter
+
+        // behind '.', '$' or '@': part of a name, copy it
+        $index: HQ.I
+        $work: HP.WS
+        compare ($index <= $work) goto_true NoPrev
+        $slot: $index - 1
+        $base: HP.MaskAdr
+        _: $pBase[$slot]
+        compare (_ = 46) goto_true CopyWord
+        compare (_ = 36) goto_true CopyWord
+        compare (_ != 64) goto_true NoPrev
+
+        // behind '@': a label (a name character before the '@') or an alias (nothing before it)
+        compare ($slot = 0) goto_true IsAlias
+        $slot--
+        _: $pBase[$slot]
+        call NameChar(_)
+        goto_flag carry CopyWord
+
+        ->IsAlias
+        HP.Alias: 1
+        goto CopyWord
+
+        ->NoPrev
+        // keywords: call, methode, inline
+        $index: HQ.I
+        $base: HP.MaskAdr
+        $base +: $index
+        $counter: HQ.J
+        $pTemp: HKwCall
+        $work: 4
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag carry IsCall
+
+        $index: HQ.I
+        $base: HP.MaskAdr
+        $base +: $index
+        $counter: HQ.J
+        $pTemp: HKwMethode
+        $work: 7
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag carry IsMeth
+
+        $index: HQ.I
+        $base: HP.MaskAdr
+        $base +: $index
+        $counter: HQ.J
+        $pTemp: HKwInline
+        $work: 6
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag not_carry NotInline
+        _: HP.WMode
+        compare (_ != 0) goto_true CopyWord
+        $value: 2047
+        $base: HQ.I
+        $counter: HQ.J
+        prepare $value, $base, $counter
+        call SilentAdd(=)
+        goto CopyWord
+
+        ->NotInline
+        // hardware register name
+        $index: HQ.I
+        $base: HP.MaskAdr
+        $base +: $index
+        $counter: HQ.J
+        prepare $base, $counter
+        call HwLookup(_, keep base, keep counter, focus value, temp, work, index, slot, admin)
+        compare ($value != 255) goto_true IsHw
+
+        // asm: a word that uses registers silently
+        _: HP.WAsm
+        compare (_ = 0) goto_true CopyWord
+        _: HP.WMode
+        compare (_ != 0) goto_true CopyWord
+        $index: HQ.I
+        $base: HP.MaskAdr
+        $base +: $index
+        $counter: HQ.J
+        prepare $base, $counter
+        call FoLookup(_, keep base, keep counter, focus value, temp, work, index, slot, admin)
+        goto_flag not_carry CopyWord
+        $base: HQ.I
+        $counter: HQ.J
+        prepare $value, $base, $counter
+        call SilentAdd(=)
+
+    ->CopyWord->
+        _: HP.WMode
+        compare (_ = 0) goto_true WordNext
+        $index: HQ.I
+        $pBase: HCal[$index]
+        $work: HQ.J
+        prepare $base, $work
+        call PutN(_, keep base, keep work, index, counter)
+
+        ->WordNext->
+        $index: HQ.I
+        $counter: HQ.J
+        $index +: $counter
+        HQ.I: $index
+        goto Next↑
+
+    // ---- hardware name: value = register * 4 + width ----
+    ->IsHw
+        HQ.K: $value
+        $work: $value >> 2
+        HQ.L: $work                                     // register
+        _: HP.WMode
+        compare (_ != 0) goto_true HwRename
+        $unit: 1
+        $unit <<: $work
+        $work: HP.Used
+        $work |: $unit
+        HP.Used: $work
+        goto CopyWord
+
+        ->HwRename
+        $work: HQ.L
+        $unit: HMap[$work]
+        compare ($unit = 255) goto_true CopyWord
+        // token of the new register with the same width
+        $value: HQ.K
+        $value &: 3
+        $slot: $unit << 2
+        $slot +: $value
+        $value: HHwPos[$slot]
+        $pBase: HHwStr[$value]
+        $work: HHwLn[$slot]
+        prepare $base, $work
+        call PutN(_, keep base, keep work, index, counter)
+        goto WordNext↑
+
+    // ---- call Name(list) and methode Name(list) ----
+    ->IsMeth
+        HQ.M: 1
+        goto AfterKeyword
+
+    ->IsCall
+        HQ.M: 0
+
+    ->AfterKeyword
+        // positions: keyword at HQ.I; name; list
+        $index: HQ.I
+        $counter: HQ.J
+        $index +: $counter
+        $base: HP.MaskAdr
+        prepare $base, $index
+        call SkipBlank(_, keep base, focus index)
+        HQ.N: $index                                    // start of the name
+        ->NameEnd->
+            $base: HP.MaskAdr
+            _: $pBase[$index]
+            compare (_ = 46) goto_true NameStep
+            call NameChar(_)
+            goto_flag not_carry NameDone
+
+            ->NameStep
+            $index++
+            goto NameEnd↑
+
+        ->NameDone
+        HQ.R: $index                                    // end of the name
+        $base: HP.MaskAdr
+        prepare $base, $index
+        call SkipBlank(_, keep base, focus index)
+        _: HP.WAsm
+        compare (_ != 0) goto_true CheckBracket
+        $index: HQ.R
+        ->CheckBracket
+        $base: HP.MaskAdr
+        _: $pBase[$index]
+        compare (_ != 40) goto_true NoBrackets
+
+        // the list: from index + 1 to the closing bracket
+        $index++
+        HQ.S: $index
+        ->ListClose->
+            $base: HP.MaskAdr
+            _: $pBase[$index]
+            compare (_ = 41) goto_true ListClosed
+            compare (_ = 0) goto_true ListClosed
+            $index++
+            goto ListClose↑
+
+        ->ListClosed
+        HQ.T: $index                                    // the closing bracket
+
+        // rename mode: write "call Name" or "methode Name" (+ suffix for the method), then the list
+        _: HP.WMode
+        compare (_ = 0) goto_true ScanList
+        $index: HQ.I
+        $pBase: HCal[$index]
+        $work: HQ.R
+        $work -: $index
+        prepare $base, $work
+        call PutN(_, keep base, keep work, index, counter)
+        _: HQ.M
+        compare (_ = 0) goto_true InnerCall
+        $pBase: HSuf
+        $work: HP.SufLen
+        prepare $base, $work
+        call PutN(_, keep base, keep work, index, counter)
+        goto NoSuffix
+
+        ->InnerCall
+        // a call inside the body: when its list names registers that move, the called method gets an instance too
+        call InnerSuffix(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+        ->NoSuffix
+        // the text between the name and the list (blanks and the bracket)
+        $index: HQ.R
+        $pBase: HCal[$index]
+        $work: HQ.S
+        $work -: $index
+        prepare $base, $work
+        call PutN(_, keep base, keep work, index, counter)
+
+        ->ScanList
+        // the header list of a method does not count as a call list
+        _: HQ.M
+        compare (_ != 0) goto_true HeaderList
+        $index: HQ.S
+        $work: HQ.T
+        prepare $index, $work
+        call ListWords(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        goto ListDone
+
+        ->HeaderList
+        _: HP.WMode
+        compare (_ = 0) goto_true ListDone
+        $index: HQ.S
+        $work: HQ.T
+        prepare $index, $work
+        call ListWords(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+        ->ListDone
+        // continue at the closing bracket (the main loop copies it)
+        $index: HQ.T
+        HQ.I: $index
+        goto Next↑
+
+        ->NoBrackets
+        // "call Name" without a list (asm: not renamed anyway), "methode Name{": copy up to the end of the name
+        _: HP.WMode
+        compare (_ = 0) goto_true NoBrStep
+        $index: HQ.I
+        $pBase: HCal[$index]
+        $work: HQ.R
+        $work -: $index
+        prepare $base, $work
+        call PutN(_, keep base, keep work, index, counter)
+        _: HQ.M
+        compare (_ = 0) goto_true NoBrStep
+        $pBase: HSuf
+        $work: HP.SufLen
+        prepare $base, $work
+        call PutN(_, keep base, keep work, index, counter)
+
+        ->NoBrStep
+        // asm: "call Name" without a list - the called method may change any register
+        _: HQ.M
+        compare (_ != 0) goto_true NoBrDone
+        _: HP.WAsm
+        compare (_ = 0) goto_true NoBrDone
+        _: HP.WMode
+        compare (_ != 0) goto_true NoBrDone
+        $value: 2047
+        $base: HQ.I
+        $counter: 4
+        prepare $value, $base, $counter
+        call SilentAdd(=)
+        ->NoBrDone
+        $index: HQ.R
+        HQ.I: $index
+        goto Next↑
+
+    ->Done
+}
+
+// AddEdit: start = first position, end = position behind the replaced text (both in HSrc), the replacement text is
+// HCln[0 .. HP.ClnLen). Notes the edit; the text goes to HRep.
+prepare $index@Start, $work@End
+private methode AddEdit(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $slot: HP.EditCount
+    compare ($slot >= HE_MAX) goto_true TooMany
+    $counter: HP.RepLen
+    $unit: HP.ClnLen
+    $value: $counter + $unit
+    compare ($value >= HRP_SIZE) goto_true TooMany
+    HEStart[$slot]: $index
+    HEEnd[$slot]: $work
+    HEOff[$slot]: $counter
+    HELen[$slot]: $unit
+    // copy the replacement text
+    $temp: 0
+    ->Copy->
+        compare ($temp >= $unit) goto_true Copied
+        _: HCln[$temp]
+        $value: $counter + $temp
+        HRep[$value]: _
+        $temp++
+        goto Copy↑
+    ->Copied
+    $counter +: $unit
+    HP.RepLen: $counter
+    $slot++
+    HP.EditCount: $slot
+    return
+
+    ->TooMany
+        $pItem: HMsgMany
+        $pAdmin: HHintMany
+        $peta: 0
+        prepare $item, $admin, $peta
+        call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+}
+
+// ApplyEdits: sorts the edits by position and writes HSrc with the edits to HOut. HP.Len = length of the result.
+private methode ApplyEdits(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    // insertion sort by start position
+    $index: 1
+    ->Outer->
+        $work: HP.EditCount
+        compare ($index >= $work) goto_true Sorted
+        $slot: $index
+        ->Inner->
+            compare ($slot = 0) goto_true InnerEnd
+            $unit: $slot - 1
+            $counter: HEStart[$slot]
+            $value: HEStart[$unit]
+            compare ($value <= $counter) goto_true InnerEnd
+            // swap entries slot and slot - 1
+            HEStart[$slot]: $value
+            HEStart[$unit]: $counter
+            $counter: HEEnd[$slot]
+            $value: HEEnd[$unit]
+            HEEnd[$slot]: $value
+            HEEnd[$unit]: $counter
+            $counter: HEOff[$slot]
+            $value: HEOff[$unit]
+            HEOff[$slot]: $value
+            HEOff[$unit]: $counter
+            $counter: HELen[$slot]
+            $value: HELen[$unit]
+            HELen[$slot]: $value
+            HELen[$unit]: $counter
+            $slot--
+            goto Inner↑
+        ->InnerEnd
+        $index++
+        goto Outer↑
+
+    ->Sorted
+    $index: 0                                           // read position in HSrc
+    $counter: 0                                         // write position in HOut
+    $slot: 0                                            // edit number
+
+    ->Next->
+        $work: HP.EditCount
+        compare ($slot >= $work) goto_true Tail
+        $work: HEStart[$slot]
+
+        // text before the edit
+        ->Before->
+            compare ($index >= $work) goto_true Replace
+            _: HSrc[$index]
+            HOut[$counter]: _
+            $counter++
+            $index++
+            goto Before↑
+
+        ->Replace
+        $temp: 0
+        $unit: HELen[$slot]
+        $value: HEOff[$slot]
+        loop ($temp < $unit){
+            $item: $value + $temp
+            _: HRep[$item]
+            HOut[$counter]: _
+            $counter++
+            $temp++
+        }
+        $index: HEEnd[$slot]
+        $slot++
+        goto Next↑
+
+    ->Tail
+        $work: HP.SrcLen
+        ->TailLoop->
+            compare ($index >= $work) goto_true Done
+            _: HSrc[$index]
+            HOut[$counter]: _
+            $counter++
+            $index++
+            goto TailLoop↑
+
+    ->Done
+        HOut[$counter]: 0
+        HP.Len: $counter
+}
+
+// StoreFile: file = $index, text = the buffer at $base with $counter bytes; $slot = 1: the text replaces the file when it is read.
+prepare $index@File, $base@Text, $counter@Len, $slot@Override
+private methode StoreFile(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $work: HP.StoreUsed
+    $value: $work + $counter
+    $value +: 2
+    compare ($value >= HS_SIZE) goto_true TooMany
+    HFOff[$index]: $work
+    HFLen[$index]: $counter
+    HFOver[$index]: $slot
+    $slot: 0
+    ->Copy->
+        compare ($slot >= $counter) goto_true Copied
+        _: $pBase[$slot]
+        $unit: $work + $slot
+        HStore[$unit]: _
+        $slot++
+        goto Copy↑
+    ->Copied
+    $unit: $work + $counter
+    HStore[$unit]: 0
+    $unit++
+    HP.StoreUsed: $unit
+    return
+
+    ->TooMany
+        $pItem: HMsgMany
+        $pAdmin: HHintMany
+        $peta: 0
+        prepare $item, $admin, $peta
+        call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+}
+
+// RegNameBuf: work = register number. Copies its name to HWordBuf (0 at the end), for messages.
+prepare $work@Register
+private methode RegNameBuf(_, base, keep work, index, counter, slot){
+    $slot: HRegOff[$work]
+    $counter: HRegLen[$work]
+    $index: 0
+    ->Next->
+        compare ($index >= $counter) goto_true Done
+        $pBase: HRegStr
+        $pBase +: $slot
+        _: $pBase[$index]
+        HWordBuf[$index]: _
+        $index++
+        goto Next↑
+    ->Done
+        HWordBuf[$index]: 0
+}
+
+// SufAdd: base = text, work = length. Appends it to HSuf.
+prepare $base@Text, $work@Length
+private methode SufAdd(_, keep base, keep work, index, counter){
+    $counter: HP.SufLen
+    $index: 0
+    ->Next->
+        compare ($index >= $work) goto_true Done
+        _: $pBase[$index]
+        HSuf[$counter]: _
+        $counter++
+        $index++
+        goto Next↑
+    ->Done
+        HSuf[$counter]: 0
+        HP.SufLen: $counter
+}
+
+// LoadCallee: work = file number. Puts the text of that file into HCal (and the two masks) unless it is there already.
+// Carry = the text is there.
+prepare $work@File
+private methode LoadCallee(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    HQ.F: $work
+    _: HP.CalFile
+    compare (_ = $work) goto_true Ready
+
+    $index: HQ.F
+    compare ($index = HP.CallerFile) goto_true FromCaller
+    _: HFLen[$index]
+    compare (_ < 2_147_483_647) goto_true FromStore
+
+    // from the disk
+    $slot: $index
+    $slot <<: 7
+    $pItem: HFPath[$slot]
+    prepare $item
+    call LoadFile(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    goto_flag not_carry Missing
+    $index: 0
+    $work: HP.Len
+    ->DiskCopy->
+        compare ($index > $work) goto_true Copied
+        _: IO.Source[$index]
+        HCal[$index]: _
+        $index++
+        goto DiskCopy↑
+
+    ->FromCaller
+        $work: HP.SrcLen
+        $index: 0
+        ->CallerCopy->
+            compare ($index > $work) goto_true Copied
+            _: HSrc[$index]
+            HCal[$index]: _
+            $index++
+            goto CallerCopy↑
+
+    ->FromStore
+        $work: HFLen[$index]
+        $slot: HFOff[$index]
+        $index: 0
+        ->StoreCopy->
+            compare ($index > $work) goto_true Copied
+            $unit: $slot + $index
+            _: HStore[$unit]
+            HCal[$index]: _
+            $index++
+            goto StoreCopy↑
+
+    ->Copied
+    HP.CalLen: $work
+    $pBase: HCal
+    $pTemp: HCMk
+    $value: 0
+    prepare $base, $temp, $work, $value
+    call Mask(_, keep base, keep temp, keep work, index, counter, slot, keep value, unit)
+    $pBase: HCal
+    $pTemp: HCMa
+    $work: HP.CalLen
+    $value: 1
+    prepare $base, $temp, $work, $value
+    call Mask(_, keep base, keep temp, keep work, index, counter, slot, keep value, unit)
+    $index: HP.CalLen
+    HCMk[$index]: 0
+    HCMa[$index]: 0
+    $work: HQ.F
+    HP.CalFile: $work
+
+    ->Ready
+        set_carry
+        return
+
+    ->Missing
+        unset_carry
+}
+
+// BuildInstance: the callee is named in HWanted / HP.WLen, its file is HC.FIdx. HC.Expl = 1: the pairs are in HMapX
+// (HC.Need = their sources), else HC.Held decides. Makes the instance when it is not there yet. HC.Built = 1 when the instance
+// exists; 0 when there is nothing to do (method not found, nothing of the held registers is changed).
+private methode BuildInstance(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    HC.Built: 0
+    $work: HC.FIdx
+    prepare $work
+    call LoadCallee(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    goto_flag not_carry Skip
+
+    // 3. the method
+    call FindMethod(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    goto_flag not_carry Skip
+    call ParseList(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    // 4. change_to written by the programmer (HC.Need and HMapX are set by the caller): the registers must be in the list
+    _: HC.Expl
+    compare (_ = 0) goto_true AutoNeed
+    $work: HC.Need
+    $unit: HM.Listed
+    $unit &: $work
+    compare ($unit = $work) goto_true Entries
+    $pItem: HMsgNotIn
+    $pAdmin: HHintNotIn
+    $peta: 0
+    HQ.R: HC.CS
+    prepare $item, $admin, $peta
+    call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    // 4. which held registers does the method change?
+    ->AutoNeed
+    HC.Need: 0
+    $index: 0
+    ->Entry->
+        $work: HM.LCount
+        compare ($index >= $work) goto_true Entries
+        $slot: HLReg[$index]
+        compare ($slot = 255) goto_true EntryNext
+        $work: 1
+        $work <<: $slot
+        $unit: HC.Held
+        $unit &: $work
+        compare ($unit = 0) goto_true EntryNext
+        _: HLKind[$index]
+        compare (_ = 1) goto_true EntryNext             // keep: the method gives it back unchanged
+        compare (_ = 2) goto_true FocusHeld
+        $unit: HC.Need
+        $unit |: $work
+        HC.Need: $unit
+
+        ->EntryNext
+        $index++
+        goto Entry↑
+
+    ->FocusHeld
+        $work: $slot
+        prepare $work
+        call RegNameBuf(_, base, keep work, index, counter, slot)
+        $pItem: HMsgFocus
+        $pAdmin: HHintFocus
+        $pPeta: HWordBuf
+        HQ.R: HC.CS
+        prepare $item, $admin, $peta
+        call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->Entries
+    _: HC.Need
+    compare (_ = 0) goto_true Skip
+
+    // 5. scan the body: registers used, silent register use or an alias inside
+    HP.Used: 0
+    HP.Inner: 0
+    HP.Silent: 0
+    HP.InnerEq: 0
+    HP.Forb: -1
+    HP.ForbLen: 0
+    HP.Alias: 0
+    HP.WMode: 0
+    $work: HM.Start
+    HP.WS: $work
+    $work: HM.End
+    HP.WE: $work
+    _: HM.IsAsm
+    HP.WAsm: _
+    $pBase: HCMk
+    compare (_ = 0) goto_true MaskSet
+    $pBase: HCMa
+    ->MaskSet
+    HP.MaskAdr: $base
+    call Walk(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    _: HP.Alias
+    compare (_ = 0) goto_true NoAlias
+    $pItem: HMsgLabel
+    $pAdmin: HHintLabel
+    $peta: 0
+    HQ.R: HC.CS
+    prepare $item, $admin, $peta
+    call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->NoAlias
+    $work: HP.Forb
+    compare ($work = -1) goto_true NoForb
+    // the word that is the reason, as text for the message
+    $slot: HP.ForbLen
+    $index: 0
+    ->ForbCopy->
+        compare ($index >= $slot) goto_true ForbCopied
+        compare ($index >= 30) goto_true ForbCopied
+        $unit: $work + $index
+        _: HCal[$unit]
+        HWordBuf[$index]: _
+        $index++
+        goto ForbCopy↑
+    ->ForbCopied
+    HWordBuf[$index]: 0
+    $pItem: HMsgAsm
+    $pAdmin: HHintAsm
+    $pPeta: HWordBuf
+    HQ.R: HC.CS
+    prepare $item, $admin, $peta
+    call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->NoForb
+    // an inner call with (=) has a list that is not known here: the registers to move cannot be followed into it
+    _: HP.InnerEq
+    compare (_ = 0) goto_true NoInner
+    $index: 0
+    ->InnerFind->
+        $work: 1
+        $work <<: $index
+        $unit: HC.Need
+        $unit &: $work
+        compare ($unit != 0) goto_true InnerHit
+        $index++
+        compare ($index < 11) goto_true InnerFind↑
+        goto NoInner
+    ->InnerHit
+        $work: $index
+        prepare $work
+        call RegNameBuf(_, base, keep work, index, counter, slot)
+        $pItem: HMsgInner
+        $pAdmin: HHintInner
+        $pPeta: HWordBuf
+        HQ.R: HC.CS
+        prepare $item, $admin, $peta
+        call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->NoInner
+    _: HC.Expl
+    compare (_ != 0) goto_true ExplMap
+
+    // a register that moves must not be used silently (syscall, rep, call, ...)
+    $work: HP.Silent
+    $unit: HC.Need
+    $unit &: $work
+    compare ($unit = 0) goto_true NoSilentNeed
+    HQ.A: $unit
+    call FailSilent(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    ->NoSilentNeed
+
+    // 6. choose the new registers: the first free ones in the fixed order
+    $index: 0
+    ->MapClear->
+        HMap[$index]: 255
+        $index++
+        compare ($index < 11) goto_true MapClear↑
+    $unit: HC.Held
+    $work: HM.Listed
+    $unit |: $work
+    $work: HP.Used
+    $unit |: $work
+    $work: HP.Inner
+    $unit |: $work
+    $work: HP.Silent
+    $unit |: $work
+    HQ.A: $unit                                         // registers that are not free
+    HP.SufLen: 0
+    HSuf[0]: 0
+    $index: 0
+    ->Pick->
+        $work: 1
+        $work <<: $index
+        $unit: HC.Need
+        $unit &: $work
+        compare ($unit = 0) goto_true PickNext
+        // the first free register
+        $slot: 0
+        ->Free->
+            compare ($slot >= 11) goto_true NoFree
+            $work: 1
+            $work <<: $slot
+            $unit: HQ.A
+            $unit &: $work
+            compare ($unit = 0) goto_true FreeFound
+            $slot++
+            goto Free↑
+
+        ->FreeFound
+        $unit: HQ.A
+        $unit |: $work
+        HQ.A: $unit
+        HMap[$index]: $slot
+        HQ.B: $index
+        HQ.C: $slot
+        // suffix: __old_new
+        $pBase: "__"
+        $work: 2
+        prepare $base, $work
+        call SufAdd(_, keep base, keep work, index, counter)
+        $index: HQ.B
+        $slot: HShOff[$index]
+        $pBase: HShStr[$slot]
+        $work: HShLen[$index]
+        prepare $base, $work
+        call SufAdd(_, keep base, keep work, index, counter)
+        $pBase: "_"
+        $work: 1
+        prepare $base, $work
+        call SufAdd(_, keep base, keep work, index, counter)
+        $index: HQ.C
+        $slot: HShOff[$index]
+        $pBase: HShStr[$slot]
+        $work: HShLen[$index]
+        prepare $base, $work
+        call SufAdd(_, keep base, keep work, index, counter)
+        $index: HQ.B
+
+        ->PickNext
+        $index++
+        compare ($index < 11) goto_true Pick↑
+        goto Picked
+
+    ->NoFree
+        $pItem: HMsgFree
+        $pAdmin: HHintFree
+        $peta: 0
+        HQ.R: HC.CS
+        prepare $item, $admin, $peta
+        call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->ExplMap
+    call MapExplicit(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->Picked
+    // 7. the instance: new, or there already?
+    call MakeInstance(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    HC.Built: 1
+
+    ->Skip
+}
+
+// ProcessCall: one call with change_to. HC.NS/NE = the name, HC.LS/LE = inside the brackets, HC.CS = the word "call",
+// HC.Held = bit mask of the held registers (all in HSrc / HMsk). Makes an instance when the method changes a held register
+// and rewrites the call.
+private methode ProcessCall(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    // 1. split the name at the last '.'
+    $index: HC.NE
+    $slot: HC.NS
+    HC.Dot: 0
+    ->FindDot->
+        compare ($index <= $slot) goto_true NoDot
+        $index--
+        _: HSrc[$index]
+        compare (_ != 46) goto_true FindDot↑
+        $index++
+        HC.Dot: $index
+        goto Split
+    ->NoDot
+        HC.Dot: 0
+
+    ->Split
+    $slot: HC.NS
+    _: HC.Dot
+    compare (_ = 0) goto_true NameOnly
+    $slot: HC.Dot
+    ->NameOnly
+    HC.MS: $slot
+    $work: HC.NE
+    $work -: $slot
+    HC.ML: $work
+    compare ($work >= 60) goto_true Skip
+    HP.WLen: $work
+    $index: 0
+    loop ($index < $work){
+        $unit: $slot + $index
+        _: HSrc[$unit]
+        HWanted[$index]: _
+        $index++
+    }
+    HWanted[$index]: 0
+
+    // 2. the file of the callee
+    $index: HP.CallerFile
+    HC.FIdx: $index
+    _: HC.Dot
+    compare (_ = 0) goto_true HaveFile
+    // module name before the dot: look it up in the module table
+    $work: HC.Dot
+    $work -: HC.NS
+    $work--
+    HQ.G: $work                                       // length of the module name
+    $index: 0
+    ->ModNext->
+        compare ($index >= HP.ModCount) goto_true Skip       // unknown module: the call stays as it is
+        $slot: $index
+        $slot <<: 5
+        $pBase: HModName[$slot]
+        $pTemp: HSrc[HC.NS]
+        $work: HQ.G
+        HQ.H: $index
+        prepare $base, $temp, $work
+        call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        $index: HQ.H
+        goto_flag not_carry ModStep
+        // the names are equal up to the shorter one: the module name must end here
+        $slot: $index
+        $slot <<: 5
+        $unit: HQ.G
+        $slot +: $unit
+        _: HModName[$slot]
+        compare (_ = 0) goto_true ModFound
+
+        ->ModStep
+        $index++
+        goto ModNext↑
+
+    ->ModFound
+        $slot: $index
+        $slot <<: 7
+        $pItem: HModPath[$slot]
+        prepare $item
+        call FileIndex(_, base, temp, work, index, counter, slot, focus value, unit, item, admin, peta)
+        HC.FIdx: $value
+
+    ->HaveFile
+    // change_to written by the programmer
+    _: HC.Expl
+    compare (_ = 0) goto_true NoParse
+    call ParseChange(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    ->NoParse
+    call BuildInstance(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    _: HC.Built
+    compare (_ = 0) goto_true Skip
+
+    // 8. rewrite the call: name, list, prepare
+    HP.ClnLen: 0
+    $pBase: HSuf
+    $work: HP.SufLen
+    prepare $base, $work
+    call PutN(_, keep base, keep work, index, counter)
+    $index: HC.NE
+    $work: HC.NE
+    prepare $index, $work
+    call AddEdit(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    call RewriteList(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    // change_to: the programmer wrote the prepare with the new names already
+    _: HC.Expl
+    compare (_ != 0) goto_true Skip
+    call RewritePrepare(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->Skip
+}
+
+// HasChange: HC.LS .. HC.LE is the list of the call. HC.Expl = 1 when the list has the word change_to.
+private methode HasChange(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    HC.Expl: 0
+    $index: HC.LS
+
+    ->Next->
+        $pBase: HMsk
+        prepare $base, $index
+        call NextWord(_, keep base, focus index, focus counter, slot)
+        compare ($counter = 0) goto_true Done
+        $work: HC.LE
+        compare ($index >= $work) goto_true Done
+        compare ($counter != 9) goto_true Step
+        $pBase: HMsk[$index]
+        $pTemp: HKwChange
+        $work: 9
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag carry Yes
+
+        ->Step
+        $index +: $counter
+        goto Next↑
+
+    ->Yes
+        HC.Expl: 1
+
+    ->Done
+}
+
+// ParseChange: the pairs "register change_to register" of the call list -> HMapX (source -> target), HC.Need = the sources.
+private methode ParseChange(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $index: 0
+    ->Clear->
+        HMapX[$index]: 255
+        $index++
+        compare ($index < 11) goto_true Clear↑
+    HC.Need: 0
+    HY.Prev: 255
+    HY.I: HC.LS
+
+    ->Next->
+        $pBase: HMsk
+        $index: HY.I
+        prepare $base, $index
+        call NextWord(_, keep base, focus index, focus counter, slot)
+        compare ($counter = 0) goto_true Done
+        $work: HC.LE
+        compare ($index >= $work) goto_true Done
+        HY.I: $index
+        HY.W: $counter
+        compare ($counter != 9) goto_true NotChange
+        $pBase: HMsk[$index]
+        $pTemp: HKwChange
+        $work: 9
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag carry IsChange
+
+        ->NotChange
+        $index: HY.I
+        $counter: HY.W
+        $pBase: HMsk[$index]
+        prepare $base, $counter
+        call RegLookup(_, keep base, keep counter, focus value, temp, work, index, slot, admin)
+        HY.Prev: $value
+        $index: HY.I
+        $counter: HY.W
+        $index +: $counter
+        HY.I: $index
+        goto Next↑
+
+    ->IsChange
+        $index: HY.I
+        $index +: 9
+        $pBase: HMsk
+        prepare $base, $index
+        call SkipBlank(_, keep base, focus index)
+        HY.I: $index
+        $pBase: HMsk[$index]
+        prepare $base
+        call WordLen(_, keep base, focus counter)
+        compare ($counter = 0) goto_true BadSyntax
+        HY.W: $counter
+        prepare $base, $counter
+        call RegLookup(_, keep base, keep counter, focus value, temp, work, index, slot, admin)
+        compare ($value = 255) goto_true BadSyntax
+        $unit: HY.Prev
+        compare ($unit = 255) goto_true BadSyntax
+        compare ($value = $unit) goto_true BadSyntax
+        $work: HMapX[$unit]
+        compare ($work != 255) goto_true BadSyntax
+        HMapX[$unit]: $value
+        $work: 1
+        $work <<: $unit
+        $slot: HC.Need
+        $slot |: $work
+        HC.Need: $slot
+        HY.Prev: 255
+        $index: HY.I
+        $counter: HY.W
+        $index +: $counter
+        HY.I: $index
+        goto Next↑
+
+    ->BadSyntax
+        $pItem: HMsgChange
+        $pAdmin: HHintChange
+        $peta: 0
+        HQ.R: HC.CS
+        prepare $item, $admin, $peta
+        call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->Done
+}
+
+// FailSilent: HQ.A = registers that are used silently and that the call wants to move. Message with the first word that is the reason.
+private methode FailSilent(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $index: 0
+    ->Find->
+        $work: 1
+        $work <<: $index
+        $unit: HQ.A
+        $unit &: $work
+        compare ($unit != 0) goto_true Hit
+        $index++
+        compare ($index < 10) goto_true Find↑
+
+    ->Hit
+    $work: HSilPos[$index]
+    $slot: HSilLen[$index]
+    $index: 0
+    ->Copy->
+        compare ($index >= $slot) goto_true Copied
+        compare ($index >= 30) goto_true Copied
+        $unit: $work + $index
+        _: HCal[$unit]
+        HWordBuf[$index]: _
+        $index++
+        goto Copy↑
+    ->Copied
+    HWordBuf[$index]: 0
+    $pItem: HMsgAsm
+    $pAdmin: HHintAsm
+    $pPeta: HWordBuf
+    HQ.R: HC.CS
+    prepare $item, $admin, $peta
+    call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+}
+
+// MapExplicit: HMapX -> HMap. Checks: no two used registers end up in one register; no moved register (or target) is used silently.
+// Builds the suffix HSuf (__old_new for every pair).
+private methode MapExplicit(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $index: 0
+    ->Copy->
+        _: HMapX[$index]
+        HMap[$index]: _
+        $index++
+        compare ($index < 11) goto_true Copy↑
+
+    $unit: HM.Listed
+    $work: HP.Used
+    $unit |: $work
+    $work: HP.Inner
+    $unit |: $work
+    HQ.A: $unit                                         // used registers
+    HQ.B: 0                                             // their images
+    HQ.C: 0                                             // the registers that move and their targets
+    $index: 0
+
+    ->Img->
+        $work: 1
+        $work <<: $index
+        $unit: HQ.A
+        $unit &: $work
+        compare ($unit = 0) goto_true ImgNext
+        $slot: HMap[$index]
+        compare ($slot != 255) goto_true Mapped
+        $slot: $index
+        ->Mapped
+        $work: 1
+        $work <<: $slot
+        $unit: HQ.B
+        $unit &: $work
+        compare ($unit != 0) goto_true Collide
+        $unit: HQ.B
+        $unit |: $work
+        HQ.B: $unit
+
+        ->ImgNext
+        $index++
+        compare ($index < 11) goto_true Img↑
+        goto Silent
+
+    ->Collide
+        $work: $slot
+        prepare $work
+        call RegNameBuf(_, base, keep work, index, counter, slot)
+        $pItem: HMsgCollide
+        $pAdmin: HHintCollide
+        $pPeta: HWordBuf
+        HQ.R: HC.CS
+        prepare $item, $admin, $peta
+        call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->Silent
+    $index: 0
+    ->Moved->
+        $slot: HMap[$index]
+        compare ($slot = 255) goto_true MovedNext
+        $work: 1
+        $work <<: $index
+        $unit: HQ.C
+        $unit |: $work
+        $work: 1
+        $work <<: $slot
+        $unit |: $work
+        HQ.C: $unit
+        ->MovedNext
+        $index++
+        compare ($index < 11) goto_true Moved↑
+    $unit: HQ.C
+    $work: HP.Silent
+    $unit &: $work
+    compare ($unit = 0) goto_true NoSilent
+    HQ.A: $unit
+    call FailSilent(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->NoSilent
+    HP.SufLen: 0
+    HSuf[0]: 0
+    HQ.D: 0
+
+    ->Suf->
+        $index: HQ.D
+        compare ($index >= 11) goto_true Done
+        $slot: HMap[$index]
+        compare ($slot = 255) goto_true SufNext
+        HQ.B: $index
+        HQ.C: $slot
+        $pBase: "__"
+        $work: 2
+        prepare $base, $work
+        call SufAdd(_, keep base, keep work, index, counter)
+        $index: HQ.B
+        $slot: HShOff[$index]
+        $pBase: HShStr[$slot]
+        $work: HShLen[$index]
+        prepare $base, $work
+        call SufAdd(_, keep base, keep work, index, counter)
+        $pBase: "_"
+        $work: 1
+        prepare $base, $work
+        call SufAdd(_, keep base, keep work, index, counter)
+        $index: HQ.C
+        $slot: HShOff[$index]
+        $pBase: HShStr[$slot]
+        $work: HShLen[$index]
+        prepare $base, $work
+        call SufAdd(_, keep base, keep work, index, counter)
+
+        ->SufNext
+        $index: HQ.D
+        $index++
+        HQ.D: $index
+        goto Suf↑
+
+    ->Done
+}
+
+// SufAdd2: the same as SufAdd, for the suffix of an inner call (HSuf2).
+prepare $base@Text, $work@Length
+private methode SufAdd2(_, keep base, keep work, index, counter){
+    $counter: HP.Suf2Len
+    $index: 0
+    ->Next->
+        compare ($index >= $work) goto_true Done
+        _: $pBase[$index]
+        HSuf2[$counter]: _
+        $counter++
+        $index++
+        goto Next↑
+    ->Done
+        HSuf2[$counter]: 0
+        HP.Suf2Len: $counter
+}
+
+// ModFile: HY.Mp / HY.Ml = a module name (text, length). Result: carry = known, HY.Fi = the file number.
+private methode ModFile(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $index: 0
+    ->ModNext->
+        compare ($index >= HP.ModCount) goto_true NotFound
+        $slot: $index
+        $slot <<: 5
+        $pBase: HModName[$slot]
+        $temp: HY.Mp
+        $work: HY.Ml
+        HQ.H: $index
+        prepare $base, $temp, $work
+        call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        $index: HQ.H
+        goto_flag not_carry ModStep
+        $slot: $index
+        $slot <<: 5
+        $unit: HY.Ml
+        $slot +: $unit
+        _: HModName[$slot]
+        compare (_ = 0) goto_true ModFound
+
+        ->ModStep
+        $index++
+        goto ModNext↑
+
+    ->ModFound
+        $slot: $index
+        $slot <<: 7
+        $pItem: HModPath[$slot]
+        prepare $item
+        call FileIndex(_, base, temp, work, index, counter, slot, focus value, unit, item, admin, peta)
+        HY.Fi: $value
+        set_carry
+        return
+
+    ->NotFound
+        unset_carry
+}
+
+// InnerSuffix: Walk in rename mode, at "call Name(list)" inside the body that is copied. The registers of the list that the copy
+// moves (HMap) make the restricted map HRmap. When there are any: the name gets the suffix, the instance is queued (Drain).
+private methode InnerSuffix(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $index: 0
+    ->Clear->
+        HRmap[$index]: 255
+        $index++
+        compare ($index < 11) goto_true Clear↑
+    HY.Prev: 0
+    HY.I: HQ.S
+
+    ->Next->
+        $base: HP.MaskAdr
+        $index: HY.I
+        prepare $base, $index
+        call NextWord(_, keep base, focus index, focus counter, slot)
+        compare ($counter = 0) goto_true Scanned
+        $work: HQ.T
+        compare ($index >= $work) goto_true Scanned
+        HY.I: $index
+        HY.W: $counter
+        $base: HP.MaskAdr
+        $base +: $index
+        prepare $base, $counter
+        call RegLookup(_, keep base, keep counter, focus value, temp, work, index, slot, admin)
+        compare ($value = 255) goto_true Step
+        $unit: HMap[$value]
+        compare ($unit = 255) goto_true Step
+        HRmap[$value]: $unit
+        HY.Prev: 1
+        ->Step
+        $index: HY.I
+        $counter: HY.W
+        $index +: $counter
+        HY.I: $index
+        goto Next↑
+
+    ->Scanned
+    _: HY.Prev
+    compare (_ = 0) goto_true Done
+
+    // the name part (after the last '.') and the file of the called method
+    $index: HQ.R
+    $work: HQ.N
+    ->Dot->
+        compare ($index <= $work) goto_true NoDot
+        $index--
+        _: HCal[$index]
+        compare (_ != 46) goto_true Dot↑
+        $slot: $index - $work                          // length of the module name
+        HY.Ml: $slot
+        $pBase: HCal[$work]
+        HY.Mp: $base
+        $index++
+        HY.A: $index                                   // start of the name part
+        call ModFile(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        goto_flag not_carry Done                       // unknown module: the call stays as it is
+        goto HaveFile
+
+    ->NoDot
+        $work: HQ.N
+        HY.A: $work
+        HY.Fi: HC.FIdx
+
+    ->HaveFile
+    // the suffix
+    HP.Suf2Len: 0
+    HSuf2[0]: 0
+    HY.Dst: 0
+    ->Suf->
+        $index: HY.Dst
+        compare ($index >= 11) goto_true Built
+        $slot: HRmap[$index]
+        compare ($slot = 255) goto_true SufNext
+        HY.W: $slot
+        $pBase: "__"
+        $work: 2
+        prepare $base, $work
+        call SufAdd2(_, keep base, keep work, index, counter)
+        $index: HY.Dst
+        $slot: HShOff[$index]
+        $pBase: HShStr[$slot]
+        $work: HShLen[$index]
+        prepare $base, $work
+        call SufAdd2(_, keep base, keep work, index, counter)
+        $pBase: "_"
+        $work: 1
+        prepare $base, $work
+        call SufAdd2(_, keep base, keep work, index, counter)
+        $index: HY.W
+        $slot: HShOff[$index]
+        $pBase: HShStr[$slot]
+        $work: HShLen[$index]
+        prepare $base, $work
+        call SufAdd2(_, keep base, keep work, index, counter)
+
+        ->SufNext
+        $index: HY.Dst
+        $index++
+        HY.Dst: $index
+        goto Suf↑
+
+    ->Built
+    $pBase: HSuf2
+    $work: HP.Suf2Len
+    prepare $base, $work
+    call PutN(_, keep base, keep work, index, counter)
+
+    // queue: name, file, map
+    $slot: HP.QCnt
+    compare ($slot >= 64) goto_true TooMany
+    $slot <<: 6
+    $index: HY.A
+    $counter: 0
+    ->Name->
+        $work: HQ.R
+        compare ($index >= $work) goto_true Named
+        compare ($counter >= 60) goto_true Named
+        _: HCal[$index]
+        $unit: $slot + $counter
+        HQName[$unit]: _
+        $index++
+        $counter++
+        goto Name↑
+    ->Named
+    $unit: $slot + $counter
+    HQName[$unit]: 0
+    $slot: HP.QCnt
+    $unit: HY.Fi
+    HQFile[$slot]: $unit
+    $slot <<: 4
+    $index: 0
+    ->Map->
+        _: HRmap[$index]
+        $unit: $slot + $index
+        HQMap[$unit]: _
+        $index++
+        compare ($index < 11) goto_true Map↑
+    $slot: HP.QCnt
+    $slot++
+    HP.QCnt: $slot
+    return
+
+    ->TooMany
+        $pItem: HMsgMany
+        $pAdmin: HHintMany
+        $peta: 0
+        HQ.R: HC.CS
+        prepare $item, $admin, $peta
+        call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->Done
+}
+
+// Drain: makes the instances that were queued by InnerSuffix (the methods called inside moved methods), until the queue is empty.
+private methode Drain(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    ->Next->
+        $index: HP.QDone
+        $work: HP.QCnt
+        compare ($index >= $work) goto_true Done
+        $slot: $index
+        $slot <<: 6
+        $counter: 0
+        ->Name->
+            $unit: $slot + $counter
+            _: HQName[$unit]
+            HWanted[$counter]: _
+            compare (_ = 0) goto_true Named
+            $counter++
+            goto Name↑
+        ->Named
+        HP.WLen: $counter
+        $index: HP.QDone
+        $unit: HQFile[$index]
+        HC.FIdx: $unit
+        $slot: $index
+        $slot <<: 4
+        HC.Need: 0
+        $counter: 0
+        ->Map->
+            $unit: $slot + $counter
+            _: HQMap[$unit]
+            HMapX[$counter]: _
+            compare (_ = 255) goto_true MapNext
+            $work: 1
+            $work <<: $counter
+            $unit: HC.Need
+            $unit |: $work
+            HC.Need: $unit
+            ->MapNext
+            $counter++
+            compare ($counter < 11) goto_true Map↑
+        HC.Expl: 1
+        call BuildInstance(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        _: HC.Built
+        compare (_ != 0) goto_true Ok
+        $pItem: HMsgNoInnerStr
+        $pAdmin: HHintNoInnerStr
+        $pPeta: HWanted
+        HQ.R: HC.CS
+        prepare $item, $admin, $peta
+        call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        ->Ok
+        $index: HP.QDone
+        $index++
+        HP.QDone: $index
+        goto Next↑
+
+    ->Done
+}
+
+// MakeInstance: the instance of the method HWanted with the suffix HSuf: written once per module and name (HClStore).
+private methode MakeInstance(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    // key = name + suffix
+    $index: 0
+    $work: HP.WLen
+    loop ($index < $work){
+        _: HWanted[$index]
+        HKey[$index]: _
+        $index++
+    }
+    $counter: 0
+    $slot: HP.SufLen
+    loop ($counter < $slot){
+        _: HSuf[$counter]
+        $unit: $index + $counter
+        HKey[$unit]: _
+        $counter++
+    }
+    $unit: $index + $counter
+    HKey[$unit]: 0
+    compare ($unit >= 60) goto_true TooMany
+
+    // the name must stay within 31 characters
+    $work: HP.WLen
+    $slot: HP.SufLen
+    $work +: $slot
+    compare ($work > 31) goto_true NameLong
+
+    // there already?
+    $index: 0
+    ->Look->
+        compare ($index >= HP.InstCount) goto_true NewOne
+        $slot: HInstPath[$index]
+        $work: HC.FIdx
+        compare ($slot != $work) goto_true LookNext
+        $slot: $index
+        $slot <<: 6
+        $pBase: HInstName[$slot]
+        $pTemp: HKey
+        $work: 64
+        HQ.H: $index
+        prepare $base, $temp, $work
+        call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        $index: HQ.H
+        goto_flag carry Known
+
+        ->LookNext
+        $index++
+        goto Look↑
+
+    ->Known
+        return
+
+    ->NewOne
+        $slot: HP.InstCount
+        compare ($slot >= HI_MAX) goto_true TooMany
+        $work: HC.FIdx
+        HInstPath[$slot]: $work
+        $slot <<: 6
+        $pBase: HInstName[$slot]
+        $pTemp: HKey
+        $work: 64
+        prepare $base, $temp, $work
+        call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+        HP.InstCount++
+
+        // the note on the screen
+        $pBase: HNoteInst
+        prepare $base@Text
+        call Basic.Print(keep base, item, admin)
+        $pBase: HKey
+        prepare $base@Text
+        call Basic.Print(keep base, item, admin)
+        $base: 10
+        prepare $base@Char
+        call Basic.PrintChar(keep base, item, admin)
+
+        // the instance text
+        HP.ClnLen: 0
+        $work: HM.Start
+        HP.WS: $work
+        $work: HM.End
+        HP.WE: $work
+        _: HM.IsAsm
+        HP.WAsm: _
+        HP.WMode: 1
+        $pBase: HCMk
+        compare (_ = 0) goto_true MaskSet
+        $pBase: HCMa
+        ->MaskSet
+        HP.MaskAdr: $base
+        call Walk(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+        // append it to the clone store
+        $slot: HP.ClCount
+        compare ($slot >= HI_MAX) goto_true TooMany
+        $work: HC.FIdx
+        HCRFile[$slot]: $work
+        $work: HP.ClUsed
+        HCROff[$slot]: $work
+        $counter: HP.ClnLen
+        HCRLen[$slot]: $counter
+        $unit: $work + $counter
+        compare ($unit >= 1_990_000) goto_true TooMany
+        $index: 0
+        loop ($index < $counter){
+            _: HCln[$index]
+            $unit: $work + $index
+            HClStore[$unit]: _
+            $index++
+        }
+        $work +: $counter
+        HClStore[$work]: 10
+        $work++
+        HP.ClUsed: $work
+        $slot++
+        HP.ClCount: $slot
+        return
+
+    ->NameLong
+        $pItem: HMsgLong
+        $pAdmin: HHintLong
+        $peta: 0
+        HQ.R: HC.CS
+        prepare $item, $admin, $peta
+        call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->TooMany
+        $pItem: HMsgMany
+        $pAdmin: HHintMany
+        $peta: 0
+        HQ.R: HC.CS
+        prepare $item, $admin, $peta
+        call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+}
+
+// RewriteList: the list of the call, when it names registers: the held ones are exchanged. "(=)" stays.
+private methode RewriteList(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $index: HC.LS
+    $pBase: HMsk
+    prepare $base, $index
+    call SkipWs(_, keep base, focus index)
+    $work: HC.LE
+    compare ($index >= $work) goto_true Done
+    _: HSrc[$index]
+    compare (_ = 61) goto_true Done                     // '=' : the list of the declaration
+
+    HP.ClnLen: 0
+    HP.WMode: 1
+    $pBase: HMsk
+    HP.MaskAdr: $base
+    $pBase: HSrc
+    HP.SrcAdr: $base
+    $index: HC.LS
+    $work: HC.LE
+    prepare $index, $work
+    call ListWords(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    $index: HC.LS
+    $work: HC.LE
+    prepare $index, $work
+    call AddEdit(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->Done
+}
+
+// RewritePrepare: the prepare in front of the call (same line, or the line above): "$reg: value" entries of a held
+// register are written to the new register.
+private methode RewritePrepare(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    // start of the line of the call
+    $index: HC.CS
+    ->LineBack->
+        compare ($index = 0) goto_true LineFound
+        $slot: $index - 1
+        _: HMsk[$slot]
+        compare (_ = 10) goto_true LineFound
+        $index--
+        goto LineBack↑
+
+    ->LineFound
+    HQ.A: $index                                        // start of the line
+    HC.PS: -1
+
+    // the last "prepare" on this line, before the call, with no call between
+    ->SameLine->
+        $pBase: HMsk
+        $index: HQ.A
+        prepare $base, $index
+        call NextWord(_, keep base, focus index, focus counter, slot)
+        compare ($counter = 0) goto_true SameDone
+        $work: HC.CS
+        compare ($index >= $work) goto_true SameDone
+        HQ.B: $index
+        HQ.C: $counter
+        $pBase: HMsk[$index]
+        $pTemp: HKwPrepare
+        $work: 7
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag not_carry NotPrep
+        $index: HQ.B
+        HC.PS: $index
+        goto SameNext
+
+        ->NotPrep
+        $index: HQ.B
+        $counter: HQ.C
+        $pBase: HMsk[$index]
+        prepare $base, $counter
+        call KwCallInline(_, keep base, keep counter, focus unit, temp, work, admin)
+        goto_flag not_carry SameNext
+        HC.PS: -1
+
+        ->SameNext
+        $index: HQ.B
+        $counter: HQ.C
+        $index +: $counter
+        HQ.A: $index
+        goto SameLine↑
+
+    ->SameDone
+    $work: HC.PS
+    compare ($work = -1) goto_true LineAbove
+    $work: HC.CS
+    HC.PE: $work
+    goto Found
+
+    // the line above: only a prepare, no call
+    ->LineAbove
+    $index: HC.CS
+    ->Back2->
+        compare ($index = 0) goto_true NoPrepare
+        $slot: $index - 1
+        _: HMsk[$slot]
+        compare (_ = 10) goto_true BackFound
+        $index--
+        goto Back2↑
+
+    ->BackFound
+    $index--                                            // the line break
+    HC.PE: $index                                       // end of the line above
+    ->Back3->
+        compare ($index = 0) goto_true StartAbove
+        $slot: $index - 1
+        _: HMsk[$slot]
+        compare (_ = 10) goto_true StartAbove
+        $index--
+        goto Back3↑
+
+    ->StartAbove
+    HQ.A: $index
+    HQ.D: 0                                             // 1 = a prepare word seen in the line above
+    HQ.E: -1
+    ->AboveWords->
+        $pBase: HMsk
+        $index: HQ.A
+        prepare $base, $index
+        call NextWord(_, keep base, focus index, focus counter, slot)
+        compare ($counter = 0) goto_true AboveDone
+        $work: HC.PE
+        compare ($index >= $work) goto_true AboveDone
+        HQ.B: $index
+        HQ.C: $counter
+        $pBase: HMsk[$index]
+        prepare $base, $counter
+        call KwCallInline(_, keep base, keep counter, focus unit, temp, work, admin)
+        goto_flag carry NoPrepare
+        $index: HQ.B
+        $counter: HQ.C
+        $pBase: HMsk[$index]
+        $pTemp: HKwPrepare
+        $work: 7
+        prepare $base, $temp, $work, $counter
+        call WordEq(_, keep base, keep temp, keep work, keep counter, admin)
+        goto_flag not_carry AboveNext
+        $work: HQ.E
+        compare ($work != -1) goto_true AboveNext
+        $index: HQ.B
+        HQ.E: $index
+
+        ->AboveNext
+        $index: HQ.B
+        $counter: HQ.C
+        $index +: $counter
+        HQ.A: $index
+        goto AboveWords↑
+
+    ->AboveDone
+    $work: HQ.E
+    compare ($work = -1) goto_true NoPrepare
+    HC.PS: $work
+
+    ->Found
+    // the text of the prepare with the held registers exchanged
+    HP.ClnLen: 0
+    $index: HC.PS
+    HQ.O: 1                                             // 1 = at the start of an entry
+    HQ.P: 0                                             // bracket depth
+    HQ.I: $index
+
+    ->Scan->
+        $index: HQ.I
+        $work: HC.PE
+        compare ($index >= $work) goto_true Scanned
+        _: HMsk[$index]
+        compare (_ = 36) goto_true Dollar
+        compare (_ = 44) goto_true Comma
+        compare (_ = 40) goto_true Open
+        compare (_ = 91) goto_true Open
+        compare (_ = 41) goto_true Close
+        compare (_ = 93) goto_true Close
+        compare (_ = 32) goto_true Plain
+        compare (_ = 9) goto_true Plain
+        call NameChar(_)
+        goto_flag carry WordChar
+        HQ.O: 0
+        goto Plain
+
+        ->WordChar
+        // a word: copy it whole (the first one is the word "prepare")
+        $pBase: HMsk[$index]
+        prepare $base
+        call WordLen(_, keep base, focus counter)
+        HQ.J: $counter
+        $index: HQ.I
+        $pBase: HSrc[$index]
+        $work: HQ.J
+        prepare $base, $work
+        call PutN(_, keep base, keep work, index, counter)
+        $index: HQ.I
+        $counter: HQ.J
+        $index +: $counter
+        HQ.I: $index
+        _: HQ.O
+        compare (_ = 0) goto_true Scan↑
+        // "prepare" itself keeps the entry start; any other word ends it
+        $index: HQ.I
+        $index -: $counter
+        compare ($index = HC.PS) goto_true Scan↑
+        HQ.O: 0
+        goto Scan↑
+
+        ->Comma
+        _: HQ.P
+        compare (_ != 0) goto_true Plain
+        HQ.O: 1
+        goto Plain
+
+        ->Open
+        HQ.P++
+        HQ.O: 0
+        goto Plain
+
+        ->Close
+        HQ.P--
+        HQ.O: 0
+
+        ->Plain->
+        $index: HQ.I
+        _: HSrc[$index]
+        call PutChar(_, work)
+        $index: HQ.I
+        $index++
+        HQ.I: $index
+        goto Scan↑
+
+        ->Dollar
+        _: HQ.O
+        compare (_ = 0) goto_true Plain
+        // $name at the start of an entry: is it the target of an assignment?
+        $index: HQ.I
+        $slot: $index + 1
+        $pBase: HMsk
+        $pBase +: $slot
+        prepare $base
+        call WordLen(_, keep base, focus counter)
+        HQ.J: $counter
+        compare ($counter = 0) goto_true Plain
+        $index: HQ.I
+        $slot: $index + 1
+        $pBase: HMsk
+        $pBase +: $slot
+        $counter: HQ.J
+        prepare $base, $counter
+        call DollarReg(_, base, counter, focus value, focus unit, temp, work, index, slot, admin)
+        HQ.K: $value
+        HQ.L: $unit
+        compare ($value = 255) goto_true Plain
+        // behind the word: an optional @Label, then ':'
+        $index: HQ.I
+        $counter: HQ.J
+        $index +: $counter
+        $index++
+        _: HMsk[$index]
+        compare (_ != 64) goto_true AfterLabel
+        $index++
+        ->LabelSkip->
+            _: HMsk[$index]
+            call NameChar(_)
+            goto_flag not_carry AfterLabel
+            $index++
+            goto LabelSkip↑
+        ->AfterLabel
+        $pBase: HMsk
+        prepare $base, $index
+        call SkipBlank(_, keep base, focus index)
+        _: HMsk[$index]
+        compare (_ != 58) goto_true Plain
+        $value: HQ.K
+        $unit: HMap[$value]
+        compare ($unit = 255) goto_true Plain
+        // yes: write the new register instead
+        _: 36
+        call PutChar(_, work)
+        $work: HMap[HQ.K]
+        $value: HQ.L
+        prepare $work, $value
+        call PutReg(_, keep work, keep value, base, index, counter, slot)
+        $index: HQ.I
+        $counter: HQ.J
+        $index +: $counter
+        $index++
+        HQ.I: $index
+        HQ.O: 0
+        goto Scan↑
+
+    ->Scanned
+    $index: HC.PS
+    $work: HC.PE
+    prepare $index, $work
+    call AddEdit(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->NoPrepare
+}
+
+// Process: the calling module in HSrc / HMsk (HP.SrcLen, HP.CallerFile). Finds the calls with change_to,
+// makes the instances and writes the changed text (when there is any edit) to the table of files as an override.
+private methode Process(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    HP.EditCount: 0
+    HP.RepLen: 0
+    HP.CalFile: -1
+    HX.Pos: 0
+
+    ->Next->
+        $pBase: HMsk
+        $index: HX.Pos
+        prepare $base, $index
+        call NextWord(_, keep base, focus index, focus counter, slot)
+        compare ($counter = 0) goto_true Done
+        HX.Pos: $index
+        HX.WLen: $counter
+
+
+        $index: HX.Pos
+        $counter: HX.WLen
+        $pBase: HMsk[$index]
+        prepare $base, $counter
+        call KwCallInline(_, keep base, keep counter, focus unit, temp, work, admin)
+        goto_flag carry CallWord
+
+        ->Advance->
+        $index: HX.Pos
+        $counter: HX.WLen
+        $index +: $counter
+        HX.Pos: $index
+        goto Next↑
+
+    // ---- call Name(list) ----
+    ->CallWord
+        $index: HX.Pos
+        HC.CS: $index
+        HX.Kw: $unit
+        $index +: $unit
+        $pBase: HMsk
+        prepare $base, $index
+        call SkipBlank(_, keep base, focus index)
+        HC.NS: $index
+        ->NameScan->
+            _: HMsk[$index]
+            compare (_ = 46) goto_true NameStep
+            call NameChar(_)
+            goto_flag not_carry NameEnd
+            ->NameStep
+            $index++
+            goto NameScan↑
+        ->NameEnd
+        HC.NE: $index
+        $work: HC.NS
+        compare ($index = $work) goto_true Advance
+        $pBase: HMsk
+        prepare $base, $index
+        call SkipBlank(_, keep base, focus index)
+        _: HMsk[$index]
+        compare (_ != 40) goto_true Advance
+        $index++
+        HC.LS: $index
+        ->ListScan->
+            _: HMsk[$index]
+            compare (_ = 41) goto_true ListEnd
+            compare (_ = 0) goto_true Advance
+            compare (_ = 10) goto_true Advance
+            $index++
+            goto ListScan↑
+        ->ListEnd
+        HC.LE: $index
+        $index++
+        HX.Q: $index
+        HX.Next: $index
+
+        call HasChange(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        _: HC.Expl
+        compare (_ = 0) goto_true CallDone
+        $value: 0
+        HC.Held: $value
+        call ProcessCall(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        call Drain(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+        ->CallDone
+        $index: HX.Next
+        HX.Pos: $index
+        goto Next↑
+
+    ->Done
+        _: HP.EditCount
+        compare (_ = 0) goto_true Nothing
+        call ApplyEdits(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        $index: HP.CallerFile
+        $pBase: HOut
+        $counter: HP.Len
+        $slot: 1
+        prepare $index, $base, $counter, $slot
+        call StoreFile(=)
+        HP.Active: 1
+        HP.CalFile: -1
+    ->Nothing
+}
+
+// LoadSrc: IO.Source becomes the calling module: HSrc (text), HMsk (masked), HP.SrcLen.
+private methode LoadSrc(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $index: 0
+    ->Copy->
+        _: IO.Source[$index]
+        HSrc[$index]: _
+        compare (_ = 0) goto_true Copied
+        $index++
+        goto Copy↑
+    ->Copied
+    HP.SrcLen: $index
+    $pBase: HSrc
+    $pTemp: HMsk
+    $work: $index
+    $value: 0
+    prepare $base, $temp, $work, $value
+    call Mask(_, keep base, keep temp, keep work, index, counter, slot, keep value, unit)
+    $index: HP.SrcLen
+    HMsk[$index]: 0
+}
+
+// KeepOriginal: HX.F = the file number. Stores the text in HSrc as it is (no override).
+private methode KeepOriginal(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $index: HX.F
+    $pBase: HSrc
+    $counter: HP.SrcLen
+    $slot: 0
+    prepare $index, $base, $counter, $slot
+    call StoreFile(=)
+}
+
+// FinalizeClones: per module that has instances: its text (edited or original) + the instances, stored as an override.
+private methode FinalizeClones(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    HX.F: 0
+
+    ->Files->
+        $index: HX.F
+        compare ($index >= HP.FileCount) goto_true Fin
+        $slot: 0
+        ->Any->
+            compare ($slot >= HP.ClCount) goto_true NextFile
+            $work: HCRFile[$slot]
+            compare ($work = $index) goto_true Have
+            $slot++
+            goto Any↑
+
+        ->Have
+        _: HFLen[$index]
+        compare (_ >= 2_147_483_647) goto_true FromDisk
+        $work: HFLen[$index]
+        $slot: HFOff[$index]
+        $counter: 0
+        ->CopyStore->
+            compare ($counter >= $work) goto_true BaseDone
+            $unit: $slot + $counter
+            _: HStore[$unit]
+            HOut[$counter]: _
+            $counter++
+            goto CopyStore↑
+
+        ->FromDisk
+        $slot: $index
+        $slot <<: 7
+        $pItem: HFPath[$slot]
+        prepare $item
+        call LoadFile(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        goto_flag not_carry NextFile
+        $work: HP.Len
+        $counter: 0
+        ->CopyDisk->
+            compare ($counter >= $work) goto_true BaseDone
+            _: IO.Source[$counter]
+            HOut[$counter]: _
+            $counter++
+            goto CopyDisk↑
+
+        ->BaseDone
+        HX.O: $counter
+
+        // the marker line
+        $index: 0
+        ->Mark->
+            _: HMarker[$index]
+            compare (_ = 0) goto_true Marked
+            $counter: HX.O
+            HOut[$counter]: _
+            $counter++
+            HX.O: $counter
+            $index++
+            goto Mark↑
+        ->Marked
+
+        // the instances of this module
+        HX.R: 0
+        ->Recs->
+            $slot: HX.R
+            compare ($slot >= HP.ClCount) goto_true RecsDone
+            $index: HX.F
+            $work: HCRFile[$slot]
+            compare ($work != $index) goto_true RecNext
+            $work: HCRLen[$slot]
+            $unit: HCROff[$slot]
+            $counter: 0
+            loop ($counter < $work){
+                $index: $unit + $counter
+                _: HClStore[$index]
+                $index: HX.O
+                HOut[$index]: _
+                $index++
+                HX.O: $index
+                $counter++
+            }
+            $index: HX.O
+            HOut[$index]: 10
+            $index++
+            HOut[$index]: 10
+            $index++
+            HX.O: $index
+
+            ->RecNext
+            $slot: HX.R
+            $slot++
+            HX.R: $slot
+            goto Recs↑
+
+        ->RecsDone
+        $index: HX.O
+        HOut[$index]: 0
+        $counter: $index
+        $index: HX.F
+        $pBase: HOut
+        $slot: 1
+        prepare $index, $base, $counter, $slot
+        call StoreFile(=)
+        HP.Active: 1
+
+        ->NextFile
+        $index: HX.F
+        $index++
+        HX.F: $index
+        goto Files↑
+
+    ->Fin
+}
+
+// Dump: Debug/ChangeTo.txt = every file that change_to has changed, as the compiler reads it (for the programmer: see what change_to made).
+private methode Dump(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $pItem: DEBUG_DIR
+    IO.ioPub64.FilePathAdr: $item
+    call IO.MakeDir(_, item, admin)
+    IO.ioPub32.Flag: 577
+    IO.ioPub32.Mode: 420
+    prepare $pBase: "Debug/ChangeTo.txt" call IO.Open2(keep base, item, admin)
+
+    HX.F: 0
+    ->Files->
+        $index: HX.F
+        compare ($index >= HP.FileCount) goto_true Fin
+        _: HFOver[$index]
+        compare (_ = 0) goto_true NextFile
+
+        prepare $pBase: HDumpHead call IO.AddBuf(keep base, item, admin)
+        $index: HX.F
+        $slot: $index
+        $slot <<: 7
+        prepare $pBase: HFPath[$slot] call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: HDumpTail call IO.AddBuf(keep base, item, admin)
+
+        // the text, in pieces (AddBuf stops at a 0 byte, and the pieces keep the buffer small)
+        $index: HX.F
+        HX.O: 0
+        ->Piece->
+            $index: HX.F
+            $work: HFLen[$index]
+            $slot: HX.O
+            compare ($slot >= $work) goto_true PieceEnd
+            $counter: 0
+            $unit: HFOff[$index]
+            $unit +: $slot
+            ->PieceCopy->
+                compare ($counter >= 512) goto_true PieceFull
+                $index: $slot + $counter
+                compare ($index >= $work) goto_true PieceFull
+                $value: $unit + $counter
+                _: HStore[$value]
+                HChunk[$counter]: _
+                $counter++
+                goto PieceCopy↑
+            ->PieceFull
+            HChunk[$counter]: 0
+            $slot +: $counter
+            HX.O: $slot
+            prepare $pBase: HChunk call IO.AddBuf(keep base, item, admin)
+            goto Piece↑
+        ->PieceEnd
+
+        ->NextFile
+        $index: HX.F
+        $index++
+        HX.F: $index
+        goto Files↑
+
+    ->Fin
+        call IO.SetBuf(_, item, admin)
+        call IO.Close(_, admin)
+}
+
+// Run: called by PreProcess.General before the lexer. Main.ibyt is in IO.Source already. Finds the calls with change_to in Main.ibyt and
+// in the own modules, makes the instances and keeps the results for Fetch. Without the word "change_to" nothing changes.
+public methode Run(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    HX.PathSave: IO.ioPub64.FilePathAdr
+    _: IO.ioPub32.I32r
+    HX.ReadSave: _
+    call InitTables(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+
+    // Main.ibyt
+    call LoadSrc(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    $pItem: "./Main.ibyt"
+    prepare $item
+    call FileIndex(_, base, temp, work, index, counter, slot, focus value, unit, item, admin, peta)
+    HX.F: $value
+    HP.CallerFile: $value
+    call KeepOriginal(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    call ParseImports(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    call Process(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    // the own modules
+    HX.M: 0
+    ->Mods->
+        $index: HX.M
+        compare ($index >= HP.ModCount) goto_true ModsDone
+        _: HModUser[$index]
+        compare (_ = 0) goto_true ModNext
+        $slot: $index
+        $slot <<: 7
+        $pItem: HModPath[$slot]
+        prepare $item
+        call FileIndex(_, base, temp, work, index, counter, slot, focus value, unit, item, admin, peta)
+        HX.F: $value
+        $index: HX.M
+        $slot: $index
+        $slot <<: 7
+        $pItem: HModPath[$slot]
+        prepare $item
+        call LoadFile(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        goto_flag not_carry ModNext
+        call LoadSrc(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        $work: HX.F
+        HP.CallerFile: $work
+        call KeepOriginal(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        call Process(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+        ->ModNext
+        $index: HX.M
+        $index++
+        HX.M: $index
+        goto Mods↑
+
+    ->ModsDone
+    _: HP.ClCount
+    compare (_ = 0) goto_true NoClones
+    call FinalizeClones(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    ->NoClones
+    // what change_to made: Debug/ChangeTo.txt
+    _: HP.Active
+    compare (_ = 0) goto_true NoDump
+    call Dump(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    ->NoDump
+
+    // Main.ibyt: the result goes back to IO.Source
+    $work: HFLen[0]
+    $slot: HFOff[0]
+    $counter: 0
+    ->Back->
+        compare ($counter > $work) goto_true Restored
+        $unit: $slot + $counter
+        _: HStore[$unit]
+        IO.Source[$counter]: _
+        $counter++
+        goto Back↑
+
+    ->Restored
+    $item: HX.PathSave
+    IO.ioPub64.FilePathAdr: $item
+    call IO.GetLength(_)
+    // the length of the text read: of the original, or of the changed Main.ibyt
+    _: HX.ReadSave
+    $work: HFOver[0]
+    compare ($work = 0) goto_true KeepRead
+    _: HFLen[0]
+    ->KeepRead
+    IO.ioPub32.I32r: _
+}
+
+// Fetch: called by File.Read_All after the file is read and normalized. A file that change_to has changed is replaced by the result.
+public methode Fetch(_, base, temp, work, index, counter, slot, value, unit){
+    _: HP.Active
+    compare (_ = 0) goto_true Done
+    $index: 0
+
+    ->File->
+        compare ($index >= HP.FileCount) goto_true Done
+        _: HFOver[$index]
+        compare (_ = 0) goto_true NextFile
+        $slot: $index
+        $slot <<: 7
+        $pBase: HFPath[$slot]
+        $temp: IO.ioPub64.FilePathAdr
+        $counter: 0
+        ->Cmp->
+            _: $pBase[$counter]
+            $unit: $pTemp[$counter]
+            compare (_ != $unit) goto_true NextFile
+            compare (_ = 0) goto_true Same
+            $counter++
+            goto Cmp↑
+
+        ->Same
+        $work: HFLen[$index]
+        $slot: HFOff[$index]
+        $counter: 0
+        loop ($counter <= $work){
+            $unit: $slot + $counter
+            _: HStore[$unit]
+            IO.Source[$counter]: _
+            $counter++
+        }
+        _: $work
+        IO.ioPub32.I32r: _
+        goto Done
+
+        ->NextFile
+        $index++
+        goto File↑
+
+    ->Done
+}

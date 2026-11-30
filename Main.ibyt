@@ -1,0 +1,255 @@
+// Main.ibyt — entry point of the ibyt compiler
+//
+// Purpose:    Start{} controls the whole run. The compiler modules are imported above it. The directives
+//             (ibyt_debug, ibyt_print, ...) belong at the very top of this file; they are switched off here.
+// Order:      1. Prepare registers and tables (Data.InitRegister)
+//             2. Read the program's Main.ibyt and enter it as module 0
+//             3. PreProcess.General: read all modules, the lexer builds the tables and the token stream
+//             4. Lexer.AsmDeadScan: count the calls inside asm methods (dead code, second step)
+//             5. Optional: Report.Run (ibyt_print), RegCheck.Run (register lists, always on unless ibyt_reglist_free)
+//             6. LabelCheck.Replay / ReplayAsm, then stop on keep violations in asm methods
+//             7. Compiler.CompileDataStream: the token stream becomes MyProgram.asm
+//             8. TinyLink.Run: own assembler and linker turn MyProgram.asm into the ELF program or the boot image
+//                (skipped with ibyt_asm_only). Then the success message.
+// Notes:      An error message ends the compiler at once (Error.Fatal).
+//             Debug and print cost time: with ibyt_debug and ibyt_print switched on a self-build takes about
+//             15 % longer (0.75 s instead of 0.64 s on a Core i5-4210M).
+
+// Directives (switched off; remove the leading // to switch one on)
+//ibyt_debug
+//ibyt_print
+
+
+// Library
+import <Basic.ibyt>
+import <IO.ibyt>
+import <Float.ibyt>
+import <Build.ibyt>
+import <Sys.ibyt>
+
+// Compiler modules
+import "Message.ibyt"
+import "INI.ibyt"
+import "Error.ibyt"
+import "Warn.ibyt"
+import "Short.ibyt"
+import "Alias.ibyt"
+import "LabelCheck.ibyt"
+import "Token.ibyt"
+import "File.ibyt"
+import "ChangeTo.ibyt"
+import "Data.ibyt"
+import "PreProcess.ibyt"
+import "RegCheck.ibyt"
+import "Report.ibyt"
+import "Lexer.ibyt"
+import "Compiler.ibyt"
+import "ASM.ibyt"
+import "Enc.ibyt"
+import "EncRows.ibyt"
+import "Asm2.ibyt"
+import "Pre.ibyt"
+import "Dyn.ibyt"
+import "Flat.ibyt"
+import "Elf.ibyt"
+import "TinyLink.ibyt"
+
+
+// Reserved registers:
+//   $xmm15 = address of StopTok in the lexer
+//   $xmm15 = in the code generator (Compiler and ASM) the StreamToken counter
+// General-purpose registers free for use: $base, $temp, $value, $slot, $unit, $index, $counter, $item, $peta, $admin, _
+
+
+Start{
+
+    // Init: registers and tables
+    call Data.InitRegister(base, temp, work, index, slot, item, admin)
+
+    // Load the Main.ibyt of the program that is being compiled
+
+    $pItem@MainPath: "./Main.ibyt"                      // the path, preloaded into IO
+    IO.ioPub64.FilePathAdr: $item
+
+    call IO.GetLength(_)                                // length of the path, stored by IO
+
+    // Read the Main.ibyt file
+    call File.Read_All(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    call IO.Close(_, admin)
+
+    // Enter the Main module in the module table (Import_AddModul does the whole job)
+    $temp@ModuleIndex: Data.DataPub8.ImportModulIndex
+    Data.ImportModulTyp[ $temp ]: 0                     // the module type of Main is always 0
+    call Data.Import_AddModul(_, base, temp, work, index, slot, value, unit, item, admin, peta)  // builds the import data
+    Data.DataPub8.ImportModulIndex +: 1                 // finish: the next module gets the next index
+
+    ->CompileEngine
+
+        // Scan all code and prepare the stream data for the compiler
+        call PreProcess.General(_, base, temp, work, index, counter, slot, value, unit, xmm2, xmm3, xmm4, xmm5, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15, item, admin, peta)
+
+        // Dead code, second step: count the calls inside the asm methods that are used
+        call Lexer.AsmDeadScan(_, base, temp, work, counter, value, unit, index, slot, item, admin)
+
+        if( Data.Modus.isDebugSign = true ){
+
+            // Write the debug variable into the name table
+            $index@VarIndex: Data.DataPub16.VariableIndex
+            _@NameOffset: $index << 5                   // times 32 (VARIABLE_NAME_LENGTH bytes per name)
+            $pBase@NameSlot: Data.VariableName_Pool[ _ ]
+            $pTemp@DebText: "pDebug"
+
+            prepare $base@Name, $temp@DebText, $work@Length: 6
+            call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+
+            $pBase[$work]: 0                            // terminate with 0
+
+            // Enter it in the name table (a system variable, valid in every module)
+            Data.DataPub64.DupArgKind: 0
+            Data.DataPub64.DupArgModul: NO_MODULE_PREFIX
+            Data.DataPub64.DupArgIndex: $index
+
+            prepare $temp@DebText, $work@Length
+            call Data.DupCheck(_, keep base, keep temp, keep work, keep counter, keep value, keep unit, admin)
+
+            Data.VariableModulID[ $index ]: NO_MODULE_PREFIX
+            Data.VariableIsPublic[ $index ]: true
+            Data.VariableTokenID[ $index ]: Token.ID.Int64
+            Data.DataPub16.VariableIndex ++
+        }
+
+        // ibyt_print: print the table information (Debug folder)
+        if (Data.Modus.isPrint = true){
+            call Report.Run(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+        }
+
+        // Check the register lists (mandatory): findings A and B stop the compiler. With ibyt_regcheck also the full report.
+        // ibyt_reglist_free: the lists are not mandatory; without ibyt_regcheck nothing is checked then
+        RegCheck.RegCheckPub8.Verbose: 0
+        RegCheck.RegCheckPub8.Free: 0
+        RegCheck.RegCheckPub8.Skip: 0
+
+        if (Data.Modus.isRegFree = true){
+            RegCheck.RegCheckPub8.Free: 1
+            RegCheck.RegCheckPub8.Skip: 1
+        }
+        if (Data.Modus.isRegCheck = true){
+            RegCheck.RegCheckPub8.Verbose: 1
+            RegCheck.RegCheckPub8.Skip: 0
+        }
+
+        _@SkipFlag: RegCheck.RegCheckPub8.Skip
+        if (_ = 0){
+            call RegCheck.Run(_, base, temp, work, index, counter, slot, value, unit, admin, item, peta)
+        }
+
+        // Replay the label notes (register labels) for normal and for asm methods
+        call LabelCheck.Replay(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+        call LabelCheck.ReplayAsm(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+
+        // Mandatory: keep violations in asm methods stop the compiler. ibyt_reglist_free turns them into warnings
+        _@StrictCount: Warn.WarnPub32.StrictCount
+        if (_ != 0){
+            _@RegFree: RegCheck.RegCheckPub8.Free
+
+            if (_ = 0){
+                call Warn.Finish(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+
+                // N-020: the box names the first finding itself: module, line, message, hint and the statement
+                // ("$work after call IsPrime"); all findings stay in Debug/Warnings.txt
+                $pItem: Message.Strict_Findings
+                $pAdmin: Message.Strict_Findings_Hint
+                $pPeta: " "
+                $work: Warn.WarnPub32.StrictFirst
+                compare ($work >= WARN_MAX) goto_true NoDetail
+                $item: Warn.WarnMessage[$work]
+                $admin: Warn.WarnHint[$work]
+                _: Warn.WarnModul[$work]
+                Lexer.LexerPub8.CurrentModulID: _
+                _: Warn.WarnLine[$work]
+                Lexer.LexerPub32.CurrentLine: _
+                $work *: WARN_STMT
+                $pPeta: Warn.WarnStmt
+                $peta +: $work
+
+                ->NoDetail
+
+                prepare $item@Find, $admin@FindHint, $peta@Space
+                call Error.Fatal(=)
+            }
+        }
+
+        // Start the compile step and process the stream data
+        // The assembler code is generated here
+        call Compiler.CompileDataStream(_, base, temp, work, index, keep counter, slot, value, unit, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm15, item, admin, peta)
+
+        // Only now the finished MyProgram.asm exists: assemble and link it
+        // (earlier the build ran BEFORE the compiler and translated the old .asm)
+        compare (Data.Modus.isASMOnly) goto_flag carry OnlyASM
+
+        if (Data.Modus.isBare){
+            Build.buildPub8.Bare: 1
+
+            if (Data.Modus.isApp){
+                Build.buildPub8.Bare: 2
+            }
+        }
+
+        // extern "...": link dynamically (list of the library names comes from the lexer)
+        $pBase: Data.ExternLibs
+        Build.buildPub64.LibsAdr: $base
+        Build.buildPub8.LibCount: Data.DataPub8.ExternCount
+
+        $pBase: "MyProgram.asm"
+        $pTemp: "MyProgram"
+
+        prepare $base, $temp
+        call TinyLink.Run(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+
+        // The build failed: the message is already on stderr, no "Success!"
+        goto_flag not_carry BuildFailed
+
+        ->OnlyASM
+
+            // Warnings: one sentence on the screen, the details are in Debug/Warnings.txt
+            call Warn.Finish(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+
+            // Print the success message and end the compiler
+            prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+            prepare $pBase: IBYT_VERSION call Basic.Print(keep base, item, admin)
+            prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+
+        if (Data.Modus.isBare){
+            $pBase: Message.Success_Bare
+
+            if (Data.Modus.isApp){
+                $pBase: Message.Success_App
+            }
+        }
+        else{
+            $pBase: Message.Success_Compiled
+        }
+
+        prepare $base call Basic.Print(keep base, item, admin)
+
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    exit
+
+
+    // Cold path: the build failed
+    ->BuildFailed
+        call Build.Fail(_, admin)
+
+    // Cold path: the program has no Main.ibyt
+    ->ErrorNotMain
+        $pItem: Message.Modul_Main_Not_Found
+        $pPeta: MAIN_MODULE_FILE_NAME
+        $admin: 0
+
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+}

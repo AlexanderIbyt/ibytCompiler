@@ -1,0 +1,3591 @@
+// Enc.ibyt - encoder: one asm line (Intel notation) becomes x86-64 machine code.
+//
+// Task:      Turn text like  "mov qword [r14+rbx*8+16], 255"  into the bytes nasm produces (byte-identical).
+//             A table (EncRows.ibyt, generated from tiny/enc_tab.py) lists the instruction forms in order of preference;
+//             the first matching form wins. Symbols (labels) are resolved into numbers by the caller beforehand.
+// Usage:  call EncRows.Init()                      once: build the table
+//             $pBase: "mov rax, 5"   call Enc.Line()   appends the bytes to Enc.Out (Enc.OutLen grows); carry = 1: ok
+//             Enc.ErrCode: 0 = ok, 1 = instruction/operand unknown, 2 = number or expression invalid
+// Supported: general-purpose registers (also ah..bh), xmm0..15 for the instructions of the table, memory [base+index*scale+number], [rel number],
+//             numbers (decimal, 0x.., 'c', 0755o) with + - * <<. Not: jumps/call (done by the assembler), symbols.
+
+needs not ibyt_bare
+
+public define OUT_MAX: 4194304
+private define ROW_SIZE: 48
+private define ROW_MAX: 1200
+
+public byte Out[OUT_MAX]
+public int64 EncPub64{ OutLen: 0, ErrCode: 0, Bits: 64 }
+private int64 OSeg[4]
+private int64 OASz[4]
+private int64 EncPri64{ MSeg: 0, PendSeg: 100, MASz: 0, FarFlag: 0, FarSel: 0, LW: 0, LMem: 0, LA: 0, LK: 0, LV: 0, LB1: 0, LSz: 0, LRm: 0, LRegF: 0, LMn: 0, LDisp: 0, LB: 0, LI: 0, LS: 0, RowCount: 0, LP: 0, TStart: 0, TLen: 0, OpN: 0, RegN: 0, RegSz: 0, RegH: 0, OpSz: 0, RowPtr: 0, Cur: 0, RepFlag: 0, Wbit: 0, RexR: 0, RexX: 0, RexB: 0, RexForce: 0, RegF: 0, RmOp: 0, PlusOp: 0, ImmOp: 0, ImmN: 0, MbLen: 0, PreN: 0, OpcN: 0, SpecCode: 0, NRadix: 0, NOff: 0, NEnd: 0, NegFlag: 0, MSign: 0, MRip: 0, MBase: 0, MIdx: 0, MScale: 0, MDisp: 0, RP: 0, HV: 0, SOp: 0, SK: 0, SSz: 0, SN: 0, SV: 0, RowI: 0, OpI: 0, MD: 0, MMod: 0, MDl: 0, MS: 0, MI: 0, MB2: 0, BI: 0, BN: 0, BCode: 0, CrN: 0, CrDir: 0, EvS: 0, EvA: 0, EvM: 0, EvU: 0, MPos: 0, WcH: 0, WcB: 0, ChainN: 0 }
+private byte LoNames[]: "mov add or adc sbb and sub xor cmp test inc dec push pop shr shl sar sal ror rol int in out lgdt lidt lea xchg movzx cli sti hlt cld clc stc rdmsr wrmsr"
+private byte LoNames2[]: "pushfd popfd pushfw popfw lodsb lodsw lodsd stosb stosw stosd movsb movsw movsd cmpsb scasb nop iretd retf int3 cpuid"
+private byte LoSegPre[]: "&.6>de"
+private byte Ln[512]
+private byte Rows[57600]
+private byte Mn[16]
+private int64 OKind[4]
+private int64 OSize[4]
+private int64 ONum[4]
+private int64 OHigh[4]
+private int64 OBase[4]
+private int64 OIdx[4]
+private int64 OScale[4]
+private int64 ODisp[4]
+private int64 OVal[4]
+private byte Mb[12]
+private byte Pre[4]
+private byte Opc[4]
+private byte N64[]: "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15"
+private byte N32[]: "eax ecx edx ebx esp ebp esi edi r8d r9d r10d r11d r12d r13d r14d r15d"
+private byte N16[]: "ax cx dx bx sp bp si di r8w r9w r10w r11w r12w r13w r14w r15w"
+private byte N8[]: "al cl dl bl spl bpl sil dil r8b r9b r10b r11b r12b r13b r14b r15b"
+private byte NH[]: "ah ch dh bh"
+private byte NSR[]: "es cs ss ds fs gs"
+private byte NCR[]: "cr0 cr1 cr2 cr3 cr4 cr5 cr6 cr7 cr8"
+private byte NX[]: "xmm0 xmm1 xmm2 xmm3 xmm4 xmm5 xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15"
+
+// Character in $base (0-9, A-Z, a-z, _) ? carry = ja
+private byte SizeWords[]: "byte word dword qword oword"
+private byte RelWord[]: "rel"
+private byte RepWord[]: "rep repe repz lock repne repnz"
+private byte RowTxt[96]
+private int64 RowHead[256]
+private int64 RowNxt[ROW_MAX]
+private int64 WcKey[8192]
+private int64 WcInfo[8192]
+private byte WcTxt[262144]
+
+prepare $base@InBase
+private methode IdChar(_, base, temp, work, index, counter, slot, value, unit){
+    compare ($base < 48) goto_true No
+    compare ($base <= 57) goto_true Yes
+    compare ($base < 65) goto_true No
+    compare ($base <= 90) goto_true Yes
+    compare ($base = 95) goto_true Yes
+    compare ($base < 97) goto_true No
+    compare ($base <= 122) goto_true Yes
+    ->No
+        unset_carry
+        return
+    ->Yes
+        set_carry
+}
+
+// Skip blanks and tabs
+private methode Blank(_, base, temp, work, index, counter, slot, value, unit){
+    ->Again->
+        $index: EncPri64.LP
+        $base: Ln[$index]
+        compare ($base = 32) goto_true Skip
+        compare ($base = 9) goto_true Skip
+        return
+    ->Skip
+        EncPri64.LP++
+        goto Again↑
+}
+
+// Read word from LP (0-9 A-Z a-z _): TStart, TLen
+private methode Word(_, base, temp, work, index, counter, slot, value, unit){
+    EncPri64.TStart: EncPri64.LP
+    EncPri64.TLen: 0
+    ->More->
+        $index: EncPri64.LP
+        $base: Ln[$index]
+        prepare $base
+        call IdChar(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag not_carry Done
+        EncPri64.LP++
+        EncPri64.TLen++
+        goto More↑
+    ->Done
+}
+
+// $pBase = list "word word ..."; searches the word (TStart, TLen). Result $counter = number or 255
+prepare $base@InBase
+private methode WordScan(_, base, temp, work, index, focus counter, slot, value, unit){
+    $slot: 0
+    $counter: 0
+    $value: EncPri64.TLen
+    ->NextWord->
+        _: $pBase[$slot]
+        compare (_ = 0) goto_true NotFound
+        $index: 0
+        ->Cmp->
+            $work: $slot
+            $work +: $index
+            $unit: $pBase[$work]
+            compare ($index = $value) goto_true AtEnd
+            $work: EncPri64.TStart
+            $work +: $index
+            _: Ln[$work]
+            compare (_ != $unit) goto_true Skip
+            $index++
+            goto Cmp↑
+        ->AtEnd
+            compare ($unit = 0) goto_true Found
+            compare ($unit = 32) goto_true Found
+        ->Skip
+            $slot +: $index
+            ->Walk->
+                _: $pBase[$slot]
+                compare (_ = 0) goto_true NotFound
+                $slot++
+                compare (_ != 32) goto_true Walk↑
+            $counter++
+            goto NextWord↑
+    ->Found
+        return
+    ->NotFound
+        $counter: 255
+}
+
+// Memo list: the same word in the same list always gives the same result (lists are fixed texts).
+// Hit = key (list address), length and characters match exactly; otherwise WordScan is asked.
+prepare $base@InBase
+private methode WordIndex(_, base, temp, work, index, focus counter, slot, value, unit){
+    $value: EncPri64.TLen
+    compare ($value > 24) goto_true Scan
+    $slot: $base
+    $slot +: $value
+    $index: 0
+    loop ($index < $value){
+        $work: EncPri64.TStart
+        $work +: $index
+        _: Ln[$work]
+        $slot *: 33
+        $slot +: _
+        $index++
+    }
+    $slot &: 8191
+    $work: WcInfo[$slot]
+    $unit: $value
+    $unit++
+    $unit &: 255
+    $counter: $work
+    $counter &: 255
+    compare ($counter != $unit) goto_true Miss
+    $work: WcKey[$slot]
+    compare ($work != $base) goto_true Miss
+    $unit: $slot
+    $unit *: 32
+    $index: 0
+    ->V->
+        compare ($index >= $value) goto_true Hit
+        $work: EncPri64.TStart
+        $work +: $index
+        _: Ln[$work]
+        $work: $unit
+        $work +: $index
+        $counter: WcTxt[$work]
+        compare (_ != $counter) goto_true Miss
+        $index++
+        goto V↑
+    ->Hit
+    $work: WcInfo[$slot]
+    $counter: $work
+    $counter >>: 8
+    return
+    ->Miss
+    EncPri64.WcH: $slot
+    EncPri64.WcB: $base
+    prepare $base
+    call WordScan(_, base, temp, work, index, focus counter, slot, value, unit)
+    $value: EncPri64.TLen
+    $slot: EncPri64.WcH
+    $work: EncPri64.WcB
+    WcKey[$slot]: $work
+    $work: $counter
+    $work <<: 8
+    $work +: $value
+    $work++
+    WcInfo[$slot]: $work
+    $unit: $slot
+    $unit *: 32
+    $index: 0
+    loop ($index < $value){
+        $work: EncPri64.TStart
+        $work +: $index
+        _: Ln[$work]
+        $work: $unit
+        $work +: $index
+        WcTxt[$work]: _
+        $index++
+    }
+    return
+    ->Scan
+    prepare $base
+    call WordScan(_, base, temp, work, index, focus counter, slot, value, unit)
+}
+
+// Recognize the word (TStart, TLen) as a register: RegN, RegSz, RegH; carry = yes
+private methode RegFind(_, base, temp, work, index, counter, slot, value, unit){
+    EncPri64.RegH: 0
+    $pBase: N64
+    prepare $base
+    call WordIndex(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true T32
+    EncPri64.RegN: $counter
+    EncPri64.RegSz: 64
+    set_carry
+    return
+    ->T32
+    $pBase: N32
+    prepare $base
+    call WordIndex(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true T16
+    EncPri64.RegN: $counter
+    EncPri64.RegSz: 32
+    set_carry
+    return
+    ->T16
+    $pBase: N16
+    prepare $base
+    call WordIndex(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true T8
+    EncPri64.RegN: $counter
+    EncPri64.RegSz: 16
+    set_carry
+    return
+    ->T8
+    $pBase: N8
+    prepare $base
+    call WordIndex(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true TH
+    EncPri64.RegN: $counter
+    EncPri64.RegSz: 8
+    set_carry
+    return
+    ->TH
+    $pBase: NH
+    prepare $base
+    call WordIndex(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true TX
+    $counter +: 4
+    EncPri64.RegN: $counter
+    EncPri64.RegSz: 8
+    EncPri64.RegH: 1
+    set_carry
+    return
+    ->TX
+    $pBase: NX
+    prepare $base
+    call WordIndex(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true TSR
+    EncPri64.RegN: $counter
+    EncPri64.RegSz: 128
+    set_carry
+    return
+    ->TSR
+    $pBase: NSR
+    prepare $base
+    call WordIndex(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true TCR
+    EncPri64.RegN: $counter
+    EncPri64.RegSz: 160
+    set_carry
+    return
+    ->TCR
+    $pBase: NCR
+    prepare $base
+    call WordIndex(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true None
+    EncPri64.RegN: $counter
+    EncPri64.RegSz: 161
+    set_carry
+    return
+    ->None
+    unset_carry
+}
+
+
+// Digit value of $base (character): result $counter, 255 = no digit
+prepare $base@InBase
+private methode DigitVal(_, base, temp, work, index, focus counter, slot, value, unit){
+    $counter: 255
+    compare ($base < 48) goto_true Done
+    compare ($base <= 57) goto_true Dec
+    compare ($base < 65) goto_true Done
+    compare ($base <= 70) goto_true UpHex
+    compare ($base < 97) goto_true Done
+    compare ($base <= 102) goto_true LoHex
+    return
+    ->Dec
+        $counter: $base
+        $counter -: 48
+        return
+    ->UpHex
+        $counter: $base
+        $counter -: 55
+        return
+    ->LoHex
+        $counter: $base
+        $counter -: 87
+    ->Done
+}
+
+// Read value: [-] number | 'c' | 0x.. | ...o  -> EvU
+private methode Atom(_, base, temp, work, index, counter, slot, value, unit){
+    EncPri64.EvU: 0
+    EncPri64.NegFlag: 0
+    ->Signs->
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        $index: EncPri64.LP
+        $base: Ln[$index]
+        compare ($base = 45) goto_true Minus
+        compare ($base = 43) goto_true Plus
+        goto Value
+    ->Minus
+        $work: EncPri64.NegFlag
+        $work ^: 1
+        EncPri64.NegFlag: $work
+    ->Plus
+        EncPri64.LP++
+        goto Signs↑
+    ->Value
+        compare ($base = 39) goto_true CharLit
+        compare ($base < 48) goto_true Bad
+        compare ($base > 57) goto_true Bad
+        call Word(_, base, temp, work, index, counter, slot, value, unit)
+        EncPri64.NRadix: 10
+        EncPri64.NOff: 0
+        $work: EncPri64.TLen
+        EncPri64.NEnd: $work
+        compare ($work < 2) goto_true Digits
+        $index: EncPri64.TStart
+        $base: Ln[$index]
+        compare ($base != 48) goto_true TryOct
+        $index++
+        $base: Ln[$index]
+        compare ($base = 98) goto_true IsBin
+        compare ($base != 120) goto_true TryOct
+        EncPri64.NRadix: 16
+        EncPri64.NOff: 2
+        goto Digits
+    ->IsBin
+        EncPri64.NRadix: 2
+        EncPri64.NOff: 2
+        goto Digits
+    ->TryOct
+        $index: EncPri64.TStart
+        $index +: $work
+        $index--
+        $base: Ln[$index]
+        compare ($base != 111) goto_true Digits
+        EncPri64.NRadix: 8
+        EncPri64.NEnd--
+    ->Digits
+        $slot: EncPri64.NOff
+        ->Dig->
+            $work: EncPri64.NEnd
+            compare ($slot >= $work) goto_true Fin
+            $index: EncPri64.TStart
+            $index +: $slot
+            $base: Ln[$index]
+            compare ($base = 95) goto_true Under
+            prepare $base
+            call DigitVal(_, base, temp, work, index, focus counter, slot, value, unit)
+            $work: EncPri64.NRadix
+            compare ($counter >= $work) goto_true Bad
+            $work: EncPri64.EvU
+            $value: EncPri64.NRadix
+            $work *: $value
+            $work +: $counter
+            EncPri64.EvU: $work
+            ->Under
+            $slot++
+            goto Dig↑
+    ->CharLit
+        EncPri64.LP++
+        $slot: 0
+        ->Ch->
+            $index: EncPri64.LP
+            $base: Ln[$index]
+            compare ($base = 0) goto_true Bad
+            EncPri64.LP++
+            compare ($base = 39) goto_true Fin
+            $counter: $base
+            $work: $slot
+            loop ($work != 0){
+                $counter *: 256
+                $work--
+            }
+                $work: EncPri64.EvU
+                $work |: $counter
+                EncPri64.EvU: $work
+                $slot++
+                goto Ch↑
+    ->Bad
+        EncPub64.ErrCode: 2
+        return
+    ->Fin
+        $work: EncPri64.NegFlag
+        compare ($work = 0) goto_true End
+        $work: 0
+        $value: EncPri64.EvU
+        $work -: $value
+        EncPri64.EvU: $work
+    ->End
+}
+
+// Mul-Stufe: Atom { * Atom } -> EvM
+private methode Mul(_, base, temp, work, index, counter, slot, value, unit){
+    call Atom(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.EvM: EncPri64.EvU
+    ->More->
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        $index: EncPri64.LP
+        $base: Ln[$index]
+        compare ($base != 42) goto_true Done
+        EncPri64.LP++
+        call Atom(_, base, temp, work, index, counter, slot, value, unit)
+        $work: EncPri64.EvM
+        $value: EncPri64.EvU
+        $work *: $value
+        EncPri64.EvM: $work
+        goto More↑
+    ->Done
+}
+
+// Add-Stufe: Mul { (+|-) Mul } -> EvA
+private methode Add(_, base, temp, work, index, counter, slot, value, unit){
+    call Mul(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.EvA: EncPri64.EvM
+    ->More->
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        $index: EncPri64.LP
+        $base: Ln[$index]
+        compare ($base = 43) goto_true Plus
+        compare ($base = 45) goto_true Minus
+        return
+    ->Plus
+        EncPri64.LP++
+        call Mul(_, base, temp, work, index, counter, slot, value, unit)
+        $work: EncPri64.EvA
+        $value: EncPri64.EvM
+        $work +: $value
+        EncPri64.EvA: $work
+        goto More↑
+    ->Minus
+        EncPri64.LP++
+        call Mul(_, base, temp, work, index, counter, slot, value, unit)
+        $work: EncPri64.EvA
+        $value: EncPri64.EvM
+        $work -: $value
+        EncPri64.EvA: $work
+        goto More↑
+}
+
+// Ausdruck: Add { << Add } -> EvS
+private methode Expr(_, base, temp, work, index, counter, slot, value, unit){
+    call Add(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.EvS: EncPri64.EvA
+    ->More->
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        $index: EncPri64.LP
+        $base: Ln[$index]
+        compare ($base != 60) goto_true Done
+        $index++
+        $base: Ln[$index]
+        compare ($base != 60) goto_true Done
+        $work: EncPri64.LP
+        $work +: 2
+        EncPri64.LP: $work
+        call Add(_, base, temp, work, index, counter, slot, value, unit)
+        $counter: EncPri64.EvA
+        $work: EncPri64.EvS
+        ->Twice->
+            compare ($counter = 0) goto_true Set
+            $work *: 2
+            $counter--
+            goto Twice↑
+        ->Set
+            EncPri64.EvS: $work
+        goto More↑
+    ->Done
+}
+
+
+// Read memory operand after "[": MBase, MIdx (100 = none, 101 = rip), MScale, MDisp
+private methode ParseMem(_, base, temp, work, index, counter, slot, value, unit){
+    EncPri64.MBase: 100
+    EncPri64.MIdx: 100
+    EncPri64.MScale: 1
+    EncPri64.MDisp: 0
+    EncPri64.MRip: 0
+    EncPri64.MSeg: 100
+    EncPri64.MASz: 0
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    // Segment-Praefix  [es:di+20]
+    EncPri64.MPos: EncPri64.LP
+    call Word(_, base, temp, work, index, counter, slot, value, unit)
+    $work: EncPri64.TLen
+    compare ($work = 0) goto_true NoSeg
+    call RegFind(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry NoSeg
+    $work: EncPri64.RegSz
+    compare ($work != 160) goto_true NoSeg
+    $index: EncPri64.LP
+    $base: Ln[$index]
+    compare ($base != 58) goto_true NoSeg
+    EncPri64.MSeg: EncPri64.RegN
+    EncPri64.LP++
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    goto SegDone
+    ->NoSeg
+    EncPri64.LP: EncPri64.MPos
+    ->SegDone
+    EncPri64.MPos: EncPri64.LP
+    call Word(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: RelWord
+    prepare $base
+    call WordIndex(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true NoRel
+    EncPri64.MRip: 1
+    goto Terms
+    ->NoRel
+    EncPri64.LP: EncPri64.MPos
+    ->Terms->
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        $index: EncPri64.LP
+        $base: Ln[$index]
+        compare ($base = 93) goto_true Close
+        compare ($base = 0) goto_true Bad
+        EncPri64.MSign: 1
+        compare ($base = 43) goto_true TPlus
+        compare ($base != 45) goto_true Term
+        EncPri64.MSign: -1
+    ->TPlus
+        EncPri64.LP++
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    ->Term
+        EncPri64.MPos: EncPri64.LP
+        call Word(_, base, temp, work, index, counter, slot, value, unit)
+        $work: EncPri64.TLen
+        compare ($work = 0) goto_true Num
+        call RegFind(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag not_carry Num
+        $work: EncPri64.RegSz
+        compare ($work = 64) goto_true SzOk
+        compare ($work = 32) goto_true SzOk
+        $unit: EncPub64.Bits
+        compare ($unit = 64) goto_true Bad
+        compare ($work != 16) goto_true Bad
+        ->SzOk
+        EncPri64.MASz: $work
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        $index: EncPri64.LP
+        $base: Ln[$index]
+        compare ($base = 42) goto_true Scaled
+        $work: EncPri64.MBase
+        compare ($work = 100) goto_true SetBase
+        $work: EncPri64.MIdx
+        compare ($work != 100) goto_true Bad
+        EncPri64.MIdx: EncPri64.RegN
+        EncPri64.MScale: 1
+        goto Terms↑
+    ->SetBase
+        EncPri64.MBase: EncPri64.RegN
+        goto Terms↑
+    ->Scaled
+        EncPri64.LP++
+        call Atom(_, base, temp, work, index, counter, slot, value, unit)
+        $work: EncPri64.MIdx
+        compare ($work != 100) goto_true Bad
+        EncPri64.MIdx: EncPri64.RegN
+        EncPri64.MScale: EncPri64.EvU
+        goto Terms↑
+    ->Num
+        EncPri64.LP: EncPri64.MPos
+        call Mul(_, base, temp, work, index, counter, slot, value, unit)
+        $work: EncPri64.MSign
+        $value: EncPri64.EvM
+        $value *: $work
+        $work: EncPri64.MDisp
+        $work +: $value
+        EncPri64.MDisp: $work
+        goto Terms↑
+    ->Close
+        EncPri64.LP++
+        $work: EncPri64.MRip
+        compare ($work = 0) goto_true NotRip
+        EncPri64.MBase: 101
+        return
+    ->NotRip
+        $work: EncPri64.MBase
+        compare ($work != 100) goto_true Done
+        $work: EncPri64.MIdx
+        compare ($work = 100) goto_true Done
+        $work: EncPri64.MScale
+        compare ($work = 2) goto_true Fold
+        compare ($work = 3) goto_true Fold
+        compare ($work = 5) goto_true Fold
+        compare ($work = 9) goto_true Fold
+        return
+    ->Fold
+        EncPri64.MBase: EncPri64.MIdx
+        $work--
+        EncPri64.MScale: $work
+        return
+    ->Bad
+        EncPub64.ErrCode: 1
+    ->Done
+}
+
+// one operand from LP -> place OpN
+private methode ParseOperand(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: EncPri64.OpN
+    OKind[$slot]: 0
+    OSize[$slot]: 0
+    ONum[$slot]: 0
+    OHigh[$slot]: 0
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.MPos: EncPri64.LP
+    call Word(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: SizeWords
+    prepare $base
+    call WordIndex(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true NoSize
+    $work: EncPri64.OpN
+    $slot: 8
+    loop ($counter != 0){
+        $slot *: 2
+        $counter--
+    }
+        $index: EncPri64.OpN
+        OSize[$index]: $slot
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        goto Body
+    ->NoSize
+        EncPri64.LP: EncPri64.MPos
+    ->Body
+        EncPri64.PendSeg: 100
+        EncPri64.MPos: EncPri64.LP
+        call Word(_, base, temp, work, index, counter, slot, value, unit)
+        $work: EncPri64.TLen
+        compare ($work = 0) goto_true NoPend
+        call RegFind(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag not_carry NoPend
+        $work: EncPri64.RegSz
+        compare ($work != 160) goto_true NoPend
+        $index: EncPri64.LP
+        $base: Ln[$index]
+        compare ($base != 58) goto_true NoPend
+        EncPri64.PendSeg: EncPri64.RegN
+        EncPri64.LP++
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        goto PendDone
+        ->NoPend
+        EncPri64.LP: EncPri64.MPos
+        ->PendDone
+        $index: EncPri64.LP
+        $base: Ln[$index]
+        compare ($base = 91) goto_true Mem
+        EncPri64.MPos: EncPri64.LP
+        call Word(_, base, temp, work, index, counter, slot, value, unit)
+        $work: EncPri64.TLen
+        compare ($work = 0) goto_true Imm
+        call RegFind(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag not_carry Imm
+        $slot: EncPri64.OpN
+        OKind[$slot]: 1
+        $work: EncPri64.RegSz
+        OSize[$slot]: $work
+        $work: EncPri64.RegN
+        ONum[$slot]: $work
+        $work: EncPri64.RegH
+        OHigh[$slot]: $work
+        return
+    ->Imm
+        EncPri64.LP: EncPri64.MPos
+        call Expr(_, base, temp, work, index, counter, slot, value, unit)
+        $slot: EncPri64.OpN
+        OKind[$slot]: 3
+        $work: EncPri64.EvS
+        OVal[$slot]: $work
+        return
+    ->Mem
+        EncPri64.LP++
+        call ParseMem(_, base, temp, work, index, counter, slot, value, unit)
+        $slot: EncPri64.OpN
+        OKind[$slot]: 2
+        $work: EncPri64.MBase
+        OBase[$slot]: $work
+        $work: EncPri64.MIdx
+        OIdx[$slot]: $work
+        $work: EncPri64.MScale
+        OScale[$slot]: $work
+        $work: EncPri64.MDisp
+        ODisp[$slot]: $work
+        $work: EncPri64.MSeg
+        $unit: EncPri64.PendSeg
+        compare ($unit = 100) goto_true NoPs
+        $work: $unit
+        ->NoPs
+        OSeg[$slot]: $work
+        $work: EncPri64.MASz
+        OASz[$slot]: $work
+}
+
+// ── Read line: instruction and operands ──────────────────────────────────
+
+// Copy instruction word from Ln to Mn (from TStart, TLen)
+private methode CopyMn(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: 0
+    ->Cp->
+        $work: EncPri64.TLen
+        compare ($slot >= $work) goto_true End
+        compare ($slot >= 12) goto_true End
+        $index: EncPri64.TStart
+        $index +: $slot
+        _: Ln[$index]
+        Mn[$slot]: _
+        $slot++
+        goto Cp↑
+    ->End
+        Mn[$slot]: 0
+}
+
+// Parse Ln: RepFlag, Mn, OpN, operands. Set ErrCode on error
+private methode ParseLine(_, base, temp, work, index, counter, slot, value, unit){
+    EncPri64.LP: 0
+    EncPri64.RepFlag: 0
+    EncPri64.FarFlag: 0
+    EncPri64.MASz: 0
+    EncPri64.OpN: 0
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    call Word(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: RepWord
+    prepare $base
+    call WordIndex(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true NoRep
+    $index: EncPri64.LP
+    $base: Ln[$index]
+    compare ($base != 32) goto_true NoRep
+    EncPri64.RepFlag: 0xF3
+    compare ($counter = 3) goto_true IsLock
+    compare ($counter < 4) goto_true PfxSet
+    EncPri64.RepFlag: 0xF2
+    goto PfxSet
+    ->IsLock
+    EncPri64.RepFlag: 0xF0
+    ->PfxSet
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    call Word(_, base, temp, work, index, counter, slot, value, unit)
+    ->NoRep
+    call CopyMn(_, base, temp, work, index, counter, slot, value, unit)
+    ->Ops->
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        $index: EncPri64.LP
+        $base: Ln[$index]
+        compare ($base = 0) goto_true Done
+        $work: EncPri64.OpN
+        compare ($work >= 3) goto_true Bad
+        call ParseOperand(_, base, temp, work, index, counter, slot, value, unit)
+        $work: EncPub64.ErrCode
+        compare ($work != 0) goto_true Done
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        $index: EncPri64.LP
+        $base: Ln[$index]
+        compare ($base != 58) goto_true NotFar
+        $slot: EncPri64.OpN
+        $work: OKind[$slot]
+        compare ($work != 3) goto_true Bad
+        $work: OVal[$slot]
+        EncPri64.FarSel: $work
+        EncPri64.FarFlag: 1
+        EncPri64.LP++
+        call ParseOperand(_, base, temp, work, index, counter, slot, value, unit)
+        $work: EncPub64.ErrCode
+        compare ($work != 0) goto_true Done
+        ->NotFar
+        EncPri64.OpN++
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        $index: EncPri64.LP
+        $base: Ln[$index]
+        compare ($base = 0) goto_true Done
+        compare ($base != 44) goto_true Bad
+        EncPri64.LP++
+        goto Ops↑
+    ->Bad
+        EncPub64.ErrCode: 1
+    ->Done
+}
+
+// ── Tabelle ────────────────────────────────────────────────────────────
+
+
+// two hex digits from RP out of RowTxt -> $counter, RP grows by 2
+private methode HexByte(_, base, temp, work, index, focus counter, slot, value, unit){
+    $index: EncPri64.RP
+    $base: RowTxt[$index]
+    prepare $base
+    call DigitVal(_, base, temp, work, index, focus counter, slot, value, unit)
+    $work: $counter
+    $work *: 16
+    EncPri64.HV: $work
+    $index: EncPri64.RP
+    $index++
+    $base: RowTxt[$index]
+    prepare $base
+    call DigitVal(_, base, temp, work, index, focus counter, slot, value, unit)
+    $work: EncPri64.HV
+    $work +: $counter
+    $counter: $work
+    $work: EncPri64.RP
+    $work +: 2
+    EncPri64.RP: $work
+}
+
+// Table row in $pBase: "instruction specs(hex) encoding(hex)"; is copied into the row pool
+prepare $base@InBase
+public methode AddRow(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: 0
+    ->Copy->
+        _: $pBase[$slot]
+        RowTxt[$slot]: _
+        compare (_ = 0) goto_true Copied
+        $slot++
+        goto Copy↑
+    ->Copied
+    $work: EncPri64.RowCount
+    $work *: ROW_SIZE
+    EncPri64.RowPtr: $work
+    EncPri64.RP: 0
+    EncPri64.Cur: 0
+    ->Mnem->
+        $index: EncPri64.RP
+        _: RowTxt[$index]
+        compare (_ = 32) goto_true MnEnd
+        $work: EncPri64.RowPtr
+        $work +: 4
+        $work +: $index
+        Rows[$work]: _
+        EncPri64.RP++
+        goto Mnem↑
+    ->MnEnd
+        $index: EncPri64.RP
+        $work: EncPri64.RowPtr
+        $work +: 4
+        $work +: $index
+        Rows[$work]: 0
+        EncPri64.RP++
+        $slot: 0
+        $index: EncPri64.RP
+        _: RowTxt[$index]
+        compare (_ = 45) goto_true NoSpecs
+    ->Specs->
+        $index: EncPri64.RP
+        _: RowTxt[$index]
+        compare (_ = 32) goto_true SpecsEnd
+        call HexByte(_, base, temp, work, index, focus counter, slot, value, unit)
+        $slot: EncPri64.Cur
+        $work: EncPri64.RowPtr
+        $work +: 1
+        $work +: $slot
+        Rows[$work]: $counter
+        $slot++
+        EncPri64.Cur: $slot
+        goto Specs↑
+    ->NoSpecs
+        EncPri64.RP++
+    ->SpecsEnd
+        $work: EncPri64.RowPtr
+        $slot: EncPri64.Cur
+        Rows[$work]: $slot
+        EncPri64.Cur: 0
+        EncPri64.RP++
+        $slot: 0
+    ->Enc->
+        $index: EncPri64.RP
+        _: RowTxt[$index]
+        compare (_ = 0) goto_true EncEnd
+        call HexByte(_, base, temp, work, index, focus counter, slot, value, unit)
+        $slot: EncPri64.Cur
+        $work: EncPri64.RowPtr
+        $work +: 17
+        $work +: $slot
+        Rows[$work]: $counter
+        $slot++
+        EncPri64.Cur: $slot
+        goto Enc↑
+    ->EncEnd
+        $work: EncPri64.RowPtr
+        $work +: 16
+        $slot: EncPri64.Cur
+        Rows[$work]: $slot
+        EncPri64.Cur: 0
+        EncPri64.RowCount++
+}
+
+// ── Check operands against table rows ─────────────────────────────
+
+
+// Bring Value to the width Size (8, 16, 32, 64), sign correct. The result is in $work (unchanged for 64).
+prepare $work@Value, $counter@Size
+private methode Sx(_, focus work, counter, unit){
+    compare ($counter = 8) goto_true B8
+    compare ($counter = 16) goto_true B16
+    compare ($counter = 32) goto_true B32
+    return
+    ->B8
+        $work &: 0xFF
+        compare ($work < 0x80) goto_true Set
+        $work -: 0x100
+        goto Set
+    ->B16
+        $work &: 0xFFFF
+        compare ($work < 0x8000) goto_true Set
+        $work -: 0x10000
+        goto Set
+    ->B32
+        $unit: 0xFFFFFFFF
+        $work &: $unit
+        $unit: 0x80000000
+        compare ($work < $unit) goto_true Set
+        $unit: 0x100000000
+        $work -: $unit
+    ->Set
+}
+
+// Does operand SOp match the kind SpecCode? carry = yes
+private methode SpecOk(_, base, temp, work, index, counter, slot, value, unit){
+    $index: EncPri64.SOp
+    $work: OKind[$index]
+    EncPri64.SK: $work
+    $work: OSize[$index]
+    EncPri64.SSz: $work
+    $work: ONum[$index]
+    EncPri64.SN: $work
+    $work: OVal[$index]
+    EncPri64.SV: $work
+    $base: EncPri64.SpecCode
+    compare ($base >= 18) goto_true Imm
+    compare ($base >= 12) goto_true Fixed
+    compare ($base = 10) goto_true Mem
+    compare ($base = 11) goto_true Xm
+    compare ($base = 5) goto_true Xmm
+    compare ($base >= 6) goto_true Rm
+
+    // r8 r16 r32 r64
+    $work: EncPri64.SK
+    compare ($work != 1) goto_true No
+    $work: EncPri64.SSz
+    compare ($work = 128) goto_true No
+    $counter: $base
+    $counter--
+    $slot: 8
+    loop ($counter != 0){
+        $slot *: 2
+        $counter--
+    }
+    compare ($work != $slot) goto_true No
+    compare ($base = 1) goto_true Yes
+    $index: EncPri64.SOp
+    $work: OHigh[$index]
+    compare ($work != 0) goto_true No
+    goto Yes
+    ->Xmm
+        $work: EncPri64.SK
+        compare ($work != 1) goto_true No
+        $work: EncPri64.SSz
+        compare ($work != 128) goto_true No
+        goto Yes
+    ->Rm
+        // 6..9 = rm8 rm16 rm32 rm64
+        $counter: $base
+        $counter -: 6
+        $slot: 8
+        loop ($counter != 0){
+            $slot *: 2
+            $counter--
+        }
+        $work: EncPri64.SK
+        compare ($work = 2) goto_true RmMem
+        compare ($work != 1) goto_true No
+        $work: EncPri64.SSz
+        compare ($work != $slot) goto_true No
+        compare ($slot = 8) goto_true Yes
+        $index: EncPri64.SOp
+        $work: OHigh[$index]
+        compare ($work != 0) goto_true No
+        goto Yes
+    ->RmMem
+        $work: EncPri64.SSz
+        compare ($work = 0) goto_true Yes
+        compare ($work = $slot) goto_true Yes
+        goto No
+    ->Mem
+        $work: EncPri64.SK
+        compare ($work = 2) goto_true Yes
+        goto No
+    ->Xm
+        $work: EncPri64.SK
+        compare ($work = 2) goto_true XmMem
+        compare ($work != 1) goto_true No
+        $work: EncPri64.SSz
+        compare ($work = 128) goto_true Yes
+        goto No
+    ->XmMem
+        $work: EncPri64.SSz
+        compare ($work = 0) goto_true Yes
+        compare ($work = 128) goto_true Yes
+        goto No
+    ->Fixed
+        // 12..17 al ax eax rax cl dx
+        $work: EncPri64.SK
+        compare ($work != 1) goto_true No
+        $index: EncPri64.SOp
+        $work: OHigh[$index]
+        compare ($work != 0) goto_true No
+        $work: EncPri64.SN
+        $unit: EncPri64.SSz
+        compare ($base = 12) goto_true FAl
+        compare ($base = 13) goto_true FAx
+        compare ($base = 14) goto_true FEax
+        compare ($base = 15) goto_true FRax
+        compare ($base = 16) goto_true FCl
+        // dx
+        compare ($unit != 16) goto_true No
+        compare ($work != 2) goto_true No
+        goto Yes
+        ->FAl
+            compare ($unit != 8) goto_true No
+            compare ($work != 0) goto_true No
+            goto Yes
+        ->FAx
+            compare ($unit != 16) goto_true No
+            compare ($work != 0) goto_true No
+            goto Yes
+        ->FEax
+            compare ($unit != 32) goto_true No
+            compare ($work != 0) goto_true No
+            goto Yes
+        ->FRax
+            compare ($unit != 64) goto_true No
+            compare ($work != 0) goto_true No
+            goto Yes
+        ->FCl
+            compare ($unit != 8) goto_true No
+            compare ($work != 1) goto_true No
+            goto Yes
+    ->Imm
+        $work: EncPri64.SK
+        compare ($work != 3) goto_true No
+        $value: EncPri64.SV
+        compare ($base = 18) goto_true I8s
+        compare ($base = 19) goto_true I8u
+        compare ($base = 20) goto_true I16
+        compare ($base = 21) goto_true I32s
+        compare ($base = 22) goto_true I32
+        compare ($base = 23) goto_true U32
+        compare ($base = 24) goto_true N32
+        compare ($base = 25) goto_true Yes
+        // 26 = one
+        compare ($value = 1) goto_true Yes
+        goto No
+        ->I8s
+            $work: EncPri64.OpSz
+            compare ($work = 0) goto_true NoSx
+            $counter: $work
+            $work: $value
+            prepare $work, $counter
+            call Sx(=)
+            $value: $work
+            ->NoSx
+            compare (signed $value < -128) goto_true No
+            compare (signed $value > 127) goto_true No
+            goto Yes
+        ->I8u
+            compare (signed $value < 0) goto_true No
+            compare ($value > 255) goto_true No
+            goto Yes
+        ->I16
+            compare (signed $value < -32768) goto_true No
+            compare (signed $value > 65535) goto_true No
+            goto Yes
+        ->I32s
+            $work: EncPri64.OpSz
+            compare ($work != 64) goto_true Narrow
+            goto Range32
+            ->Narrow
+            $counter: 32
+            $work: $value
+            prepare $work, $counter
+            call Sx(=)
+            $value: $work
+            ->Range32
+            $unit: -2147483648
+            compare (signed $value < $unit) goto_true No
+            $unit: 2147483647
+            compare (signed $value > $unit) goto_true No
+            goto Yes
+        ->I32
+            $unit: -2147483648
+            compare (signed $value < $unit) goto_true No
+            $unit: 4294967295
+            compare (signed $value > $unit) goto_true No
+            goto Yes
+        ->U32
+            compare (signed $value < 0) goto_true No
+            $unit: 4294967295
+            compare (signed $value > $unit) goto_true No
+            goto Yes
+        ->N32
+            compare (signed $value >= 0) goto_true No
+            $unit: -2147483648
+            compare (signed $value < $unit) goto_true No
+            goto Yes
+    ->No
+        unset_carry
+        return
+    ->Yes
+        set_carry
+}
+
+// ── Find line and encode ──────────────────────────────────────────
+
+
+// Operand width for immediates: first register or memory operand with a size
+private methode CalcOpSz(_, base, temp, work, index, counter, slot, value, unit){
+    EncPri64.OpSz: 0
+    $slot: 0
+    ->Each->
+        $work: EncPri64.OpN
+        compare ($slot >= $work) goto_true Done
+        $work: OKind[$slot]
+        compare ($work = 1) goto_true Reg
+        compare ($work = 2) goto_true MemOp
+        ->Next->
+        $slot++
+        goto Each↑
+    ->Reg
+        $work: OSize[$slot]
+        compare ($work = 128) goto_true Next
+        EncPri64.OpSz: $work
+        return
+    ->MemOp
+        $work: OSize[$slot]
+        compare ($work = 0) goto_true Next
+        EncPri64.OpSz: $work
+    ->Done
+}
+
+// Chain lines with the same name (new when RowCount changes) and set RowI to the first line
+// with the name hash of Mn (RowCount = none). RowMatches then keeps checking exactly.
+private methode RowStart(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.RowCount
+    $unit: EncPri64.ChainN
+    compare ($unit = $work) goto_true Hash
+    $index: 0
+    loop ($index < 256){
+        RowHead[$index]: 0
+        $index++
+    }
+    $counter: $work
+    ->Bld->
+        compare ($counter = 0) goto_true BldD
+        $counter--
+        $slot: $counter
+        $slot *: ROW_SIZE
+        $slot +: 4
+        $value: 0
+        $index: 0
+        ->BH->
+            compare ($index >= 15) goto_true BHd
+            $unit: $slot
+            $unit +: $index
+            _: Rows[$unit]
+            compare (_ = 0) goto_true BHd
+            $value *: 33
+            $value +: _
+            $index++
+            goto BH↑
+        ->BHd
+        $value &: 255
+        $unit: RowHead[$value]
+        RowNxt[$counter]: $unit
+        $unit: $counter
+        $unit++
+        RowHead[$value]: $unit
+        goto Bld↑
+    ->BldD
+    EncPri64.ChainN: $work
+    ->Hash
+    $value: 0
+    $index: 0
+    ->MH->
+        compare ($index >= 15) goto_true MHd
+        _: Mn[$index]
+        compare (_ = 0) goto_true MHd
+        $value *: 33
+        $value +: _
+        $index++
+        goto MH↑
+    ->MHd
+    $value &: 255
+    $unit: RowHead[$value]
+    compare ($unit = 0) goto_true None
+    $unit--
+    EncPri64.RowI: $unit
+    return
+    ->None
+    EncPri64.RowI: $work
+}
+
+// Does line RowI match Mn and the operands? carry = yes
+private methode RowMatches(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.RowI
+    $work *: ROW_SIZE
+    EncPri64.RowPtr: $work
+    $slot: 0
+    ->Name->
+        $work: EncPri64.RowPtr
+        $work +: 4
+        $work +: $slot
+        _: Rows[$work]
+        $unit: Mn[$slot]
+        compare (_ != $unit) goto_true No
+        compare (_ = 0) goto_true NameOk
+        $slot++
+        goto Name↑
+    ->NameOk
+    $work: EncPri64.RowPtr
+    $unit: Rows[$work]
+    $work: EncPri64.OpN
+    compare ($unit != $work) goto_true No
+    EncPri64.OpI: 0
+    ->Ops->
+        $work: EncPri64.OpI
+        $unit: EncPri64.OpN
+        compare ($work >= $unit) goto_true Yes
+        $slot: EncPri64.RowPtr
+        $slot +: 1
+        $slot +: $work
+        _: Rows[$slot]
+        EncPri64.SpecCode: _
+        EncPri64.SOp: $work
+        call SpecOk(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag not_carry No
+        EncPri64.OpI++
+        goto Ops↑
+    ->No
+        unset_carry
+        return
+    ->Yes
+        set_carry
+}
+
+// ── Output bytes ─────────────────────────────────────────────────────
+
+// Append $base (byte) to Out
+prepare $base@Out
+private methode PutByte(_, base, temp, work, index, keep counter, slot, value, unit){
+    $index: EncPub64.OutLen
+    Out[$index]: $base
+    $index++
+    EncPub64.OutLen: $index
+}
+
+
+// Append Count bytes of Value to Out (low byte first)
+prepare $base@Value, $work@Count
+private methode PutLE(_, base, temp, work, index){
+    compare ($work = 0) goto_true Done
+    $index: EncPub64.OutLen
+    ->Each->
+        $temp: $base
+        $temp &: 0xFF
+        Out[$index]: $temp
+        $index++
+        $base >>: 8
+        $work--
+        compare ($work != 0) goto_true Each↑
+    EncPub64.OutLen: $index
+    ->Done
+}
+
+// Put Count bytes of Value into Mb from MbLen on (low byte first)
+prepare $base@Value, $work@Count
+private methode MbLE(_, base, temp, work, index){
+    compare ($work = 0) goto_true Done
+    $index: EncPri64.MbLen
+    ->Each->
+        $temp: $base
+        $temp &: 0xFF
+        Mb[$index]: $temp
+        $index++
+        $base >>: 8
+        $work--
+        compare ($work != 0) goto_true Each↑
+    EncPri64.MbLen: $index
+    ->Done
+}
+
+
+// ModRM (+ SIB + displacement) for register field RegF and operand RmOp -> Mb, MbLen, RexR/X/B
+private methode MakeModrm(_, base, temp, work, index, counter, slot, value, unit){
+    EncPri64.MbLen: 0
+    EncPri64.RexX: 0
+    EncPri64.RexB: 0
+    $work: EncPri64.RegF
+    $work >>: 3
+    $work &: 1
+    EncPri64.RexR: $work
+    $index: EncPri64.RmOp
+    $work: OKind[$index]
+    compare ($work = 1) goto_true RegForm
+    $work: OBase[$index]
+    EncPri64.MB2: $work
+    $work: OIdx[$index]
+    EncPri64.MI: $work
+    $work: OScale[$index]
+    compare ($work = 1) goto_true S0
+    compare ($work = 2) goto_true S1
+    compare ($work = 4) goto_true S2
+    $work: 3
+    goto SetS
+    ->S0
+        $work: 0
+        goto SetS
+    ->S1
+        $work: 1
+        goto SetS
+    ->S2
+        $work: 2
+    ->SetS
+    EncPri64.MS: $work
+    $work: ODisp[$index]
+    EncPri64.MD: $work
+    $work: EncPri64.RegF
+    $work &: 7
+    $work <<: 3
+    EncPri64.RegF: $work                  // from here: register field already shifted (only for the bytes)
+
+    $work: EncPri64.MB2
+    compare ($work = 101) goto_true Rip
+    compare ($work = 100) goto_true NoBase
+
+    // with base
+    $counter: EncPri64.MD
+    compare ($counter = 0) goto_false Disp
+    $work: EncPri64.MB2
+    $work &: 7
+    compare ($work = 5) goto_true Disp
+    EncPri64.MMod: 0
+    EncPri64.MDl: 0
+    goto ModDone
+    ->Disp
+        $counter: EncPri64.MD
+        compare (signed $counter < -128) goto_true Disp32
+        compare (signed $counter > 127) goto_true Disp32
+        EncPri64.MMod: 1
+        EncPri64.MDl: 1
+        goto ModDone
+    ->Disp32
+        EncPri64.MMod: 2
+        EncPri64.MDl: 4
+    ->ModDone
+    $work: EncPri64.MB2
+    $work >>: 3
+    EncPri64.RexB: $work
+    $work: EncPri64.MI
+    compare ($work = 100) goto_true NoIdx
+    $work >>: 3
+    EncPri64.RexX: $work
+    ->NoIdx
+    $work: EncPri64.MI
+    $counter: EncPri64.MB2
+    $counter &: 7
+    compare ($work != 100) goto_true UseSib
+    compare ($counter = 4) goto_true UseSib
+    // without SIB
+    $work: EncPri64.MMod
+    $work <<: 6
+    $unit: EncPri64.RegF
+    $work |: $unit
+    $work |: $counter
+    Mb[0]: $work
+    EncPri64.MbLen: 1
+    goto Disp1
+    ->UseSib
+        $work: EncPri64.MMod
+        $work <<: 6
+        $unit: EncPri64.RegF
+        $work |: $unit
+        $work |: 4
+        Mb[0]: $work
+        $work: EncPri64.MI
+        compare ($work != 100) goto_true HaveIdx
+        $work: 4
+        goto SibGo
+        ->HaveIdx
+            $work &: 7
+        ->SibGo
+        $work <<: 3
+        $unit: EncPri64.MS
+        $unit <<: 6
+        $work |: $unit
+        $work |: $counter
+        Mb[1]: $work
+        EncPri64.MbLen: 2
+    ->Disp1
+        $base: EncPri64.MD
+        $work: EncPri64.MDl
+        prepare $base, $work
+        call MbLE(=)
+        return
+
+    ->NoBase
+        $work: EncPri64.MI
+        compare ($work = 100) goto_true Absolute
+        // index only: SIB without base
+        $work: EncPri64.RegF
+        $work |: 4
+        Mb[0]: $work
+        $work: EncPri64.MI
+        $counter: $work
+        $counter >>: 3
+        EncPri64.RexX: $counter
+        $work &: 7
+        $work <<: 3
+        $unit: EncPri64.MS
+        $unit <<: 6
+        $work |: $unit
+        $work |: 5
+        Mb[1]: $work
+        EncPri64.MbLen: 2
+        goto Disp4
+    ->Absolute
+        $work: EncPri64.RegF
+        $work |: 4
+        Mb[0]: $work
+        Mb[1]: 0x25
+        EncPri64.MbLen: 2
+        goto Disp4
+    ->Rip
+        $work: EncPri64.RegF
+        $work |: 5
+        Mb[0]: $work
+        EncPri64.MbLen: 1
+    ->Disp4
+        $work: EncPri64.MD
+        prepare $base: $work, $work: 4
+        call MbLE(=)
+        return
+
+    ->RegForm
+        $work: EncPri64.RegF
+        $work &: 7
+        $work <<: 3
+        $work |: 0xC0
+        $index: EncPri64.RmOp
+        $counter: ONum[$index]
+        $unit: $counter
+        $unit &: 7
+        $work |: $unit
+        Mb[0]: $work
+        EncPri64.MbLen: 1
+        $counter >>: 3
+        EncPri64.RexB: $counter
+}
+
+
+// Turn line RowPtr with the operands into bytes and append to Out
+private methode Build(_, base, temp, work, index, counter, slot, value, unit){
+    EncPri64.PreN: 0
+    EncPri64.Wbit: 0
+    EncPri64.OpcN: 0
+    EncPri64.RegF: 0
+    EncPri64.RmOp: 100
+    EncPri64.PlusOp: 100
+    EncPri64.ImmN: 0
+    EncPri64.ImmOp: 100
+    EncPri64.RexR: 0
+    EncPri64.RexX: 0
+    EncPri64.RexB: 0
+    EncPri64.RexForce: 0
+    EncPri64.BI: 0
+    $work: EncPri64.RowPtr
+    $work +: 16
+    $slot: Rows[$work]
+    EncPri64.BN: $slot
+
+    ->Walk->
+        $work: EncPri64.BI
+        $slot: EncPri64.BN
+        compare ($work >= $slot) goto_true Walked
+        $slot: EncPri64.RowPtr
+        $slot +: 17
+        $slot +: $work
+        $base: Rows[$slot]
+        EncPri64.BCode: $base
+        EncPri64.BI++
+        compare ($base = 1) goto_true C66
+        compare ($base = 2) goto_true CF3
+        compare ($base = 3) goto_true CF2
+        compare ($base = 4) goto_true CW
+        compare ($base = 5) goto_true COpc
+        compare ($base = 6) goto_true CReg
+        compare ($base = 7) goto_true CDigit
+        compare ($base = 8) goto_true CPlus
+        compare ($base = 9) goto_true CIb
+        compare ($base = 10) goto_true CIw
+        compare ($base = 11) goto_true CId
+        EncPri64.ImmN: 8
+        goto Walk↑
+    ->C66
+        $index: EncPri64.PreN
+        Pre[$index]: 0x66
+        $index++
+        EncPri64.PreN: $index
+        goto Walk↑
+    ->CF3
+        $index: EncPri64.PreN
+        Pre[$index]: 0xF3
+        $index++
+        EncPri64.PreN: $index
+        goto Walk↑
+    ->CF2
+        $index: EncPri64.PreN
+        Pre[$index]: 0xF2
+        $index++
+        EncPri64.PreN: $index
+        goto Walk↑
+    ->CW
+        EncPri64.Wbit: 1
+        goto Walk↑
+    ->COpc
+        $work: EncPri64.BI
+        $slot: EncPri64.RowPtr
+        $slot +: 17
+        $slot +: $work
+        $base: Rows[$slot]
+        EncPri64.BI++
+        $index: EncPri64.OpcN
+        Opc[$index]: $base
+        $index++
+        EncPri64.OpcN: $index
+        goto Walk↑
+    ->CReg
+        $work: EncPri64.BI
+        $slot: EncPri64.RowPtr
+        $slot +: 17
+        $slot +: $work
+        $base: Rows[$slot]
+        $index: $base
+        $slot++
+        $base: Rows[$slot]
+        EncPri64.RmOp: $base
+        $base: ONum[$index]
+        EncPri64.RegF: $base
+        EncPri64.BI +: 2
+        goto Walk↑
+    ->CDigit
+        $work: EncPri64.BI
+        $slot: EncPri64.RowPtr
+        $slot +: 17
+        $slot +: $work
+        $base: Rows[$slot]
+        EncPri64.RegF: $base
+        $slot++
+        $base: Rows[$slot]
+        EncPri64.RmOp: $base
+        EncPri64.BI +: 2
+        goto Walk↑
+    ->CPlus
+        $work: EncPri64.BI
+        $slot: EncPri64.RowPtr
+        $slot +: 17
+        $slot +: $work
+        $base: Rows[$slot]
+        EncPri64.PlusOp: $base
+        EncPri64.BI++
+        goto Walk↑
+    ->CIb
+        EncPri64.ImmN: 1
+        goto Walk↑
+    ->CIw
+        EncPri64.ImmN: 2
+        goto Walk↑
+    ->CId
+        EncPri64.ImmN: 4
+        goto Walk↑
+
+    ->Walked
+    // first immediate operand, 8-bit register without REX (spl bpl sil dil)
+    $slot: 0
+    ->Scan->
+        $work: EncPri64.OpN
+        compare ($slot >= $work) goto_true Scanned
+        $work: OKind[$slot]
+        compare ($work = 3) goto_true IsImm
+        compare ($work != 1) goto_true ScanNext
+        $work: OSize[$slot]
+        compare ($work != 8) goto_true ScanNext
+        $work: OHigh[$slot]
+        compare ($work != 0) goto_true ScanNext
+        $work: ONum[$slot]
+        compare ($work < 4) goto_true ScanNext
+        compare ($work > 7) goto_true ScanNext
+        EncPri64.RexForce: 1
+        goto ScanNext
+    ->IsImm
+        $work: EncPri64.ImmOp
+        compare ($work != 100) goto_true ScanNext
+        EncPri64.ImmOp: $slot
+    ->ScanNext
+        $slot++
+        goto Scan↑
+    ->Scanned
+
+    $work: EncPri64.RmOp
+    compare ($work = 100) goto_true NoModrm
+    call MakeModrm(_, base, temp, work, index, counter, slot, value, unit)
+    ->NoModrm
+    $work: EncPri64.PlusOp
+    compare ($work = 100) goto_true NoPlus
+    $index: EncPri64.PlusOp
+    $work: ONum[$index]
+    $work >>: 3
+    EncPri64.RexB: $work
+    ->NoPlus
+
+    // output
+    $work: EncPri64.RepFlag
+    compare ($work = 0) goto_true NoRep
+    $base: EncPri64.RepFlag
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    ->NoRep
+    $slot: 0
+    ->EPre->
+        $work: EncPri64.PreN
+        compare ($slot >= $work) goto_true EPreDone
+        $base: Pre[$slot]
+        $counter: $slot
+        prepare $base
+        call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+        $slot: $counter
+        $slot++
+        goto EPre↑
+    ->EPreDone
+    // Address with 32-bit registers in 64-bit mode: 0x67
+    $work: EncPub64.Bits
+    compare ($work != 64) goto_true NoA32
+    $work: EncPri64.MASz
+    compare ($work != 32) goto_true NoA32
+    $base: 0x67
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    ->NoA32
+    // REX
+    $base: 0x40
+    $work: EncPri64.Wbit
+    $work <<: 3
+    $base |: $work
+    $work: EncPri64.RexR
+    $work <<: 2
+    $base |: $work
+    $work: EncPri64.RexX
+    $work <<: 1
+    $base |: $work
+    $work: EncPri64.RexB
+    $base |: $work
+    compare ($base != 0x40) goto_true EmitRex
+    $work: EncPri64.RexForce
+    compare ($work = 0) goto_true NoRex
+    ->EmitRex
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    ->NoRex
+    // Opcode (last byte + register number with +r)
+    $slot: 0
+    ->EOpc->
+        $work: EncPri64.OpcN
+        compare ($slot >= $work) goto_true EOpcDone
+        $base: Opc[$slot]
+        $work: EncPri64.OpcN
+        $work--
+        compare ($slot != $work) goto_true PutOpc
+        $work: EncPri64.PlusOp
+        compare ($work = 100) goto_true PutOpc
+        $index: EncPri64.PlusOp
+        $work: ONum[$index]
+        $work &: 7
+        $base +: $work
+        ->PutOpc
+        $counter: $slot
+        prepare $base
+        call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+        $slot: $counter
+        $slot++
+        goto EOpc↑
+    ->EOpcDone
+    // ModRM, SIB, Verschiebung
+    $slot: 0
+    ->EMb->
+        $work: EncPri64.MbLen
+        $unit: EncPri64.RmOp
+        compare ($unit = 100) goto_true EMbDone
+        compare ($slot >= $work) goto_true EMbDone
+        $base: Mb[$slot]
+        $counter: $slot
+        prepare $base
+        call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+        $slot: $counter
+        $slot++
+        goto EMb↑
+    ->EMbDone
+    // Immediate
+    $work: EncPri64.ImmN
+    compare ($work = 0) goto_true Fin
+    $index: EncPri64.ImmOp
+    $base: OVal[$index]
+    prepare $base, $work
+    call PutLE(=)
+    ->Fin
+}
+
+// a, a, imm (imul r, imm is imul r, r, imm)
+private methode DupImul(_, base, temp, work, index, counter, slot, value, unit){
+    $work: Mn[0]
+    compare ($work != 105) goto_true Done
+    $work: Mn[1]
+    compare ($work != 109) goto_true Done
+    $work: Mn[2]
+    compare ($work != 117) goto_true Done
+    $work: Mn[3]
+    compare ($work != 108) goto_true Done
+    $work: Mn[4]
+    compare ($work != 0) goto_true Done
+    $work: EncPri64.OpN
+    compare ($work != 2) goto_true Done
+    $work: OKind[1]
+    compare ($work != 3) goto_true Done
+    OKind[2]: 3
+    $work: OVal[1]
+    OVal[2]: $work
+    $work: OKind[0]
+    OKind[1]: $work
+    $work: OSize[0]
+    OSize[1]: $work
+    $work: ONum[0]
+    ONum[1]: $work
+    $work: OHigh[0]
+    OHigh[1]: $work
+    $work: OBase[0]
+    OBase[1]: $work
+    $work: OIdx[0]
+    OIdx[1]: $work
+    $work: OScale[0]
+    OScale[1]: $work
+    $work: ODisp[0]
+    ODisp[1]: $work
+    EncPri64.OpN: 3
+    ->Done
+}
+
+// mov crN, reg64 / mov reg64, crN. carry = the line was one of these
+private methode CrLine(_, base, temp, work, index, counter, slot, value, unit){
+    _: Ln[0]
+    compare (_ != 109) goto_true No
+    _: Ln[1]
+    compare (_ != 111) goto_true No
+    _: Ln[2]
+    compare (_ != 118) goto_true No
+    EncPri64.LP: 3
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    $index: EncPri64.LP
+    _: Ln[$index]
+    compare (_ != 99) goto_true RegFirst
+    $index++
+    _: Ln[$index]
+    compare (_ != 114) goto_true RegFirst
+    $index++
+    _: Ln[$index]
+    $work: _
+    $work -: 48
+    EncPri64.CrN: $work
+    EncPri64.CrDir: 1
+    $index++
+    EncPri64.LP: $index
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LP++
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    call Word(_, base, temp, work, index, counter, slot, value, unit)
+    call RegFind(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry No
+    goto Emit
+    ->RegFirst
+    call Word(_, base, temp, work, index, counter, slot, value, unit)
+    call RegFind(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry No
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LP++
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    $index: EncPri64.LP
+    _: Ln[$index]
+    compare (_ != 99) goto_true No
+    $index++
+    _: Ln[$index]
+    compare (_ != 114) goto_true No
+    $index++
+    _: Ln[$index]
+    $work: _
+    $work -: 48
+    EncPri64.CrN: $work
+    EncPri64.CrDir: 0
+    ->Emit
+    $base: 0x40
+    $work: EncPri64.RegN
+    $work >>: 3
+    $base |: $work
+    $work: EncPri64.CrN
+    $work >>: 3
+    $work <<: 2
+    $base |: $work
+    compare ($base = 0x40) goto_true NoRex
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    ->NoRex
+    $base: 0x0F
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    $base: 0x20
+    $work: EncPri64.CrDir
+    $work <<: 1
+    $base |: $work
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    $base: EncPri64.CrN
+    $base &: 7
+    $base <<: 3
+    $work: EncPri64.RegN
+    $work &: 7
+    $base |: $work
+    $base |: 0xC0
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    set_carry
+    return
+    ->No
+    unset_carry
+}
+
+// xchg reg, reg: nasm puts the first into the reg field; swap the operands
+private methode XchgSwap(_, base, temp, work, index, counter, slot, value, unit){
+    $work: Mn[0]
+    compare ($work != 120) goto_true Done
+    $work: Mn[1]
+    compare ($work != 99) goto_true Done
+    $work: Mn[2]
+    compare ($work != 104) goto_true Done
+    $work: EncPri64.OpN
+    compare ($work != 2) goto_true Done
+    $work: OKind[0]
+    compare ($work != 1) goto_true Done
+    $work: OKind[1]
+    compare ($work != 1) goto_true Done
+    $work: OKind[0]
+    $unit: OKind[1]
+    OKind[0]: $unit
+    OKind[1]: $work
+    $work: OSize[0]
+    $unit: OSize[1]
+    OSize[0]: $unit
+    OSize[1]: $work
+    $work: ONum[0]
+    $unit: ONum[1]
+    ONum[0]: $unit
+    ONum[1]: $work
+    $work: OHigh[0]
+    $unit: OHigh[1]
+    OHigh[0]: $unit
+    OHigh[1]: $work
+    $work: OBase[0]
+    $unit: OBase[1]
+    OBase[0]: $unit
+    OBase[1]: $work
+    $work: OIdx[0]
+    $unit: OIdx[1]
+    OIdx[0]: $unit
+    OIdx[1]: $work
+    $work: OScale[0]
+    $unit: OScale[1]
+    OScale[0]: $unit
+    OScale[1]: $work
+    $work: ODisp[0]
+    $unit: ODisp[1]
+    ODisp[0]: $unit
+    ODisp[1]: $work
+    $work: OVal[0]
+    $unit: OVal[1]
+    OVal[0]: $unit
+    OVal[1]: $work
+    ->Done
+}
+
+// Evaluate expression in $pBase (numbers, 'c', + - * <<): result $counter, Enc.ErrCode
+prepare $base@InBase
+public methode Eval(_, base, temp, work, index, focus counter, slot, value, unit){
+    $slot: 0
+    ->Copy->
+        _: $pBase[$slot]
+        Ln[$slot]: _
+        compare (_ = 0) goto_true Copied
+        $slot++
+        compare ($slot < 500) goto_true Copy↑
+        Ln[$slot]: 0
+    ->Copied
+    EncPub64.ErrCode: 0
+    EncPri64.LP: 0
+    call Expr(_, base, temp, work, index, counter, slot, value, unit)
+    $counter: EncPri64.EvS
+}
+
+// Encode one asm line in $pBase and append to Out. carry = 1: ok
+prepare $base@InBase
+public methode Line(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: 0
+    ->Copy->
+        _: $pBase[$slot]
+        Ln[$slot]: _
+        compare (_ = 0) goto_true Copied
+        $slot++
+        compare ($slot < 500) goto_true Copy↑
+        Ln[$slot]: 0
+    ->Copied
+    EncPub64.ErrCode: 0
+    call CrLine(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry Crd
+    call ParseLine(_, base, temp, work, index, counter, slot, value, unit)
+    $work: EncPub64.ErrCode
+    compare ($work != 0) goto_true Fail
+    call LoNeeded(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry Table
+    call LoLine(_, base, temp, work, index, counter, slot, value, unit)
+    return
+    ->Table
+    call DupImul(_, base, temp, work, index, counter, slot, value, unit)
+    call XchgSwap(_, base, temp, work, index, counter, slot, value, unit)
+    call CalcOpSz(_, base, temp, work, index, counter, slot, value, unit)
+    call RowStart(_, base, temp, work, index, counter, slot, value, unit)
+    ->Try->
+        $work: EncPri64.RowI
+        $unit: EncPri64.RowCount
+        compare ($work >= $unit) goto_true NoRow
+        call RowMatches(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag carry Found
+        $work: EncPri64.RowI
+        $work: RowNxt[$work]
+        compare ($work = 0) goto_true NoRow
+        $work--
+        EncPri64.RowI: $work
+        goto Try↑
+    ->Found
+        call Build(_, base, temp, work, index, counter, slot, value, unit)
+        set_carry
+        return
+    ->NoRow
+        EncPub64.ErrCode: 1
+    ->Fail
+        unset_carry
+    return
+    ->Crd
+    set_carry
+}
+
+// ══ Low modes: bits 16 / bits 32 and segment/control registers ════════════════════════
+// A small encoding of its own for the instructions that the boot code and the BIOS bridge need.
+
+// Search Mn in the list $pBase -> $counter (255 = not found)
+prepare $base@InBase
+private methode LoMnIn(_, base, temp, work, index, focus counter, slot, value, unit){
+    $slot: 0
+    $counter: 0
+    ->NextWord->
+        $work: $slot
+        _: $pBase[$work]
+        compare (_ = 0) goto_true NotFound
+        $index: 0
+        ->Cmp->
+            $work: $slot
+            $work +: $index
+            $unit: $pBase[$work]
+            _: Mn[$index]
+            compare (_ = 0) goto_true MnEnd
+            compare (_ != $unit) goto_true Skip
+            $index++
+            goto Cmp↑
+            ->MnEnd
+                compare ($unit = 0) goto_true Found
+                compare ($unit = 32) goto_true Found
+                goto Skip
+        ->Skip
+            // to the end of this word
+            ->Walk->
+                $work: $slot
+                _: $pBase[$work]
+                compare (_ = 0) goto_true NotFound
+                $slot++
+                compare (_ != 32) goto_true Walk↑
+            $counter++
+            goto NextWord↑
+    ->NotFound
+        $counter: 255
+        return
+    ->Found
+}
+
+private methode LoMnIdx(_, base, temp, work, index, focus counter, slot, value, unit){
+    $pBase: LoNames
+    prepare $base
+    call LoMnIn(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter != 255) goto_true Done
+    $pBase: LoNames2
+    prepare $base
+    call LoMnIn(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true Done
+    $counter +: 36
+    ->Done
+}
+
+// Operand width LW (8/16/32, 0 = unknown) and first memory operand LMem
+private methode LoWidth(_, base, temp, work, index, counter, slot, value, unit){
+    EncPri64.LW: 0
+    EncPri64.LMem: 100
+    $slot: 0
+    ->Each->
+        $work: EncPri64.OpN
+        compare ($slot >= $work) goto_true Done
+        $work: OKind[$slot]
+        compare ($work = 2) goto_true IsMem
+        compare ($work != 1) goto_true Next
+        $work: OSize[$slot]
+        compare ($work = 8) goto_true SetW
+        compare ($work = 16) goto_true SetW
+        compare ($work = 32) goto_true SetW
+        goto Next
+        ->SetW
+            $unit: EncPri64.LW
+            compare ($unit != 0) goto_true Next
+            EncPri64.LW: $work
+            goto Next
+        ->IsMem
+            $work: EncPri64.LMem
+            compare ($work != 100) goto_true Next
+            EncPri64.LMem: $slot
+        ->Next
+        $slot++
+        goto Each↑
+    ->Done
+    // Memory size, if no register gave the width
+    $work: EncPri64.LW
+    compare ($work != 0) goto_true Fin
+    $slot: EncPri64.LMem
+    compare ($slot = 100) goto_true Fin
+    $work: OSize[$slot]
+    compare ($work = 8) goto_true SetM
+    compare ($work = 16) goto_true SetM
+    compare ($work = 32) goto_true SetM
+    goto Fin
+    ->SetM
+        EncPri64.LW: $work
+    ->Fin
+}
+
+// Prefixes: rep/lock, segment, 0x66, 0x67 (LSz = 1: instruction depends on the operand width)
+private methode LoPre(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.RepFlag
+    compare ($work = 0) goto_true NoRep
+    $base: $work
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    ->NoRep
+    $index: EncPri64.LMem
+    compare ($index = 100) goto_true NoSeg
+    $work: OSeg[$index]
+    compare ($work = 100) goto_true NoSeg
+    $base: LoSegPre[$work]
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    ->NoSeg
+    $work: EncPri64.LSz
+    compare ($work = 0) goto_true NoOp
+    $work: EncPri64.LW
+    $unit: EncPub64.Bits
+    compare ($unit = 32) goto_true M32
+    compare ($unit = 64) goto_true M32
+    compare ($unit = 16) goto_true M16
+    goto NoOp
+    ->M32
+        compare ($work != 16) goto_true NoOp
+        goto Pfx
+    ->M16
+        compare ($work != 32) goto_true NoOp
+    ->Pfx
+    $base: 0x66
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    ->NoOp
+    $index: EncPri64.LMem
+    compare ($index = 100) goto_true Done
+    $work: OASz[$index]
+    compare ($work = 0) goto_true Done
+    $unit: EncPub64.Bits
+    compare ($work = $unit) goto_true Done
+    $base: 0x67
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    ->Done
+}
+
+// ModRM (+SIB, displacement) for register field LRegF (0..7) and operand LRm
+private methode LoRm(_, base, temp, work, index, counter, slot, value, unit){
+    $index: EncPri64.LRm
+    $work: OKind[$index]
+    compare ($work != 1) goto_true Memory
+    $work: ONum[$index]
+    $work &: 7
+    $unit: EncPri64.LRegF
+    $unit <<: 3
+    $work |: $unit
+    $work |: 0xC0
+    $base: $work
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    return
+
+    ->Memory
+    $work: OBase[$index]
+    EncPri64.LB: $work
+    $work: OIdx[$index]
+    EncPri64.LI: $work
+    $work: OScale[$index]
+    EncPri64.LS: $work
+    $work: ODisp[$index]
+    EncPri64.LDisp: $work
+    $work: OASz[$index]
+    compare ($work != 0) goto_true HaveA
+    $work: EncPub64.Bits
+    ->HaveA
+    EncPri64.LA: $work
+    compare ($work = 16) goto_true A16
+
+    // ── 32-Bit-Adressierung ──
+    $work: EncPri64.LB
+    $unit: EncPri64.LI
+    compare ($work != 100) goto_true HasB32
+    compare ($unit != 100) goto_true HasB32
+    // absolute
+    $work: EncPri64.LRegF
+    $work <<: 3
+    $work |: 5
+    $base: $work
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    prepare $base: EncPri64.LDisp, $work: 4
+    call PutLE(=)
+    return
+    ->HasB32
+    // Displacement kind: LK 0 = none, 1 = 8 bit, 2 = 32 bit
+    EncPri64.LK: 0
+    $work: EncPri64.LDisp
+    compare ($work = 0) goto_true DispChosen32
+    EncPri64.LK: 1
+    compare (signed $work < -128) goto_true Big32
+    compare (signed $work > 127) goto_true Big32
+    goto DispChosen32
+    ->Big32
+        EncPri64.LK: 2
+    ->DispChosen32
+    $work: EncPri64.LB
+    compare ($work = 5) goto_true NeedD32
+    compare ($work != 100) goto_true BaseOk32
+    // without base: index*scale+disp32, Mod 0, base 5
+    EncPri64.LK: 2
+    goto BaseOk32
+    ->NeedD32
+        $unit: EncPri64.LK
+        compare ($unit != 0) goto_true BaseOk32
+        EncPri64.LK: 1
+    ->BaseOk32
+    // SIB needed?
+    $work: EncPri64.LI
+    compare ($work != 100) goto_true Sib32
+    $work: EncPri64.LB
+    compare ($work = 4) goto_true Sib32
+    // no SIB
+    $work: EncPri64.LK
+    $unit: EncPri64.LB
+    $work <<: 6
+    $slot: EncPri64.LRegF
+    $slot <<: 3
+    $work |: $slot
+    $unit &: 7
+    $work |: $unit
+    $base: $work
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    goto Disp32Out
+    ->Sib32
+        $work: EncPri64.LB
+        compare ($work != 100) goto_true Mod32
+        // base missing: Mod 0
+        $work: 0
+        goto ModGo32
+        ->Mod32
+        $work: EncPri64.LK
+        ->ModGo32
+        $work <<: 6
+        $slot: EncPri64.LRegF
+        $slot <<: 3
+        $work |: $slot
+        $work |: 4
+        $base: $work
+        prepare $base
+        call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+        // SIB: Faktor, Index, Basis
+        $work: EncPri64.LS
+        $slot: 0
+        compare ($work = 2) goto_true Sc1
+        compare ($work = 4) goto_true Sc2
+        compare ($work = 8) goto_true Sc3
+        goto ScDone
+        ->Sc1
+            $slot: 1
+            goto ScDone
+        ->Sc2
+            $slot: 2
+            goto ScDone
+        ->Sc3
+            $slot: 3
+        ->ScDone
+        $slot <<: 6
+        $work: EncPri64.LI
+        compare ($work != 100) goto_true HaveI32
+        $work: 4
+        ->HaveI32
+        $work &: 7
+        $work <<: 3
+        $work |: $slot
+        $unit: EncPri64.LB
+        compare ($unit != 100) goto_true HaveB32
+        $unit: 5
+        ->HaveB32
+        $unit &: 7
+        $work |: $unit
+        $base: $work
+        prepare $base
+        call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    ->Disp32Out
+    $work: EncPri64.LB
+    compare ($work = 100) goto_true D32Full
+    $work: EncPri64.LK
+    compare ($work = 0) goto_true Done
+    compare ($work = 1) goto_true D32b
+    ->D32Full
+        prepare $base: EncPri64.LDisp, $work: 4
+        call PutLE(=)
+        return
+    ->D32b
+        prepare $base: EncPri64.LDisp, $work: 1
+        call PutLE(=)
+        return
+
+    // ── 16-Bit-Adressierung ──
+    ->A16
+    $work: EncPri64.LB
+    $unit: EncPri64.LI
+    compare ($work != 100) goto_true HasB16
+    compare ($unit != 100) goto_true HasB16
+    // absolute: Mod 0, R/M 6, disp16
+    $work: EncPri64.LRegF
+    $work <<: 3
+    $work |: 6
+    $base: $work
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    prepare $base: EncPri64.LDisp, $work: 2
+    call PutLE(=)
+    return
+    ->HasB16
+    // Register -> R/M: bx 3, bp 5, si 6, di 7
+    $work: EncPri64.LB
+    $unit: EncPri64.LI
+    compare ($unit = 100) goto_true Single16
+    // two registers: adjust the order (bx/bp first)
+    compare ($work = 6) goto_true Swap16
+    compare ($work = 7) goto_true Swap16
+    goto Pair16
+    ->Swap16
+        EncPri64.LB: $unit
+        EncPri64.LI: $work
+        $work: EncPri64.LB
+        $unit: EncPri64.LI
+    ->Pair16
+    // $work = bx(3)/bp(5), $unit = si(6)/di(7)
+    $slot: 0
+    compare ($work = 5) goto_true BpBase
+    goto PairIdx
+    ->BpBase
+        $slot: 2
+    ->PairIdx
+    compare ($unit = 7) goto_true Di16
+    goto RmSet16
+    ->Di16
+        $slot++
+    ->RmSet16
+    EncPri64.LK: $slot
+    goto Mod16
+    ->Single16
+        compare ($work = 3) goto_true S_bx
+        compare ($work = 5) goto_true S_bp
+        compare ($work = 6) goto_true S_si
+        compare ($work = 7) goto_true S_di
+        EncPub64.ErrCode: 1
+        return
+        ->S_bx
+            EncPri64.LK: 7
+            goto Mod16
+        ->S_bp
+            EncPri64.LK: 6
+            goto Mod16
+        ->S_si
+            EncPri64.LK: 4
+            goto Mod16
+        ->S_di
+            EncPri64.LK: 5
+    ->Mod16
+    // Mod from the displacement
+    $work: EncPri64.LDisp
+    $slot: 0
+    compare ($work = 0) goto_true ModDone16
+    $slot: 1
+    compare (signed $work < -128) goto_true Big16
+    compare (signed $work > 127) goto_true Big16
+    goto ModDone16
+    ->Big16
+        $slot: 2
+    ->ModDone16
+    // [bp] alone needs Mod 1
+    $work: EncPri64.LK
+    compare ($work != 6) goto_true ModOk16
+    compare ($slot != 0) goto_true ModOk16
+    $slot: 1
+    ->ModOk16
+    EncPri64.LB1: $slot
+    $work: $slot
+    $work <<: 6
+    $unit: EncPri64.LRegF
+    $unit <<: 3
+    $work |: $unit
+    $unit: EncPri64.LK
+    $work |: $unit
+    $base: $work
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    $work: EncPri64.LB1
+    compare ($work = 0) goto_true Done
+    compare ($work = 1) goto_true D16b
+    prepare $base: EncPri64.LDisp, $work: 2
+    call PutLE(=)
+    return
+    ->D16b
+        prepare $base: EncPri64.LDisp, $work: 1
+        call PutLE(=)
+    ->Done
+}
+
+// Bring value LV to width LW (sign-correct) and check whether it fits as a signed byte: carry = yes
+private methode LoFits8(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.LV
+    $counter: EncPri64.LW
+    compare ($counter = 16) goto_true W16
+    compare ($counter = 32) goto_true W32
+    goto Chk
+    ->W16
+        $work &: 0xFFFF
+        compare ($work < 0x8000) goto_true Chk
+        $work -: 0x10000
+        goto Chk
+    ->W32
+        $unit: 0xFFFFFFFF
+        $work &: $unit
+        $unit: 0x80000000
+        compare ($work < $unit) goto_true Chk
+        $unit: 0x100000000
+        $work -: $unit
+    ->Chk
+    compare (signed $work < -128) goto_true No
+    compare (signed $work > 127) goto_true No
+    set_carry
+    return
+    ->No
+    unset_carry
+}
+
+// Output immediate LV in width LW (8, 16, 32)
+private methode LoImmOut(_, base, temp, work, index, counter, slot, value, unit){
+    $base: EncPri64.LV
+    $work: EncPri64.LW
+    compare ($work = 8) goto_true B1
+    compare ($work = 16) goto_true B2
+    $work: 4
+    goto Go
+    ->B1
+        $work: 1
+        goto Go
+    ->B2
+        $work: 2
+    ->Go
+    prepare $base, $work
+    call PutLE(=)
+}
+
+// Output opcode byte $base + (width <> 8)
+prepare $base@InBase
+private methode LoOpW(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.LW
+    compare ($work = 8) goto_true Go
+    $base++
+    ->Go
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+}
+
+// Is operand $base (index) the accumulator register (al/ax/eax)? carry = yes
+prepare $base@InBase
+private methode LoIsAcc(_, base, temp, work, index, counter, slot, value, unit){
+    $index: $base
+    $work: OKind[$index]
+    compare ($work != 1) goto_true No
+    $work: ONum[$index]
+    compare ($work != 0) goto_true No
+    $work: OHigh[$index]
+    compare ($work != 0) goto_true No
+    set_carry
+    return
+    ->No
+    unset_carry
+}
+
+// Arithmetik: add or adc sbb and sub xor cmp (LMn - 1 = 0..7)
+private methode LoAlu(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.OpN
+    compare ($work != 2) goto_true Bad
+    $work: EncPri64.LMn
+    $work--
+    EncPri64.LK: $work
+    $slot: 1
+    $work: OKind[$slot]
+    compare ($work = 3) goto_true ImmForm
+    // Register / Speicher
+    $slot: 0
+    $work: OKind[$slot]
+    compare ($work = 1) goto_true Dst0Reg
+    // Speicher, Register: k*8 + 0/1
+    $slot: 1
+    $work: OKind[$slot]
+    compare ($work != 1) goto_true Bad
+    EncPri64.LSz: 1
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: EncPri64.LK
+    $base *: 8
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LRm: 0
+    $slot: 1
+    $work: ONum[$slot]
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->Dst0Reg
+    $slot: 1
+    $work: OKind[$slot]
+    compare ($work = 2) goto_true RegMem
+    compare ($work != 1) goto_true Bad
+    // register, register: k*8 + 0/1, R/M = target
+    EncPri64.LSz: 1
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: EncPri64.LK
+    $base *: 8
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LRm: 0
+    $slot: 1
+    $work: ONum[$slot]
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->RegMem
+    // Register, Speicher: k*8 + 2/3
+    EncPri64.LSz: 1
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: EncPri64.LK
+    $base *: 8
+    $base +: 2
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LRm: 1
+    $slot: 0
+    $work: ONum[$slot]
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+
+    ->ImmForm
+    $slot: 1
+    $work: OVal[$slot]
+    EncPri64.LV: $work
+    EncPri64.LSz: 1
+    $work: EncPri64.LW
+    compare ($work = 0) goto_true Bad
+    compare ($work = 8) goto_true Imm8Op
+    call LoFits8(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry Short83
+    // accumulator? k*8+5 imm
+    $base: 0
+    prepare $base
+    call LoIsAcc(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry Long81
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: EncPri64.LK
+    $base *: 8
+    $base +: 5
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    call LoImmOut(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->Long81
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0x81
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    EncPri64.LRm: 0
+    $work: EncPri64.LK
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    call LoImmOut(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->Short83
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0x83
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    EncPri64.LRm: 0
+    $work: EncPri64.LK
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: EncPri64.LV, $work: 1
+    call PutLE(=)
+    set_carry
+    return
+    ->Imm8Op
+    $base: 0
+    prepare $base
+    call LoIsAcc(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry Imm80
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: EncPri64.LK
+    $base *: 8
+    $base +: 4
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    call LoImmOut(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->Imm80
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0x80
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    EncPri64.LRm: 0
+    $work: EncPri64.LK
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    call LoImmOut(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->Bad
+    EncPub64.ErrCode: 1
+    unset_carry
+}
+
+// test
+private methode LoTest(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.OpN
+    compare ($work != 2) goto_true Bad
+    EncPri64.LSz: 1
+    $slot: 1
+    $work: OKind[$slot]
+    compare ($work = 3) goto_true ImmT
+    compare ($work != 1) goto_true Bad
+    // rm, reg: 84/85
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0x84
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LRm: 0
+    $slot: 1
+    $work: ONum[$slot]
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->ImmT
+    $slot: 1
+    $work: OVal[$slot]
+    EncPri64.LV: $work
+    $base: 0
+    prepare $base
+    call LoIsAcc(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry LongT
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0xA8
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    call LoImmOut(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->LongT
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0xF6
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LRm: 0
+    EncPri64.LRegF: 0
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    call LoImmOut(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->Bad
+    EncPub64.ErrCode: 1
+    unset_carry
+}
+
+// inc / dec (LMn 10 / 11)
+private methode LoIncDec(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.OpN
+    compare ($work != 1) goto_true Bad
+    $work: EncPri64.LMn
+    $work -: 10
+    EncPri64.LK: $work
+    EncPri64.LSz: 1
+    $slot: 0
+    $work: OKind[$slot]
+    compare ($work != 1) goto_true Rm
+    $work: EncPri64.LW
+    compare ($work = 8) goto_true Rm
+    // 40 + k*8 + reg
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: EncPri64.LK
+    $base *: 8
+    $base +: 0x40
+    $slot: 0
+    $work: ONum[$slot]
+    $base +: $work
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    set_carry
+    return
+    ->Rm
+    $work: EncPri64.LW
+    compare ($work = 0) goto_true Bad
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0xFE
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LRm: 0
+    $work: EncPri64.LK
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->Bad
+    EncPub64.ErrCode: 1
+    unset_carry
+}
+
+// mov
+private methode LoMov(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.OpN
+    compare ($work != 2) goto_true Bad
+    $slot: 0
+    $work: OKind[$slot]
+    $unit: OSize[$slot]
+    EncPri64.LK: $unit
+    compare ($work != 1) goto_true Dst1
+    // Target is a register: control or segment register?
+    compare ($unit = 161) goto_true ToCr
+    compare ($unit = 160) goto_true ToSr
+    goto Dst1
+    ->Dst1
+    $slot: 1
+    $work: OKind[$slot]
+    $unit: OSize[$slot]
+    compare ($work != 1) goto_true Dst2
+    compare ($unit = 161) goto_true FromCr
+    compare ($unit = 160) goto_true FromSr
+    ->Dst2
+    EncPri64.LSz: 1
+    $slot: 1
+    $work: OKind[$slot]
+    compare ($work = 3) goto_true ImmMov
+    $slot: 0
+    $work: OKind[$slot]
+    compare ($work = 1) goto_true RegDst
+    // memory, register: 88/89 (accumulator with absolute address: A2/A3)
+    $slot: 1
+    $work: OKind[$slot]
+    compare ($work != 1) goto_true Bad
+    $base: 1
+    prepare $base
+    call LoIsAcc(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry StoreRm
+    $slot: 0
+    $work: OBase[$slot]
+    compare ($work != 100) goto_true StoreRm
+    $work: OIdx[$slot]
+    compare ($work != 100) goto_true StoreRm
+    // moffs
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0xA2
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    goto MoffsOut
+    ->StoreRm
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0x88
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LRm: 0
+    $slot: 1
+    $work: ONum[$slot]
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->MoffsOut
+    $slot: 0
+    $work: OASz[$slot]
+    compare ($work != 0) goto_true MoA
+    $work: EncPub64.Bits
+    ->MoA
+    $base: ODisp[$slot]
+    compare ($work = 16) goto_true Mo2
+    $work: 4
+    goto MoGo
+    ->Mo2
+        $work: 2
+    ->MoGo
+    prepare $base, $work
+    call PutLE(=)
+    set_carry
+    return
+
+    ->RegDst
+    $slot: 1
+    $work: OKind[$slot]
+    compare ($work = 2) goto_true LoadMem
+    compare ($work != 1) goto_true Bad
+    // register, register: 88/89, R/M = target
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0x88
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LRm: 0
+    $slot: 1
+    $work: ONum[$slot]
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->LoadMem
+    // register, memory: 8A/8B (accumulator with absolute address: A0/A1)
+    $base: 0
+    prepare $base
+    call LoIsAcc(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry LoadRm
+    $slot: 1
+    $work: OBase[$slot]
+    compare ($work != 100) goto_true LoadRm
+    $work: OIdx[$slot]
+    compare ($work != 100) goto_true LoadRm
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0xA0
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    $slot: 1
+    $work: OASz[$slot]
+    compare ($work != 0) goto_true LoA
+    $work: EncPub64.Bits
+    ->LoA
+    $base: ODisp[$slot]
+    compare ($work = 16) goto_true Lo2
+    $work: 4
+    goto LoGo
+    ->Lo2
+        $work: 2
+    ->LoGo
+    prepare $base, $work
+    call PutLE(=)
+    set_carry
+    return
+    ->LoadRm
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0x8A
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LRm: 1
+    $slot: 0
+    $work: ONum[$slot]
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+
+    ->ImmMov
+    $slot: 1
+    $work: OVal[$slot]
+    EncPri64.LV: $work
+    $slot: 0
+    $work: OKind[$slot]
+    compare ($work = 1) goto_true ImmReg
+    // Speicher, Sofortwert: C6/C7 /0
+    $work: EncPri64.LW
+    compare ($work = 0) goto_true Bad
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0xC6
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LRm: 0
+    EncPri64.LRegF: 0
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    call LoImmOut(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->ImmReg
+    // B0+r / B8+r
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $work: EncPri64.LW
+    $base: 0xB8
+    compare ($work != 8) goto_true ImmRegGo
+    $base: 0xB0
+    ->ImmRegGo
+    $slot: 0
+    $work: ONum[$slot]
+    $base +: $work
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    call LoImmOut(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+
+    // mov crN, reg: 0F 22 /r  (Register in R/M)
+    ->ToCr
+    $slot: 1
+    $work: OKind[$slot]
+    compare ($work != 1) goto_true Bad
+    $base: 0x0F
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    $base: 0x22
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    $slot: 0
+    $work: ONum[$slot]
+    $work &: 7
+    $work <<: 3
+    $slot: 1
+    $unit: ONum[$slot]
+    $unit &: 7
+    $work |: $unit
+    $work |: 0xC0
+    $base: $work
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    set_carry
+    return
+    // mov reg, crN: 0F 20 /r
+    ->FromCr
+    $slot: 0
+    $work: OKind[$slot]
+    compare ($work != 1) goto_true Bad
+    $base: 0x0F
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    $base: 0x20
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    $slot: 1
+    $work: ONum[$slot]
+    $work &: 7
+    $work <<: 3
+    $slot: 0
+    $unit: ONum[$slot]
+    $unit &: 7
+    $work |: $unit
+    $work |: 0xC0
+    $base: $work
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    set_carry
+    return
+    // mov sreg, r/m16: 8E /r
+    ->ToSr
+    $slot: 1
+    $work: OKind[$slot]
+    compare ($work = 3) goto_true Bad
+    EncPri64.LSz: 0
+    call LoWidth(_, base, temp, work, index, counter, slot, value, unit)
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0x8E
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    EncPri64.LRm: 1
+    $slot: 0
+    $work: ONum[$slot]
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    // mov r/m16, sreg: 8C /r
+    ->FromSr
+    EncPri64.LSz: 1
+    call LoWidth(_, base, temp, work, index, counter, slot, value, unit)
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0x8C
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    EncPri64.LRm: 0
+    $slot: 1
+    $work: ONum[$slot]
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->Bad
+    EncPub64.ErrCode: 1
+    unset_carry
+}
+
+// push / pop (LMn 12 / 13)
+private methode LoPushPop(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.OpN
+    compare ($work != 1) goto_true Bad
+    $work: EncPri64.LMn
+    $work -: 12
+    EncPri64.LK: $work
+    $slot: 0
+    $work: OKind[$slot]
+    $unit: OSize[$slot]
+    compare ($work = 3) goto_true PushImm
+    compare ($work = 2) goto_true PpMem
+    compare ($unit = 160) goto_true PpSr
+    compare ($unit != 16) goto_true Pp32
+    ->Pp32
+    // 50+r / 58+r
+    EncPri64.LSz: 1
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0x50
+    $work: EncPri64.LK
+    compare ($work = 0) goto_true PpR
+    $base: 0x58
+    ->PpR
+    $slot: 0
+    $work: ONum[$slot]
+    $base +: $work
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    set_carry
+    return
+    ->PpMem
+    EncPri64.LSz: 1
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $work: EncPri64.LK
+    compare ($work = 0) goto_true PushM
+    $base: 0x8F
+    EncPri64.LRegF: 0
+    goto PpMGo
+    ->PushM
+        $base: 0xFF
+        EncPri64.LRegF: 6
+    ->PpMGo
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    EncPri64.LRm: 0
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->PpSr
+    $slot: 0
+    $counter: ONum[$slot]
+    $work: EncPri64.LK
+    compare ($work = 0) goto_true PushSr
+    // pop: es 07, ss 17, ds 1F, fs 0F A1, gs 0F A9
+    compare ($counter = 0) goto_true PopEs
+    compare ($counter = 2) goto_true PopSs
+    compare ($counter = 3) goto_true PopDs
+    compare ($counter = 4) goto_true PopFs
+    compare ($counter = 5) goto_true PopGs
+    goto Bad
+    ->PopEs
+        $base: 0x07
+        goto OneB
+    ->PopSs
+        $base: 0x17
+        goto OneB
+    ->PopDs
+        $base: 0x1F
+        goto OneB
+    ->PopFs
+        $base: 0xA1
+        goto TwoB
+    ->PopGs
+        $base: 0xA9
+        goto TwoB
+    ->PushSr
+    compare ($counter = 0) goto_true PuEs
+    compare ($counter = 1) goto_true PuCs
+    compare ($counter = 2) goto_true PuSs
+    compare ($counter = 3) goto_true PuDs
+    compare ($counter = 4) goto_true PuFs
+    compare ($counter = 5) goto_true PuGs
+    goto Bad
+    ->PuEs
+        $base: 0x06
+        goto OneB
+    ->PuCs
+        $base: 0x0E
+        goto OneB
+    ->PuSs
+        $base: 0x16
+        goto OneB
+    ->PuDs
+        $base: 0x1E
+        goto OneB
+    ->PuFs
+        $base: 0xA0
+        goto TwoB
+    ->PuGs
+        $base: 0xA8
+        goto TwoB
+    ->OneB
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    set_carry
+    return
+    ->TwoB
+    EncPri64.LB1: $base
+    $base: 0x0F
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    $base: EncPri64.LB1
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    set_carry
+    return
+    ->PushImm
+    $work: EncPri64.LK
+    compare ($work != 0) goto_true Bad
+    $slot: 0
+    $work: OVal[$slot]
+    EncPri64.LV: $work
+    EncPri64.LW: 32
+    $unit: EncPub64.Bits
+    compare ($unit != 16) goto_true PiW
+    EncPri64.LW: 16
+    ->PiW
+    call LoFits8(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry PiShort
+    $base: 0x68
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    call LoImmOut(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->PiShort
+    $base: 0x6A
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    prepare $base: EncPri64.LV, $work: 1
+    call PutLE(=)
+    set_carry
+    return
+    ->Bad
+    EncPub64.ErrCode: 1
+    unset_carry
+}
+
+// Schiebebefehle: rol 0, ror 1, shl 4, shr 5, sal 4, sar 7 (LMn 14..19)
+private methode LoShift(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.OpN
+    compare ($work != 2) goto_true Bad
+    $work: EncPri64.LMn
+    EncPri64.LK: 5
+    compare ($work = 14) goto_true Kset
+    EncPri64.LK: 4
+    compare ($work = 15) goto_true Kset
+    EncPri64.LK: 7
+    compare ($work = 16) goto_true Kset
+    EncPri64.LK: 4
+    compare ($work = 17) goto_true Kset
+    EncPri64.LK: 1
+    compare ($work = 18) goto_true Kset
+    EncPri64.LK: 0
+    ->Kset
+    EncPri64.LSz: 1
+    $work: EncPri64.LW
+    compare ($work = 0) goto_true Bad
+    $slot: 1
+    $work: OKind[$slot]
+    compare ($work = 3) goto_true ByImm
+    compare ($work != 1) goto_true Bad
+    // cl only
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0xD2
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    goto ShRm
+    ->ByImm
+    $slot: 1
+    $work: OVal[$slot]
+    EncPri64.LV: $work
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $work: EncPri64.LV
+    compare ($work = 1) goto_true By1
+    $base: 0xC0
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LRm: 0
+    $work: EncPri64.LK
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: EncPri64.LV, $work: 1
+    call PutLE(=)
+    set_carry
+    return
+    ->By1
+    $base: 0xD0
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    ->ShRm
+    EncPri64.LRm: 0
+    $work: EncPri64.LK
+    EncPri64.LRegF: $work
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->Bad
+    EncPub64.ErrCode: 1
+    unset_carry
+}
+
+// in / out / int / lgdt / lidt and instructions without operands
+private methode LoMisc(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.LMn
+    compare ($work = 20) goto_true IntB
+    compare ($work = 21) goto_true InB
+    compare ($work = 22) goto_true OutB
+    compare ($work = 23) goto_true LgdtB
+    compare ($work = 24) goto_true LgdtB
+    // without operands
+    $work: EncPri64.OpN
+    compare ($work != 0) goto_true Bad
+    $work: EncPri64.LMn
+    compare ($work = 28) goto_true S_FA
+    compare ($work = 29) goto_true S_FB
+    compare ($work = 30) goto_true S_F4
+    compare ($work = 31) goto_true S_FC
+    compare ($work = 32) goto_true S_F8
+    compare ($work = 33) goto_true S_F9
+    compare ($work = 34) goto_true S_320F
+    compare ($work = 35) goto_true S_300F
+    compare ($work = 36) goto_true S_9C32
+    compare ($work = 37) goto_true S_9D32
+    compare ($work = 38) goto_true S_9C16
+    compare ($work = 39) goto_true S_9D16
+    compare ($work = 40) goto_true S_AC
+    compare ($work = 41) goto_true S_AD16
+    compare ($work = 42) goto_true S_AD32
+    compare ($work = 43) goto_true S_AA
+    compare ($work = 44) goto_true S_AB16
+    compare ($work = 45) goto_true S_AB32
+    compare ($work = 46) goto_true S_A4
+    compare ($work = 47) goto_true S_A516
+    compare ($work = 48) goto_true S_A532
+    compare ($work = 49) goto_true S_A6
+    compare ($work = 50) goto_true S_AE
+    compare ($work = 51) goto_true S_90
+    compare ($work = 52) goto_true S_CF32
+    compare ($work = 53) goto_true S_CB
+    compare ($work = 54) goto_true S_CC
+    compare ($work = 55) goto_true S_A20F
+    goto Bad
+    ->S_FA
+        $base: 0xFA
+        goto One
+    ->S_FB
+        $base: 0xFB
+        goto One
+    ->S_F4
+        $base: 0xF4
+        goto One
+    ->S_FC
+        $base: 0xFC
+        goto One
+    ->S_F8
+        $base: 0xF8
+        goto One
+    ->S_F9
+        $base: 0xF9
+        goto One
+    ->S_AC
+        $base: 0xAC
+        goto One
+    ->S_AA
+        $base: 0xAA
+        goto One
+    ->S_A4
+        $base: 0xA4
+        goto One
+    ->S_A6
+        $base: 0xA6
+        goto One
+    ->S_AE
+        $base: 0xAE
+        goto One
+    ->S_90
+        $base: 0x90
+        goto One
+    ->S_CB
+        $base: 0xCB
+        goto One
+    ->S_CC
+        $base: 0xCC
+        goto One
+    ->S_320F
+        $base: 0x32
+        goto Two
+    ->S_300F
+        $base: 0x30
+        goto Two
+    ->S_A20F
+        $base: 0xA2
+        goto Two
+    // Instructions with operand width (LW gives the width, 32 = d, 16 = w)
+    ->S_9C32
+        $base: 0x9C
+        EncPri64.LW: 32
+        goto Sized
+    ->S_9D32
+        $base: 0x9D
+        EncPri64.LW: 32
+        goto Sized
+    ->S_9C16
+        $base: 0x9C
+        EncPri64.LW: 16
+        goto Sized
+    ->S_9D16
+        $base: 0x9D
+        EncPri64.LW: 16
+        goto Sized
+    ->S_AD16
+        $base: 0xAD
+        EncPri64.LW: 16
+        goto Sized
+    ->S_AD32
+        $base: 0xAD
+        EncPri64.LW: 32
+        goto Sized
+    ->S_AB16
+        $base: 0xAB
+        EncPri64.LW: 16
+        goto Sized
+    ->S_AB32
+        $base: 0xAB
+        EncPri64.LW: 32
+        goto Sized
+    ->S_A516
+        $base: 0xA5
+        EncPri64.LW: 16
+        goto Sized
+    ->S_A532
+        $base: 0xA5
+        EncPri64.LW: 32
+        goto Sized
+    ->S_CF32
+        $base: 0xCF
+        EncPri64.LW: 32
+        goto Sized
+    ->One
+        EncPri64.LB1: $base
+        EncPri64.LMem: 100
+        EncPri64.LSz: 0
+        call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+        $base: EncPri64.LB1
+        prepare $base
+        call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+        set_carry
+        return
+    ->Two
+        EncPri64.LB1: $base
+        EncPri64.LMem: 100
+        EncPri64.LSz: 0
+        call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+        $base: 0x0F
+        prepare $base
+        call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+        $base: EncPri64.LB1
+        prepare $base
+        call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+        set_carry
+        return
+    ->Sized
+        EncPri64.LB1: $base
+        EncPri64.LMem: 100
+        EncPri64.LSz: 1
+        call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+        $base: EncPri64.LB1
+        prepare $base
+        call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+        set_carry
+        return
+
+    ->IntB
+    $work: EncPri64.OpN
+    compare ($work != 1) goto_true Bad
+    $slot: 0
+    $work: OKind[$slot]
+    compare ($work != 3) goto_true Bad
+    $base: 0xCD
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    $slot: 0
+    $work: OVal[$slot]
+    prepare $base: $work, $work: 1
+    call PutLE(=)
+    set_carry
+    return
+
+    // in al/ax/eax, imm8|dx
+    ->InB
+    $work: EncPri64.OpN
+    compare ($work != 2) goto_true Bad
+    EncPri64.LSz: 1
+    EncPri64.LMem: 100
+    $slot: 0
+    $work: OSize[$slot]
+    EncPri64.LW: $work
+    $slot: 1
+    $work: OKind[$slot]
+    compare ($work = 3) goto_true InImm
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0xEC
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->InImm
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0xE4
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    $slot: 1
+    $work: OVal[$slot]
+    prepare $base: $work, $work: 1
+    call PutLE(=)
+    set_carry
+    return
+
+    // out imm8|dx, al/ax/eax
+    ->OutB
+    $work: EncPri64.OpN
+    compare ($work != 2) goto_true Bad
+    EncPri64.LSz: 1
+    EncPri64.LMem: 100
+    $slot: 1
+    $work: OSize[$slot]
+    EncPri64.LW: $work
+    $slot: 0
+    $work: OKind[$slot]
+    compare ($work = 3) goto_true OutImm
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0xEE
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->OutImm
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0xE6
+    prepare $base
+    call LoOpW(_, base, temp, work, index, counter, slot, value, unit)
+    $slot: 0
+    $work: OVal[$slot]
+    prepare $base: $work, $work: 1
+    call PutLE(=)
+    set_carry
+    return
+
+    // lgdt / lidt m: 0F 01 /2 /3
+    ->LgdtB
+    $work: EncPri64.OpN
+    compare ($work != 1) goto_true Bad
+    $slot: 0
+    $work: OKind[$slot]
+    compare ($work != 2) goto_true Bad
+    EncPri64.LSz: 0
+    EncPri64.LMem: 0
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0x0F
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    $base: 0x01
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    EncPri64.LRm: 0
+    EncPri64.LRegF: 2
+    $work: EncPri64.LMn
+    compare ($work = 24) goto_true Lidt
+    goto LgGo
+    ->Lidt
+        EncPri64.LRegF: 3
+    ->LgGo
+    call LoRm(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->Bad
+    EncPub64.ErrCode: 1
+    unset_carry
+}
+
+// Further instructions for 16/32 bit: far jmp
+private methode LoFar(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.OpN
+    compare ($work != 1) goto_true Bad
+    $slot: 0
+    $work: OKind[$slot]
+    compare ($work != 3) goto_true Bad
+    $work: OVal[$slot]
+    EncPri64.LV: $work
+    EncPri64.LMem: 100
+    EncPri64.LSz: 0
+    call LoPre(_, base, temp, work, index, counter, slot, value, unit)
+    $unit: EncPub64.Bits
+    $work: EncPri64.LV
+    compare ($unit = 16) goto_true Far16
+    // 32 Bit: EA id iw
+    $base: 0xEA
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    prepare $base: EncPri64.LV, $work: 4
+    call PutLE(=)
+    goto FarSelOut
+    ->Far16
+    $index: 0x7A5B3C1D
+    compare ($work = $index) goto_true Far16Ok
+    $index: 0x40000000
+    compare ($work = $index) goto_true Far16Ok
+    compare ($work > 0xFFFF) goto_true Far16Big
+    ->Far16Ok
+    $base: 0xEA
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    prepare $base: EncPri64.LV, $work: 2
+    call PutLE(=)
+    goto FarSelOut
+    ->Far16Big
+    $base: 0x66
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    $base: 0xEA
+    prepare $base
+    call PutByte(_, base, temp, work, index, keep counter, slot, value, unit)
+    prepare $base: EncPri64.LV, $work: 4
+    call PutLE(=)
+    ->FarSelOut
+    prepare $base: EncPri64.FarSel, $work: 2
+    call PutLE(=)
+    set_carry
+    return
+    ->Bad
+    EncPub64.ErrCode: 1
+    unset_carry
+}
+
+// Entry: is the line encoded here? (mode not 64 or segment/control register involved)
+private methode LoNeeded(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPub64.Bits
+    compare ($work != 64) goto_true Yes
+    $slot: 0
+    ->Each->
+        $work: EncPri64.OpN
+        compare ($slot >= $work) goto_true No
+        $work: OKind[$slot]
+        compare ($work != 1) goto_true Next
+        $work: OSize[$slot]
+        compare ($work = 160) goto_true Yes
+        compare ($work = 161) goto_true Yes
+        ->Next
+        $slot++
+        goto Each↑
+    ->No
+        unset_carry
+        return
+    ->Yes
+        set_carry
+}
+
+// Line with the low encoding. carry = ok
+private methode LoLine(_, base, temp, work, index, counter, slot, value, unit){
+    $work: EncPri64.FarFlag
+    compare ($work != 0) goto_true FarGo
+    call LoMnIdx(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter = 255) goto_true Bad
+    EncPri64.LMn: $counter
+    call LoWidth(_, base, temp, work, index, counter, slot, value, unit)
+    EncPri64.LSz: 0
+    $work: EncPri64.LMn
+    compare ($work = 0) goto_true DoMov
+    compare ($work <= 8) goto_true DoAlu
+    compare ($work = 9) goto_true DoTest
+    compare ($work <= 11) goto_true DoInc
+    compare ($work <= 13) goto_true DoPush
+    compare ($work <= 19) goto_true DoShift
+    call LoMisc(_, base, temp, work, index, counter, slot, value, unit)
+    return
+    ->FarGo
+        call LoFar(_, base, temp, work, index, counter, slot, value, unit)
+        return
+    ->DoMov
+        call LoMov(_, base, temp, work, index, counter, slot, value, unit)
+        return
+    ->DoAlu
+        call LoAlu(_, base, temp, work, index, counter, slot, value, unit)
+        return
+    ->DoTest
+        call LoTest(_, base, temp, work, index, counter, slot, value, unit)
+        return
+    ->DoInc
+        call LoIncDec(_, base, temp, work, index, counter, slot, value, unit)
+        return
+    ->DoPush
+        call LoPushPop(_, base, temp, work, index, counter, slot, value, unit)
+        return
+    ->DoShift
+        call LoShift(_, base, temp, work, index, counter, slot, value, unit)
+        return
+    ->Bad
+    EncPub64.ErrCode: 1
+    unset_carry
+}

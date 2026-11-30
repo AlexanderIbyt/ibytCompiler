@@ -1,0 +1,377 @@
+// Token.ibyt — Constants of the compiler
+//
+// Task:      Central defines and the enum ID for all tokens of the stream.
+// Contents:  RESOLVE_MODE_*   mode of the operand resolution (left, right, assignment, jump)
+//             RL_*             property of a register in the register list (nothing, keep, focus)
+//             Characters       NEWLINE, TAB, SPACE_SIGN, POINT_SIGN, ... (ASCII values)
+//             Keywords         texts the lexer looks for in the source (IMPORT, BYTE, INT16, CALL, LOOP, IBYT_PRINT, ...)
+//             enum ID          all token names (method, call, XUser, if, loop, ...). The value (< 256) is the first
+//                              byte of every stream entry. ibyt reports (Report.ibyt) read the names from this enum.
+// Notes:     Append new tokens at the end so that existing values stay the same.
+
+// ── Resolve Modi ───────────────────────────────────────────────
+public define RESOLVE_MODE_CONDITION_LEFT:  0 // Variablen, Zahlen, Strings, Enum...
+public define RESOLVE_MODE_CONDITION_RIGHT: 1 // Variablen, Zahlen, Strings, Enum...
+public define RESOLVE_MODE_XUSER_WRITE:     2 // Variablen, Zahlen, Strings, Enum...
+public define RESOLVE_MODE_XUSER_READ:      3 // Variablen, Zahlen, Strings, Enum...
+public define RESOLVE_MODE_JUMP:            4 // goto,goto_flag,call,call_flag
+
+// Register Property
+public define RL_NOTHING:   0
+public define RL_SOLID:     1
+public define RL_FOCUS:     2
+
+// Token Name
+public define IMPORT: "import"
+public define BYTE: "byte"
+public define INT16: "int16"
+public define INT32: "int32"
+public define INT64: "int64"
+public define FLOAT32: "float32"
+public define FLOAT64: "float64"
+public define BIT1: "bit1"
+public define BIT2: "bit2"
+public define BIT4: "bit4"
+public define BIT12: "bit12"
+public define BIT24: "bit24"
+public define POINTER: "pointer"
+public define INLINE: "inline"
+public define PUBLIC: "public"
+public define PRIVATE: "private"
+public define ASM: "asm"
+public define NORETURN: "noreturn"
+public define GOTO: "goto"
+public define GOTO_FLAG: "goto_flag"
+public define CALL_FLAG: "call_flag"
+public define IF_FLAG: "if_flag"
+public define CALL: "call"
+public define JUMP: "jump"
+public define LOOP: "loop"
+public define COMPARE: "compare"
+public define FLAG_ZERO: "zero"
+public define FLAG_NOTZERO: "not_zero"
+public define FLAG_CARRY: "carry"
+public define FLAG_NOTCARRY: "not_carry"
+public define FLAG_OVERFLOW: "overflow"
+public define FLAG_SIGN: "sign"
+public define FLAG_NOTOVERFLOW: "not_overflow"
+public define FLAG_NOTSIGN: "not_sign"
+public define CARRY_SET: "set_carry"
+public define CARRY_UNSET: "unset_carry"
+public define GOTO_TRUE: "goto_true"
+public define GOTO_FALSE: "goto_false"
+public define METHODE: "methode"
+public define START: "Start"
+public define IF: "if"
+public define ELSE: "else"
+public define DEFINE: "define"
+public define CONST: "const"
+public define RETURN: "return"
+public define ENUM8: "enum8"
+public define ENUM: "enum"
+public define END: "end"
+public define TRUE: "true"
+public define FALSE: "false"
+public define ALREADY: "already"
+public define LABELOPEN: "->"
+public define DEBUG_SIGN: "§"
+public define ELLIPSE: "…"
+public define THORN_SIGN: "þ"
+public define SOLID: "solid"
+public define KEEP: "keep"
+public define FOCUS: "focus"
+public define LABEL: "label"
+public define MAIN: "main"
+public define MAX: "max"
+public define HEAP: "heap"
+public define FREE: "free"
+public define ARGV: "argv"
+public define ARGC: "argc"
+public define EXIT: "exit"
+public define FLAG: "flag"
+public define PREPARE: "prepare"
+public define POWER_START: "power_start"
+public define POWER_END: "power_end"
+public define POWER_BLOCK: "power:"
+public define POWER_BLOCK_OLD: "power("
+public define POWER_JOIN: "join"
+public define WATCH: "watch"
+public define XMM: "xmm2"
+public define CORE: "core"
+public define SIGNED: "signed"
+public define ADR: "adr"
+public define SQRT_WORD: "sqrt"
+public define ROUND_WORD: "round"
+public define MASK_WORD: "mask"
+public define AND_KW: "and"
+public define OR_KW: "or"
+public define CODEBLOCK: "codeblock"
+public define TEMP_REGISTER: "temp"
+public define TEMP_REG_POINTER2: "Temp"
+public define COUNTER_REGISTER: "counter"
+public define COUNTER_REG_POINTER: "Counter"
+public define BASE_REGISTER: "base"
+public define BASE_REG_POINTER2: "Base"
+public define INDEX_REGISTER: "index"
+public define INDEX_REG_POINTER: "Index"
+public define SLOT_REGISTER: "slot"
+public define SLOT_REG_POINTER: "Slot"
+public define WORK_REGISTER: "work"
+public define WORK_REG_POINTER: "Work"
+public define VALUE_REGISTER: "value"
+public define VALUE_REG_POINTER: "Value"
+public define UNIT_REGISTER: "unit"
+public define UNIT_REG_POINTER: "Unit"
+public define ITEM_REGISTER: "item"
+public define ITEM_REG_POINTER: "Item"
+public define ADMIN_REGISTER: "admin"
+public define ADMIN_REG_POINTER: "Admin"
+public define PETA_REGISTER: "peta"
+public define PETA_REG_POINTER: "Peta"
+public define DUMMY_VARIABLE: "!Dummy"
+public define ZERO_SIGN: 48       // 0
+public define NINE_SIGN: 57       // 9
+public define QUAOTATION_MARKS: 34 // "
+public define SEMICOLON: 59       // ;
+public define DOUBLE_DOT: 58      // :
+public define ROUND_BRACKET_L: 40  // (
+public define ROUND_BRACKET_R: 41  // )
+public define CURLY_BRACKET_L: 123 // {
+public define CURLY_BRACKET_R: 125 // }
+public define SQUARE_BRACKET_L: 91 // [
+public define SQUARE_BRACKET_R: 93 // ]
+public define LESS_SIGN: 60       // <
+public define GREATER_SIGN: 62    // >
+public define FUNC_AFTER_NAME_SEARCH_TOK: " ("
+public define EQUAL_SIGN: 61      // =
+public define EXCLAMATION_SIGN: 33 // !
+public define SPACE_SIGN: 32      // ' '
+public define SINGLE_QUOTE: 39    // '
+public define POINT_SIGN: 46      // .
+public define UNDERSCORE: 95		// _
+public define MINUS_SIGN: 45      // -
+public define PLUS_SIGN: 43         // +
+public define PERCENT_SIGN: 37       // %
+public define REGISTERLABEL_SIGN: 64 // @
+public define NEWLINE: 10
+public define TAB: 9
+public define COMMA_SIGN: 44      // ,
+public define SLASH_SIGN: 47      // /
+public define STAR_SIGN: 42       // *
+public define AMPERSAND_SIGN: 38  // &
+public define PIPE_SIGN: 124      // |
+public define CARET_SIGN: 94      // ^
+public define TILDE_SIGN: 126     // ~
+public define DOLLAR_SIGN: 36     // $
+public define POINTER_SIGN: 112  // p
+public define ARROW_DOWN: "\xE2\x86\x93"   // ↓
+public define ARROW_UP: "\xE2\x86\x91"     // ↑
+public define ARROW_1BYTE: 226    // 1st byte at ↓ and ↑
+public define ARROW_2BYTE: 134    // 2nd byte at ↓ ↑
+public define ARROW_3BYTE_DOWN: 147 // 3. Byte ↓
+public define ARROW_3BYTE_UP: 145   // 3. Byte ↑
+public define EINS_SIGN: 49
+public define HASH_TAG: 35 // #
+public define QUESTION_MARK: 63 // ?
+
+
+public define IBYT_DEBUG: "ibyt_debug"
+public define IBYT_BOUNDS: "ibyt_bounds"
+public define IBYT_PRINT: "ibyt_print"
+public define IBYT_ASM_ONLY: "ibyt_asm_only"
+public define IBYT_MULTI_CORE: "ibyt_multicore"
+public define IBYT_POWER: "ibyt_power"
+public define IBYT_POWER_TWIN: "ibyt_power_twin"
+public define IBYT_DEADCODE: "ibyt_deadcode"
+public define IBYT_REGCHECK: "ibyt_regcheck"
+public define IBYT_BARE: "ibyt_bare"
+public define IBYT_APP: "ibyt_app"
+public define IBYT_REGLIST_FREE: "ibyt_reglist_free"
+public define IBYT_LABELCHECK: "ibyt_labelcheck"
+public define IBYT_LABEL_FREE: "ibyt_label_free"
+public define IBYT_LIBRARY: "ibyt_library"
+public define NEEDS: "needs"          // Modulkopf: needs [not] ibyt_bare / ibyt_app
+public define NEEDS_NOT: "not"
+public define EXTERN: "extern"     // extern "libname.so.1": system library, dynamically linked
+
+// String Hilfen
+public define STRING_MAX: " max."
+
+public define OPERATOR_PARSE: "Operator_Parse"
+public define XUSER_PARSE: "Xuser_Parse"
+
+
+// Token ID Number
+// ATTENTION: as long as it is not compiled by itself, always append at the end
+public enum ID{
+    Null,
+    Methode,
+    Methode_End,
+    Public,
+    Private,
+    Inline,           
+    Modul,
+    Library_String,
+    UserModul_String,
+    AsmMethode,
+    AsmCode,
+    Container,   
+    Bitpack,
+    Heap,
+    Free,
+    If,
+    If_End,
+    Else,
+    Else_End,
+    Enum8,
+    Enum,
+    Const,
+    Define,
+    Loop,
+    Loop_End,
+	DebugSign,
+    Expression,         
+    XUser,         
+    Goto,
+    GotoFlag,
+    Call,
+    CallFlag,
+    Jump,
+    Compare,
+    Flag,
+    FlagZero,
+    FlagNotZero,
+    FlagCarry,
+    FlagNotCarry,
+    FlagOverflow,
+    FlagSign,
+    FlagNotOverflow,
+    FlagNotSign,
+    Label,
+    Label_End,
+    LabelExt,
+    String,
+    StringDuplicate,
+    Number,
+    Unresolved,
+    ModulVariable,
+    AliasVariable,
+    ArrayInit,
+    Byte,
+    Int16,
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    FloatLiteral,
+    Bit1,
+    Bit2,
+    Bit4,
+    Bit12,
+    Bit24,
+    Equal,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    NotEqual,
+    Point,
+    DoubleDot,
+    Quaotation_Marks,
+    Plus,
+    Minus,
+    Multiplication,
+    Division,
+    Modulo,
+    PlusPlus,
+    MinusMinus,
+    PlusEq,
+    MinusEq,
+    MulEq,
+    DivEq,
+    ModEq,
+    ShlEq,
+    ShrEq,
+    AndEq,
+    OrEq,
+    XorEq,
+    NotNot,
+    MinEq,
+    MaxEq,
+    LowEq,
+    HighEq,
+    IsEq,
+    IsNe,
+    IsGt,
+    IsLt,
+    IsGe,
+    IsLe,
+    Assign,
+    Argc,
+    Argv,
+    Return,
+    Carry_Set,
+    Carry_Unset,
+    True,
+    False,
+    LowByte,
+    HighByte,
+    Exit,
+    End,
+    ShiftLeft,
+    ShiftRight,
+    PrepareArg,
+    Cmov,
+    Mask,
+    PowerStart,
+    PowerEnd,
+    PowerJoin,
+    RegisterVariable,
+    Dummy,
+    Rax,
+    TempRegister,
+    pTempRegister,
+    CounterRegister,
+    pCounterRegister,
+    BaseRegister,
+    pBaseRegister,
+    IndexRegister,
+    pIndexRegister,
+    WorkRegister,
+    pWorkRegister,
+    SlotRegister,
+    pSlotRegister,
+    ValueRegister,
+    pValueRegister,
+    UnitRegister,
+    ItemRegister,
+    AdminRegister,
+    PetaRegister,
+    XmmRegister2,
+    XmmRegister3,
+    XmmRegister4,
+    XmmRegister5,
+    XmmRegister6,
+    XmmRegister7,
+    XmmRegister8,
+    XmmRegister9,
+    XmmRegister10,
+    XmmRegister11,
+    XmmRegister12,
+    XmmRegister13,
+    XmmRegister14,
+    XmmRegister15,
+    ScratchRegister,
+    Finish,
+    EnumIndex,  // Array index Enum.Field (lexer), is resolved into a number after lexing
+    LaneDecl,   // byte|int16|int32|int64 $work : Lane-Deklaration (Value16 = Token.ID des Typs)
+    SLess,          // signed compare: < > <= >= with sign (jl/jg/jle/jge)
+    SGreater,
+    SLessEqual,
+    SGreaterEqual
+
+}
+
+
+
+

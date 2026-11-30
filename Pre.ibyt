@@ -1,0 +1,2338 @@
+// Pre.ibyt - small nasm-style preprocessor for Asm2
+//
+// Supported directives:
+//     %define %undef %strcat %include %ifdef %ifndef %if %else %endif %macro %endmacro
+//
+// Usage:
+//     Fill Asm2.Src / Asm2.Asm2Pub64.SrcLen, then call Pre.Run(). carry = ok.
+//     Afterwards the result (no %-lines, macros expanded, defines substituted) is back in Asm2.Src.
+//     A text without any line starting with % is left unchanged.
+//
+// Errors:
+//     Pre.ErrMsg holds the message text. The caller then falls back to nasm.
+//
+// Macros:
+//     %macro Name N ... %endmacro. Parameters are %1..%9, local labels are %%name
+//     (made unique per call, like nasm).
+//
+// %if expressions:
+//     Numbers (decimal, 0x.., 0b..), ( ) | ^ & << >> + - * and unary - and ~.
+//
+// How it works (overview):
+//     Run         pushes the source as the first input frame (PushFrame).
+//     GetLine     reads the next line from the topmost frame into InputLine.
+//     DoLine      decides: macro capture, % directive, macro call or plain text.
+//     SubstDefs   copies a line to SubstitutedLine and replaces defined names by their values.
+//     PutOut      appends the finished text to OutputText; Run copies OutputText back to Asm2.Src.
+//     Include files and macro expansions are just more input frames on a small stack.
+
+needs not ibyt_bare
+
+// ── limits ────────────────────────────────────────────────────────────────
+
+private define OUTPUT_TEXT_MAX: 16777216                      // result text
+private define INCLUDE_POOL_MAX: 8388608                      // all included files together
+private define EXPANSION_POOL_MAX: 8388608                    // all macro expansions together
+private define MACRO_BODY_POOL_MAX: 1048576                   // captured macro bodies
+private define DEFINE_VALUE_POOL_MAX: 262144                  // values of all defines
+private define DEFINE_COUNT_MAX: 256                          // number of defines
+private define MACRO_COUNT_MAX: 128                           // number of macros
+
+// ── state ─────────────────────────────────────────────────────────────────
+
+public byte ErrMsg[256]                                       // error text (0-terminated), empty = no error
+private byte OutputText[OUTPUT_TEXT_MAX]                      // finished output
+
+// All scalar state of the preprocessor in one group (PrePri64):
+//   Fill levels of the pools:    OutputLength, IncludePoolLength, ExpansionPoolLength,
+//                                MacroBodyPoolLength, DefineValuePoolLength
+//   Current line and word:       InputLineLength, SubstitutedLineLength, WordLength, LinePosition
+//   Input frames:                FrameCount (open texts on the frame stack), CurrentFrameIndex
+//   Defines and macros:          DefineCount, MacroCount, MacroCaptureActive (1 = inside %macro),
+//                                MacroCallId (unique per macro call), FoundMacroNumber, ExpandingMacroNumber
+//   Conditions:                  ConditionDepth (open %if levels), LinesActive (1 = lines are active)
+//   Macro call:                  MacroArgumentCount, ExpansionStart, MacroBodyReadPosition, MacroBodyEndPosition
+//   Expression evaluator:        ExpressionPosition, OperandCount, OperatorCount, ExpectOperand,
+//                                NewOperatorPrecedence, ExpressionError, ExpressionResult
+//   Strings and quotes:          StringBuildLength, StrcatDefineNumber, OpenQuoteCharacter, CurrentQuoteCharacter
+//   Other:                       HasFailed (1 after the first error), IncludeFileHandle, PendingValueStart,
+//                                PendingValueLength
+//   Scratch copies:              SavedValue, SavedLength, SavedArgumentOffset keep a register value across a
+//                                call (registers are scarce)
+private int64 PrePri64{ OutputLength: 0, IncludePoolLength: 0, ExpansionPoolLength: 0, MacroBodyPoolLength: 0, DefineValuePoolLength: 0, InputLineLength: 0, SubstitutedLineLength: 0, WordLength: 0, LinePosition: 0, FrameCount: 0, DefineCount: 0, MacroCount: 0, MacroCaptureActive: 0, MacroCallId: 0, ConditionDepth: 0, MacroArgumentCount: 0, HasFailed: 0, PendingValueStart: 0, PendingValueLength: 0, LinesActive: 1, ExpressionPosition: 0, SavedValue: 0, NewOperatorPrecedence: 0, StringBuildLength: 0, IncludeFileHandle: 0, CurrentFrameIndex: 0, StrcatDefineNumber: 0, ExpandingMacroNumber: 0, ExpansionStart: 0, MacroBodyReadPosition: 0, MacroBodyEndPosition: 0, SavedLength: 0, SavedArgumentOffset: 0, FoundMacroNumber: 0, OpenQuoteCharacter: 0, CurrentQuoteCharacter: 0, OperandCount: 0, OperatorCount: 0, ExpressionError: 0, ExpectOperand: 0, ExpressionResult: 0 }
+private byte IncludeTextPool[INCLUDE_POOL_MAX]                // text of included files
+private byte MacroExpansionPool[EXPANSION_POOL_MAX]           // text of expanded macros
+private byte MacroBodyPool[MACRO_BODY_POOL_MAX]               // raw bodies of all macros
+private byte DefineValuePool[DEFINE_VALUE_POOL_MAX]           // values of all defines
+
+private byte InputLine[4096]                                  // current input line
+private byte SubstitutedLine[8192]                            // current line after define substitution
+private byte CurrentWord[256]                                 // last word read by Word
+
+// Input frame stack: pointer, read position and end of each open text
+private int64 FrameTextPointer[16]
+private int64 FrameReadPosition[16]
+private int64 FrameEndPosition[16]
+
+// Defines: name at DefineNames[n*64], value at DefineValuePool[DefineValueOffset[n] ..], length DefineValueLength[n]
+private byte DefineNames[16384]
+private int64 DefineValueOffset[DEFINE_COUNT_MAX]
+private int64 DefineValueLength[DEFINE_COUNT_MAX]
+
+// Macros: name at MacroNames[n*64], parameter count, body offset/length in MacroBodyPool
+private byte MacroNames[8192]
+private int64 MacroParameterCount[MACRO_COUNT_MAX]
+private int64 MacroBodyOffset[MACRO_COUNT_MAX]
+private int64 MacroBodyLength[MACRO_COUNT_MAX]
+
+// %if stack: ConditionActive = branch active, ConditionParentActive = parent was active, ConditionBranchTaken = a branch already ran
+private int64 ConditionActive[32]
+private int64 ConditionParentActive[32]
+private int64 ConditionBranchTaken[32]
+
+// Arguments of the current macro call: argument n starts at MacroArgumentText[n*256]
+private byte MacroArgumentText[2304]
+private int64 MacroArgumentLength[9]
+
+private byte StringBuildBuffer[2304]                          // result of %strcat / digits of PutExpDec
+private byte StrcatTargetName[80]                             // name of the %strcat target while its arguments are read
+private byte IncludePathText[300]                             // file name of an %include
+
+// Operand and operator stacks of the %if expression evaluator
+private int64 ExpressionOperands[40]
+private int64 ExpressionOperators[40]
+
+// ── small helpers ─────────────────────────────────────────────────────────
+
+// Fail - store an error text and mark the run as failed.
+// in:  $pBase = 0-terminated message (at most 200 characters are kept)
+// out: ErrMsg, PrePri64.HasFailed = 1
+prepare $base@MessagePointer
+private methode Fail(_, base, temp, work, index, counter, slot, value, unit){
+    PrePri64.HasFailed: 1
+    $slot@MessagePosition: 0
+
+    // copy the message byte by byte, including the closing 0
+    ->CopyMessage->
+        _@MessageCharacter: $pBase[$slot]
+        ErrMsg[$slot]: _
+        compare (_ = 0) goto_true Finished
+
+        $slot++
+        compare ($slot < 200) goto_true CopyMessage↑
+
+        // message too long: cut it
+        ErrMsg[$slot]: 0
+
+    ->Finished
+}
+
+// IsId - is the character part of an identifier?
+// Letter, digit and  _ . ? $ @  count (~ # are not accepted here).
+// in:  $base = character
+// out: carry = yes, no carry = no. $base stays unchanged.
+prepare $base@Character
+private methode IsId(_, keep base, temp, work, index, counter, slot, value, unit){
+
+    compare ($base = 95) goto_true IsIdentifierCharacter       // _
+    compare ($base = 46) goto_true IsIdentifierCharacter       // .
+    compare ($base = 63) goto_true IsIdentifierCharacter       // ?
+    compare ($base = 36) goto_true IsIdentifierCharacter       // $
+    compare ($base = 64) goto_true IsIdentifierCharacter       // @
+    compare ($base < 48) goto_true NotIdentifierCharacter        // below '0'
+    compare ($base <= 57) goto_true IsIdentifierCharacter      // '0'..'9'
+    compare ($base < 65) goto_true NotIdentifierCharacter        // between '9' and 'A'
+    compare ($base <= 90) goto_true IsIdentifierCharacter      // 'A'..'Z'
+    compare ($base < 97) goto_true NotIdentifierCharacter        // between 'Z' and 'a'
+    compare ($base <= 122) goto_true IsIdentifierCharacter     // 'a'..'z'
+
+    ->NotIdentifierCharacter
+        unset_carry
+        return
+
+    ->IsIdentifierCharacter
+        set_carry
+}
+
+// IsIdStart - may the character start an identifier?
+// Letter or  _ . ?  (no digit, no $ and no @).
+// in:  $base = character
+// out: carry = yes, no carry = no
+prepare $base@Character
+private methode IsIdStart(_, base, temp, work, index, counter, slot, value, unit){
+    compare ($base = 95) goto_true IsStartCharacter       // _
+    compare ($base = 46) goto_true IsStartCharacter       // .
+    compare ($base = 63) goto_true IsStartCharacter       // ?
+    compare ($base < 65) goto_true NotStartCharacter
+    compare ($base <= 90) goto_true IsStartCharacter      // 'A'..'Z'
+    compare ($base < 97) goto_true NotStartCharacter
+    compare ($base <= 122) goto_true IsStartCharacter     // 'a'..'z'
+
+    ->NotStartCharacter
+        unset_carry
+        return
+
+    ->IsStartCharacter
+        set_carry
+}
+
+// Blank - skip spaces and tabs in InputLine, starting at LinePosition.
+// out: PrePri64.LinePosition points to the first character that is no blank
+private methode Blank(_, base, temp, work, index, counter, slot, value, unit){
+
+    ->CheckCharacter->
+        $index@LinePosition: PrePri64.LinePosition
+        _@LineCharacter: InputLine[$index]
+        compare (_ = 32) goto_true SkipBlank      // space
+        compare (_ = 9) goto_true SkipBlank       // tab
+        return
+
+    ->SkipBlank
+        PrePri64.LinePosition++
+        goto CheckCharacter↑
+}
+
+// Word - read one identifier from InputLine, starting at LinePosition.
+// out: CurrentWord = the word (0-terminated, at most 250 characters), PrePri64.WordLength = its length
+//      (0 = there was none), PrePri64.LinePosition = position behind the word
+private methode Word(_, base, temp, work, index, counter, slot, value, unit){
+    PrePri64.WordLength: 0
+
+    ->NextCharacter->
+        $index@LinePosition: PrePri64.LinePosition
+        $base@LineCharacter: InputLine[$index]
+
+        prepare $base
+        call IsId(_, keep base, temp, work, index, counter, slot, value, unit)
+        goto_flag not_carry TerminateWord
+
+        // limit the word length
+        $index@WordLength: PrePri64.WordLength
+        compare ($index >= 250) goto_true TerminateWord
+
+        CurrentWord[$index]: $base
+        $index++
+        PrePri64.WordLength: $index
+        PrePri64.LinePosition++
+        goto NextCharacter↑
+
+    ->TerminateWord
+    $index@WordLength: PrePri64.WordLength
+    CurrentWord[$index]: 0
+}
+
+// TokIs - does CurrentWord equal the text in $pBase?
+// in:  $pBase = 0-terminated text to compare with
+// out: carry = equal
+prepare $base@TextPointer
+private methode TokIs(_, base, temp, work, index, counter, slot, value, unit){
+    $slot@CompareIndex: 0
+
+    ->CompareCharacters->
+        _@ExpectedCharacter: $pBase[$slot]
+        $work@WordCharacter: CurrentWord[$slot]
+        compare (_ != $work) goto_true NotEqual
+        compare (_ = 0) goto_true Equal        // both ended at the same time
+
+        $slot++
+        goto CompareCharacters↑
+
+    ->NotEqual
+        unset_carry
+        return
+
+    ->Equal
+        set_carry
+}
+
+// TokLower - convert CurrentWord to lower case (A-Z only), in place
+private methode TokLower(_, base, temp, work, index, counter, slot, value, unit){
+    $slot@WordIndex: 0
+
+    ->NextCharacter->
+        _@WordCharacter: CurrentWord[$slot]
+        compare (_ = 0) goto_true Finished
+        compare (_ < 65) goto_true KeepCharacter
+        compare (_ > 90) goto_true KeepCharacter
+
+        _ +: 32                              // 'A' + 32 = 'a'
+        CurrentWord[$slot]: _
+        ->KeepCharacter
+        $slot++
+        goto NextCharacter↑
+
+    ->Finished
+}
+
+// ── tables: defines ───────────────────────────────────────────────────────
+
+// DefFind - look up the define whose name is in CurrentWord.
+// out: $counter = number of the define, 255 = not found
+private methode DefFind(_, base, temp, work, index, focus counter, slot, value, unit){
+    $counter: 0
+
+    ->CheckDefine->
+        $work@DefineCount: PrePri64.DefineCount
+        compare ($counter >= $work) goto_true NotFound
+
+        // the name of define n starts at n*64 in DefineNames
+        $slot@NameTablePosition: $counter
+        $slot *: 64
+        $index@WordPosition: 0
+
+        ->CompareNameCharacters->
+            $base@StoredNameCharacter: DefineNames[$slot]
+            $work@SearchedNameCharacter: CurrentWord[$index]
+            compare ($base != $work) goto_true AdvanceToNextDefine
+            compare ($base = 0) goto_true Found      // both names ended: equal
+            $slot++
+            $index++
+            goto CompareNameCharacters↑
+
+        ->AdvanceToNextDefine
+            $counter++
+            goto CheckDefine↑
+
+    ->NotFound
+        $counter: 255
+
+    ->Found
+}
+
+// DefSet - create the define named CurrentWord, or replace it, with the text InputLine[$base .. $base+$temp).
+// in:  $base = start of the value in InputLine, $temp = its length
+// out: define table and DefineValuePool are updated, or Fail (table or pool full)
+prepare $base@ValueStartPosition, $temp@ValueLength
+private methode DefSet(_, base, temp, work, index, counter, slot, value, unit){
+    // DefFind needs the registers, so keep the arguments in memory
+    PrePri64.PendingValueStart: $base
+    PrePri64.PendingValueLength: $temp
+    call DefFind(_, base, temp, work, index, focus counter, slot, value, unit)
+    compare ($counter != 255) goto_true StoreValue
+
+    // new define: take the next free number
+    $counter@DefineNumber: PrePri64.DefineCount
+    $work@MaximumDefineCount: DEFINE_COUNT_MAX
+    compare ($counter < $work) goto_true AddNewDefine
+
+    $pBase: "pre: too many %define"
+    prepare $base
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    return
+
+    ->AddNewDefine
+        PrePri64.DefineCount: $counter
+        $work@DefineCount: PrePri64.DefineCount
+        $work++
+        PrePri64.DefineCount: $work
+
+        // store the name at DefineNames[number*64]
+        $slot@NameTablePosition: $counter
+        $slot *: 64
+        $index@WordPosition: 0
+
+    ->CopyNameCharacter->
+        $base@NameCharacter: CurrentWord[$index]
+        compare ($index >= 62) goto_true TerminateName      // name too long: cut it
+
+        DefineNames[$slot]: $base
+        compare ($base = 0) goto_true NameStored
+        $slot++
+        $index++
+        goto CopyNameCharacter↑
+
+    ->TerminateName
+        DefineNames[$slot]: 0
+
+    ->NameStored
+    ->StoreValue
+        // store the value in DefineValuePool (check that it fits, including the closing 0)
+        $slot@PoolWritePosition: PrePri64.DefineValuePoolLength
+        $index@ValueLength: PrePri64.PendingValueLength
+        $work@PoolEndPosition: $slot
+        $work +: $index
+        $work +: 1
+        compare ($work < DEFINE_VALUE_POOL_MAX) goto_true ValueFits
+        $pBase: "pre: define pool full"
+        prepare $base
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+    ->ValueFits
+        DefineValueOffset[$counter]: $slot
+        DefineValueLength[$counter]: $index
+        $value@ValueSourceStart: PrePri64.PendingValueStart
+        $unit@CopiedCount: 0
+
+    ->CopyValueCharacter->
+        compare ($unit >= $index) goto_true TerminateValue
+
+        $work@ValueSourcePosition: $value
+        $work +: $unit
+        _@ValueCharacter: InputLine[$work]
+        DefineValuePool[$slot]: _
+        $slot++
+        $unit++
+        goto CopyValueCharacter↑
+
+    ->TerminateValue
+        DefineValuePool[$slot]: 0
+        $slot++
+        PrePri64.DefineValuePoolLength: $slot
+}
+
+// ── output ────────────────────────────────────────────────────────────────
+
+// PutOut - append one character to OutputText.
+// in:  $base = character
+// out: PrePri64.OutputLength grows, or Fail (output buffer full)
+prepare $base@Character
+private methode PutOut(_, base, temp, work, index, counter, slot, value, unit){
+    $index@OutputLength: PrePri64.OutputLength
+    compare ($index >= OUTPUT_TEXT_MAX) goto_true OutputFull
+
+    OutputText[$index]: $base
+    $index++
+    PrePri64.OutputLength: $index
+    return
+
+    ->OutputFull
+        prepare $pBase: "pre: output too large"
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// Put2 - append one character to SubstitutedLine.
+// in:  $base = character
+// out: PrePri64.SubstitutedLineLength grows, or Fail (line too long); Fail overwrites $slot
+prepare $base@Character
+private methode Put2(_, base, temp, work, index, counter, focus slot, value, focus unit){
+    $index@SubstitutedLineLength: PrePri64.SubstitutedLineLength
+    compare ($index >= 8000) goto_true LineFull
+
+    SubstitutedLine[$index]: $base
+    $index++
+    PrePri64.SubstitutedLineLength: $index
+    return
+
+    ->LineFull
+        prepare $pBase: "pre: line too long"
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// SubstDefs - copy InputLine to SubstitutedLine and replace every defined name by its value.
+// Text in quotes ("..." and '...') and a trailing ; comment are copied unchanged,
+// and so are numbers (0x1F, 12abc ...): a word that starts with a digit is no name.
+// out: SubstitutedLine (0-terminated), PrePri64.SubstitutedLineLength
+private methode SubstDefs(_, base, temp, work, index, counter, slot, value, unit){
+    PrePri64.SubstitutedLineLength: 0
+    PrePri64.LinePosition: 0
+
+    ->NextCharacter->
+        $index@LinePosition: PrePri64.LinePosition
+        compare ($index >= PrePri64.InputLineLength) goto_true TerminateLine
+
+        $base@LineCharacter: InputLine[$index]
+        compare ($base = 59) goto_true CopyComment      // ;  comment: copy the rest
+        compare ($base = 34) goto_true CopyQuotedText     // "
+        compare ($base = 39) goto_true CopyQuotedText     // '
+
+        prepare $base
+        call IsIdStart(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag carry SubstituteIdentifier
+
+        // not a name start: maybe a number (digit), else a single character
+        $index@LinePosition: PrePri64.LinePosition
+        $base@LineCharacter: InputLine[$index]
+
+        prepare $base
+        call IsId(_, keep base, temp, work, index, counter, slot, value, unit)
+        goto_flag carry CopyNumberWord
+
+        $index@LinePosition: PrePri64.LinePosition
+
+        prepare $base: InputLine[$index]
+        call Put2(_, base, temp, work, index, counter, focus slot, value, focus unit)
+
+        PrePri64.LinePosition++
+        goto NextCharacter↑
+
+    ->CopyNumberWord
+
+        // number: copy the whole word unchanged (0x1F ...)
+        ->CopyNumberCharacter->
+            $index@LinePosition: PrePri64.LinePosition
+            compare ($index >= PrePri64.InputLineLength) goto_true NextCharacter↑
+
+            prepare $base: InputLine[$index]
+            call IsId(_, keep base, temp, work, index, counter, slot, value, unit)
+            goto_flag not_carry NextCharacter↑
+
+            $index@LinePosition: PrePri64.LinePosition
+
+            prepare $base: InputLine[$index]
+            call Put2(_, base, temp, work, index, counter, focus slot, value, focus unit)
+
+            PrePri64.LinePosition++
+            goto CopyNumberCharacter↑
+
+    ->CopyQuotedText
+        // copy a quoted text unchanged, including both quotes
+        $index@LinePosition: PrePri64.LinePosition
+
+        _@QuoteCharacter: InputLine[$index]
+        PrePri64.OpenQuoteCharacter: _
+
+        prepare $base: _
+        call Put2(_, base, temp, work, index, counter, focus slot, value, focus unit)
+        PrePri64.LinePosition++
+
+        ->CopyQuotedCharacter->
+            $index@LinePosition: PrePri64.LinePosition
+            compare ($index >= PrePri64.InputLineLength) goto_true TerminateLine
+
+            _@LineCharacter: InputLine[$index]
+            PrePri64.CurrentQuoteCharacter: _
+
+            prepare $base: _
+            call Put2(_, base, temp, work, index, counter, focus slot, value, focus unit)
+
+            PrePri64.LinePosition++
+            $work@CurrentCharacter: PrePri64.CurrentQuoteCharacter
+            $unit@OpeningQuote: PrePri64.OpenQuoteCharacter
+            compare ($work != $unit) goto_true CopyQuotedCharacter↑      // until the same quote closes it
+
+        goto NextCharacter↑
+
+    ->CopyComment
+        // comment: copy everything up to the end of the line
+        ->CopyCommentCharacter->
+            $index@LinePosition: PrePri64.LinePosition
+            compare ($index >= PrePri64.InputLineLength) goto_true TerminateLine
+
+            prepare $base: InputLine[$index]
+            call Put2(_, base, temp, work, index, counter, focus slot, value, focus unit)
+
+            PrePri64.LinePosition++
+            goto CopyCommentCharacter↑
+
+    ->SubstituteIdentifier
+        // a name: replace it if it is a define, otherwise copy it
+        call Word(_, base, temp, work, index, counter, slot, value, unit)
+        call DefFind(_, base, temp, work, index, focus counter, slot, value, unit)
+        compare ($counter = 255) goto_true CopyUnknownName
+
+        $slot@DefineValuePosition: DefineValueOffset[$counter]
+        $value@DefineValueLength: DefineValueLength[$counter]
+        $unit@CopiedCount: 0
+
+        ->CopyDefineValue->
+            compare ($unit >= $value) goto_true NextCharacter↑
+
+            prepare $base: DefineValuePool[$slot]
+            call Put2(_, base, temp, work, index, counter, focus slot, value, focus unit)
+
+            $slot++
+            $unit++
+            goto CopyDefineValue↑
+
+    ->CopyUnknownName
+        // unknown name: copy CurrentWord
+        $unit@WordPosition: 0
+
+        ->CopyNameCharacter->
+            $work@WordCharacter: CurrentWord[$unit]
+            compare ($work = 0) goto_true NextCharacter↑
+
+            prepare $base: $work
+            call Put2(_, base, temp, work, index, counter, focus slot, value, focus unit)
+
+            $unit++
+            goto CopyNameCharacter↑
+
+    ->TerminateLine
+        $index@SubstitutedLineLength: PrePri64.SubstitutedLineLength
+        SubstitutedLine[$index]: 0
+}
+
+// ── conditions (%if / %else / %endif) ─────────────────────────────────────
+
+// CalcExec - recompute LinesActive from the %if stack.
+// Lines are active when no %if is open, or when the innermost branch is active.
+// (ConditionActive of the innermost level already includes its parents, see PushCond.)
+// out: PrePri64.LinesActive = 1 or 0
+private methode CalcExec(_, base, temp, work, index, counter, slot, value, unit){
+    PrePri64.LinesActive: 1
+    $index@ConditionDepth: PrePri64.ConditionDepth
+    compare ($index = 0) goto_true Finished
+
+    $index--                                 // innermost open level
+    $work@BranchActive: ConditionActive[$index]
+    PrePri64.LinesActive: $work
+
+    ->Finished
+}
+
+// PushCond - open a new %if level.
+// in:  $base = condition result (1 = true, 0 = false)
+// out: ConditionActive/ConditionParentActive/ConditionBranchTaken of the new level, ConditionDepth + 1, LinesActive updated,
+//      or Fail (nested too deep, at most 30 levels)
+private methode PushCond(_, base, temp, work, index, counter, slot, value, unit){
+    $index@ConditionDepth: PrePri64.ConditionDepth
+    compare ($index < 30) goto_true LevelAvailable
+
+    prepare $pBase: "pre: %if nested too deep"
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    return
+
+    ->LevelAvailable
+        // remember whether the parent level was active
+        $work@ParentActive: PrePri64.LinesActive
+        ConditionParentActive[$index]: $work
+        compare ($work != 0) goto_true StoreLevel
+        $base: 0                             // parent inactive: this level is inactive too
+
+    ->StoreLevel
+        ConditionActive[$index]: $base
+        ConditionBranchTaken[$index]: $base              // a true branch counts as "already ran"
+        $index++
+        PrePri64.ConditionDepth: $index
+
+        call CalcExec(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// ── expressions for %if ───────────────────────────────────────────────────
+
+// OpPrec - precedence of an operator.
+// Operator codes: | ^ & + - * are their ASCII codes, << = 76 ('L'), >> = 82 ('R'),
+// unary minus = 201, unary not = 200, '(' = 40 (never asked for here).
+// in:  $base = operator code
+// out: $counter = precedence (| 1, ^ 2, & 3, shifts 4, + - 5, * 6, unary 8), 0 = unknown
+prepare $base@Operator
+private methode OpPrec(_, base, temp, work, index, focus counter, slot, value, unit){
+    $counter: 0
+    compare ($base = 124) goto_true PrecedenceOr       // |
+    compare ($base = 94) goto_true PrecedenceXor        // ^
+    compare ($base = 38) goto_true PrecedenceAnd        // &
+    compare ($base = 76) goto_true PrecedenceShift        // <<
+    compare ($base = 82) goto_true PrecedenceShift        // >>
+    compare ($base = 43) goto_true PrecedenceAddSubtract        // +
+    compare ($base = 45) goto_true PrecedenceAddSubtract        // -
+    compare ($base = 42) goto_true PrecedenceMultiply        // *
+    compare ($base = 200) goto_true PrecedenceUnary       // unary ~
+    compare ($base = 201) goto_true PrecedenceUnary       // unary -
+    return
+
+    ->PrecedenceOr
+        $counter: 1
+        return
+
+    ->PrecedenceXor
+        $counter: 2
+        return
+
+    ->PrecedenceAnd
+        $counter: 3
+        return
+
+    ->PrecedenceShift
+        $counter: 4
+        return
+
+    ->PrecedenceAddSubtract
+        $counter: 5
+        return
+
+    ->PrecedenceMultiply
+        $counter: 6
+        return
+
+    ->PrecedenceUnary
+        $counter: 8
+}
+
+// EvApply - take the top operator and its two operands from the stacks, calculate, push the result.
+// Unary operators are pushed as binary ones: -x = 0 - x and ~x = x ^ -1.
+// out: ExpressionOperands/ExpressionOperators/OperandCount/OperatorCount updated, PrePri64.ExpressionError = 1 if there are fewer than two operands
+//      or the operator is unknown
+private methode EvApply(_, base, temp, work, index, counter, slot, value, unit){
+    $index@OperandCount: PrePri64.OperandCount
+    compare ($index >= 2) goto_true HaveTwoOperands
+
+    PrePri64.ExpressionError: 1
+    return
+
+    ->HaveTwoOperands
+    // pop the right operand, then the left one
+    $index--
+    $unit@RightOperand: ExpressionOperands[$index]
+    $index--
+    $value@LeftOperand: ExpressionOperands[$index]
+    PrePri64.OperandCount: $index
+    // pop the operator
+    $index@OperatorCount: PrePri64.OperatorCount
+    $index--
+    PrePri64.OperatorCount: $index
+
+    $base@Operator: ExpressionOperators[$index]
+    compare ($base = 124) goto_true ApplyOr
+    compare ($base = 94) goto_true ApplyXor
+    compare ($base = 200) goto_true ApplyXor      // ~x = x ^ -1
+    compare ($base = 38) goto_true ApplyAnd
+    compare ($base = 76) goto_true ApplyShiftLeft
+    compare ($base = 82) goto_true ApplyShiftRight
+    compare ($base = 43) goto_true ApplyAdd
+    compare ($base = 45) goto_true ApplySubtract
+    compare ($base = 201) goto_true ApplySubtract      // -x = 0 - x
+    compare ($base = 42) goto_true ApplyMultiply
+    PrePri64.ExpressionError: 1
+    return
+
+    ->ApplyOr
+        $value |: $unit
+        goto PushResult
+
+    ->ApplyXor
+        $value ^: $unit
+        goto PushResult
+
+    ->ApplyAnd
+        $value &: $unit
+        goto PushResult
+
+    ->ApplyShiftLeft
+        // shift left by multiplying with 2, $unit times
+        $counter@ShiftCount: $unit
+        $work@ShiftedValue: $value
+
+        ->ShiftLeftLoop->
+            compare ($counter = 0) goto_true ShiftLeftDone
+            $work *: 2
+            $counter--
+            goto ShiftLeftLoop↑
+
+        ->ShiftLeftDone
+            $value: $work
+            goto PushResult
+
+    ->ApplyShiftRight
+        // shift right one bit at a time, $unit times
+        $counter@ShiftCount: $unit
+        $work@ShiftedValue: $value
+
+        ->ShiftRightLoop->
+            compare ($counter = 0) goto_true ShiftRightDone
+
+            $work >>: 1
+            $counter--
+            goto ShiftRightLoop↑
+
+        ->ShiftRightDone
+        $value: $work
+        goto PushResult
+
+    ->ApplyAdd
+        $value +: $unit
+        goto PushResult
+
+    ->ApplySubtract
+        $value -: $unit
+        goto PushResult
+
+    ->ApplyMultiply
+        $value *: $unit
+
+    ->PushResult
+    // push the result as a new operand
+    $index@OperandCount: PrePri64.OperandCount
+    ExpressionOperands[$index]: $value
+    $index++
+    PrePri64.OperandCount: $index
+}
+
+// EvPushOp - put an operator on the operator stack.
+// Operators on the stack with the same or a higher precedence run first (left to right),
+// except unary operators (precedence 8), which are right-associative.
+// A '(' (40) on the stack stops the popping.
+// in:  $base = operator code
+// out: ExpressionOperators/OperatorCount updated; PrePri64.ExpressionError = 1 on stack overflow (38 entries) or error in EvApply
+prepare $base@Operator
+private methode EvPushOp(_, base, temp, work, index, counter, slot, value, unit){
+    PrePri64.SavedValue: $base
+
+    prepare $base
+    call OpPrec(_, base, temp, work, index, focus counter, slot, value, unit)
+
+    PrePri64.NewOperatorPrecedence: $counter
+
+    ->PopHigherOperators->
+        $index@OperatorCount: PrePri64.OperatorCount
+        compare ($index = 0) goto_true PushOperator
+
+        $index--
+        $base@TopOperator: ExpressionOperators[$index]
+        compare ($base = 40) goto_true PushOperator   // '(' stops
+
+        prepare $base
+        call OpPrec(_, base, temp, work, index, focus counter, slot, value, unit)
+
+        $work@NewOperatorPrecedence: PrePri64.NewOperatorPrecedence
+        compare ($counter < $work) goto_true PushOperator    // stack operator binds weaker: stop
+
+        // unary operator (8) does not trigger itself: right-associative
+        compare ($work = 8) goto_true PushOperator
+        call EvApply(_, base, temp, work, index, counter, slot, value, unit)
+
+        $work@ExpressionError: PrePri64.ExpressionError
+        compare ($work != 0) goto_true Finished
+        goto PopHigherOperators↑
+
+    ->PushOperator
+        $index@OperatorCount: PrePri64.OperatorCount
+        compare ($index >= 38) goto_true StackOverflow
+
+        $base@Operator: PrePri64.SavedValue
+        ExpressionOperators[$index]: $base
+        $index++
+        PrePri64.OperatorCount: $index
+        return
+
+    ->StackOverflow
+        PrePri64.ExpressionError: 1
+
+    ->Finished
+}
+
+// EvPushVal - put an operand on the operand stack.
+// in:  $value = number
+// out: ExpressionOperands/OperandCount updated; PrePri64.ExpressionError = 1 on stack overflow (38 entries)
+prepare $value@Number
+private methode EvPushVal(_, base, temp, work, index, counter, slot, value, unit){
+    $index@OperandCount: PrePri64.OperandCount
+    compare ($index >= 38) goto_true StackOverflow
+
+    ExpressionOperands[$index]: $value
+    $index++
+    PrePri64.OperandCount: $index
+    return
+
+    ->StackOverflow
+        PrePri64.ExpressionError: 1
+}
+
+// EvNumber - read a number from SubstitutedLine at ExpressionPosition: decimal, 0x.. hex or 0b.. binary, _ is ignored.
+// out: $value = the number, PrePri64.ExpressionPosition = position behind it
+private methode EvNumber(_, base, temp, work, index, counter, slot, focus value, unit){
+    $value: 0
+    $unit@NumberBase: 10
+    $index@ExpressionPosition: PrePri64.ExpressionPosition
+    _@ExpressionCharacter: SubstitutedLine[$index]
+    compare (_ != 48) goto_true ReadDigit       // no leading '0': decimal
+
+    // leading '0': look at the next character (x = hex, b = binary)
+    $index++
+    _@ExpressionCharacter: SubstitutedLine[$index]
+    compare (_ = 120) goto_true HexNumber        // x
+    compare (_ = 88) goto_true HexNumber         // X
+    compare (_ = 98) goto_true BinaryNumber         // b
+    $index--                                 // plain 0...: go back and read as decimal
+    goto ReadDigit
+
+    ->HexNumber
+        $unit: 16
+        $index++
+        goto ReadDigit
+
+    ->BinaryNumber
+        $unit: 2
+        $index++
+
+    ->ReadDigit->
+        _@ExpressionCharacter: SubstitutedLine[$index]
+        compare (_ = 95) goto_true SkipSeparator      // _ separator
+        compare (_ < 48) goto_true Finished
+        compare (_ <= 57) goto_true DecimalDigit
+        compare (_ < 65) goto_true Finished
+        compare (_ <= 70) goto_true UpperHexDigit      // A-F
+        compare (_ < 97) goto_true Finished
+        compare (_ <= 102) goto_true LowerHexDigit     // a-f
+        goto Finished
+
+        ->UpperHexDigit
+            _ -: 55                          // 'A' (65) -> 10
+            goto CheckDigitValue
+
+        ->LowerHexDigit
+            _ -: 87                          // 'a' (97) -> 10
+            goto CheckDigitValue
+
+        ->DecimalDigit
+            _ -: 48                          // '0' -> 0
+
+        ->CheckDigitValue
+            compare (_ >= $unit) goto_true Finished      // digit too big for the radix
+
+            $value *: $unit
+            $value +: _
+            ->SkipSeparator
+            $index++
+            goto ReadDigit↑
+
+    ->Finished
+    PrePri64.ExpressionPosition: $index
+}
+
+// Eval - evaluate the expression in SubstitutedLine, starting at ExpressionPosition (operator-precedence parsing
+// with an operand stack ExpressionOperands and an operator stack ExpressionOperators).
+// ExpectOperand = 1: an operand (number, '(', unary - ~ +) is expected; 0: an operator or ')' is expected.
+// out: PrePri64.ExpressionResult = value, PrePri64.ExpressionError = 1 on any syntax error
+private methode Eval(_, base, temp, work, index, focus counter, slot, value, unit){
+    PrePri64.OperandCount: 0
+    PrePri64.OperatorCount: 0
+    PrePri64.ExpressionError: 0
+    PrePri64.ExpectOperand: 1
+
+    ->NextToken->
+        $work@ExpressionError: PrePri64.ExpressionError
+        compare ($work != 0) goto_true SyntaxError
+
+        $index@ExpressionPosition: PrePri64.ExpressionPosition
+        _@ExpressionCharacter: SubstitutedLine[$index]
+        compare (_ = 32) goto_true SkipBlank
+        compare (_ = 9) goto_true SkipBlank
+        compare (_ = 0) goto_true EndOfExpression        // end of the text
+        compare (_ = 59) goto_true EndOfExpression       // ; comment ends the expression
+
+        $work@ExpectOperand: PrePri64.ExpectOperand
+        compare ($work != 0) goto_true ReadOperand
+
+        goto ReadOperator
+
+        ->SkipBlank
+            PrePri64.ExpressionPosition++
+            goto NextToken↑
+
+    ->ReadOperand
+        compare (_ = 40) goto_true OpenParenthesis
+        compare (_ = 45) goto_true UnaryMinus
+        compare (_ = 126) goto_true UnaryNot
+        compare (_ = 43) goto_true UnaryPlus
+        compare (_ < 48) goto_true SyntaxError
+        compare (_ > 57) goto_true SyntaxError
+
+        // a number
+        call EvNumber(_, base, temp, work, index, counter, slot, focus value, unit)
+
+        prepare $value
+        call EvPushVal(_, base, temp, work, index, counter, slot, value, unit)
+
+        PrePri64.ExpectOperand: 0
+        goto NextToken↑
+
+        ->OpenParenthesis
+            // '(' goes on the operator stack as a marker
+            $index@OperatorCount: PrePri64.OperatorCount
+            compare ($index >= 38) goto_true SyntaxError
+
+            $work@OpenParenthesis: 40
+            ExpressionOperators[$index]: $work
+            $index++
+            PrePri64.OperatorCount: $index
+            PrePri64.ExpressionPosition++
+            goto NextToken↑
+
+        ->UnaryPlus
+            // unary plus: nothing to do
+            PrePri64.ExpressionPosition++
+            goto NextToken↑
+
+        ->UnaryMinus
+            // unary minus: 0 - operand
+            $value@Zero: 0
+            prepare $value
+            call EvPushVal(_, base, temp, work, index, counter, slot, value, unit)
+
+            $base@Operator: 201
+            prepare $base
+            call EvPushOp(_, base, temp, work, index, counter, slot, value, unit)
+
+            PrePri64.ExpressionPosition++
+            goto NextToken↑
+
+        ->UnaryNot
+            // unary ~: -1 ^ operand
+            $value@AllOnes: 0
+            $value--
+
+            prepare $value
+            call EvPushVal(_, base, temp, work, index, counter, slot, value, unit)
+
+            $base@Operator: 200
+
+            prepare $base
+            call EvPushOp(_, base, temp, work, index, counter, slot, value, unit)
+
+            PrePri64.ExpressionPosition++
+            goto NextToken↑
+
+    ->ReadOperator
+        compare (_ = 41) goto_true CloseParenthesis
+        compare (_ = 60) goto_true ShiftLeftOperator
+        compare (_ = 62) goto_true ShiftRightOperator
+        compare (_ = 124) goto_true BinaryOperator
+        compare (_ = 94) goto_true BinaryOperator
+        compare (_ = 38) goto_true BinaryOperator
+        compare (_ = 43) goto_true BinaryOperator
+        compare (_ = 45) goto_true BinaryOperator
+        compare (_ = 42) goto_true BinaryOperator
+        goto SyntaxError
+
+        ->ShiftLeftOperator
+            // << : the second '<' must follow
+            PrePri64.ExpressionPosition++
+            $index@ExpressionPosition: PrePri64.ExpressionPosition
+            _@ExpressionCharacter: SubstitutedLine[$index]
+            compare (_ != 60) goto_true SyntaxError
+            $base@Operator: 76
+            goto PushBinaryOperator
+
+        ->ShiftRightOperator
+            // >> : the second '>' must follow
+            PrePri64.ExpressionPosition++
+            $index@ExpressionPosition: PrePri64.ExpressionPosition
+            _@ExpressionCharacter: SubstitutedLine[$index]
+            compare (_ != 62) goto_true SyntaxError
+            $base@Operator: 82
+            goto PushBinaryOperator
+
+        ->BinaryOperator
+            $base@Operator: _
+
+        ->PushBinaryOperator
+            prepare $base
+            call EvPushOp(_, base, temp, work, index, counter, slot, value, unit)
+            PrePri64.ExpressionPosition++
+            PrePri64.ExpectOperand: 1             // an operand must follow
+            goto NextToken↑
+
+        ->CloseParenthesis
+            // ')' : run operators down to the matching '('
+            ->RunUntilOpenParenthesis->
+                $index@OperatorCount: PrePri64.OperatorCount
+                compare ($index = 0) goto_true SyntaxError   // no '(' open
+
+                $index--
+                $base@TopOperator: ExpressionOperators[$index]
+                compare ($base = 40) goto_true ParenthesisFound
+
+                call EvApply(_, base, temp, work, index, counter, slot, value, unit)
+
+                $work@ExpressionError: PrePri64.ExpressionError
+                compare ($work != 0) goto_true SyntaxError
+                goto RunUntilOpenParenthesis↑
+
+            ->ParenthesisFound
+                PrePri64.OperatorCount: $index        // drop the '('
+                PrePri64.ExpressionPosition++
+                goto NextToken↑
+
+    ->EndOfExpression
+        // end of text: an operand must have been the last thing read
+        $work@ExpectOperand: PrePri64.ExpectOperand
+        compare ($work != 0) goto_true SyntaxError
+
+        // run all remaining operators
+        ->RunRemainingOperators->
+            $index@OperatorCount: PrePri64.OperatorCount
+            compare ($index = 0) goto_true StoreResult
+
+            $index--
+            $base@TopOperator: ExpressionOperators[$index]
+            compare ($base = 40) goto_true SyntaxError       // '(' without ')'
+
+            call EvApply(_, base, temp, work, index, counter, slot, value, unit)
+
+            $work@ExpressionError: PrePri64.ExpressionError
+            compare ($work != 0) goto_true SyntaxError
+            goto RunRemainingOperators↑
+
+        ->StoreResult
+            // exactly one value must be left
+            $index@OperandCount: PrePri64.OperandCount
+            compare ($index != 1) goto_true SyntaxError
+            $work@ExpressionValue: ExpressionOperands[0]
+            PrePri64.ExpressionResult: $work
+            return
+    ->SyntaxError
+        PrePri64.ExpressionError: 1
+}
+
+// ── input: frames (main text, include files, macro text) ──────────────────
+
+// PushFrame - open a new input text on the frame stack.
+// in:  $pBase = pointer to the text, $temp = start offset, $work = end offset
+// out: FrameTextPointer/FrameReadPosition/FrameEndPosition/FrameCount updated, or Fail (more than 15 frames)
+private methode PushFrame(_, base, temp, work, index, counter, slot, value, unit){
+    $index@FrameDepth: PrePri64.FrameCount
+    compare ($index < 15) goto_true FrameAvailable
+
+    prepare $pBase: "pre: include/macro nesting too deep"
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    return
+
+    ->FrameAvailable
+        FrameTextPointer[$index]: $base
+        FrameReadPosition[$index]: $temp
+        FrameEndPosition[$index]: $work
+        $index++
+        PrePri64.FrameCount: $index
+}
+
+// GetLine - read the next line of the input into InputLine / InputLineLength.
+// Works on the topmost frame; a finished frame is popped. CR is dropped, a line longer than 4000
+// characters is cut.
+// out: carry = got a line, no carry = end of all input
+private methode GetLine(_, base, temp, work, index, counter, slot, value, unit){
+
+    ->TryTopFrame->
+        $index@FrameDepth: PrePri64.FrameCount
+        compare ($index = 0) goto_true NoMoreInput      // no frame left
+
+        $index--
+        PrePri64.CurrentFrameIndex: $index
+        $slot@FrameReadPosition: FrameReadPosition[$index]
+
+        $unit@FrameEndPosition: FrameEndPosition[$index]
+        compare ($slot >= $unit) goto_true PopFrame   // this frame is used up
+
+        $base@TextPointer: FrameTextPointer[$index]
+        $value@LineLength: 0
+
+    ->CopyLineCharacter->
+        compare ($slot >= $unit) goto_true EndOfLine
+
+        _@LineCharacter: $pBase[$slot]
+        $slot++
+        compare (_ = 10) goto_true EndOfLine       // newline ends the line
+        compare (_ = 13) goto_true CopyLineCharacter↑           // ignore CR
+        compare ($value >= 4000) goto_true CopyLineCharacter↑   // line too long: drop the rest
+
+        InputLine[$value]: _
+        $value++
+        goto CopyLineCharacter↑
+
+    ->EndOfLine
+        InputLine[$value]: 0
+        PrePri64.InputLineLength: $value
+        $index@FrameIndex: PrePri64.CurrentFrameIndex
+        FrameReadPosition[$index]: $slot                      // continue behind this line next time
+        set_carry
+        return
+
+    ->PopFrame
+        $index@FrameDepth: PrePri64.FrameCount
+        $index--
+        PrePri64.FrameCount: $index
+        goto TryTopFrame↑
+
+    ->NoMoreInput
+        unset_carry
+}
+
+// ── macros ────────────────────────────────────────────────────────────────
+
+// MacFind - look up the macro whose name is in CurrentWord.
+// out: $counter = number of the macro, 255 = not found
+private methode MacFind(_, base, temp, work, index, focus counter, slot, value, unit){
+    $counter: 0
+
+    ->CheckMacro->
+        $work@MacroCount: PrePri64.MacroCount
+        compare ($counter >= $work) goto_true NotFound
+
+        // the name of macro n starts at n*64 in MacroNames
+        $slot@NameTablePosition: $counter
+        $slot *: 64
+        $index@WordPosition: 0
+
+        ->CompareNameCharacters->
+            $base@StoredNameCharacter: MacroNames[$slot]
+            $work@SearchedNameCharacter: CurrentWord[$index]
+            compare ($base != $work) goto_true AdvanceToNextMacro
+            compare ($base = 0) goto_true Found      // both names ended: equal
+
+            $slot++
+            $index++
+            goto CompareNameCharacters↑
+
+        ->AdvanceToNextMacro
+            $counter++
+            goto CheckMacro↑
+
+    ->NotFound
+        $counter: 255
+
+    ->Found
+}
+
+// PutExp - append one character to MacroExpansionPool (the text of macro expansions).
+// in:  $base = character
+// out: PrePri64.ExpansionPoolLength grows, or Fail (expansion buffer full)
+prepare $base@Character
+private methode PutExp(_, base, temp, work, index, counter, slot, value, unit){
+    $index@ExpansionPoolLength: PrePri64.ExpansionPoolLength
+    compare ($index >= EXPANSION_POOL_MAX) goto_true ExpansionFull
+
+    MacroExpansionPool[$index]: $base
+    $index++
+    PrePri64.ExpansionPoolLength: $index
+    return
+
+    ->ExpansionFull
+
+        prepare $pBase: "pre: macro text too large"
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+
+// PutExpDec - append a number in decimal to MacroExpansionPool.
+// The digits are produced backwards (last digit first) into StringBuildBuffer and then written in reverse.
+// in:  $base = number
+prepare $base@Number
+private methode PutExpDec(_, base, temp, work, index, counter, slot, value, unit){
+    $value@RemainingNumber: $base
+    $slot@DigitCount: 0
+
+    // split into digits: remainder of the division by 10 is the next digit from the right
+    ->SplitDigits->
+        $work@DigitValue: $value
+        $work %: 10
+        $work +: 48                          // '0'
+        StringBuildBuffer[$slot]: $work
+        $slot++
+        $value /: 10
+        compare ($value != 0) goto_true SplitDigits↑
+
+    // write the digits from last to first
+    ->WriteDigits->
+        compare ($slot = 0) goto_true Finished
+
+        $slot--
+        $base@DigitCharacter: StringBuildBuffer[$slot]
+        PrePri64.SavedValue: $slot                // PutExp needs the register
+
+        prepare $base
+        call PutExp(_, base, temp, work, index, counter, slot, value, unit)
+
+        $slot@DigitCount: PrePri64.SavedValue
+        goto WriteDigits↑
+
+    ->Finished
+}
+
+// CaptureLine - append the raw line InputLine (a line of a %macro body) to MacroBodyPool, with a newline.
+// out: PrePri64.MacroBodyPoolLength grows, or Fail (macro pool full)
+private methode CaptureLine(_, base, temp, work, index, counter, slot, value, unit){
+    $slot@PoolWritePosition: PrePri64.MacroBodyPoolLength
+    $work@PoolEndPosition: PrePri64.InputLineLength
+    $work +: $slot
+    $work +: 2                               // newline and spare byte
+    compare ($work < MACRO_BODY_POOL_MAX) goto_true PoolHasRoom
+
+    prepare $pBase: "pre: macro pool full"
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    return
+
+    ->PoolHasRoom
+    $index@LineReadPosition: 0
+
+    ->CopyLineCharacter->
+        compare ($index >= PrePri64.InputLineLength) goto_true AppendNewline
+        _@LineCharacter: InputLine[$index]
+        MacroBodyPool[$slot]: _
+        $slot++
+        $index++
+        goto CopyLineCharacter↑
+
+    ->AppendNewline
+        MacroBodyPool[$slot]: 10
+        $slot++
+        PrePri64.MacroBodyPoolLength: $slot
+}
+
+
+// ReadArgs - read the arguments of a macro call from InputLine, starting at LinePosition.
+// Arguments are separated by commas. Commas inside (...) or [...] or inside quotes
+// belong to the argument. Trailing blanks of an argument are cut; a ; comment ends the list.
+// out: MacroArgumentText (argument n at n*256), MacroArgumentLength[n], PrePri64.MacroArgumentCount = count,
+//      or Fail (more than 9 arguments)
+private methode ReadArgs(_, base, temp, work, index, counter, slot, value, unit){
+    PrePri64.MacroArgumentCount: 0
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+
+    $index@LinePosition: PrePri64.LinePosition
+
+    _@LineCharacter: InputLine[$index]
+    compare (_ = 0) goto_true Finished           // no arguments at all
+    compare (_ = 59) goto_true Finished          // only a comment
+
+    ->ReadNextArgument->
+        $work@ArgumentNumber: PrePri64.MacroArgumentCount
+        compare ($work >= 9) goto_true TooManyArguments
+
+        $value@ArgumentBufferStart: $work
+        $value *: 256                        // start of this argument in MacroArgumentText
+        $unit@ArgumentLength: 0
+        $slot@BracketDepth: 0                       // nesting depth of ( and [
+        PrePri64.OpenQuoteCharacter: 0                      // 0 = not inside quotes, else the quote character
+
+        ->ReadCharacter->
+            $index@LinePosition: PrePri64.LinePosition
+            _@LineCharacter: InputLine[$index]
+            compare (_ = 0) goto_true ArgumentEnded
+
+            $work@OpenQuoteCharacter: PrePri64.OpenQuoteCharacter
+            compare ($work != 0) goto_true InsideQuote
+            compare (_ = 59) goto_true ArgumentEnded        // ; comment
+            compare (_ = 34) goto_true QuoteOpened         // "
+            compare (_ = 39) goto_true QuoteOpened         // '
+            compare (_ = 40) goto_true BracketOpened            // (
+            compare (_ = 91) goto_true BracketOpened            // [
+            compare (_ = 41) goto_true BracketClosed            // )
+            compare (_ = 93) goto_true BracketClosed            // ]
+            compare (_ = 44) goto_true CommaCharacter         // ,
+            goto KeepCharacter
+
+            ->CommaCharacter
+                // a comma outside of brackets ends the argument
+                compare ($slot = 0) goto_true ArgumentEnded
+                goto KeepCharacter
+
+            ->BracketOpened
+                $slot++
+                goto KeepCharacter
+
+            ->BracketClosed
+                compare ($slot = 0) goto_true KeepCharacter
+                $slot--
+                goto KeepCharacter
+
+            ->QuoteOpened
+                PrePri64.OpenQuoteCharacter: _
+                goto KeepCharacter
+
+            ->InsideQuote
+                // inside quotes everything is kept; the same quote character closes it
+                compare (_ != $work) goto_true KeepCharacter
+                PrePri64.OpenQuoteCharacter: 0
+
+            ->KeepCharacter
+                // store the character in the argument buffer
+                $work@ArgumentBufferPosition: $value
+                $work +: $unit
+                MacroArgumentText[$work]: _
+                $unit++
+                PrePri64.LinePosition++
+                compare ($unit < 250) goto_true ReadCharacter↑
+
+        ->ArgumentEnded
+        // cut trailing blanks
+        ->TrimTrailingBlanks->
+            compare ($unit = 0) goto_true StoreArgument
+            $work@ArgumentBufferPosition: $value
+            $work +: $unit
+            $work--
+            _@LastCharacter: MacroArgumentText[$work]
+            compare (_ = 32) goto_true RemoveBlank
+            compare (_ = 9) goto_true RemoveBlank
+            goto StoreArgument
+
+            ->RemoveBlank
+                $unit--
+                goto TrimTrailingBlanks↑
+
+        ->StoreArgument
+            $work@ArgumentNumber: PrePri64.MacroArgumentCount
+            MacroArgumentLength[$work]: $unit
+            $work++
+            PrePri64.MacroArgumentCount: $work
+            $index@LinePosition: PrePri64.LinePosition
+            _@LineCharacter: InputLine[$index]
+            compare (_ != 44) goto_true Finished         // no comma: that was the last argument
+
+            PrePri64.LinePosition++
+
+            call Blank(_, base, temp, work, index, counter, slot, value, unit)
+            goto ReadNextArgument↑
+
+    ->TooManyArguments
+        prepare $pBase: "pre: too many macro arguments"
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+
+    ->Finished
+}
+
+// Expand - expand macro $counter with the arguments just read, and open the result as an input frame.
+// In the body, %1..%9 become the arguments and %%name becomes a label that is unique per call
+// (..@m<call id>_name). A lone % stays as it is.
+// in:  $counter = macro number, MacroArgumentText/MacroArgumentLength/MacroArgumentCount = arguments
+// out: the expanded text is appended to MacroExpansionPool and pushed as a frame (PushFrame),
+//      or Fail (wrong number of arguments, argument missing)
+prepare $counter@MacroNumber
+private methode Expand(_, base, temp, work, index, counter, slot, value, unit){
+    PrePri64.ExpandingMacroNumber: $counter
+    $work@ExpectedArgumentCount: MacroParameterCount[$counter]
+    $index@GivenArgumentCount: PrePri64.MacroArgumentCount
+    compare ($work = $index) goto_true ArgumentCountOk
+
+    prepare $pBase: "pre: wrong number of macro arguments"
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    return
+
+    ->ArgumentCountOk
+        PrePri64.MacroCallId++                     // new call id for the local labels
+        $counter@MacroNumber: PrePri64.ExpandingMacroNumber
+        $slot@BodyReadPosition: MacroBodyOffset[$counter]
+        $unit@BodyEndPosition: MacroBodyLength[$counter]
+        $unit +: $slot
+        PrePri64.ExpansionStart: PrePri64.ExpansionPoolLength    // this expansion starts at the current end of MacroExpansionPool
+        PrePri64.MacroBodyReadPosition: $slot
+        PrePri64.MacroBodyEndPosition: $unit
+
+    // walk over the macro body
+    ->NextBodyCharacter->
+        $slot@BodyReadPosition: PrePri64.MacroBodyReadPosition
+        $unit@BodyEndPosition: PrePri64.MacroBodyEndPosition
+        compare ($slot >= $unit) goto_true EndOfBody
+
+        _@BodyCharacter: MacroBodyPool[$slot]
+        $slot++
+        PrePri64.MacroBodyReadPosition: $slot
+        compare (_ != 37) goto_true PlainCharacter    // not a %
+
+        // %1..%9 or %%name
+        _@NextCharacter: MacroBodyPool[$slot]
+        compare (_ = 37) goto_true LocalLabel
+        compare (_ < 49) goto_true PlainPercentSign
+        compare (_ > 57) goto_true PlainPercentSign
+
+        _ -: 49                              // '1' -> 0
+        $index@ArgumentNumber: _
+        $work@GivenArgumentCount: PrePri64.MacroArgumentCount
+        compare ($index < $work) goto_true InsertArgument
+
+        prepare $pBase: "pre: macro argument missing"
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+        ->InsertArgument
+            // copy argument n character by character
+            $slot++                          // skip the digit
+            PrePri64.MacroBodyReadPosition: $slot
+            $value@ArgumentBufferStart: $index
+            $value *: 256
+            $unit@ArgumentLength: MacroArgumentLength[$index]
+            $slot@ArgumentCopyPosition: 0
+
+        ->CopyArgumentCharacter->
+            compare ($slot >= $unit) goto_true NextBodyCharacter↑
+
+            $work@ArgumentBufferPosition: $value
+            $work +: $slot
+            $base@ArgumentCharacter: MacroArgumentText[$work]
+            // PutExp needs the registers: keep them in memory
+            PrePri64.SavedValue: $slot
+            PrePri64.SavedLength: $unit
+            PrePri64.SavedArgumentOffset: $value
+
+            prepare $base
+            call PutExp(_, base, temp, work, index, counter, slot, value, unit)
+
+            $slot@ArgumentCopyPosition: PrePri64.SavedValue
+            $unit@ArgumentLength: PrePri64.SavedLength
+            $value@ArgumentBufferStart: PrePri64.SavedArgumentOffset
+            $slot++
+            goto CopyArgumentCharacter↑
+
+    ->LocalLabel
+        // %%name -> ..@m<id>_name (as in nasm: does not change the local label group)
+        $slot++                              // skip the second %
+        PrePri64.MacroBodyReadPosition: $slot
+
+        prepare $base: 46                    // .
+        call PutExp(_, base, temp, work, index, counter, slot, value, unit)
+
+        prepare $base: 46                    // .
+        call PutExp(_, base, temp, work, index, counter, slot, value, unit)
+
+        prepare $base: 64                    // @
+        call PutExp(_, base, temp, work, index, counter, slot, value, unit)
+
+        prepare $base: 109                   // m
+        call PutExp(_, base, temp, work, index, counter, slot, value, unit)
+
+        $base@MacroCallId: PrePri64.MacroCallId
+        prepare $base
+        call PutExpDec(_, base, temp, work, index, counter, slot, value, unit)
+
+        prepare $base: 95                    // _
+        call PutExp(_, base, temp, work, index, counter, slot, value, unit)
+        goto NextBodyCharacter↑
+
+    ->PlainPercentSign
+
+        // a % that starts neither an argument nor a local label
+        prepare $base: 37
+        call PutExp(_, base, temp, work, index, counter, slot, value, unit)
+        goto NextBodyCharacter↑
+
+    ->PlainCharacter
+
+        prepare $base: _
+        call PutExp(_, base, temp, work, index, counter, slot, value, unit)
+        goto NextBodyCharacter↑
+
+    ->EndOfBody
+
+        // close the expansion with a newline and open it as an input frame
+        prepare $base: 10
+        call PutExp(_, base, temp, work, index, counter, slot, value, unit)
+
+        $pBase: MacroExpansionPool
+        $temp@ExpansionStart: PrePri64.ExpansionStart
+        $work@ExpansionEnd: PrePri64.ExpansionPoolLength
+
+        call PushFrame(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// ── statements with % ─────────────────────────────────────────────────────
+
+// StrAdd - append one character to StringBuildBuffer (the result text of %strcat).
+// in:  $base = character
+// out: PrePri64.StringBuildLength grows, or Fail (result longer than 2200 characters)
+prepare $base@Character
+private methode StrAdd(_, base, temp, work, index, counter, slot, value, unit){
+    $index@StringBuildLength: PrePri64.StringBuildLength
+    compare ($index >= 2200) goto_true StringFull
+
+    StringBuildBuffer[$index]: $base
+    $index++
+    PrePri64.StringBuildLength: $index
+    return
+
+    ->StringFull
+        prepare $pBase: "pre: %strcat result too long"
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// DoStrcat - %strcat Name, arg, arg, ...
+// Glues the arguments to one string and stores it as the define Name ("...").
+// An argument is a "text" in quotes or the name of a define; the quotes of a define value
+// are dropped. Commas between the arguments are skipped.
+// in:  InputLine, LinePosition behind "%strcat"
+// out: define Name = "result", or Fail (no name, unknown name, text too long)
+private methode DoStrcat(_, base, temp, work, index, counter, slot, value, unit){
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    call Word(_, base, temp, work, index, counter, slot, value, unit)
+
+    $work@NameLength: PrePri64.WordLength
+    compare ($work != 0) goto_true NameFound
+
+    prepare $pBase: "pre: %strcat without name"
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    return
+
+    ->NameFound
+        // keep the target name (CurrentWord is reused while the arguments are read)
+        $slot@NameCopyPosition: 0
+
+    ->SaveNameCharacter->
+        _@NameCharacter: CurrentWord[$slot]
+        StrcatTargetName[$slot]: _
+        compare (_ = 0) goto_true NameSaved
+
+        $slot++
+        goto SaveNameCharacter↑
+
+    ->NameSaved
+        PrePri64.StringBuildLength: 0
+
+    // one argument per round
+    ->NextArgument->
+        $work@HasFailed: PrePri64.HasFailed
+        compare ($work != 0) goto_true Finished
+
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+
+        $index@LinePosition: PrePri64.LinePosition
+        _@LineCharacter: InputLine[$index]
+        compare (_ = 0) goto_true BuildResult            // end of line
+        compare (_ = 59) goto_true BuildResult           // ; comment
+        compare (_ = 44) goto_true SkipComma          // , separator
+        compare (_ = 34) goto_true QuotedText           // "text"
+
+        // otherwise: the name of a define
+        call Word(_, base, temp, work, index, counter, slot, value, unit)
+
+        $work@NameLength: PrePri64.WordLength
+        compare ($work != 0) goto_true NameArgument
+
+        prepare $pBase: "pre: %strcat argument not understood"
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+        ->NameArgument
+            call DefFind(_, base, temp, work, index, focus counter, slot, value, unit)
+            compare ($counter != 255) goto_true AppendDefineValue
+
+            prepare $pBase: "pre: %strcat uses an unknown name"
+            call Fail(_, base, temp, work, index, counter, slot, value, unit)
+            return
+
+        ->AppendDefineValue
+            // append the value of the define without its quotes
+            PrePri64.StrcatDefineNumber: $counter
+            $slot@DefineValuePosition: DefineValueOffset[$counter]
+            $unit@DefineValueEndPosition: DefineValueLength[$counter]
+            $unit +: $slot
+
+        ->AppendValueCharacter->
+            compare ($slot >= $unit) goto_true NextArgument↑
+
+            _@DefineValueCharacter: DefineValuePool[$slot]
+            $slot++
+            compare (_ = 34) goto_true AppendValueCharacter↑       // drop the quote characters
+
+            $base@DefineValueCharacter: _
+            PrePri64.SavedValue: $slot                // StrAdd needs the registers
+            PrePri64.SavedLength: $unit
+
+            prepare $base
+            call StrAdd(_, base, temp, work, index, counter, slot, value, unit)
+
+            $slot@DefineValuePosition: PrePri64.SavedValue
+            $unit@DefineValueEndPosition: PrePri64.SavedLength
+            goto AppendValueCharacter↑
+
+        ->SkipComma
+            PrePri64.LinePosition++
+            goto NextArgument↑
+
+        ->QuotedText
+            // a text in quotes: append it without the quotes
+            PrePri64.LinePosition++
+
+            ->AppendTextCharacter->
+                $index@LinePosition: PrePri64.LinePosition
+                _@LineCharacter: InputLine[$index]
+                compare (_ = 0) goto_true NextArgument↑
+                PrePri64.LinePosition++
+                compare (_ = 34) goto_true NextArgument↑
+
+                prepare $base: _
+                call StrAdd(_, base, temp, work, index, counter, slot, value, unit)
+                goto AppendTextCharacter↑
+
+    ->BuildResult
+        // result as "..." in InputLine; get the name back into CurrentWord
+        $slot@NameCopyPosition: 0
+
+    ->RestoreNameCharacter->
+        _@NameCharacter: StrcatTargetName[$slot]
+        CurrentWord[$slot]: _
+        compare (_ = 0) goto_true WriteOpeningQuote
+        $slot++
+        goto RestoreNameCharacter↑
+
+    ->WriteOpeningQuote
+        $slot@ResultWritePosition: 0
+        $work@QuoteCharacter: 34
+        InputLine[$slot]: $work                   // opening quote
+        $slot++
+        $unit@ResultReadPosition: 0
+
+    ->CopyResultCharacter->
+        $work@ResultLength: PrePri64.StringBuildLength
+        compare ($unit >= $work) goto_true WriteClosingQuote
+
+        _@ResultCharacter: StringBuildBuffer[$unit]
+        InputLine[$slot]: _
+        $slot++
+        $unit++
+        goto CopyResultCharacter↑
+
+    ->WriteClosingQuote
+        $work@QuoteCharacter: 34
+        InputLine[$slot]: $work                   // closing quote
+        $slot++
+        InputLine[$slot]: 0
+
+        // define Name = InputLine[0 .. $slot)
+        prepare $base: 0, $temp: $slot
+        call DefSet(_, base, temp, work, index, counter, slot, value, unit)
+
+    ->Finished
+}
+
+// DoDefine - %define Name Value
+// The value is the rest of the line up to a ; comment (quotes are respected),
+// without trailing blanks. A %define without a value defines an empty text.
+// in:  InputLine, LinePosition behind "%define"
+// out: define Name, or Fail (no name)
+private methode DoDefine(_, base, temp, work, index, counter, slot, value, unit){
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    call Word(_, base, temp, work, index, counter, slot, value, unit)
+
+    $work@NameLength: PrePri64.WordLength
+    compare ($work != 0) goto_true NameFound
+
+    prepare $pBase: "pre: %define without name"
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    return
+
+    ->NameFound
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        $slot@ValueStartPosition: PrePri64.LinePosition
+        $unit@ValueEndPosition: PrePri64.LinePosition
+        PrePri64.OpenQuoteCharacter: 0
+
+    // scan to the end of the value
+    ->ScanValue->
+        $index@ScanPosition: $unit
+        compare ($index >= PrePri64.InputLineLength) goto_true ValueEnded
+
+        _@LineCharacter: InputLine[$index]
+
+        $work@OpenQuoteCharacter: PrePri64.OpenQuoteCharacter
+        compare ($work != 0) goto_true InsideQuote
+        compare (_ = 59) goto_true ValueEnded            // ; comment ends the value
+        compare (_ = 34) goto_true QuoteOpened
+        compare (_ = 39) goto_true QuoteOpened
+        goto NextCharacter
+
+        ->QuoteOpened
+            PrePri64.OpenQuoteCharacter: _
+            goto NextCharacter
+
+        ->InsideQuote
+            compare (_ != $work) goto_true NextCharacter
+            PrePri64.OpenQuoteCharacter: 0                      // the same quote character closes it
+
+        ->NextCharacter
+            $unit++
+            goto ScanValue↑
+
+    ->ValueEnded
+        // cut trailing blanks
+
+    ->TrimTrailingBlanks->
+        compare ($unit <= $slot) goto_true StoreDefine
+
+        $index@ScanPosition: $unit
+        $index--
+
+        _@LastCharacter: InputLine[$index]
+        compare (_ = 32) goto_true RemoveBlank
+        compare (_ = 9) goto_true RemoveBlank
+        goto StoreDefine
+
+        ->RemoveBlank
+            $unit--
+            goto TrimTrailingBlanks↑
+
+    ->StoreDefine
+
+        $temp@ValueLength: $unit
+        $temp -: $slot
+
+        prepare $base: $slot, $temp
+        call DefSet(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// DoInclude - %include "file"
+// Reads the file into IncludeTextPool and opens it as an input frame (PushFrame).
+// Defines are substituted first, so the name may come from a define; the file name is the text
+// between the first two quotes.
+// in:  InputLine, LinePosition behind "%include"
+// out: new input frame, or Fail (no quoted name, file cannot be opened)
+private methode DoInclude(_, base, temp, work, index, counter, slot, value, unit){
+    call SubstDefs(_, base, temp, work, index, counter, slot, value, unit)
+    $slot@FileNameSearchPosition: 0
+
+    // find the opening quote
+    ->FindOpeningQuote->
+        _@FileNameCharacter: SubstitutedLine[$slot]
+        compare (_ = 0) goto_true QuoteMissing
+        compare (_ = 34) goto_true CopyFileName
+
+        $slot++
+        goto FindOpeningQuote↑
+
+    ->QuoteMissing
+
+        prepare $pBase: "pre: %include without a file name in quotes"
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+    ->CopyFileName
+        $slot++
+        $unit@PathLength: 0
+
+    // copy the file name up to the closing quote (at most 280 characters)
+    ->CopyFileNameCharacter->
+        _@FileNameCharacter: SubstitutedLine[$slot]
+        compare (_ = 0) goto_true OpenFile
+        compare (_ = 34) goto_true OpenFile
+        compare ($unit >= 280) goto_true OpenFile
+        IncludePathText[$unit]: _
+        $slot++
+        $unit++
+        goto CopyFileNameCharacter↑
+
+    ->OpenFile
+        IncludePathText[$unit]: 0
+
+        prepare 0, 0, $pBase: IncludePathText
+        call Sys.Open(_, focus counter)
+        goto_flag carry FileOpened
+
+        prepare $pBase: "pre: cannot open the include file"
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+    ->FileOpened
+        // read the whole file behind the already included texts
+        PrePri64.IncludeFileHandle: $counter
+        $base@FileHandle: $counter
+        $pTemp: IncludeTextPool
+        $work@UsedPoolBytes: PrePri64.IncludePoolLength
+        $temp +: $work                       // read position = IncludeTextPool + IncludePoolLength
+        $work@PoolSize: INCLUDE_POOL_MAX
+        $slot@UsedPoolBytes: PrePri64.IncludePoolLength
+        $work -: $slot                       // free space = INCLUDE_POOL_MAX - IncludePoolLength
+        prepare $base, $temp, $work call Sys.ReadFull(_, base, temp, work, index, focus counter)
+
+        PrePri64.SavedLength: $counter          // number of bytes read
+
+        prepare $base: PrePri64.IncludeFileHandle
+        call Sys.Close(_, focus counter)
+
+        // the new text is IncludeTextPool[old IncludePoolLength .. old IncludePoolLength + bytes read)
+        $pBase: IncludeTextPool
+        $temp@NewTextStart: PrePri64.IncludePoolLength
+        $work@NewTextEnd: PrePri64.IncludePoolLength
+        $slot@BytesRead: PrePri64.SavedLength
+        $work +: $slot
+        PrePri64.IncludePoolLength: $work
+
+        call PushFrame(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+
+// DoMacro - %macro Name N   (start of a macro definition)
+// Enters the macro name and its parameter count; the following lines up to %endmacro are
+// captured by DoLine (MacroCaptureActive = 1) into MacroBodyPool.
+// in:  InputLine, LinePosition behind "%macro"
+// out: name and parameter count in MacroNames/MacroParameterCount, MacroBodyOffset = start of the body, MacroCaptureActive = 1,
+//      or Fail (no name, more than 128 macros)
+private methode DoMacro(_, base, temp, work, index, counter, slot, value, unit){
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+    call Word(_, base, temp, work, index, counter, slot, value, unit)
+
+    $work@NameLength: PrePri64.WordLength
+    compare ($work != 0) goto_true NameFound
+
+    prepare $pBase: "pre: %macro without name"
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    return
+
+    ->NameFound
+        $counter@MacroNumber: PrePri64.MacroCount
+        $work@MaximumMacroCount: MACRO_COUNT_MAX
+        compare ($counter < $work) goto_true MacroSlotAvailable
+
+        prepare $pBase: "pre: too many macros"
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+        ->MacroSlotAvailable
+            $slot@NameTablePosition: $counter
+            $slot *: 64
+            $index@WordPosition: 0
+
+    // store the name
+    ->CopyNameCharacter->
+        _@NameCharacter: CurrentWord[$index]
+        compare ($index >= 62) goto_true TerminateCutName      // name too long: cut it
+
+        MacroNames[$slot]: _
+        compare (_ = 0) goto_true ReadParameterCount
+
+        $slot++
+        $index++
+        goto CopyNameCharacter↑
+
+    ->TerminateCutName
+        MacroNames[$slot]: 0
+
+    ->ReadParameterCount
+        // parameter count: one digit, 0 if there is none
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        $index@LinePosition: PrePri64.LinePosition
+        _@NameCharacter: InputLine[$index]
+        $value@ParameterCount: 0
+
+        compare (_ < 48) goto_true StoreMacro
+        compare (_ > 57) goto_true StoreMacro
+
+        $value: _
+        $value -: 48
+
+    ->StoreMacro
+        $counter@MacroNumber: PrePri64.MacroCount
+        MacroParameterCount[$counter]: $value
+        $slot@BodyStartPosition: PrePri64.MacroBodyPoolLength
+        MacroBodyOffset[$counter]: $slot
+        PrePri64.MacroCaptureActive: 1                       // the next lines belong to the body
+}
+
+
+// DoDirective - handle a line that starts with % (after blanks), LinePosition points at the %.
+// %ifdef %ifndef %if %else %endif are always processed (to keep the nesting right);
+// %define %undef %strcat %include %macro only in active lines.
+// %undef marks the name as deleted by overwriting its first character with 1.
+// out: the directive is carried out, or Fail (unknown directive and the errors of the handlers)
+private methode DoDirective(_, base, temp, work, index, counter, slot, value, unit){
+    PrePri64.LinePosition++                            // skip the %
+    call Word(_, base, temp, work, index, counter, slot, value, unit)
+    call TokLower(_, base, temp, work, index, counter, slot, value, unit)
+
+    // conditional directives first: they count even in inactive text
+    prepare $pBase: "ifdef"
+    call TokIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IfdefDirective
+
+    prepare $pBase: "ifndef"
+    call TokIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IfndefDirective
+
+    prepare $pBase: "if"
+    call TokIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IfDirective
+
+    prepare $pBase: "else"
+    call TokIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry ElseDirective
+
+    prepare $pBase: "endif"
+    call TokIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry EndifDirective
+
+    // everything else only in active text
+    $work@LinesActive: PrePri64.LinesActive
+    compare ($work = 0) goto_true Finished
+
+    $pBase: "define"
+    prepare $pBase: "define"
+    call TokIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry DefineDirective
+
+    prepare $pBase: "undef"
+    call TokIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry UndefDirective
+
+    $pBase: "strcat"
+    prepare $pBase: "strcat"
+    call TokIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry StrcatDirective
+
+    prepare $pBase: "include"
+    call TokIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry IncludeDirective
+
+    prepare $pBase: "macro"
+    call TokIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry MacroDirective
+
+    prepare $pBase: "pre: this % directive is not supported"
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    return
+
+    ->DefineDirective
+        call DoDefine(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+    ->UndefDirective
+        // find the name and mark it as deleted: first character 1 matches no real name
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        call Word(_, base, temp, work, index, counter, slot, value, unit)
+        call DefFind(_, base, temp, work, index, focus counter, slot, value, unit)
+        compare ($counter = 255) goto_true Finished
+
+        $slot@NameTablePosition: $counter
+        $slot *: 64
+        $work@DeletedMarker: 1
+        DefineNames[$slot]: $work
+        return
+
+    ->StrcatDirective
+        call DoStrcat(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+    ->IncludeDirective
+        call DoInclude(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+    ->MacroDirective
+        call DoMacro(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+    ->IfdefDirective
+        // new level: true when the name is defined (always false inside inactive text)
+        $work@LinesActive: PrePri64.LinesActive
+        $base@ConditionResult: 0
+        compare ($work = 0) goto_true PushCondition
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        call Word(_, base, temp, work, index, counter, slot, value, unit)
+        call DefFind(_, base, temp, work, index, focus counter, slot, value, unit)
+
+        $base@ConditionResult: 1
+        compare ($counter != 255) goto_true PushCondition
+        $base@ConditionResult: 0
+        goto PushCondition
+
+    ->IfndefDirective
+        // new level: true when the name is not defined
+        $work@LinesActive: PrePri64.LinesActive
+        $base@ConditionResult: 0
+        compare ($work = 0) goto_true PushCondition
+
+        call Blank(_, base, temp, work, index, counter, slot, value, unit)
+        call Word(_, base, temp, work, index, counter, slot, value, unit)
+        call DefFind(_, base, temp, work, index, focus counter, slot, value, unit)
+
+        $base@ConditionResult: 0
+
+        compare ($counter != 255) goto_true PushCondition
+        $base@ConditionResult: 1
+
+    ->PushCondition->
+        call PushCond(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+    ->IfDirective
+        // new level: true when the expression is not 0 (always false inside inactive text)
+        $work@LinesActive: PrePri64.LinesActive
+        $base@ConditionResult: 0
+        compare ($work = 0) goto_true PushCondition↑
+
+        call SubstDefs(_, base, temp, work, index, counter, slot, value, unit)
+
+        // find the expression behind "%if" in SubstitutedLine
+        $index@ExpressionSearchPosition: 0
+
+        ->FindPercentSign->
+            _@LineCharacter: SubstitutedLine[$index]
+            compare (_ = 37) goto_true SkipPercentSign       // %
+            $index++
+            goto FindPercentSign↑
+
+        ->SkipPercentSign
+            $index++
+
+        ->FindExpressionStart->
+            _@LineCharacter: SubstitutedLine[$index]
+            compare (_ = 0) goto_true EvaluateExpression
+            compare (_ = 32) goto_true EvaluateExpression
+            compare (_ = 9) goto_true EvaluateExpression
+            compare (_ = 40) goto_true EvaluateExpression        // ( can follow directly
+            $index++
+            goto FindExpressionStart↑
+
+        ->EvaluateExpression
+            PrePri64.ExpressionPosition: $index
+            call Eval(_, base, temp, work, index, focus counter, slot, value, unit)
+
+            $work@ExpressionError: PrePri64.ExpressionError
+            compare ($work = 0) goto_true ExpressionEvaluated
+
+            prepare $pBase: "pre: cannot evaluate the %if expression"
+            call Fail(_, base, temp, work, index, counter, slot, value, unit)
+            return
+
+        ->ExpressionEvaluated
+            $base@ConditionResult: 0
+            $work@ExpressionValue: PrePri64.ExpressionResult
+            compare ($work = 0) goto_true PushCondition↑
+            $base@ConditionResult: 1
+            goto PushCondition↑
+
+    ->ElseDirective
+        // flip the innermost level: active only if no branch ran yet and the parent is active
+        $index@ConditionDepth: PrePri64.ConditionDepth
+        compare ($index != 0) goto_true ElseValid
+        $pBase: "pre: %else without %if"
+
+        prepare $pBase: "pre: %else without %if"
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+        ->ElseValid
+            $index--
+            $work@BranchAlreadyTaken: ConditionBranchTaken[$index]
+            $base@ConditionResult: 0
+            compare ($work != 0) goto_true StoreBranchState
+            $base@ConditionResult: ConditionParentActive[$index]
+
+        ->StoreBranchState
+            ConditionActive[$index]: $base
+            compare ($base = 0) goto_true RecalculateActive
+            $work@BranchAlreadyTaken: 1
+            ConditionBranchTaken[$index]: $work
+
+        ->RecalculateActive
+            call CalcExec(_, base, temp, work, index, counter, slot, value, unit)
+            return
+
+    ->EndifDirective
+        // close the innermost level
+        $index@ConditionDepth: PrePri64.ConditionDepth
+        compare ($index != 0) goto_true EndifValid
+
+        prepare $pBase: "pre: %endif without %if"
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+        ->EndifValid
+            $index--
+            PrePri64.ConditionDepth: $index
+            call CalcExec(_, base, temp, work, index, counter, slot, value, unit)
+
+    ->Finished
+}
+
+// ── line handling and entry point ─────────────────────────────────────────
+
+// DoLine - process the line in InputLine.
+//   * Inside a %macro (MacroCaptureActive = 1): store the line in the macro body; %endmacro closes the macro.
+//   * A line starting with % is a directive (DoDirective).
+//   * In active text: a line starting with a macro name expands the macro (ReadArgs, Expand);
+//     any other line is copied to OutputText with its defines substituted (SubstDefs, PutOut).
+//   * Inactive text (%if false) and empty lines produce no output.
+private methode DoLine(_, base, temp, work, index, counter, slot, value, unit){
+    PrePri64.LinePosition: 0
+    call Blank(_, base, temp, work, index, counter, slot, value, unit)
+
+    $index@LinePosition: PrePri64.LinePosition
+    _@LineCharacter: InputLine[$index]
+    compare (_ = 0) goto_true Finished           // empty line
+
+    $work@MacroCaptureActive: PrePri64.MacroCaptureActive
+    compare ($work = 0) goto_true NormalLine
+    compare (_ != 37) goto_true CaptureMacroLine          // inside a macro: every line but a % line is body text
+
+    // %endmacro?
+    PrePri64.LinePosition++
+    call Word(_, base, temp, work, index, counter, slot, value, unit)
+    call TokLower(_, base, temp, work, index, counter, slot, value, unit)
+
+    prepare $pBase: "endmacro"
+    call TokIs(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry CaptureMacroLine                  // some other % line belongs to the body
+
+    // close the macro: body length = pool fill level - body start
+    $counter@MacroNumber: PrePri64.MacroCount
+    $slot@PoolEndPosition: PrePri64.MacroBodyPoolLength
+    $work@BodyStartPosition: MacroBodyOffset[$counter]
+    $slot -: $work
+    MacroBodyLength[$counter]: $slot
+    $counter++
+    PrePri64.MacroCount: $counter
+    PrePri64.MacroCaptureActive: 0
+    return
+
+    ->CaptureMacroLine
+        call CaptureLine(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+    ->NormalLine
+        compare (_ = 37) goto_true DirectiveLine       // %
+        $work@LinesActive: PrePri64.LinesActive
+        compare ($work = 0) goto_true Finished   // inactive text: drop the line
+
+        // does the line start with a macro name?
+        call Word(_, base, temp, work, index, counter, slot, value, unit)
+
+        $work@NameLength: PrePri64.WordLength
+        compare ($work = 0) goto_true PlainLine
+
+        call MacFind(_, base, temp, work, index, focus counter, slot, value, unit)
+
+        compare ($counter = 255) goto_true PlainLine
+
+        // macro call: read the arguments and expand
+        PrePri64.FoundMacroNumber: $counter
+
+        call ReadArgs(_, base, temp, work, index, counter, slot, value, unit)
+
+        $work@HasFailed: PrePri64.HasFailed
+        compare ($work != 0) goto_true Finished
+
+        prepare $counter: PrePri64.FoundMacroNumber
+        call Expand(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+    ->PlainLine
+        // ordinary line: substitute defines and write it to OutputText
+        call SubstDefs(_, base, temp, work, index, counter, slot, value, unit)
+        $slot@SubstitutedLinePosition: 0
+
+    ->WriteCharacter->
+        $work@SubstitutedLineLength: PrePri64.SubstitutedLineLength
+        compare ($slot >= $work) goto_true WriteNewline
+        $base@OutputCharacter: SubstitutedLine[$slot]
+        PrePri64.SavedValue: $slot                // PutOut needs the registers
+        prepare $base
+        call PutOut(_, base, temp, work, index, counter, slot, value, unit)
+
+        $slot@SubstitutedLinePosition: PrePri64.SavedValue
+        $slot++
+        goto WriteCharacter↑
+
+    ->WriteNewline
+        prepare $base: 10
+        call PutOut(_, base, temp, work, index, counter, slot, value, unit)
+        return
+
+    ->DirectiveLine
+        call DoDirective(_, base, temp, work, index, counter, slot, value, unit)
+
+    ->Finished
+}
+
+// ── entry point ───────────────────────────────────────────────────────────
+
+// HasPct - is there a line in Asm2.Src that starts with % (after blanks)?
+// Run uses it to skip texts without directives (they stay untouched, which is the common case).
+// out: carry = yes
+private methode HasPct(_, base, temp, work, index, counter, slot, value, unit){
+    $slot@SourcePosition: 0
+    $unit@SourceLength: Asm2.Asm2Pub64.SrcLen
+    $value@AtLineStart: 1                      // 1 = only blanks seen since the last newline
+    $pBase: Asm2.Src
+
+    ->NextCharacter->
+        compare ($slot >= $unit) goto_true NotFound
+
+        _@SourceCharacter: $pBase[$slot]
+        $slot++
+        compare (_ = 10) goto_true NewlineSeen
+        compare (_ = 32) goto_true NextCharacter↑
+        compare (_ = 9) goto_true NextCharacter↑
+        compare (_ = 37) goto_true PercentSeen
+
+        $value: 0                            // some other character: no longer at the line start
+        goto NextCharacter↑
+
+        ->NewlineSeen
+            $value: 1
+            goto NextCharacter↑
+
+        ->PercentSeen
+            compare ($value != 0) goto_true Found      // % at the line start
+            goto NextCharacter↑
+
+    ->NotFound
+        unset_carry
+        return
+
+    ->Found
+        set_carry
+}
+
+// Run - preprocess Asm2.Src.
+// The result replaces the text in Asm2.Src and Asm2.Asm2Pub64.SrcLen. A text without % lines is
+// not touched. Steps: reset all tables, push the source as the first frame, read and process line
+// by line until the input is used up, check that no %if / %macro is left open, copy OutputText back.
+// in:  Asm2.Src, Asm2.Asm2Pub64.SrcLen
+// out: carry = ok. No carry = error, the message is in ErrMsg and Asm2.Src is unchanged
+//      (the caller falls back to nasm).
+public methode Run(_, base, temp, work, index, counter, slot, value, unit){
+    PrePri64.HasFailed: 0
+    ErrMsg[0]: 0
+    call HasPct(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry StartWork
+    set_carry                                // nothing to do: text stays as it is
+    return
+
+    ->StartWork
+        // reset all state
+        PrePri64.OutputLength: 0
+        PrePri64.IncludePoolLength: 0
+        PrePri64.ExpansionPoolLength: 0
+        PrePri64.DefineCount: 0
+        PrePri64.MacroCount: 0
+        PrePri64.MacroCaptureActive: 0
+        PrePri64.MacroCallId: 0
+        PrePri64.MacroBodyPoolLength: 0
+        PrePri64.DefineValuePoolLength: 0
+        PrePri64.ConditionDepth: 0
+        PrePri64.LinesActive: 1
+        PrePri64.FrameCount: 0
+        // the source text is the first input frame
+        $pBase: Asm2.Src
+        $temp@FrameStart: 0
+        $work@FrameEnd: Asm2.Asm2Pub64.SrcLen
+        call PushFrame(_, base, temp, work, index, counter, slot, value, unit)
+
+    // main loop: one line per round
+    ->ProcessNextLine->
+        $work@HasFailed: PrePri64.HasFailed
+        compare ($work != 0) goto_true RunFailed
+
+        call GetLine(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag not_carry InputFinished         // end of input
+
+        call DoLine(_, base, temp, work, index, counter, slot, value, unit)
+        goto ProcessNextLine↑
+
+    ->InputFinished
+        // all %if closed?
+        $work@ConditionDepth: PrePri64.ConditionDepth
+        compare ($work = 0) goto_true ConditionsClosed
+
+        prepare $pBase: "pre: %if without %endif"
+        call Fail(_, base, temp, work, index, counter, slot, value, unit)
+        goto RunFailed
+
+        ->ConditionsClosed
+            // all %macro closed?
+            $work@MacroCaptureActive: PrePri64.MacroCaptureActive
+            compare ($work = 0) goto_true MacrosClosed
+
+            prepare $pBase: "pre: %macro without %endmacro"
+            call Fail(_, base, temp, work, index, counter, slot, value, unit)
+
+            goto RunFailed
+
+    ->MacrosClosed
+        // copy the result back to Asm2.Src
+        $pBase: Asm2.Src
+        $slot@CopyPosition: 0
+        $unit@OutputLength: PrePri64.OutputLength
+
+    ->CopyResultCharacter->
+        compare ($slot >= $unit) goto_true ResultCopied
+        _@OutputCharacter: OutputText[$slot]
+        $pBase[$slot]: _
+        $slot++
+        goto CopyResultCharacter↑
+
+    ->ResultCopied
+        $pBase[$slot]: 0
+        Asm2.Asm2Pub64.SrcLen: $unit
+        set_carry
+        return
+
+    ->RunFailed
+        unset_carry
+}

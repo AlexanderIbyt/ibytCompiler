@@ -1,0 +1,726 @@
+// Message.ibyt — all compiler messages in one place
+
+// General Compiler Message
+public const byte Success_Compiled[]: "Success! Your tiny ELF executable is ready — great work: 'MyProgram'"
+public const byte Faulty_A[]: " Oops! Something went sideways — let's fix it together!"
+
+// MAIN
+public const byte Modul_Main_Not_Found[]: "The entry file must be named 'Main.ibyt' — ibyt needs a clear starting point. Rename it and give it another go!"
+//public const byte Modul_Main_Args[]: "It looks like you forgot to pass a file. Try: Main.ibyt — you're almost there!"
+public const byte Start_Not_Found[]: "The entry module 'Main.ibyt' is missing the required Start block — ibyt needs a clear beginning to run your program. Please add Start{...} to Main.ibyt and try again."
+
+// STREAM
+public const byte CodeLine_Limit_Exceeded[]: "The maximum number of code lines has been reached — no additional lines can be added."
+
+// BITPACK
+public const byte Bitpack_Value_Range[]:   "The value does not fit into the field width of this bitpack — use a smaller value or a wider bitpack type."
+public const byte Bitpack_Index_Rax[]:     "The register _ cannot be the index and the value of a bitpack access at the same time — move one of them into another register first."
+
+
+// IMPORT
+public const byte Import_TooShort[]: "The import name seems too short — did you forget to type it fully? Double-check and try again!"
+public const byte Import_TooLong[]: "The import name is too long — ibyt keeps things tidy with a maximum length. Please shorten it a little!"
+public const byte Import_TooMany[]: "You've reached the maximum number of imports — that's quite a project! Consider restructuring into fewer modules."
+public const byte Import_NoIron[]: "The import file must end with '.ibyt' — make sure you're pointing to a valid ibyt source file!"
+public const byte Import_Duplicate[]: "It looks like you're importing the same module twice — no worries, just remove one of them and you're good to go!"
+public const byte Import_Typ[]: "The import format is invalid — please use Modul.ibyt or <Modul.ibyt> and verify the module name."
+
+public const byte Library_Quote[]: "ibyt_library needs the folder in quotation marks."
+public const byte Library_Quote_Hint[]: "Put the folder between two quotation marks, directly after ibyt_library, in the same line."
+public const byte Extern_Quote[]: "extern needs the library file name in quotation marks."
+public const byte Extern_Quote_Hint[]: "Write the file name between two quotation marks, in the same line: extern, a space, then the name of the library (for example libvulkan.so.1)."
+public const byte Extern_Empty[]: "extern has an empty library name."
+public const byte Extern_TooLong[]: "The library name after extern is too long (at most 62 characters)."
+public const byte Extern_TooLong_Hint[]: "Use the file name only (for example libvulkan.so.1), not a path."
+public const byte Extern_Many[]: "Too many different extern libraries (at most 16)."
+public const byte Extern_Many_Hint[]: "Remove libraries that are not needed."
+public const byte Extern_Bare[]: "extern cannot be used with ibyt_bare or ibyt_app: a bare-metal program has no dynamic loader."
+public const byte Extern_Bare_Hint[]: "Remove the extern line, or remove ibyt_bare / ibyt_app."
+public const byte Bounds_Bare[]: "ibyt_bounds cannot be used with ibyt_bare or ibyt_app: the trace is written to the file Debug/Bound.txt, a bare-metal program has no files."
+public const byte Bounds_Bare_Hint[]: "Remove ibyt_bounds, or remove ibyt_bare / ibyt_app."
+public const byte Extern_Top[]: "extern must stand at the top of the file, after the imports and the needs lines and before any declaration."
+public const byte Extern_Top_Hint[]: "Move the extern lines up, directly below the imports."
+public const byte Library_Empty[]: "ibyt_library has an empty folder name."
+public const byte Library_TooLong[]: "The ibyt_library path is too long (at most 62 characters)."
+public const byte Library_TooLong_Hint[]: "Use a shorter path, for example a link to the folder, or a relative path."
+
+// MODUL
+public const byte Modul_Not_Found[]: "The module you tried to import could not be found — make sure it exists and is correctly named. If this is your entry module, remember to place it inside 'Main.ibyt' so ibyt can locate it."
+public const byte Unknown_Char[]: "The character you entered is not recognized by ibyt — please check your code for typos or unexpected symbols."
+public const byte Decl_Late[]: "Variables, defines, enums and constants must be declared before the first method of the module."
+public const byte Decl_Late_Hint[]: "Move this declaration to the top of the module, directly below the imports."
+public const byte Module_DeclarationOrderInvalid[]: "The declaration order in this module is invalid — defines, enums and module variables must appear first, followed by all methods. Please review the module structure."
+public const byte TP_Structure_Import_Too_Late[]: "Imports must come first — before defines, consts and variables. Move it to the top and ibyt will be happy!"
+public const byte TP_Structure_Import_Hint[]: "Imports belong only in Main.ibyt, at the very top. Library modules do not import anything: put the import line into Main.ibyt instead."
+
+//public const byte Import_Too_Many[]: "Too many imports (max 127)"
+
+// METHODE & CODEBLOCK
+public const byte Methode_Missing_Bracket[]: "Opening '{' is missing for this methode — ibyt needs a body to work with. Add '{' after the methode name!"
+public const byte Start_NoCall[]: "Start is the entry point of the program and cannot be called — it is the caller, never the callee."
+public const byte Start_NoCall_Hint[]: "Move the shared code into a methode with a register list and call that methode from Start."
+public const byte Start_NoList[]: "Start has no register list — it is the entry point and is not called, so nothing is handed over."
+public const byte Start_NoList_Hint[]: "Write: Start{ ... } without parentheses."
+public const byte Strict_Findings[]: "A register contract is broken: a register marked keep is changed, or a register is read after a call changed it (see Debug/Warnings.txt)."
+public const byte Strict_Findings_Hint[]: "Fix the declaration or the caller. To downgrade these errors to warnings consciously, write the directive ibyt_reglist_free in Main."
+public const byte Methode_Name_Empty[]: "Methode name is missing — every methode needs a name. Example: methode MyMethode{ }"
+public const byte Method_Limit_Exceeded[]: "The maximum number of methods has been exceeded — please merge or reduce your methods."
+public const byte Methode_Private[]: "This method/codeblock is declared as private and cannot be called from outside its defining module."
+
+// ASM Code
+public const byte ASMCODE_Limit_Exceeded[]: "The maximum number of asm code has been exceeded — please merge or reduce your code."
+public const byte ASMMeth_Limit_Exceeded[]: "The maximum number of asm methode has been exceeded — please merge or reduce your code."
+public const byte ASMBody_Value_Too_Long[]: "The asm value, code blog is too long — ibyt has a limit here."
+
+
+// If / Else
+public const byte Else_Missing_Bracket[]: "Opening '{' is missing for this 'else' — ibyt needs a body to work with. Add '{' after the 'else'!"
+public const byte If_Missing_Bracket[]: "Opening '{' is missing for this 'if' or 'if_flag' — ibyt needs a body to work with. Add '{' after 'if','if_flag'!"
+public const byte IfFlag_Missing_Flag[]: "The flag type is missing after if_flag — ibyt needs to know which flag to check. Add zero, not_zero, carry, not_carry and try again!"
+public const byte If_Limit_Exceeded[]: "The maximum number of If/Else instructions has been exceeded — reduce if and use alternative conditions such as compare."
+
+// Operator
+public const byte Operator_Limit[]: "The maximum number of operators has been reached — no additional operators can be used."
+
+
+// Condition
+public const byte Condition_Unknown_Operator[]: "This operator is not recognized in a condition — ibyt supports =, !=, <, >, <= and >=. Check your operator and try again!"
+public const byte Condition_LeftOperand_Invalid[]: "The left operand in a condition must be a register — '_' (rax) or a register variable like $counter. A variable name is not allowed on the left side."
+public const byte Condition_LeftOp_Hint[]: "Load the variable into a register first, for example: _: MyVar  and then: compare (_ = 0) ..."
+public const byte Condition_Limit[]: "Too many conditions! ibyt has a maximum limit to keep things efficient. Cleaning up unused ones!"
+
+
+// Goto_Flag
+public const byte GotoFlag_Unknown_Flag[]: "This flag type is not recognized — ibyt supports: zero, not_zero, carry, not_carry, sign, overflow. Check your flag name and try again!"
+
+// Call , Call Flag
+public const byte Power_Start_Removed[]: "power_start and power_end do not exist any more."
+public const byte Power_Not_Closed[]: "'power_start' is not closed: 'power_end' is missing in this method or block."
+public const byte Power_Block_List[]: "Unknown register in the list of 'power: $unit (...)'."
+public const byte Power_Old_Form[]: "'power(...)' does not exist any more: the unit register must be named explicitly."
+public const byte Power_Unit_Missing[]: "'power:' needs a unit register: power: $unit (...) { ... }"
+public const byte Power_Unit_Reg[]: "This register cannot be the unit register of a power block."
+public const byte Power_Unit_InList[]: "The unit register of the power block is also in its register list."
+public const byte Power_List_R9[]: "$unit (r9) cannot be passed to the sibling: it is not the unit register of this block."
+public const byte Power_Unit_TooMany[]: "Too many power regions in the program: only 'power: $unit' (r9) works beyond the limit."
+public const byte Power_Block_Open[]: "'power: $unit (...)' must be followed by '{'."
+public const byte Power_Block_Nested[]: "'power: $unit (...)' inside an open power region: power regions cannot be nested."
+public const byte Power_Split_Outside[]: "'split' in a loop condition is only allowed inside a power: $unit (...){ } block."
+public const byte Power_Split_Form[]: "A split loop must look like: loop( $counter < split NUMBER ){ ... }"
+public const byte Power_Join_Outside[]: "'join' is only allowed inside a power: $unit (...){ } block."
+public const byte Power_Join_Register[]: "'join' needs a register: join $index"
+public const byte Power_Join_Twice[]: "A power block can have only one 'join'."
+public const byte Power_Split_Many[]: "Too many split loops with a register bound in this program (maximum 64)."
+public const byte Power_Head_Missing[]: "This array is used in the power block but is not listed in its head."
+public const byte Power_Head_NotArray[]: "'split' in the head of a power block must be followed by the name of an array on its own line."
+public const byte Power_Max_NotArray[]: "'.max' after 'split' must follow the name of a declared array, for example: loop($counter < split Buf.max)"
+public const byte Power_Max_TooLong[]: "The size of this array does not fit into the text 'Name.max'."
+public const byte Power_Head_Many[]: "Too many arrays in the head of the power block (maximum 16)."
+public const byte Power_Head_Write[]: "This array is written inside the power block but is not split: both units write the same elements."
+public const byte Power_NoSplit[]: "This power block splits nothing: no loop with split, no | start values and no use of the unit register. Both units will calculate exactly the same."
+public const byte Power_Pipe[]: "A start value with | needs two numbers, one per unit: $register = 0 | 500."
+public const byte Power_Pipe_Many[]: "Too many registers with | in this power list (at most 4)."
+public const byte Power_NoCond[]: "There is no condition inside this power block (no if, compare or goto_true/false/flag). A second thread helps against branch mispredictions, but gains little on plain arithmetic."
+public const byte Power_Return_Inside[]: "'return' is not allowed inside a power region: write 'power_end' first."
+public const byte Call_TargetModule_NotFound[]: "The specified target module for 'call' or 'call_flag' was not found."
+public const byte Jump_Limit[]: "The jump limit has been reached — ibyt can only keep track of so many at once. Cleaning up unused ones!"
+
+
+// Array
+public const byte ArrayIndex_Not_Found[]: "The array index you tried to access is not available — verify the index and the array length."
+public const byte ArrayIndex_OutOfRange[]: "This index lies behind the end of the array — the program would write or read memory that belongs to something else."
+public const byte ArrayIndex_OutOfRange_Hint[]: "An array with N entries has the indexes 0 to N-1. Make the array bigger or use a smaller index."
+public const byte ArrayIndex_Invalid[]: "The array index you tried to access is invalid — please verify the index value and ensure it is within the array bounds."
+public const byte ArrayDisp_NotHere[]: "The offset or factor behind the register ([ $reg + N ] in an index, or a + b * 2 + N in a sum) is not supported in this kind of statement."
+public const byte ArrayDisp_NotHere_Hint[]: "Split the statement: add the offset in its own statement, or load the element separately. A sum with factor and offset works with a register as target."
+public const byte ArrayBracket_Missing[]: "An array bracket is missing — please check the expression and ensure both [ and ] are correctly placed."
+public const byte Array_Assign_Operator_Invalid[]: "Only direct assignment using ':' is allowed for arrays — please use a pointer to modify array memory explicitly."
+public const byte Array_In_Condition_NotAllowed[]: "Arrays cannot be used directly in conditions — please resolve the array first, preferably into a register variable."
+public const byte Condition_Array_NotBit1[]: "Only a bit1 array element can stand alone in a condition — please compare the element with a value instead."
+public const byte Condition_Array_NotBit1_Hint[]: "Load the element into a register first, then compare the register."
+public const byte ArrayDeclaration_Brackets[]: "Array declarations require '[' and ']' — the brackets are missing or incorrectly placed."
+public const byte Array_Dimension_Exceeded[]: "Array dimension limit exceeded — reduce the number of dimensions and resolve your idea in another way."
+public const byte Array_GlobalLimit_Exceeded[]: "The global limit for arrays and dimensions has been exceeded — reduce the number of arrays or dimensions."
+public const byte Array_UsageLimit_Exceeded[]: "The maximum number of arrays used in code has been exceeded — no additional arrays can be used in methods."
+public const byte Const_Array_Missing[]: "A text or a list of numbers needs brackets — please write it like this: const byte Name[]: ... or const int16 Name[]: {1, 2, 3}."
+public const byte Const_Value_Missing[]: "A const needs a value — please write it like this: const int32 Name: 100."
+public const byte Const_Write[]: "A const cannot be changed — it lives in read-only memory, the program would crash at this line."
+public const byte Const_Write_Hint[]: "Remove const from the declaration if the value must change, or copy it into a normal variable first."
+public const byte Value_TooBig[]: "This number does not fit into the variable — the program would store a different, cut-off value."
+public const byte Value_TooBig_Hint[]: "byte holds 0 to 255, int16 0 to 65535, int32 0 to 4294967295, int64 0 to 18446744073709551615 (with a minus sign half of that). float32 reaches about 3.4e38, float64 about 1.8e308."
+public const byte Division_Zero[]: "Division by the number 0 — the processor would stop the program with an error."
+public const byte Division_Zero_Hint[]: "Divide by a number that is not 0, or by a register or variable that you check before."
+public const byte Shift_TooFar[]: "A shift by 64 or more bits is not possible — the processor would shift by the count modulo 64 and give a wrong result."
+public const byte Shift_TooFar_Hint[]: "Use a shift count from 0 to 63. To clear a register write the value 0."
+public const byte ArrayInit_TooMany[]: "The start list has more values than the array has entries — the extra values would overwrite the next variables."
+public const byte ArrayInit_TooMany_Hint[]: "Make the array bigger or remove values. Fewer values than entries are fine, the rest is filled with 0."
+public const byte Const_Type_NotYet[]: "A const of type float is not available yet — for now use byte, int16, int32 or int64."
+// In Message.ibyt
+public const byte Variable_Name_Missing[]: "The variable has no name — please write it like this: byte Name or byte Name: 5."
+public const byte Variable_Value_Missing[]: "A value is missing after the colon — please write it like this: byte Name: 5."
+// Variable
+public const byte Variable_Global_Var_Limit[]: "Too many global variables! ibyt has a maximum limit to keep things efficient. Try bundling related values into a container or move some into methodes — your future self will thank you!"
+public const byte Register_Index_NoPointer[]: "Only pointer registers can be indexed — a plain register holds a value, not an address. Use the pointer form with a leading p, for example $pBase[16] (address base + 16), or load the address first and use $pBase."
+public const byte Variable_Init_Invalid[]: "This start value is not a number — use a number, true/false (not for pointers), a text in quotes or an array in curly brackets."
+public const byte Float_Copy_Type[]: "Float assignment needs the same type on both sides — float32 with float32, or float64 with float64. A float cannot be mixed with an integer or another float size."
+public const byte Variable_Private[]: "This variable was declared as private and cannot be used outside its defining module — declare it public or access it from inside the module."
+public const byte Variable_Not_Found[]: "The variable you tried to access could not be found — please check its name, declaration, and module scope."
+public const byte Variable_Assign_String[]: "A DefineString cannot be assigned to a variable — please use a pointer to reference the string data."
+public const byte Variable_Assign_Mismatch[]: "The value you tried to assign does not match any known variable — please check the spelling, declaration, and module prefix."
+public const byte Variable_Math_Mismatch[]: "The value you tried to arithmetic does not match any known variable — please check the spelling, declaration, and module prefix."
+public const byte VariableString_Math_Error[]: "A DefineString cannot be used in numeric operations — only numbers are allowed. Please check the Define and use a valid numeric value."
+public const byte Bit_RegisterOnly[]: "Bit operators (&:, |:, ^:, ~~) and shifts (<<:, >>:) work on registers only."
+public const byte Bit_RegisterOnly_Hint[]: "Load the variable into a register, change it there and store it back. Example: $work: Counter   $work &: 255   Counter: $work"
+public const byte Variable_Operator_Invalid[]: "The operator is missing or invalid — please use one of the valid operators: :, ++, --, +:, -:, *:, /:, %:, <<:, >>:, &:, |:, ^:, ~~."
+public const byte Module_NotFound[]: "The specified module could not be found — please check your spelling and declarations."
+public const byte Var_Name_Empty[]: "The variable name seems to be missing — ibyt needs something to work with. Add a name and try again!"
+
+// Pointer
+public const byte PointerIndex_NotFound[]: "The pointer index could not be found — please verify the index value or the referenced variable."
+public const byte PointerIndex_StringInvalid[]: "Strings cannot be used as pointer positions — please use numeric values to reference memory locations."
+public const byte Pointer_Operator_Invalid[]: "The operator used for this pointer is invalid — allowed operators are :, +:, -:, ++, and --."
+public const byte PtrWidth_Unused[]: "The width word (byte, int16, int32, int64) before a pointer register has no effect in this statement - it works with [index] reads and writes and with ++, --, +: and -:."
+public const byte PtrWidth_Unused_Hint[]: "Examples: int32 $pBase[2]: $counter    $counter: int64 $pTemp[$slot]    int32 $pBase++    int16 $pBase +: 3. Remove the width word or use one of these forms."
+public const byte PtrMem_Operator[]: "This operation cannot change a value in memory directly - *:, /:, %:, min:, max: and a shift by a register need the value in a register."
+public const byte PtrMem_Operator_Hint[]: "Allowed on a pointer position: ++ -- +: -: &: |: ^: and <<: >>: with a number. For the others load the value into a register, calculate there, and write it back."
+public const byte PtrMem_Arith[]: "A calculation on the value side cannot be written to a memory position - it would be dropped silently."
+public const byte PtrMem_Arith_Hint[]: "Calculate first in a register, for example  $work: $counter + 2  and then  $pBase[1] +: $work."
+public const byte Pointer_Variable_Removed[]: "Pointer variables (pointer byte pName) no longer exist."
+public const byte Pointer_Variable_Removed_Hint[]: "Load the address into a pointer register ($pBase: Buffer) and keep the address in an int64 variable: Name: $base. Read it back with $base: Name."
+
+// Container , Enum
+public const byte EnumField_Mismatch[]: "The specified enum field does not belong to this enum — please check the field name, spelling, and the correct enum definition."
+public const byte Enum_NotFound[]: "The enum type or field could not be found — please check the enum declaration and verify all spellings."
+public const byte Enum_NotFound_Hint[]: "Write it as Type.Field, or Module.Type.Field for an enum from another module."
+public const byte Flag_Container_Limit[]: "A flag container holds at most 16 flags — please move the remaining flags into a second container."
+public const byte Flag_Container_Limit_Hint[]: "Write flag Name2{ ... } for the rest."
+public const byte Flag_Container_NoValue[]: "A flag in a container gets its bit number from its position — please remove the value after the flag name."
+public const byte Flag_Container_NoValue_Hint[]: "Write flag Name{ a, b, c } without numbers."
+public const byte DataContainer_NoValue[]: "A field of a data container gets its position from the order in the list — please remove the value after the field name."
+public const byte DataContainer_NoValue_Hint[]: "Write int64 Name{ a, b, c } without numbers and set the values in Start."
+public const byte DataContainer_Compare[]: "The content of a data container field cannot be compared directly."
+public const byte DataContainer_Compare_Hint[]: "Load the field into a register first ($work: Name.field), then compare the register."
+public const byte Flag_Container_Modifier[]: "A flag container cannot be const or a pointer — please remove the modifier."
+public const byte Flag_Field_Unknown[]: "The flag container or the flag name could not be found — please check the declaration and the spelling."
+public const byte Flag_Field_Unknown_Hint[]: "Write Container.Flag, or Module.Container.Flag for a container from another module."
+public const byte Flag_NotContainer[]: "This name is a normal variable, not a flag container — flags can only be set or tested on a flag{...} container."
+public const byte Flag_NotContainer_Hint[]: "Declare it as flag Name{ a, b } and write Name.a. For a plain on/off value you can also compare a byte: compare ($work = 1)."
+public const byte Flag_Single_Removed[]: "A single flag variable (flag name: false) does not exist any more — only flag containers do."
+public const byte Flag_Single_Removed_Hint[]: "Write flag Name{ isOnline } and use Name.isOnline: true, or use a byte for a single on/off value."
+public const byte Flag_Container_NotFlag[]: "This name is an enum, not a flag container — flags can only be set or tested on a flag{...} container."
+public const byte Flag_Container_NotFlag_Hint[]: "Declare it as flag Name{ a, b } instead of enum Name{ a, b }."
+public const byte Flag_Value_Invalid[]: "A flag can only be set to true, false, 1 or 0 — please use one of these values."
+public const byte Container_FieldBlock_Missing[]: "Container declarations require all fields to be enclosed in '{ }' — at least one field block is missing."
+public const byte ContainerType_Limit_Exceeded[]: "The maximum number of container types has been reached — no additional container types can be registered."
+public const byte ContainerField_Limit_Exceeded[]: "The maximum number of container fields has been reached — no additional fields can be added."
+
+
+// Define
+public const byte Define_Assign_Invalid[]: "A define needs a ':' between name and value — for example: define MAX_SIZE: 100"
+public const byte Define_Limit[]: "The define limit has been reached — ibyt can only keep track of so many at once. Cleaning up unused ones!"
+public const byte Define_Name_Missing[]: "The define has no name — please write it like this: define NAME: value."
+public const byte Define_Value_Missing[]: "This define has no value — please write a number or a text after the colon, for example: define MAX_SIZE: 100."
+
+// Label
+public const byte Label_Operator_Invalid[]: "Label declarations require the '->' operator — it is missing or incorrectly formed."
+public const byte Label_Limit[]: "The label limit has been reached — ibyt can only keep track of so many at once. Cleaning up unused ones!"
+
+// Loop
+public const byte Loop_Limit[]: "Loop limit exceeded — reduce the number and resolve your idea in another way z.B. goto & compare"
+
+// Register
+public const byte RegisterNotFound[]: "This register name cannot be used — its spelling doesn’t match any known register. Please verify and try again."
+
+// XMM
+public const byte Xmm_Arithmetic_NotSupported[] : "arithmetic on XMM registers is not supported yet"
+public const byte Xmm_Source_NotSupported[]     : "unsupported source for an XMM register"
+
+// Compare
+public const byte Compare_UndefinedError[]: "Undefined compare error — please check operands, operators and syntax."
+public const byte Compare_Limit_Exceeded[]: "The maximum number of compare instructions has been exceeded — reduce compares and use alternative conditions such as if/else."
+
+
+// Neutral
+public const byte Missing_Seperator[]: "A WhiteSpace, NewLine or Comma is missing at the end of this statement. ibyt needs it to know where things end — check for typos and you're good to go!"
+public const byte Quote_Missing[]: "A quotation mark is missing — please check the string and ensure all quotes are correctly placed."
+public const byte AngleBracket_Missing[]: "An angle bracket is missing — please check the expression and ensure all < and > symbols are correctly placed."
+public const byte ClosingBracket_Missing[]: "The closing bracket ']' is missing — please check the expression and complete the bracket pair."
+public const byte Parenthesis_Missing[]: "One of the required parentheses is missing — please ensure both '(' and ')' are present."
+public const byte BlockBraces_Missing[]: "loop, if and else instructions require code blocks enclosed in '{ }' — the block is missing or incorrectly placed."
+public const byte Identifier_Private[]: "The identifier cannot be used because it was declared as private — please choose a non‑private value instead."
+
+// Arithemitc
+public const byte Arithmetic_RightSide_Invalid[]: "The right side of the arithmetic expression is invalid — please check the value and ensure it is suitable for numeric operations."
+public const byte DefineString_ArithmeticInvalid[]: "Defines containing strings cannot be used in arithmetic — please use numeric values for calculations."
+public const byte Array_Arithmetic_NotAllowed[]: "Arrays cannot be used directly in arithmetic operations — please resolve the array first, preferably into a register variable."
+public const byte Arithmetic_Operator_Unknown[]: "The arithmetic operator is unknown — please check your spelling and use a valid operator."
+
+
+// IO errors
+public const byte OpenError[]: "Hmm, the file couldn't be opened — double-check the path and try again. You're almost there!"
+public const byte Read_Error[]: "The file opened fine but reading hit a snag — it might be empty or something went sideways. Give it another shot!"
+public const byte Close_Error[]: "Closing the file didn't go as planned — no worries, just try again!"
+public const byte Write_Error[]: "Writing to the file didn't work out — check if there's enough disk space and try again. You've got this!"
+
+// Length
+public const byte Identifier_Length_63[]: "The identifier is too long — please shorten it. The maximum length is 63 characters."
+public const byte Identifier_Length_15[]: "The identifier is too long — please shorten its name. The maximum length is 15 characters."
+public const byte Identifier_Length_31[]: "The identifier is too long — please shorten its name. The maximum length is 31 characters."
+public const byte Identifier_Length_32[]: "The identifier is too long — please shorten its name. The maximum length is 32 characters."
+public const byte Identifier_Length_64[]: "The identifier is too long — please shorten its name. The maximum length is 64 characters."
+public const byte Identifier_Length_253[]: "The text or name is too long — please shorten it. The maximum length is 253 characters."
+public const byte Identifier_Length_254[]: "The text or name is too long — please shorten it. The maximum length is 254 characters."
+
+// Heap
+public const byte Heap_Limit[]: "The heap limit has been reached — ibyt can only keep track of so many heap arrays at once. Reduce their number or reuse one!"
+public const byte Heap_Type_Unknown[]: "The heap type is unknown — please use byte, int16, int32 or int64, for example: heap byte Buffer[100]."
+public const byte Heap_Name_Missing[]: "The heap array has no name — please write it like this: heap <type> Name[size]."
+public const byte Heap_OpenBracket_Missing[]: "The opening bracket '[' is missing — a heap is always an array: heap <type> Name[size]."
+public const byte Heap_Size_Missing[]: "The size of the heap array is missing — please put a number, a variable or a register between '[' and ']'."
+public const byte Heap_Size_NoPointer[]: "A pointer register cannot be used as heap size — please use the plain register without the 'p' prefix."
+public const byte Heap_Name_Used[]: "A variable with this name already exists in this module — a heap array needs its own name, please choose another one."
+public const byte Heap_Type_NotYet[]: "This heap type is not available yet — for now only byte is supported, for example: heap byte Buffer[100]. int16, int32 and int64 will follow."
+
+// Duplicate declarations
+public const byte Variable_Duplicate[]: "This name is already used in this module — a variable, define, enum or methode with the same name exists. Every name needs to be unique, please choose another one."
+public const byte Define_Expr_Syntax[]: "This define value could not be calculated - allowed are numbers (1_000, 0x10, 0b101), earlier defines, brackets and the operators + - * / % << >> & | ^ ~, for example: define MASK: (1 << 4) - 1."
+public const byte Define_Expr_Name[]: "A name in this define is unknown, is private to another module or does not hold a whole number - only earlier defines with an integer value can be used in a calculation."
+public const byte Define_Expr_Div0[]: "Division by zero in this define - please check the values."
+public const byte Enum_FieldDuplicate[]: "This field name already exists in this enum or container - every field needs its own name, please choose another one."
+public const byte StackDecl[]: "Variables cannot be declared inside a methode - there are no local variables in ibyt, all variables live at the top of the module."
+public const byte StackDecl_Hint[]: "Move the declaration to the top of the module, directly below the imports, and use the variable here. For temporary values use the registers ($work, $counter ...)."
+public const byte RegList_Required[]: "Register lists are mandatory: a methode uses registers that its list does not name (A), or declares a register keep but changes it (B). The methods are listed above."
+public const byte RegList_Required_Hint[]: "Copy the suggestion shown under each method into its declaration (the calls need the same number of entries). Run the tool migrate_reglists.py to do it automatically."
+public const byte Goto_After_Call[]: "goto_true / goto_false jumps on the result of the last compare, but a call lies between them and has changed the CPU flags - the jump would use the wrong condition."
+public const byte Goto_After_Call_Hint[]: "Write the compare again after the call, or let the method return a flag and use goto_flag carry."
+public const byte Define_Value_Extra[]: "A define holds exactly one value (a number or a text) - calculations like '3 * 1_000' or a second value are not supported. Write the result as a single number, then add a comment if you like."
+public const byte ArrayList_Name[]: "Names (define, enum field or variable) are not supported inside an array start list yet - please write the number itself, for example {7, 2}."
+public const byte Define_Duplicate[]: "This name is already used — a define, variable, enum or methode with the same name exists in this module. Every name needs to be unique, please choose another one."
+public const byte Container_Duplicate[]: "A container with this name already exists in this module or in another module. Container names must be unique in the whole program, because the compiler finds a container by its name. Put the module name into the container name, for example argsPub64."
+public const byte Enum_Duplicate[]: "This name is already used in this module — a define, variable, enum or container with the same name exists. Please choose another name."
+public const byte Methode_Duplicate[]: "This name is already used in this module — a methode, define or variable with the same name exists. Every name needs to be unique, please choose another one."
+
+public const byte AsmBlock_CallNotAllowed[]: "An asm codeblock has no label and no ret — it can only be placed inline. Please write: inline Name()"
+
+// Free
+public const byte Free_Limit[]: "The free limit has been reached — ibyt can only keep track of so many free statements at once. Reduce their number!"
+public const byte Free_Name_Missing[]: "The free statement has no name — please write it like this: free Name[size]."
+public const byte Free_OpenBracket_Missing[]: "The opening bracket '[' is missing — free needs the same size as heap: free Name[size]."
+public const byte Free_NotHeap[]: "This name is not a heap array of this module — free can only release arrays that were created with heap. Please check the name."
+
+
+// ──────────────────────────────────────────────────────────────
+// Lexer / compiler: messages with hint (Name and Name_Hint)
+// ──────────────────────────────────────────────────────────────
+public const byte CharLiteral_Invalid[]: "That character literal doesn't look quite right — a literal holds exactly one character between single quotes, like 'A'."
+public const byte CharLiteral_Invalid_Hint[]: "Escapes: \\n \\t \\r \\a \\b \\f \\v \\e \\0 \\\\ \\' and \\xHH (two hex digits, for example \\x1b)."
+
+public const byte Needs_NotAtTop[]: "The needs lines belong at the very beginning of a module, before any variable, define, enum or methode."
+public const byte Needs_NotAtTop_Hint[]: "Move the needs lines to the top of this file. Example: needs ibyt_bare"
+public const byte Needs_InMain[]: "Main.ibyt does not use needs: it is the place where the directives are set."
+public const byte Needs_InMain_Hint[]: "Write the directive itself at the top of Main.ibyt, for example ibyt_bare."
+public const byte Needs_Unknown[]: "This needs line is not understood. Write needs ibyt_bare or needs ibyt_app, and needs not ibyt_bare to forbid it."
+public const byte Needs_Unknown_Hint[]: "Only ibyt_bare and ibyt_app can be named. One requirement per line."
+public const byte Needs_Missing[]: "This module needs a directive that Main.ibyt does not have (see the needs line shown above)."
+public const byte Needs_Missing_Hint[]: "This module is meant for programs with the directive named in its needs line. Add that directive at the top of Main.ibyt, or import a module that fits your program (for example Basic instead of BasicBare)."
+public const byte Needs_Forbidden[]: "This module cannot be used together with a directive that Main.ibyt has (see the needs not line shown above)."
+public const byte Needs_Forbidden_Hint[]: "Import the matching module for your program instead (for example BasicBare instead of Basic under ibyt_bare), or remove the directive."
+
+public const byte Directive_NotAtTop[]: "Directives belong at the very beginning of Main.ibyt — and all of them together in one block."
+public const byte Directive_NotAtTop_Hint[]: "Move the directives above everything else and keep them in one group."
+
+public const byte MuteBlock_NoMethode[]: "The mute block '/#' needs a method or codeblock right behind it, but no '{' was found."
+public const byte MuteBlock_NoMethode_Hint[]: "A mute block switches off one whole method. Write it directly in front of it, like: /#methode Name{ ... }"
+
+public const byte MuteBlock_Unbalanced[]: "The mute block '/#' could not find the end of its method — the curly brackets don't balance."
+public const byte MuteBlock_Unbalanced_Hint[]: "Check that every '{' inside the muted method has its matching '}'."
+
+public const byte RegList_NoSpecialChars[]: "In a register list the registers are written without the $ sign."
+public const byte RegList_NoSpecialChars_Hint[]: "Write work instead of $work, and _ for rax. Example: methode Name(_, base, work){"
+
+public const byte RegList_TooMany[]: "This register list is longer than ibyt can handle."
+public const byte RegList_TooMany_Hint[]: "A register you don't list stays untouched anyway. List only the registers the method really uses or changes."
+
+public const byte RegList_Unknown[]: "One of the entries in this register list could not be understood."
+public const byte RegList_Unknown_Hint[]: "Entries are register names separated by commas, optionally with keep or focus in front. Example: (_, keep base, focus counter)"
+
+public const byte Jump_Removed[]: "The jump statement no longer exists. Codeblocks are placed right where you need them with: inline Name()"
+public const byte Jump_Removed_Hint[]: "Replace 'jump Name' with 'inline Name()'. Inside the block, 'end' leaves the block."
+
+public const byte Goto_LabelNotFound[]: "This goto points to a label that does not exist in this method."
+public const byte Goto_LabelNotFound_Hint[]: "Check the spelling. A label is written ->Name and only works inside its own method or codeblock."
+
+public const byte Prepare_TooManyNames[]: "A prepare statement can fill at most 6 registers."
+public const byte Prepare_TooManyNames_Hint[]: "Split it into two prepare lines, or set the remaining registers directly."
+
+public const byte Prepare_NoName[]: "The prepare statement needs a name after it."
+public const byte Prepare_NoName_Hint[]: "Write the names you want to prepare, separated by commas. Example: prepare Melody"
+
+public const byte SimpleValue_NoName[]: "A value is missing here."
+public const byte SimpleValue_NoName_Hint[]: "A value is expected at this place — a number, a name, or Module.Name if it lives in another module."
+
+public const byte PrepareCall_TooMany[]: "There are more prepare values here than a call can take."
+public const byte PrepareCall_TooMany_Hint[]: "Check the number of values after prepare, or pass the rest in registers."
+
+public const byte PrepareCall_NoMath[]: "A prepare value cannot contain a calculation."
+public const byte PrepareCall_NoMath_Hint[]: "Calculate into a register first and use that register after prepare."
+
+public const byte RegisterLabel_NoName[]: "The register label needs a name."
+public const byte RegisterLabel_NoName_Hint[]: "Write it like this: label $work Counter"
+
+public const byte RegisterLabel_NoRegister[]: "A label can only be created for a register — the $ sign in front of the register is missing."
+public const byte RegisterLabel_NoRegister_Hint[]: "Write it like this: label $work Counter"
+
+public const byte ArrayIndex_NotResolved[]: "The array index could not be resolved."
+public const byte ArrayIndex_NotResolved_Hint[]: "An index can be a number, a register, a variable or a define. Check the spelling and the module prefix."
+
+public const byte BitShift_Arrows[]: "A bit shift is written with two arrows, << or >>."
+public const byte BitShift_Arrows_Hint[]: "Example: $work: _ << 3"
+
+public const byte Signed_VariableTarget[]: "'signed' cannot be used with a variable as the target yet."
+public const byte Signed_VariableTarget_Hint[]: "Calculate into a register first, then store the register in the variable."
+
+public const byte Signed_BeforeNumber[]: "'signed' has no effect on a number."
+public const byte Signed_BeforeNumber_Hint[]: "Write the number with its minus sign instead, for example: -45"
+
+public const byte Compare_SignedXmm[]: "'signed' works with general registers only, not with xmm lanes."
+public const byte Compare_SignedXmm_Hint[]: "Compare the lanes without 'signed', or move the value into a normal register first."
+
+public const byte Cond_AndOr_Mixed[]: "'and' and 'or' cannot be mixed in one condition without parentheses."
+public const byte Cond_AndOr_Mixed_Hint[]: "Write the groups in parentheses, for example: if (A and (B or C))"
+public const byte Cond_AndOr_Expected[]: "After a condition only and, or or a closing bracket may follow."
+public const byte Cond_AndOr_Expected_Hint[]: "Example: if (Count > 0 and Sys.isCore)"
+public const byte Cond_AndOr_TooComplex[]: "This condition has too many parts or parentheses."
+public const byte Cond_AndOr_TooComplex_Hint[]: "Split it into two if blocks, or move a part into a byte variable first."
+public const byte Cond_AndOr_NotHere[]: "and / or work in if, loop and compare conditions only, not here."
+public const byte Cond_AndOr_NotHere_Hint[]: "For a value use a separate if block, or two lines."
+
+public const byte Compare_MinusNeedsNumber[]: "A minus sign in a comparison must be followed by a number."
+public const byte Compare_MinusNeedsNumber_Hint[]: "Example: compare(signed $work > -5). For a negative define, write the define without a minus."
+
+public const byte Compare_IndexInvalid[]: "The position inside [ ] must be a number, a define or a register."
+public const byte Compare_IndexInvalid_Hint[]: "Examples: $pBase[20]   $pBase[$index]   $pBase[HEADER_SIZE]"
+
+
+public const byte Bitpack_NeedsArray[]: "Bitpacks (bit1, bit2, bit4, bit12, bit24) are always declared as arrays."
+public const byte Bitpack_NeedsArray_Hint[]: "Example: public bit1 MyVar[100]"
+
+public const byte Bitpack_NoConst[]: "A bitpack cannot be declared as const."
+public const byte Bitpack_NoConst_Hint[]: "Remove 'const' and try again."
+
+public const byte Bitpack_NoInit[]: "A bitpack cannot start with values."
+public const byte Bitpack_NoInit_Hint[]: "Remove the start values — a bitpack begins with all bits at zero. Example: public bit4 Var[100]"
+
+public const byte Cmov_Operator[]: "A conditional move uses only the ':' operator."
+public const byte Cmov_Operator_Hint[]: "Example: $base: if (_ = 5) 10 else 20"
+
+public const byte Cmov_Target[]: "The target of a conditional move must be a register — not an array and not a variable."
+public const byte Cmov_Target_Hint[]: "Use _ or a $register on the left, for example: $base: if (_ = 5) 10 else 20"
+
+public const byte Cmov_Bracket[]: "A '(' is expected after 'if' in a conditional move."
+public const byte Cmov_Bracket_Hint[]: "Example: $base: if (_ = 5) 10 else 20"
+
+public const byte Cmov_Else[]: "The 'else' part of the conditional move is missing."
+public const byte Cmov_Else_Hint[]: "Write it like this: $register: if (condition) value else value"
+
+public const byte Cmov_Trailing[]: "Nothing can follow the value after 'else' — a calculation is not possible there."
+public const byte Cmov_Trailing_Hint[]: "Do the calculation on its own line before or after the conditional move."
+
+public const byte RegList_NoBrace[]: "The register list is missing its closing ')'."
+public const byte RegList_NoBrace_Hint[]: "Close the list like this: methode Name(_, base){"
+
+public const byte Codeblock_HookRemoved[]: "Codeblocks no longer have a return address (#Methode.Hook)."
+public const byte Codeblock_HookRemoved_Hint[]: "Place the block with inline Name(). Inside the block, 'end' jumps to the end of the block."
+
+public const byte Inline_TooDeep[]: "Inline calls are nested too deeply — 32 levels is the maximum."
+public const byte Inline_TooDeep_Hint[]: "Flatten the nesting: let a methode or codeblock place fewer others with inline, or use call for some of them."
+
+public const byte Inline_Recursive[]: "A methode cannot place itself with inline (recursion): it would never end."
+public const byte Inline_Recursive_Hint[]: "Use call for the recursive step, or restructure the methode as a loop."
+
+public const byte Inline_NotFound[]: "The inline methode or codeblock could not be found."
+public const byte Inline_NotFound_Hint[]: "Check the spelling. If the methode or codeblock lives in another module, add the module name first: inline Module.Name()"
+
+public const byte Internal_StreamCorrupt[]: "ibyt lost track of its own instruction stream while skipping code. This one is on the compiler's side, not yours."
+public const byte Internal_StreamCorrupt_Hint[]: "Please keep the source file that caused it and report it, so it can be fixed."
+
+public const byte End_OutsideInline[]: "'end' can only be used inside a codeblock that is placed with inline."
+public const byte End_OutsideInline_Hint[]: "Inside such a block, 'end' jumps to the end of the block. In a normal method use 'return' to leave it."
+
+
+// ASM: messages with hint
+public const byte Arith_LeftNotResolved[]: "The left side of this calculation could not be resolved."
+public const byte Arith_LeftNotResolved_Hint[]: "Check the spelling, the declaration and the module prefix of the value on the left."
+
+public const byte Float_InIntegerMath[]: "A float variable cannot be used in an integer calculation."
+public const byte Float_InIntegerMath_Hint[]: "Calculate with floats on both sides, or convert the value first."
+
+public const byte Debug_VarNotFound[]: "The variable after the debug sign could not be found."
+public const byte Debug_VarNotFound_Hint[]: "Check the name of the variable and its module prefix."
+
+public const byte Arith_MemoryNeedsLoad[]: "A value from memory cannot be written directly into this calculation."
+public const byte Arith_MemoryNeedsLoad_Hint[]: "Load it into a register first, then use the register."
+
+public const byte Arith_LiteralOnLeft[]: "This operator cannot take a plain number on its left side yet."
+public const byte Arith_LiteralOnLeft_Hint[]: "Put the number on the right side, or load it into a register first."
+
+public const byte Shift_NeedsConstant[]: "A bit shift needs a fixed number as the amount for now."
+public const byte Shift_NeedsConstant_Hint[]: "Use a number or a define, for example: $work: _ << 3"
+public const byte Shift_CountKind[]: "This kind of value cannot be the shift amount."
+public const byte Shift_CountKind_Hint[]: "Use a number, a define, a register, a container field or an array element, for example: $work: $index << $counter  or  $work: $index << Con[$counter]"
+
+public const byte Index_TypeUnsupported[]: "This kind of value cannot be used as an index here."
+public const byte Index_TypeUnsupported_Hint[]: "Use a number, a define, a register or a variable."
+
+public const byte Index_DefineString[]: "A text define cannot be used as an index."
+public const byte Index_DefineString_Hint[]: "Use a define that holds a number."
+
+public const byte Array8_IndexType[]: "An array8 index must be a number or a register."
+public const byte Array8_IndexType_Hint[]: "Load the index into a register first, or use a fixed number."
+
+public const byte NotYet_Supported[]: "This is not supported yet."
+public const byte NotYet_Supported_Hint[]: "Please use a simpler form for now. It is on the list for later."
+
+public const byte Define_StringNotHere[]: "A text define cannot be used here."
+public const byte Define_StringNotHere_Hint[]: "Use a define that holds a number."
+
+public const byte Value_NotResolved[]: "The value could not be resolved."
+public const byte Value_NotResolved_Hint[]: "Name in Statement is unknown: check spelling, declare it (private int64 Name: 0) at module level, or add the module prefix."
+
+public const byte Container_NoIndex[]: "A container or enum cannot be used as an index position."
+public const byte Container_NoIndex_Hint[]: "Use one of its fields instead, for example Color.Red."
+public const byte Array_NoIndex[]: "An array name without an index cannot be loaded into a normal register."
+public const byte Array_NoIndex_Hint[]: "For the first element write Arr[0]. For the address write $pTemp: Arr or $temp: adr Arr."
+
+public const byte Xmm_OnlyIncDec[]: "XMM registers only support ++ and -- so far."
+public const byte Xmm_OnlyIncDec_Hint[]: "Use ++ or --, or load the value with the plain ':' operator."
+
+public const byte Compound_OperandKind[]: "This kind of value is not supported in a compound assignment."
+public const byte Compound_OperandKind_Hint[]: "Use a number, a register or a variable on the right side."
+
+public const byte Offset_TypeUnsupported[]: "This kind of offset is not supported yet."
+public const byte Offset_TypeUnsupported_Hint[]: "Use a number, a define, a container field or a register."
+
+public const byte Float_OperatorNotAllowed[]: "This operator is not allowed for floats."
+public const byte Float_OperatorNotAllowed_Hint[]: "Floats support + - * / only."
+
+public const byte Float_ArrayTarget[]: "An array element cannot be the target of a float calculation yet."
+public const byte Float_ArrayTarget_Hint[]: "Calculate into a float variable first, then store it into the array."
+
+public const byte Bitpack_NoIndex[]: "A bitpack needs an array index."
+public const byte Bitpack_NoIndex_Hint[]: "Write it like this: MyBits[5]"
+
+public const byte Float_FormatFailed[]: "The float value could not be formatted."
+public const byte Float_FormatFailed_Hint[]: "Write the number like this: 5, -5 or 5.6"
+
+public const byte Float_LiteralInvalid[]: "That is not a valid floating point number."
+public const byte Float_LiteralInvalid_Hint[]: "Allowed forms: 5, -5 and 5.6"
+
+public const byte Float_SourceType[]: "A float can only be assigned from a number or from a float variable of the same type."
+public const byte Float_SourceType_Hint[]: "Use a number like 5.6 or a float variable of the same size."
+
+public const byte Float_NoModulo[]: "Modulo (%:) is not available for floats."
+public const byte Float_NoModulo_Hint[]: "Use + - * / with floats."
+
+public const byte Float_NoIncDec[]: "++ and -- are not available for floats."
+public const byte Float_NoIncDec_Hint[]: "Use +: 1.0 or -: 1.0 instead."
+
+public const byte Pointer_LiteralTarget[]: "A pointer needs an address, not a plain number."
+public const byte Pointer_LiteralTarget_Hint[]: "Use a variable or a register that holds an address."
+public const byte Cmov_PointerLiteral_Hint[]: "Put a variable, a string or a pointer register after then / else. To store a number use the index form, for example $pBase[40]: if (...) 50 else 60."
+
+public const byte Prepare_NoArrayValue[]: "Array values cannot be used with prepare or cmov yet."
+public const byte Prepare_NoArrayValue_Hint[]: "Load the array element into a register first."
+
+public const byte Prepare_TooManyValues[]: "There are more prepare values than the method has parameters."
+public const byte Prepare_TooManyValues_Hint[]: "Compare the prepare list with the method declaration."
+
+public const byte Prepare_CountMismatch[]: "The number of prepare values does not match the prepare list of the method."
+public const byte Prepare_CountMismatch_Hint[]: "Compare the prepare list with the method declaration."
+public const byte Cond_DefineNoPrefix_Hint[]: "If this name is a define or an enum field of another module, write the define without the module name (UD instead of M.UD); for enum fields write Module.Enum.Field."
+public const byte Prepare_NoneDeclared[]: "This methode does not declare a prepare list, so the prepare value would be thrown away."
+public const byte Prepare_NoneDeclared_Hint[]: "Declare the register in front of the methode, for example prepare r11, or set the register yourself before the call."
+public const byte Already_Removed[]: "The keyword already no longer exists."
+public const byte Already_Removed_Hint[]: "Write the assignment directly ($work: 5), or put it into the call: prepare $base: 10. A note that a register already holds a value is now a comment (tools/drop_already.py converts old sources)."
+public const byte Prepare_Order[]: "This prepare value uses a register that an earlier prepare value of the same call has already filled, so the earlier value would be lost or the wrong value read."
+public const byte Prepare_Order_Hint[]: "Write the values in the order of the declaration and assign straight to the register of that value (declaration $temp, $base: prepare $temp: 1, $base: 2), or use different registers."
+public const byte Prepare_Missing[]: "This methode declares a prepare list, but no prepare stands in front of the call, so the declared registers would keep whatever they held before."
+public const byte Prepare_Missing_Hint[]: "Add a prepare line directly before the call. If a register already holds the value, name it itself (for example prepare $base for a declared $pBase): no load is generated."
+public const byte Prepare_NoCall[]: "A prepare statement must be followed by a call."
+public const byte Prepare_NoCall_Hint[]: "Write the call directly after the prepare line. Example: call Basic.OutInt()"
+
+public const byte Core_NotDeclared[]: "This method was not declared for 'core'."
+public const byte Core_NotDeclared_Hint[]: "Declare it as a core method first, then call it with: core call"
+
+public const byte Core_PlainCall[]: "A core method cannot be started with a plain call. It would hang the program."
+public const byte Core_PlainCall_Hint[]: "Start it on the second CPU with: core call Name()"
+public const byte Core_NoDirective[]: "A core method needs the directive ibyt_multicore in Main.ibyt."
+public const byte Core_NoDirective_Hint[]: "Add the line ibyt_multicore at the top of Main.ibyt (next to the other directives)."
+public const byte Core_WithPower[]: "ibyt_power cannot be combined with ibyt_multicore yet."
+public const byte Core_WithPower_Hint[]: "Both use the second CPU. Use either the directive ibyt_multicore (core calls) or ibyt_power (power blocks) in one program."
+public const byte Power_NoDirective[]: "power needs the directive ibyt_power in Main.ibyt."
+public const byte Power_NoDirective_Hint[]: "Add the line ibyt_power at the top of Main.ibyt (next to the other directives). It starts the hyperthread partner and writes the power core."
+
+public const byte Methode_NotFound[]: "Method not found."
+public const byte Methode_NotFound_Hint[]: "Check the spelling. For a method in another module, write the module name first: Module.Method(). If the name is right, the module file may be an older version without this method: see the File line above and compare it with the file you expect."
+
+public const byte RegList_Mismatch[]: "The register list of this call does not match the method declaration."
+public const byte RegList_Mismatch_Hint[]: "Compare it with the declaration — the declaration is the boss."
+
+public const byte RegList_CountMismatch[]: "The register list has a different number of entries than the method declaration."
+public const byte RegList_CountMismatch_Hint[]: "Use the same number of registers as in the declaration."
+public const byte RegList_PropMismatch[]: "A register in this call has a different property (keep, focus or none) than in the method declaration."
+public const byte RegList_PropMismatch_Hint[]: "Write keep and focus exactly as in the declaration, or use (=) to leave the list out."
+
+public const byte Float_NoPointer[]: "A pointer cannot be used in a float calculation."
+public const byte Float_NoPointer_Hint[]: "Load the value it points to into a float variable first."
+
+public const byte Float_TypeMix[]: "These float types do not fit together — float32, float64 and integers cannot be mixed."
+public const byte Float_TypeMix_Hint[]: "Use the same type on both sides."
+
+public const byte Array8_MaxIsString[]: "The 'max' value of an array8 must be a number, not a text define."
+public const byte Array8_MaxIsString_Hint[]: "Use a define that holds a number."
+
+public const byte Array8_MaxNotFound[]: "The define used as 'max' of this array8 could not be found."
+public const byte Array8_MaxNotFound_Hint[]: "Check the spelling and that the define is declared before it."
+
+
+// Hints for older messages
+public const byte Power_Block_List_Hint[]: "Write the registers the sibling needs, e.g. power: $slot ($work, $value){ ... }"
+public const byte Power_Block_Open_Hint[]: "Write: power: $slot ($work, $value){ ... }"
+public const byte Power_Block_Nested_Hint[]: "Close the first power block with } before opening a new one."
+public const byte Power_Split_Outside_Hint[]: "Put the loop inside power: $unit (...){ }, or remove split."
+public const byte Power_Split_Form_Hint[]: "The counter register starts at 0, the bound after split is a number, a define or another register, the operator is <, step is a power of two."
+public const byte Power_Join_Outside_Hint[]: "Write join inside the power block, before the closing }."
+public const byte Power_Join_Register_Hint[]: "Example: join $index (after the block, $index = sum of both units)"
+public const byte Power_Join_Twice_Hint[]: "Remove the second join."
+public const byte Power_Split_Many_Hint[]: "Use fewer split loops with a register bound, or give the bound as a number or define."
+public const byte Power_Head_Missing_Hint[]: "Write the array name on its own line right after the opening { of power(...). Put split in front if each unit works on its own half."
+public const byte Power_Head_NotArray_Hint[]: "Example: power: $slot ($index){ split Buf  Other ... }  (one array per line)"
+public const byte Power_Max_NotArray_Hint[]: "Declare the array with a size (Name[100] or Name[SIZE]) in the same module and write its name in front of .max."
+public const byte Power_Max_TooLong_Hint[]: "Write the number or a define instead of Name.max, or shorten the size text."
+public const byte Power_Head_Many_Hint[]: "Use at most 16 arrays in the head."
+public const byte Power_Head_Write_Hint[]: "Write split in front of the array in the head, or put $unit into the index (Name[$unit])."
+public const byte Power_NoSplit_Hint[]: "Write loop($counter < split MAX) so each unit gets its half, or give registers one value per unit, or branch on the unit register."
+public const byte Power_Pipe_Hint[]: "This version runs two units. Write exactly two non-negative numbers (up to 9 digits): the first for unit 0 (Main), the second for unit 1."
+public const byte Power_Pipe_Many_Hint[]: "Use fewer registers with |, or set the others before the block with a normal value."
+public const byte Power_NoCond_Hint[]: "Use power where the code branches on data (search, compare, parse). For plain arithmetic loops a single thread with interleaved work is as fast."
+public const byte Power_Old_Form_Hint[]: "Write: power: $slot ($base, $temp){ ... }. The unit register (here $slot) holds 0 in Main and 1 in the sibling. Choose a register the block does not need otherwise."
+public const byte Power_Unit_Missing_Hint[]: "Example: power: $slot ($base, $temp){ ... } - $slot is the unit register (0 = Main, 1 = sibling)."
+public const byte Power_Unit_Reg_Hint[]: "Allowed: $base $temp $work $index $counter $slot $value $unit $item $admin $peta."
+public const byte Power_Unit_InList_Hint[]: "Remove it from the list: every unit has its own value there, it is never passed."
+public const byte Power_List_R9_Hint[]: "Use a different register in the list, or choose $unit as the unit register: power: $unit (...)."
+public const byte Power_Unit_TooMany_Hint[]: "Use fewer power regions or write power: $unit (...)."
+public const byte Power_Start_Removed_Hint[]: "Use the power block: power: $unit ($registers){ ... }. $unit is a free register that holds 0 (main) or 1 (sibling); list every register the block uses. Needs the directive ibyt_power in Main.ibyt."
+public const byte Power_Not_Closed_Hint[]: "Add power_end after the last statement of the region."
+public const byte Power_Return_Inside_Hint[]: "Write power_end first, then return."
+public const byte Methode_Private_Hint[]: "Declare it public to call it from other modules, or call it from inside its own module."
+public const byte CodeLine_Limit_Exceeded_Hint[]: "Split the code into several modules and import them."
+public const byte Method_Limit_Exceeded_Hint[]: "Move some methods into another module and import it."
+public const byte ASMCODE_Limit_Exceeded_Hint[]: "Move some asm code into another module and import it."
+public const byte ASMMeth_Limit_Exceeded_Hint[]: "Move some asm methods into another module and import it."
+public const byte ASMBody_Value_Too_Long_Hint[]: "Split the asm block into two smaller blocks."
+public const byte Operator_Limit_Hint[]: "Split the code into smaller methods or modules."
+public const byte If_Limit_Exceeded_Hint[]: "Move parts of the code into separate methods."
+public const byte Condition_Limit_Hint[]: "Move parts of the code into separate methods."
+public const byte Compare_Limit_Exceeded_Hint[]: "Move parts of the code into separate methods."
+public const byte Jump_Limit_Hint[]: "Split the code into smaller methods or modules."
+public const byte Define_Limit_Hint[]: "Move some defines into another module and import it."
+public const byte Label_Limit_Hint[]: "Split the method into smaller methods."
+public const byte Loop_Limit_Hint[]: "Move parts of the code into separate methods."
+public const byte Array_GlobalLimit_Exceeded_Hint[]: "Combine arrays or move some into another module."
+public const byte Array_UsageLimit_Exceeded_Hint[]: "Use fewer different arrays in one program, or move code into methods that share them."
+public const byte Variable_Global_Var_Limit_Hint[]: "Group related values into an array or a container."
+public const byte ContainerType_Limit_Hint[]: "Reuse an existing container type or move some into another module."
+public const byte ContainerField_Limit_Hint[]: "Split the container into smaller ones."
+public const byte Heap_Limit_Hint[]: "Reuse one heap array for several jobs, or free the ones you no longer need."
+public const byte Free_Limit_Hint[]: "Reduce the number of free statements, or release several arrays in one place."
+public const byte Call_TargetModule_NotFound_Hint[]: "Check the module name in front of the dot and make sure the module is imported."
+public const byte Missing_Seperator_Hint[]: "Add a space, a new line or a comma after this statement."
+public const byte Unknown_Char_Hint[]: "Remove the character or put it inside a text between quotes."
+public const byte Module_NotFound_Hint[]: "Check the module name and make sure it is imported at the top of the file."
+public const byte Modul_Not_Found_Hint[]: "Check the file name and the folder, for example <Math.ibyt> for the library."
+public const byte Compare_UndefinedError_Hint[]: "A compare looks like this: compare (_ = 5) goto_true Label"
+public const byte Array_Dimension_Exceeded_Hint[]: "Use fewer dimensions and calculate the position yourself."
+public const byte Condition_Unknown_Operator_Hint[]: "Use one of: = != < > <= >="
+
+
+// Lanes of $work
+public const byte Lane_NotDeclared[]: "The register $work is used with a lane index, but no lane type was declared before. Declare it first, for example: byte $work"
+public const byte Lane_NotDeclared_Hint[]: "byte $work = 8 lanes, int16 $work = 4 lanes, int32 $work = 2 lanes, int64 $work = 1 lane. The declaration does not clear $work."
+public const byte Lane_IndexRange[]: "The lane index is outside the declared lanes of the register."
+public const byte Lane_IndexRange_Hint[]: "byte $work has the lanes 0..7, int16 0..3, int32 0..1, int64 only lane 0."
+public const byte Lane_IndexInvalid[]: "A lane index must be a number, a define or a register."
+public const byte Lane_IndexInvalid_Hint[]: "Examples: $work[3], $work[LANE_COUNT], $work[_], $work[$index]. Load a variable into a register first."
+public const byte Lane_Unsupported[]: "This calculation is not possible directly on a lane of $work."
+public const byte Lane_Unsupported_Hint[]: "Calculate in a register first and assign the result to the lane. Operators like +: need a number, a define or a register as value."
+
+// Lanes of xmm registers
+public const byte XmmLane_Unsupported[]: "This calculation is not possible on the lanes of an xmm register."
+public const byte Success_App[]: "Success! Your ibytBMS program is ready: 'MyProgram.app'  (pack it with ibytpack, then start it in ibytBMS with: run <name>)"
+public const byte Success_Bare[]: "Success! Your bare-metal image is ready: 'MyProgram.img'  (try: qemu-system-x86_64 -drive format=raw,file=MyProgram.img -serial stdio)"
+public const byte Mask_NeedsXmm[]: "A mask can only be built from a comparison with an xmm register that has a lane declaration."
+public const byte Mask_NeedsXmm_Hint[]: "Declare the lanes first, for example: byte $xmm10  and then  $work: ($xmm10 = 'A')"
+public const byte MinMax_NeedsXmm[]: "min: max: low: high: ==: !=: >: <: >=: <=: and the words sqrt, round, mask and [3 2 1 0] work only with xmm registers that have a lane declaration."
+public const byte MinMax_NeedsXmm_Hint[]: "Declare the lanes first, for example byte $xmm10 or int16 $xmm10. Lanes of int32 and int64 have no min/max in SSE2."
+public const byte XmmLane_Unsupported_Hint[]: "Supported: load, store, ++ --, +: -: &: |: ^: min: max: *: /: <<: >>:, sqrt: (float), ==: !=: >: <: >=: <=: (not int64), sqrt, round, mask, [3 2 1 0], see ibyt-69. Operand: number or xmm register."
+public const byte XmmLane_Source[]: "This value cannot be loaded into the lanes of an xmm register."
+public const byte XmmLane_Source_Hint[]: "Use a number, a register, another xmm register, a variable or an array element like Name[Index]."
+public const byte XmmLane_Target[]: "The lanes of an xmm register can only be stored into a variable or an array element."
+public const byte XmmLane_Target_Hint[]: "Example: Buffer[$slot]: $xmm10   (Buffer is a normal array, not a pointer)."
+
+// Anweisungs-Limit (XUSER_MAX)
+public const byte Statement_Limit[]: "The maximum number of assignments and calculations in one program has been reached."
+public const byte Statement_Limit_Hint[]: "Split the code into several modules and import them, or move repeated parts into methods."
+
+////////////////////////////////////////////////////////////////////////
+
+// Warnungen (Warn.ibyt, Debug/Warnings.txt)
+public const byte Warn_NoPrepare[]: "This methode declares a prepare list, but the call has no prepare value, so the register keeps whatever it held before."
+public const byte Warn_NoPrepare_Hint[]: "Put the value in front of the call, for example prepare 42, or set the declared register yourself if that is intended."
+public const byte Warn_PtrSelf[]: "The pointer form and the value form of the same register meet in one statement. They are the same register, so the register is combined with itself (for example it is doubled)."
+public const byte Warn_PtrSelf_Hint[]: "If you meant an offset, put it in another register, for example $work, or use the same form on both sides."
+public const byte Warn_PtrOverwrite[]: "The value read through the pointer is written into the pointer register itself, so the pointer is lost."
+public const byte Warn_PtrOverwrite_Hint[]: "Read into another register, for example _: $pBase[$index], and use that."
+
+public const byte LabelCheck_NoLabel[]: "A register is used here without a label, and the reader cannot tell what it holds: it was not loaded from a variable in this block and has no label in the register list."
+public const byte LabelCheck_NoLabel_Hint[]: "Add a label at the first use in this block, for example $work@Position, or load it from a variable. The label is only a note for the reader."
+public const byte LabelCheck_Computed[]: "A calculated or loaded value is written to a register without a label, so the reader cannot tell what the result is."
+public const byte LabelCheck_Computed_Hint[]: "Name the result in the assignment, for example $work@Remaining: $work - $count. The label is only a note for the reader."
+public const byte LabelCheck_Stale[]: "This register was changed by the call named below, so its old value is gone, but it is read here before it is loaded again."
+public const byte LabelCheck_Stale_Hint[]: "Load the register again after the call, save its value in a field before the call, or ask for a keep register in the declaration of the called method."
+public const byte LabelCheck_Input[]: "This register is read before the methode sets it, so it is an input that the caller has to hand over, but the methode has no prepare line for it."
+public const byte LabelCheck_Input_Hint[]: "Declare it before the methode with a label, for example prepare $base@Name, and let every caller write prepare $base: value before the call."
+public const byte LabelCheck_PrepUnused[]: "This register has a prepare declaration, but the methode never reads it as an input - it sets the register first or does not use it at all."
+public const byte LabelCheck_PrepUnused_Hint[]: "Remove the declaration, or the label from the register list, and remove prepare $reg: value from the callers."
+public const byte DcField_Limit_Near[]: "A data container is close to the limit of about 120 fields (the start values of its fields must fit into 240 characters)."
+public const byte DcField_Limit_Near_Hint[]: "Split the container into two, for example Name1{ ... } and Name2{ ... }, before the build stops with an error."
+public const byte Container_Limit_Near[]: "The program uses more than 80 percent of the container space of the compiler (types or fields)."
+public const byte Container_Limit_Near_Hint[]: "Split large containers or raise ENUM_MAX / ENUM_FIELD_MAX in INI.ibyt before the limit is reached and the build stops."
+public const byte AsmSolid_Changed[]: "A register marked keep in this asm method is changed, but nothing restores it (no push/pop pair, no balancing add/sub)."
+public const byte AsmSolid_Changed_Hint[]: "Save the register with push at the start and restore it with pop before every ret, or remove keep from the declaration."
+public const byte LabelCheck_Differs[]: "This register carries a different label than the one it was given earlier in this block."
+public const byte LabelCheck_Differs_Hint[]: "Load the register again with the new label ($work@NewName: ...), or use the label it already has."
+
+// adr
+public const byte Adr_Target[]: "adr loads an address into a register, so the target must be a register."
+public const byte Adr_Target_Hint[]: "Load the address into a pointer register first, for example $pBase: Name, and store that register into the variable or array element."
+public const byte Warn_UnsignedZero[]: "Without signed, a comparison >= 0 is always true and < 0 is never true, because numbers without a sign are never negative."
+public const byte Warn_UnsignedZero_Hint[]: "Use compare(signed ...) if the value can be negative, or test for zero with = or !=."
+
+// Label: jump target ->Name-> and block name ->Name
+public const byte Label_PlainJump[]: "A goto jumps back to a label that is written as a plain block name. The target of a loop is written ->Name-> so the reader sees at once that it is a loop."
+public const byte Label_PlainJump_Hint[]: "Write the label with a second arrow, for example ->Next->. The tool tools/labelarrows.py does this for a whole project."
+public const byte Label_UnusedJump[]: "This label is written ->Name-> as a loop target, but no goto jumps back to it."
+public const byte Label_UnusedJump_Hint[]: "Remove the second arrow if only jumps forward (or none) point to the label: write ->Name. A loop target has a goto behind the label."
+public const byte Label_Duplicate[]: "This label name is already used in this method, so a goto could not tell the two labels apart."
+public const byte Label_Duplicate_Hint[]: "Give every label in a method its own name. The statement shows the line of the first label with this name."
+public const byte Single_Removed[]: "A single variable (int32 Name: 0) does not exist any more — only containers and arrays remain."
+public const byte Single_Removed_Hint[]: "Write int32 Name{ field } and use Name.field, or put it into an existing container of the same type."
+
+public const byte Alias_Unknown[]: "This @Name alias is not declared in this method."
+public const byte Alias_Unknown_Hint[]: "Declare it once with a register, for example $base@Name, in the prepare line before the method or in the method itself."
+public const byte Alias_Ambiguous[]: "This @Name alias is bound to more than one register in this method."
+public const byte Alias_Ambiguous_Hint[]: "A name belongs to exactly one register. Use different names, or write $register@Name in full."
+public const byte Alias_TooBig[]: "The source text is too large after expanding the @Name aliases."
+public const byte Alias_TooBig_Hint[]: "Raise MAX_BYTES in library/IO.ibyt or split the module."

@@ -1,0 +1,576 @@
+// Elf.ibyt - linker layer: turns the sections of Asm2 into an executable Linux program.
+// Output like ibytld (compact): one segment, ELF header + program header (120 bytes), groups .text .rodata .data .bss
+// one after the other, each at the largest alignment of its section. File position = address - 0x400000.
+//
+// Usage:  set Asm2.Src/SrcLen, call EncRows.Init(), then call Elf.Build(). carry = ok.
+//             Result: Elf.Out, Elf.OutLen. Elf.Err: 1 assembler error (Asm2.Err), 2 no _start, 3 too big.
+
+needs not ibyt_bare
+
+private define BASE_ADDR: 0x400000
+private define HDR_SIZE: 120
+public define OUT_MAX: 16777216
+
+public byte Out[OUT_MAX]
+public int64 ElfPub64{ OutLen: 0, Err: 0 }
+private int64 ElfPri64{ Cur: 0, FileEnd: 0, MemEnd: 0, Entry: 0, HdrSize: 120, RegBase: 0, Wc: 0, EI: 0 }
+private byte GotName[400]
+private int64 Hdr[]: {0x00010102464C457F, 0, 0x00000001003E0002, 0, 64, 0, 0x0038004000000000, 1, 0x0000000700000001, 0, 0x400000, 0x400000, 0, 0, 4096}
+
+// Set the address of group $base (section number), advance Cur by the size $temp
+prepare $base@InBase, $temp@InTemp
+private methode Place(_, base, temp, work, index, counter, slot, value, unit){
+    $index: $base
+    $work: Asm2.SecAlign[$index]
+    $counter: ElfPri64.Cur
+    $work--
+    $counter +: $work
+    $work ^: -1
+    $counter &: $work
+    Asm2.BaseSec[$index]: $counter
+    $counter +: $temp
+    ElfPri64.Cur: $counter
+}
+
+// Addresses of all groups from the sizes (Asm2 must have run)
+private methode Layout(_, base, temp, work, index, counter, slot, value, unit){
+    ElfPri64.Cur: BASE_ADDR
+    $base: ElfPri64.Cur
+    $base +: ElfPri64.HdrSize
+    ElfPri64.Cur: $base
+    $base: 3
+    $temp: Enc.EncPub64.OutLen
+    prepare $base, $temp
+    call Place(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 1
+    $temp: Asm2.Asm2Pub64.RodLen
+    prepare $base, $temp
+    call Place(_, base, temp, work, index, counter, slot, value, unit)
+    ElfPri64.FileEnd: ElfPri64.Cur
+    $base: 0
+    $temp: Asm2.Asm2Pub64.DatLen
+    prepare $base, $temp
+    call Place(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2.Asm2Pub64.DatLen
+    compare ($work = 0) goto_true KeepEnd
+    ElfPri64.FileEnd: ElfPri64.Cur
+    ->KeepEnd
+    $work: Dyn.DynPub64.N
+    compare ($work = 0) goto_true NoDyn
+    // extern: tables for the loader behind .data
+    $work: ElfPri64.Cur
+    $work +: 7
+    $work &: -8
+    ElfPri64.RegBase: $work
+    $counter: Dyn.DynPub64.RegSize
+    $work +: $counter
+    ElfPri64.Cur: $work
+    ElfPri64.FileEnd: $work
+    ->NoDyn
+    $base: 2
+    $temp: Asm2.Asm2Pub64.BssLen
+    prepare $base, $temp
+    call Place(_, base, temp, work, index, counter, slot, value, unit)
+    ElfPri64.MemEnd: ElfPri64.Cur
+}
+
+// $pBase: source, $pTemp: target, $work: count
+prepare $base@InBase, $temp@InTemp, $work@InWork
+private methode Copy(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: 0
+    loop ($slot < $work){
+        _: $pBase[$slot]
+        $pTemp[$slot]: _
+        $slot++
+    }
+}
+
+// Value $base as $unit bytes (little end first) to Out[Wc..]
+prepare $base@InBase, $unit@InUnit
+private methode PutLE(_, base, temp, work, index, counter, slot, value, unit){
+    $index: ElfPri64.Wc
+    ->L->
+        $work: $base
+        $work &: 255
+        Out[$index]: $work
+        $base >>: 8
+        $index++
+        $unit--
+        compare ($unit != 0) goto_true L↑
+    ElfPri64.Wc: $index
+}
+
+prepare $base@InBase
+private methode Q8(_, base, temp, work, index, counter, slot, value, unit){
+    $unit: 8
+    prepare $base, $unit
+    call PutLE(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+prepare $base@InBase
+private methode D4(_, base, temp, work, index, counter, slot, value, unit){
+    $unit: 4
+    prepare $base, $unit
+    call PutLE(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// Write the head with 4 program headers and the loader tables (Out is already filled with 0). carry = ok
+private methode EmitDyn(_, base, temp, work, index, counter, slot, value, unit){
+    ElfPri64.Wc: 0
+    $base: 0x00010102464C457F
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0x00000001003E0002
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: ElfPri64.Entry
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 64
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0x0038004000000000
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 4
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    // PT_INTERP
+    $base: 3
+    prepare $base
+    call D4(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 4
+    prepare $base
+    call D4(_, base, temp, work, index, counter, slot, value, unit)
+    $base: ElfPri64.RegBase
+    $base -: BASE_ADDR
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: ElfPri64.RegBase
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: ElfPri64.RegBase
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 28
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 28
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 1
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    // PT_LOAD
+    $base: 1
+    prepare $base
+    call D4(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 7
+    prepare $base
+    call D4(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: BASE_ADDR
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: BASE_ADDR
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: ElfPri64.FileEnd
+    $base -: BASE_ADDR
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: ElfPri64.MemEnd
+    $base -: BASE_ADDR
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 4096
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    // PT_DYNAMIC
+    $base: 2
+    prepare $base
+    call D4(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 6
+    prepare $base
+    call D4(_, base, temp, work, index, counter, slot, value, unit)
+    $base: ElfPri64.RegBase
+    $work: Dyn.DynPub64.OffDyn
+    $base +: $work
+    ElfPri64.EI: $base
+    $base -: BASE_ADDR
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: ElfPri64.EI
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: ElfPri64.EI
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: Dyn.DynPub64.DynSize
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: Dyn.DynPub64.DynSize
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 8
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    // PT_GNU_STACK
+    $base: 0x6474E551
+    prepare $base
+    call D4(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 6
+    prepare $base
+    call D4(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 16
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    // Interpreter-Name
+    $pBase: "/lib64/ld-linux-x86-64.so.2"
+    $pTemp: Out
+    $work: ElfPri64.RegBase
+    $work -: BASE_ADDR
+    $pTemp +: $work
+    $work: 28
+    prepare $base, $temp, $work
+    call Copy(_, base, temp, work, index, counter, slot, value, unit)
+    // Bibliotheksnamen
+    ElfPri64.EI: 0
+    ->Lb->
+        $work: ElfPri64.EI
+        $index: Build.buildPub8.LibCount
+        compare ($work >= $index) goto_true Lbd
+        $base: Build.buildPub64.LibsAdr
+        $index: Dyn.LibPos[$work]
+        $pBase +: $index
+        $pTemp: Out
+        $index: ElfPri64.RegBase
+        $index -: BASE_ADDR
+        $index +: 32
+        $pTemp +: $index
+        $index: Dyn.LibOff[$work]
+        $pTemp +: $index
+        $work: Dyn.LibLen[$work]
+        prepare $base, $temp, $work
+        call Copy(_, base, temp, work, index, counter, slot, value, unit)
+        $work: ElfPri64.EI
+        $work++
+        ElfPri64.EI: $work
+        goto Lb↑
+    ->Lbd
+    // Symbolnamen
+    ElfPri64.EI: 0
+    ->Sn->
+        $work: ElfPri64.EI
+        $index: Dyn.DynPub64.N
+        compare ($work >= $index) goto_true Snd
+        $pBase: Dyn.Names
+        $index: Dyn.NameOff[$work]
+        $pBase +: $index
+        $pTemp: Out
+        $index: ElfPri64.RegBase
+        $index -: BASE_ADDR
+        $index +: 32
+        $pTemp +: $index
+        $index: Dyn.SymStr[$work]
+        $pTemp +: $index
+        $work: Dyn.SymLen[$work]
+        prepare $base, $temp, $work
+        call Copy(_, base, temp, work, index, counter, slot, value, unit)
+        $work: ElfPri64.EI
+        $work++
+        ElfPri64.EI: $work
+        goto Sn↑
+    ->Snd
+    // dynsym (entry 0 stays empty)
+    $work: ElfPri64.RegBase
+    $work -: BASE_ADDR
+    $index: Dyn.DynPub64.OffSym
+    $work +: $index
+    $work +: 24
+    ElfPri64.Wc: $work
+    ElfPri64.EI: 0
+    ->Ds->
+        $work: ElfPri64.EI
+        $index: Dyn.DynPub64.N
+        compare ($work >= $index) goto_true Dsd
+        $base: Dyn.SymStr[$work]
+        prepare $base
+        call D4(_, base, temp, work, index, counter, slot, value, unit)
+        $base: 0x12
+        prepare $base
+        call D4(_, base, temp, work, index, counter, slot, value, unit)
+        $base: 0
+        prepare $base
+        call Q8(_, base, temp, work, index, counter, slot, value, unit)
+        $base: 0
+        prepare $base
+        call Q8(_, base, temp, work, index, counter, slot, value, unit)
+        $work: ElfPri64.EI
+        $work++
+        ElfPri64.EI: $work
+        goto Ds↑
+    ->Dsd
+    // Relocations: for each name the place Name__got (.data) gets the address of the function
+    $work: ElfPri64.RegBase
+    $work -: BASE_ADDR
+    $index: Dyn.DynPub64.OffRela
+    $work +: $index
+    ElfPri64.Wc: $work
+    ElfPri64.EI: 0
+    ->Rl->
+        $work: ElfPri64.EI
+        $index: Dyn.DynPub64.N
+        compare ($work >= $index) goto_true Rld
+        $slot: Dyn.NameOff[$work]
+        $counter: 0
+        ->Gn->
+            $unit: $slot
+            $unit +: $counter
+            $value: Dyn.Names[$unit]
+            compare ($value = 0) goto_true Gnd
+            GotName[$counter]: $value
+            $counter++
+            goto Gn↑
+        ->Gnd
+        $pBase: "__got"
+        $slot: 0
+        ->Gs->
+            $value: $pBase[$slot]
+            GotName[$counter]: $value
+            $counter++
+            $slot++
+            compare ($value != 0) goto_true Gs↑
+        $pBase: GotName
+        prepare $base
+        call Asm2.Lookup(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag carry GotOk
+        unset_carry
+        return
+        ->GotOk
+        $base: $counter
+        prepare $base
+        call Q8(_, base, temp, work, index, counter, slot, value, unit)
+        $base: ElfPri64.EI
+        $base++
+        $base <<: 32
+        $base |: 6
+        prepare $base
+        call Q8(_, base, temp, work, index, counter, slot, value, unit)
+        $base: 0
+        prepare $base
+        call Q8(_, base, temp, work, index, counter, slot, value, unit)
+        $work: ElfPri64.EI
+        $work++
+        ElfPri64.EI: $work
+        goto Rl↑
+    ->Rld
+    // dynamic
+    $work: ElfPri64.RegBase
+    $work -: BASE_ADDR
+    $index: Dyn.DynPub64.OffDyn
+    $work +: $index
+    ElfPri64.Wc: $work
+    ElfPri64.EI: 0
+    ->Dn->
+        $work: ElfPri64.EI
+        $index: Build.buildPub8.LibCount
+        compare ($work >= $index) goto_true Dnd
+        $base: 1
+        prepare $base
+        call Q8(_, base, temp, work, index, counter, slot, value, unit)
+        $work: ElfPri64.EI
+        $base: Dyn.LibOff[$work]
+        prepare $base
+        call Q8(_, base, temp, work, index, counter, slot, value, unit)
+        $work: ElfPri64.EI
+        $work++
+        ElfPri64.EI: $work
+        goto Dn↑
+    ->Dnd
+    $base: 5
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: ElfPri64.RegBase
+    $base +: 32
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 6
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: ElfPri64.RegBase
+    $work: Dyn.DynPub64.OffSym
+    $base +: $work
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 10
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: Dyn.DynPub64.StrLen
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 11
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 24
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 7
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: ElfPri64.RegBase
+    $work: Dyn.DynPub64.OffRela
+    $base +: $work
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 8
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: Dyn.DynPub64.N
+    $base *: 24
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 9
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 24
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    $base: 0
+    prepare $base
+    call Q8(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+}
+
+public methode Build(_, base, temp, work, index, counter, slot, value, unit){
+    ElfPub64.Err: 0
+    ElfPri64.HdrSize: 120
+    $work: Dyn.DynPub64.N
+    compare ($work = 0) goto_true Plain1
+    ElfPri64.HdrSize: 288
+    call Dyn.Size(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry Plain1
+    ElfPub64.Err: 4
+    unset_carry
+    return
+    ->Plain1
+    // 1st pass with provisional addresses: gives the sizes
+    Asm2.BaseSec[0]: 0x500000
+    Asm2.BaseSec[1]: 0x500000
+    Asm2.BaseSec[2]: 0x500000
+    Asm2.BaseSec[3]: 0x400080
+    call Asm2.Run(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry First
+    ElfPub64.Err: 1
+    unset_carry
+    return
+    ->First
+    call Layout(_, base, temp, work, index, counter, slot, value, unit)
+    // 2nd pass with the final addresses
+    call Asm2.Run(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry Second
+    ElfPub64.Err: 1
+    unset_carry
+    return
+    ->Second
+    $pBase: "_start"
+    prepare $base
+    call Asm2.Lookup(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry HaveEntry
+    ElfPub64.Err: 2
+    unset_carry
+    return
+    ->HaveEntry
+    ElfPri64.Entry: $counter
+    $work: ElfPri64.FileEnd
+    $work -: BASE_ADDR
+    compare ($work > OUT_MAX) goto_true TooBig
+    // Kopf
+    $base: ElfPri64.Entry
+    Hdr[3]: $base
+    $base: ElfPri64.FileEnd
+    $base -: BASE_ADDR
+    Hdr[12]: $base
+    ElfPub64.OutLen: $base
+    $base: ElfPri64.MemEnd
+    $base -: BASE_ADDR
+    Hdr[13]: $base
+    $slot: 0
+    ->Z->
+        Out[$slot]: 0
+        $slot++
+        compare ($slot < ElfPub64.OutLen) goto_true Z↑
+    $work: Dyn.DynPub64.N
+    compare ($work != 0) goto_true DynHdr
+    $pBase: Hdr
+    $pTemp: Out
+    $work: HDR_SIZE
+    prepare $base, $temp, $work
+    call Copy(_, base, temp, work, index, counter, slot, value, unit)
+    goto HdrDone
+    ->DynHdr
+    call EmitDyn(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry HdrDone
+    ElfPub64.Err: 5
+    unset_carry
+    return
+    ->HdrDone
+    // .text
+    $pBase: Enc.Out
+    $pTemp: Out
+    $work: Asm2.BaseSec[3]
+    $work -: BASE_ADDR
+    $pTemp +: $work
+    $work: Enc.EncPub64.OutLen
+    prepare $base, $temp, $work
+    call Copy(_, base, temp, work, index, counter, slot, value, unit)
+    // .rodata
+    $pBase: Asm2.RodBuf
+    $pTemp: Out
+    $work: Asm2.BaseSec[1]
+    $work -: BASE_ADDR
+    $pTemp +: $work
+    $work: Asm2.Asm2Pub64.RodLen
+    prepare $base, $temp, $work
+    call Copy(_, base, temp, work, index, counter, slot, value, unit)
+    // .data
+    $pBase: Asm2.DatBuf
+    $pTemp: Out
+    $work: Asm2.BaseSec[0]
+    $work -: BASE_ADDR
+    $pTemp +: $work
+    $work: Asm2.Asm2Pub64.DatLen
+    prepare $base, $temp, $work
+    call Copy(_, base, temp, work, index, counter, slot, value, unit)
+    set_carry
+    return
+    ->TooBig
+    ElfPub64.Err: 3
+    unset_carry
+}

@@ -1,0 +1,400 @@
+// Dyn.ibyt - extern: call library functions (dynamic linking), without nasm and ld.
+//
+// Prepare reads the assembler text in Asm2.Src: collects the names from "extern Name", turns "call Name wrt ..plt"
+// into a "call Name" and appends a small jump ("Name: jmp [Name__got]") and a place in .data for each name.
+// Size computes the tables for the loader (Elf.ibyt writes them): library names from Build.pLibs/LibCount.
+
+needs not ibyt_bare
+
+public define NAME_MAX: 128
+public define LIB_MAX: 32
+
+public byte Names[8192]
+public int64 DynPub64{ N: 0, StrLen: 0, Strs8: 0, RegSize: 0, OffSym: 0, OffRela: 0, OffDyn: 0, DynSize: 0 }
+public int64 NameOff[NAME_MAX]
+public int64 SymStr[NAME_MAX]
+public int64 SymLen[NAME_MAX]
+public int64 LibOff[LIB_MAX]
+public int64 LibPos[LIB_MAX]
+public int64 LibLen[LIB_MAX]
+private int64 DynPri64{ NamesLen: 0, E: 0, W: 0, P: 0, Q: 0, Fails: 0, NStart: 0, NLen: 0, SI: 0, CurOff: 0, R: 0 }
+
+// Text $pBase at position $index in Asm2.Src (up to line end E)? carry = yes
+prepare $base@InBase, $index@InIndex
+private methode Match(_, base, temp, work, keep index, counter, slot, value, unit){
+    $slot: 0
+    ->M->
+        $value: $pBase[$slot]
+        compare ($value = 0) goto_true Yes
+        $work: $index
+        $work +: $slot
+        $counter: DynPri64.E
+        compare ($work >= $counter) goto_true No
+        $counter: Asm2.Src[$work]
+        compare ($counter != $value) goto_true No
+        $slot++
+        goto M↑
+    ->Yes
+    set_carry
+    return
+    ->No
+    unset_carry
+}
+
+// Copy Src[$base .. $temp) to Src[W..] (W <= source)
+prepare $base@InBase, $temp@InTemp
+private methode CopyRange(_, base, temp, work, index, counter, slot, value, unit){
+    $index: DynPri64.W
+    ->L->
+        compare ($base >= $temp) goto_true D
+        $work: Asm2.Src[$base]
+        Asm2.Src[$index]: $work
+        $base++
+        $index++
+        goto L↑
+    ->D
+    DynPri64.W: $index
+}
+
+// Enter name Src[NStart .. +NLen) (if new)
+private methode AddName(_, base, temp, work, index, counter, slot, value, unit){
+    $value: 0
+    ->Nx->
+        $work: DynPub64.N
+        compare ($value >= $work) goto_true New
+        $slot: NameOff[$value]
+        $counter: 0
+        ->Cmp->
+            $work: DynPri64.NLen
+            compare ($counter >= $work) goto_true Tail
+            $index: DynPri64.NStart
+            $index +: $counter
+            $base: Asm2.Src[$index]
+            $unit: $slot
+            $unit +: $counter
+            $temp: Names[$unit]
+            compare ($base != $temp) goto_true Next
+            $counter++
+            goto Cmp↑
+        ->Tail
+        $unit: $slot
+        $unit +: $counter
+        $temp: Names[$unit]
+        compare ($temp = 0) goto_true Have
+        ->Next
+        $value++
+        goto Nx↑
+    ->Have
+    return
+    ->New
+    $work: DynPub64.N
+    compare ($work >= NAME_MAX) goto_true Bad
+    $slot: DynPri64.NamesLen
+    $counter: DynPri64.NLen
+    $counter +: $slot
+    compare ($counter >= 8000) goto_true Bad
+    NameOff[$work]: $slot
+    $counter: 0
+    ->Cp->
+        $index: DynPri64.NStart
+        $index +: $counter
+        $base: Asm2.Src[$index]
+        $unit: $slot
+        $unit +: $counter
+        Names[$unit]: $base
+        $counter++
+        $temp: DynPri64.NLen
+        compare ($counter < $temp) goto_true Cp↑
+    $unit: $slot
+    $unit +: $counter
+    Names[$unit]: 0
+    $unit++
+    DynPri64.NamesLen: $unit
+    $work++
+    DynPub64.N: $work
+    return
+    ->Bad
+    DynPri64.Fails: 1
+}
+
+// Process one line R .. E (E points to the line end) and write it to Src[W..]
+private methode ProcLine(_, base, temp, work, index, counter, slot, value, unit){
+    $index: DynPri64.R
+    ->Sk->
+        $counter: DynPri64.E
+        compare ($index >= $counter) goto_true Skd
+        $work: Asm2.Src[$index]
+        compare ($work = 32) goto_true SkN
+        compare ($work != 9) goto_true Skd
+        ->SkN
+        $index++
+        goto Sk↑
+    ->Skd
+    DynPri64.P: $index
+    $pBase: "extern"
+    prepare $base, $index
+    call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+    goto_flag not_carry NotExt
+    $index: DynPri64.P
+    $index +: 6
+    $counter: DynPri64.E
+    compare ($index >= $counter) goto_true NotExt
+    $work: Asm2.Src[$index]
+    compare ($work = 32) goto_true ExS
+    compare ($work != 9) goto_true NotExt
+    ->ExS->
+        $counter: DynPri64.E
+        compare ($index >= $counter) goto_true ExE
+        $work: Asm2.Src[$index]
+        compare ($work = 32) goto_true ExN
+        compare ($work != 9) goto_true ExE
+        ->ExN
+        $index++
+        goto ExS↑
+    ->ExE
+    DynPri64.NStart: $index
+    ->ExW->
+        $counter: DynPri64.E
+        compare ($index >= $counter) goto_true ExD
+        $work: Asm2.Src[$index]
+        compare ($work = 32) goto_true ExD
+        compare ($work = 9) goto_true ExD
+        compare ($work = 59) goto_true ExD
+        compare ($work = 13) goto_true ExD
+        $index++
+        goto ExW↑
+    ->ExD
+    $work: DynPri64.NStart
+    $index -: $work
+    DynPri64.NLen: $index
+    compare ($index = 0) goto_true Plain
+    call AddName(_, base, temp, work, index, counter, slot, value, unit)
+    goto Plain
+    ->NotExt
+    DynPri64.Q: DynPri64.R
+    ->Wr->
+        $index: DynPri64.Q
+        $work: DynPri64.E
+        $index +: 9
+        compare ($index > $work) goto_true Plain
+        $index: DynPri64.Q
+        $pBase: "wrt ..plt"
+        prepare $base, $index
+        call Match(_, base, temp, work, keep index, counter, slot, value, unit)
+        goto_flag carry Found
+        $work: DynPri64.Q
+        $work++
+        DynPri64.Q: $work
+        goto Wr↑
+    ->Found
+    // Cut off blanks before "wrt"
+    $temp: DynPri64.Q
+    ->Tr->
+        $work: DynPri64.R
+        compare ($temp <= $work) goto_true Trd
+        $index: $temp
+        $index--
+        $work: Asm2.Src[$index]
+        compare ($work = 32) goto_true TrN
+        compare ($work != 9) goto_true Trd
+        ->TrN
+        $temp--
+        goto Tr↑
+    ->Trd
+    $base: DynPri64.R
+    prepare $base, $temp
+    call CopyRange(_, base, temp, work, index, counter, slot, value, unit)
+    $base: DynPri64.Q
+    $base +: 9
+    $temp: DynPri64.E
+    prepare $base, $temp
+    call CopyRange(_, base, temp, work, index, counter, slot, value, unit)
+    goto Nl
+    ->Plain
+    $base: DynPri64.R
+    $temp: DynPri64.E
+    prepare $base, $temp
+    call CopyRange(_, base, temp, work, index, counter, slot, value, unit)
+    ->Nl
+    $work: DynPri64.E
+    $index: Asm2.Asm2Pub64.SrcLen
+    compare ($work >= $index) goto_true Fin
+    $index: DynPri64.W
+    Asm2.Src[$index]: 10
+    $index++
+    DynPri64.W: $index
+    ->Fin
+}
+
+// Append text $pBase to the end of Asm2.Src
+prepare $base@InBase
+private methode PutStr(_, base, temp, work, index, counter, slot, value, unit){
+    $index: Asm2.Asm2Pub64.SrcLen
+    $slot: 0
+    ->L->
+        $value: $pBase[$slot]
+        compare ($value = 0) goto_true D
+        Asm2.Src[$index]: $value
+        $index++
+        $slot++
+        goto L↑
+    ->D
+    Asm2.Asm2Pub64.SrcLen: $index
+}
+
+// Append name number SI to the end of Asm2.Src
+private methode PutName(_, base, temp, work, index, counter, slot, value, unit){
+    $work: DynPri64.SI
+    $slot: NameOff[$work]
+    $index: Asm2.Asm2Pub64.SrcLen
+    ->L->
+        $value: Names[$slot]
+        compare ($value = 0) goto_true D
+        Asm2.Src[$index]: $value
+        $index++
+        $slot++
+        goto L↑
+    ->D
+    Asm2.Asm2Pub64.SrcLen: $index
+}
+
+public methode Prepare(_, base, temp, work, index, counter, slot, value, unit){
+    DynPub64.N: 0
+    DynPri64.NamesLen: 0
+    DynPri64.Fails: 0
+    DynPri64.R: 0
+    DynPri64.W: 0
+    ->Ln->
+        $work: DynPri64.R
+        $index: Asm2.Asm2Pub64.SrcLen
+        compare ($work >= $index) goto_true Fin
+        ->Ef->
+            compare ($work >= $index) goto_true Efd
+            $counter: Asm2.Src[$work]
+            compare ($counter = 10) goto_true Efd
+            $work++
+            goto Ef↑
+        ->Efd
+        DynPri64.E: $work
+        call ProcLine(_, base, temp, work, index, counter, slot, value, unit)
+        $work: DynPri64.Fails
+        compare ($work != 0) goto_true Bad
+        $work: DynPri64.E
+        $work++
+        DynPri64.R: $work
+        goto Ln↑
+    ->Fin
+    $work: DynPri64.W
+    Asm2.Asm2Pub64.SrcLen: $work
+    DynPri64.SI: 0
+    ->St->
+        $work: DynPri64.SI
+        $index: DynPub64.N
+        compare ($work >= $index) goto_true Stx
+        $pBase: "\nsection .text\n"
+        prepare $base
+        call PutStr(_, base, temp, work, index, counter, slot, value, unit)
+        call PutName(_, base, temp, work, index, counter, slot, value, unit)
+        $pBase: ":\n    jmp qword [rel "
+        prepare $base
+        call PutStr(_, base, temp, work, index, counter, slot, value, unit)
+        call PutName(_, base, temp, work, index, counter, slot, value, unit)
+        $pBase: "__got]\nsection .data\n"
+        prepare $base
+        call PutStr(_, base, temp, work, index, counter, slot, value, unit)
+        call PutName(_, base, temp, work, index, counter, slot, value, unit)
+        $pBase: "__got: dq 0\n"
+        prepare $base
+        call PutStr(_, base, temp, work, index, counter, slot, value, unit)
+        $work: DynPri64.SI
+        $work++
+        DynPri64.SI: $work
+        goto St↑
+    ->Stx
+    set_carry
+    return
+    ->Bad
+    unset_carry
+}
+
+// Tabellen des Laders: Zeichenketten-Stellen, Groessen
+public methode Size(_, base, temp, work, index, counter, slot, value, unit){
+    $work: Build.buildPub8.LibCount
+    compare ($work > LIB_MAX) goto_true Bad
+    DynPub64.StrLen: 1
+    DynPri64.CurOff: 0
+    DynPri64.SI: 0
+    ->Lb->
+        $work: DynPri64.SI
+        $index: Build.buildPub8.LibCount
+        compare ($work >= $index) goto_true Lbd
+        $slot: DynPub64.StrLen
+        LibOff[$work]: $slot
+        $index: DynPri64.CurOff
+        LibPos[$work]: $index
+        $base: Build.buildPub64.LibsAdr
+        $pBase +: $index
+        $counter: 1
+        ->Ll->
+            $value: $pBase[$counter]
+            $counter++
+            compare ($value != 0) goto_true Ll↑
+        $counter--
+        $counter++
+        LibLen[$work]: $counter
+        $slot +: $counter
+        DynPub64.StrLen: $slot
+        $index +: $counter
+        DynPri64.CurOff: $index
+        $work++
+        DynPri64.SI: $work
+        goto Lb↑
+    ->Lbd
+    DynPri64.SI: 0
+    ->Sy->
+        $work: DynPri64.SI
+        $index: DynPub64.N
+        compare ($work >= $index) goto_true Syd
+        $slot: DynPub64.StrLen
+        SymStr[$work]: $slot
+        $index: NameOff[$work]
+        $counter: 0
+        ->Sl->
+            $unit: $index
+            $unit +: $counter
+            $value: Names[$unit]
+            $counter++
+            compare ($value != 0) goto_true Sl↑
+        SymLen[$work]: $counter
+        $slot +: $counter
+        DynPub64.StrLen: $slot
+        $work++
+        DynPri64.SI: $work
+        goto Sy↑
+    ->Syd
+    $work: DynPub64.StrLen
+    $work +: 7
+    $work &: -8
+    DynPub64.Strs8: $work
+    $work +: 32
+    DynPub64.OffSym: $work
+    $index: DynPub64.N
+    $index++
+    $index *: 24
+    $work +: $index
+    DynPub64.OffRela: $work
+    $index: DynPub64.N
+    $index *: 24
+    $work +: $index
+    DynPub64.OffDyn: $work
+    $index: Build.buildPub8.LibCount
+    $index +: 8
+    $index <<: 4
+    DynPub64.DynSize: $index
+    $work +: $index
+    DynPub64.RegSize: $work
+    set_carry
+    return
+    ->Bad
+    unset_carry
+}

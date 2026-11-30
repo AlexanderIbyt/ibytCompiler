@@ -1,0 +1,185 @@
+// TinyLink.ibyt - turns MyProgram.asm directly into the program (without nasm and ld), with Enc/Asm2/Elf.
+// Call like Build.Run: $pBase = "name.asm", $pTemp = "name". carry = program created.
+// ibyt_bare / ibyt_app: flat image (<name>.img / <name>.app) via Flat, like nasm -f bin.
+// Fallback to Build.Run (nasm, ld): if the own assembler or Flat cannot do something (yet), or the preprocessing
+// fails. So the compiler stays fully usable in every case.
+
+needs not ibyt_bare
+
+private int64 TinyLinkPri64{ AsmP: 0, OutP: 0, Inited: 0 }
+private byte ImgName[1100]
+
+prepare $base@InBase
+private methode Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    prepare $base call Basic.Print(keep base, item, admin)
+    prepare $pBase: "\n" call Basic.Print(keep base, item, admin)
+}
+
+prepare $base@AsmP, $temp@OutP
+public methode Run(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    TinyLinkPri64.AsmP: $base
+    TinyLinkPri64.OutP: $temp
+
+    // Read source
+    $base: TinyLinkPri64.AsmP
+    prepare 0, 0, $base
+    call Sys.Open(_, focus counter)
+    goto_flag carry Opened
+    $pBase: "ibyt: tiny link: cannot open the assembler file"
+    prepare $base
+    call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    unset_carry
+    return
+
+    ->Opened
+    $base: $counter
+    $pTemp: Asm2.Src
+    prepare $base, $temp, $work: SRC_MAX call Sys.ReadFull(_, base, temp, work, index, focus counter)
+    Asm2.Asm2Pub64.SrcLen: $counter
+    // %-lines (bare metal, power macros): preprocessor; if it fails, nasm and ld take over
+    call Pre.Run(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry PreOk
+    compare (Data.Modus.isPrint) goto_flag not_carry Old
+    prepare $pBase: "ibyt: tiny link: preprocessor says: " call Basic.Print(keep base, item, admin)
+    $pBase: Pre.ErrMsg
+    prepare $base
+    call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    goto Old
+    ->PreOk
+    $work: TinyLinkPri64.Inited
+    compare ($work != 0) goto_true InitDone
+    call EncRows.Init(_, base, temp, work, index, counter, slot, value, unit)
+    TinyLinkPri64.Inited: 1
+    ->InitDone
+    $work: Build.buildPub8.Bare
+    compare ($work != 0) goto_true BareGo
+    // extern: collect names, append jump stubs; the tables for the loader are written by Elf
+    Dyn.DynPub64.N: 0
+    $work: Build.buildPub8.LibCount
+    compare ($work = 0) goto_true Ready
+    call Dyn.Prepare(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag not_carry Old
+
+    ->Ready
+    Asm2.Asm2Pub64.Opt: 1
+    call Elf.Build(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry Built
+    // The own assembler cannot do this instruction (yet): nasm and ld take over (with ibyt_print the reason is shown)
+    compare (Data.Modus.isPrint) goto_flag not_carry Old
+    prepare $pBase: "ibyt: tiny: falling back to nasm, the assembler cannot encode: " call Basic.Print(keep base, item, admin)
+    call Asm2.ErrText(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: Asm2.ErrBuf
+    prepare $base
+    call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    goto Old
+
+    ->Built
+    // Delete the old output first: if it is running right now (self-build), open would otherwise report "Text file busy"
+    $base: TinyLinkPri64.OutP
+    prepare $base
+    call Sys.Unlink(_, focus counter)
+    $base: TinyLinkPri64.OutP
+    prepare 577, 493, $base
+    call Sys.Open(_, focus counter)
+    goto_flag carry Wr
+    $pBase: "ibyt: tiny link: cannot create the output file"
+    prepare $base
+    call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    unset_carry
+    return
+
+    ->Wr
+    $base: $counter
+    $pTemp: Elf.Out
+    prepare $base, $temp, $work: Elf.ElfPub64.OutLen call Sys.WriteFull(_, base, temp, work, index, counter)
+    goto_flag carry Done
+    $pBase: "ibyt: tiny link: write error"
+    prepare $base
+    call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    unset_carry
+    return
+
+    ->Done->
+    set_carry
+    return
+
+    // Flat image: arrange sections (Flat.Transform), assemble twice (Flat.Build), write as <name>.img / <name>.app
+    ->BareGo
+    call Flat.Transform(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry FlatOk
+    compare (Data.Modus.isPrint) goto_flag not_carry Old
+    prepare $pBase: "ibyt: tiny: falling back to nasm, flat image: " call Basic.Print(keep base, item, admin)
+    $pBase: Flat.ErrMsg
+    prepare $base
+    call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    goto Old
+    ->FlatOk
+    Asm2.Asm2Pub64.Opt: 0
+    call Flat.Build(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry ImgBuilt
+    compare (Data.Modus.isPrint) goto_flag not_carry Old
+    prepare $pBase: "ibyt: tiny: falling back to nasm, the assembler cannot encode: " call Basic.Print(keep base, item, admin)
+    call Asm2.ErrText(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: Asm2.ErrBuf
+    prepare $base
+    call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    goto Old
+
+    ->ImgBuilt
+    // File name <name>.img (ibyt_bare) or <name>.app (ibyt_app)
+    $base: TinyLinkPri64.OutP
+    $index: 0
+    ->NmCp->
+        _: $pBase[$index]
+        compare (_ = 0) goto_true NmEnd
+        compare ($index >= 1090) goto_true Old
+        ImgName[$index]: _
+        $index++
+        goto NmCp↑
+    ->NmEnd
+    ImgName[$index]: 46
+    $index++
+    $work: Build.buildPub8.Bare
+    compare ($work = 2) goto_true NmApp
+    ImgName[$index]: 105
+    $index++
+    ImgName[$index]: 109
+    $index++
+    ImgName[$index]: 103
+    goto NmDone
+    ->NmApp
+    ImgName[$index]: 97
+    $index++
+    ImgName[$index]: 112
+    $index++
+    ImgName[$index]: 112
+    ->NmDone
+    $index++
+    ImgName[$index]: 0
+    $pBase: ImgName
+    prepare $base
+    call Sys.Unlink(_, focus counter)
+    $pBase: ImgName
+    prepare 577, 420, $base
+    call Sys.Open(_, focus counter)
+    goto_flag carry ImgWr
+    $pBase: "ibyt: tiny link: cannot create the output file"
+    prepare $base
+    call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    unset_carry
+    return
+
+    ->ImgWr
+    $base: $counter
+    $pTemp: Enc.Out
+    prepare $base, $temp, $work: Enc.EncPub64.OutLen call Sys.WriteFull(_, base, temp, work, index, counter)
+    goto_flag carry Done
+    $pBase: "ibyt: tiny link: write error"
+    prepare $base
+    call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    unset_carry
+    return
+
+    ->Old
+    prepare $base: TinyLinkPri64.AsmP, $temp: TinyLinkPri64.OutP call Build.Run(keep base, keep work, keep temp, keep value, keep unit, keep counter, keep item, keep admin)
+}

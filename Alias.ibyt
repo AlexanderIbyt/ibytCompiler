@@ -1,0 +1,579 @@
+// Alias.ibyt — register aliases: "@Name" stands for "$register@Name" (Ibyt-142)
+//
+// Task:      A label is agreed once at the register name ($base@GridID) and can then stand alone in the whole method:
+//             "@GridID: $index" becomes "$base@GridID: $index", "@GridID++" becomes "$base@GridID++".
+// Rules:     - It is agreed in the known notation $register@Name (also "register@Name" in lists).
+//             - The prepare line directly before a method head belongs to this method.
+//             - An alias applies to the whole method (until the next method head).
+//             - A name may be bound to only ONE register, otherwise error. Unknown name: error.
+// Flow:      Pre-pass before LabelCheck.Run and StripLabels (File.Read_All). Pass 0 collects, pass 1 replaces (only if a
+//             standalone @Name occurs). Strings and comments stay untouched. Library modules are skipped.
+
+private define AL_MAX: 65536
+private define AL_BUF: 2_100_000
+
+private int32 AlSeg[AL_MAX]
+private int32 AlOff[AL_MAX]
+private int32 AlName[AL_MAX]
+private int32 AlNLen[AL_MAX]
+private int32 AlReg[AL_MAX]
+private int32 AlRLen[AL_MAX]
+private byte  AlBuf[AL_BUF]
+private int64 AlPri64{ N: 0, Mode: 0, Stand: 0, Seg: 0, Line: 1, LS: 1, Q: 0, R: 0, LineStart: 0, PrevStart: 0, NS: 0, NL: 0, Found: 0, FI: 0, I: 0, A: 0, B: 0, C: 0 }
+
+private byte AlKwPublic[]: "public "
+private byte AlKwPrivate[]: "private "
+private byte AlKwMethode[]: "methode "
+private byte AlKwStart[]: "Start"
+private byte AlKwPrepare[]: "prepare"
+
+public methode Run(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    // Library modules (path begins with library/) are not processed
+    $base: IO.ioPub64.FilePathAdr
+    _: $pBase[0]
+    compare (_ != 108) goto_true Go
+    _: $pBase[1]
+    compare (_ != 105) goto_true Go
+    _: $pBase[2]
+    compare (_ != 98) goto_true Go
+    return
+
+    ->Go
+    AlPri64.N: 0
+    AlPri64.Mode: 0
+    AlPri64.Stand: 0
+
+    ->Pass->
+        AlPri64.Seg: 0
+        AlPri64.Line: 1
+        AlPri64.LS: 1
+        $index: 0
+        $counter: 0
+        $work: 0
+
+        ->Loop->
+            _: IO.Source[$index]
+            compare (_ = 0) goto_true PassEnd
+            $slot: _
+
+            // Zeilenanfang im Code: Methodenkopf?
+            _: AlPri64.LS
+            compare (_ = 0) goto_true NoLS
+            AlPri64.LS: 0
+            compare ($work != 0) goto_true NoLS
+            AlPri64.LineStart: $index
+            $value: $index
+            prepare $value
+            call CheckHeader(=)
+            goto_flag not_carry NoLS
+            AlPri64.Seg++
+            _: AlPri64.Mode
+            compare (_ != 0) goto_true NoLS
+            call Reassign(_, base, temp, value, unit)
+
+        ->NoLS
+            compare ($work = 0) goto_true InCode
+            compare ($work = 1) goto_true InLine
+            compare ($work = 2) goto_true InBlock
+
+            // Text "..." (3) or character '...' (4)
+            compare ($slot = 10) goto_true QuoteEnd
+            compare ($slot = 92) goto_true QuoteEscape
+            $temp: 34
+            compare ($work = 4) goto_true QuoteWhich
+            goto QuoteCheck
+
+            ->QuoteWhich
+                $temp: 39
+
+            ->QuoteCheck
+                compare ($slot != $temp) goto_true Copy
+                $work: 0
+                goto Copy
+
+            ->QuoteEnd
+                $work: 0
+                goto Copy
+
+            ->QuoteEscape
+                AlBuf[$counter]: $slot
+                $counter++
+                $index++
+                _: IO.Source[$index]
+                compare (_ = 0) goto_true PassEnd
+                $slot: _
+                goto Copy
+
+        ->InLine
+            compare ($slot != 10) goto_true Copy
+            $work: 0
+            goto Copy
+
+        ->InBlock
+            compare ($slot != 42) goto_true Copy
+            $temp: $index + 1
+            _: IO.Source[$temp]
+            compare (_ != 47) goto_true Copy
+            AlBuf[$counter]: $slot
+            $counter++
+            $index++
+            $slot: 47
+            $work: 0
+            goto Copy
+
+        ->InCode
+            compare ($slot = 34) goto_true StartString
+            compare ($slot = 39) goto_true StartChar
+            compare ($slot = 47) goto_true MaybeComment
+            compare ($slot = 64) goto_true At
+            goto Copy
+
+            ->StartString
+                $work: 3
+                goto Copy
+
+            ->StartChar
+                $work: 4
+                goto Copy
+
+            ->MaybeComment
+                $temp: $index + 1
+                _: IO.Source[$temp]
+                compare (_ = 47) goto_true StartLine
+                compare (_ = 42) goto_true StartBlock
+                goto Copy
+
+            ->StartLine
+                AlBuf[$counter]: $slot
+                $counter++
+                $index++
+                $work: 1
+                goto Copy
+
+            ->StartBlock
+                AlBuf[$counter]: $slot
+                $counter++
+                $index++
+                $slot: 42
+                $work: 2
+                goto Copy
+
+            ->At
+                compare ($index = 0) goto_true Stand
+                $temp: $index
+                $temp--
+                _: IO.Source[$temp]
+                compare (_ = 36) goto_true Copy
+                call IsNameChar(_, base)
+                goto_flag not_carry Stand
+                // Word before it: agrees a label (pass 0), pass 1 leaves it as it is
+                _: AlPri64.Mode
+                compare (_ != 0) goto_true Copy
+                $value: $index
+                prepare $value
+                call AddEntry(=)
+                goto Copy
+
+            ->Stand
+                _: AlPri64.Mode
+                compare (_ = 0) goto_true CountStand
+                compare ($counter >= 1_999_000) goto_true ErrBig
+                $unit: $index
+                prepare $unit, $counter
+                call Expand(=)
+                _: AlPri64.R
+                compare (_ != 0) goto_true ExpandErr
+                goto Copy
+
+            ->CountStand
+                AlPri64.Stand++
+                goto Copy
+
+        ->Copy
+            AlBuf[$counter]: $slot
+            $counter++
+            $index++
+            compare ($slot != 10) goto_true Loop↑
+            AlPri64.Line++
+            AlPri64.LS: 1
+            goto Loop↑
+
+    ->PassEnd
+        AlBuf[$counter]: 0
+        _: AlPri64.Mode
+        compare (_ != 0) goto_true Finish
+        _: AlPri64.Stand
+        compare (_ = 0) goto_true Done
+        AlPri64.Mode: 1
+        goto Pass↑
+
+    ->Finish
+        compare ($counter >= 1_999_990) goto_true ErrBig
+        IO.ioPub32.I32r: $counter
+        $index: 0
+        ->Back->
+            _: AlBuf[$index]
+            IO.Source[$index]: _
+            compare ($index >= $counter) goto_true Done
+            $index++
+            goto Back↑
+
+    ->Done
+        return
+
+    ->ExpandErr
+        _: AlPri64.Line
+        Lexer.LexerPub32.CurrentLine: _
+        _: AlPri64.R
+        compare (_ = 2) goto_true ErrAmb
+        $pItem: Message.Alias_Unknown
+        $pAdmin: Message.Alias_Unknown_Hint
+        goto ErrGo
+
+    ->ErrAmb
+        $pItem: Message.Alias_Ambiguous
+        $pAdmin: Message.Alias_Ambiguous_Hint
+        goto ErrGo
+
+    ->ErrBig
+        _: AlPri64.Line
+        Lexer.LexerPub32.CurrentLine: _
+        $pItem: Message.Alias_TooBig
+        $pAdmin: Message.Alias_TooBig_Hint
+
+    ->ErrGo
+        $pPeta: " "
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+}
+
+// ============================================================
+//  CheckHeader — does a methode header begin at $value (start of a line)? Carry = yes
+// ============================================================
+prepare $value@Pos
+private methode CheckHeader(_, base, temp, value, unit){
+
+    ->Skip->
+        _: IO.Source[$value]
+        compare (_ = 32) goto_true Blank
+        compare (_ = 9) goto_true Blank
+        goto Word
+
+        ->Blank
+            $value++
+            goto Skip↑
+
+    ->Word
+    AlPri64.Q: $value
+    $pBase: AlKwPublic
+    prepare $base, $value
+    call Match(=)
+    goto_flag carry Vis
+    $pBase: AlKwPrivate
+    prepare $base, $value
+    call Match(=)
+
+    ->Vis
+    $pBase: AlKwMethode
+    prepare $base, $value
+    call Match(=)
+    goto_flag carry Yes
+
+    $value: AlPri64.Q
+    $pBase: AlKwStart
+    prepare $base, $value
+    call Match(=)
+    goto_flag not_carry No
+    _: IO.Source[$value]
+    compare (_ = 123) goto_true Yes
+    compare (_ = 32) goto_true Yes
+    compare (_ = 9) goto_true Yes
+
+    ->No
+        unset_carry
+        return
+
+    ->Yes
+        set_carry
+}
+
+// ============================================================
+//  Match — does the text $base stand at the position $value? Carry = yes; on a hit $value moves behind the text, else it stays
+// ============================================================
+prepare $base@Text, $value@Pos
+private methode Match(_, keep base, temp, focus value, unit){
+    $temp: 0
+
+    ->Cmp->
+        $unit: $pBase[$temp]
+        compare ($unit = 0) goto_true Yes
+        _: IO.Source[$value]
+        compare (_ != $unit) goto_true No
+        $value++
+        $temp++
+        goto Cmp↑
+
+    ->Yes
+        set_carry
+        return
+
+    ->No
+        $value -: $temp
+        unset_carry
+}
+
+// ============================================================
+//  Reassign — if a prepare line stands before the method head, its labels belong to the new method
+// ============================================================
+private methode Reassign(_, base, temp, value, unit){
+    $value: AlPri64.LineStart
+    compare ($value = 0) goto_true Done
+    $value--
+
+    ->Back->
+        compare ($value = 0) goto_true Found
+        $value--
+        _: IO.Source[$value]
+        compare (_ != 10) goto_true Back↑
+        $value++
+
+    ->Found
+    AlPri64.PrevStart: $value
+
+    ->Skip->
+        _: IO.Source[$value]
+        compare (_ = 32) goto_true Blank
+        compare (_ = 9) goto_true Blank
+        goto Word
+
+        ->Blank
+            $value++
+            goto Skip↑
+
+    ->Word
+    $pBase: AlKwPrepare
+    prepare $base, $value
+    call Match(=)
+    goto_flag not_carry Done
+
+    $temp: AlPri64.N
+
+    ->Walk->
+        compare ($temp = 0) goto_true Done
+        $temp--
+        _: AlOff[$temp]
+        $unit: AlPri64.PrevStart
+        compare (_ < $unit) goto_true Done
+        _: AlPri64.Seg
+        AlSeg[$temp]: _
+        goto Walk↑
+
+    ->Done
+}
+
+// ============================================================
+//  AddEntry — "word@Name" at $value (the '@'): bind the name to the register (method = current segment)
+// ============================================================
+prepare $value@Pos
+private methode AddEntry(_, base, temp, value, unit){
+    $temp: $value
+
+    ->Back->
+        compare ($temp = 0) goto_true BackDone
+        $temp--
+        _: IO.Source[$temp]
+        call IsNameChar(_, base)
+        goto_flag carry Back↑
+        $temp++
+
+    ->BackDone
+    $base: AlPri64.N
+    compare ($base >= AL_MAX) goto_true Done
+    AlOff[$base]: $temp
+    AlReg[$base]: $temp
+    _: AlPri64.Seg
+    AlSeg[$base]: _
+    $unit: $value
+    $unit++
+    AlName[$base]: $unit
+    $value -: $temp
+    AlRLen[$base]: $value
+    compare ($value = 0) goto_true Done
+
+    // Name: letter or _ first, then name characters
+    _: IO.Source[$unit]
+    compare (_ < 48) goto_true NameLoop
+    compare (_ <= 57) goto_true Done
+
+    ->NameLoop->
+        _: IO.Source[$unit]
+        call IsNameChar(_, base)
+        goto_flag not_carry NameEnd
+        $unit++
+        goto NameLoop↑
+
+    ->NameEnd
+    $value: AlName[$base]
+    $unit -: $value
+    compare ($unit = 0) goto_true Done
+    AlNLen[$base]: $unit
+    AlPri64.N++
+
+    ->Done
+}
+
+// ============================================================
+//  Expand — "@Name" at $unit: write "$register" to AlBuf[counter]. AlPri64.R: 0 = ok, 1 = unknown, 2 = ambiguous
+// ============================================================
+prepare $unit@Pos, $counter@BufPos
+private methode Expand(_, base, temp, value, unit, counter){
+    $unit++
+    AlPri64.NS: $unit
+
+    ->Nm->
+        _: IO.Source[$unit]
+        call IsNameChar(_, base)
+        goto_flag not_carry NmDone
+        $unit++
+        goto Nm↑
+
+    ->NmDone
+    $value: AlPri64.NS
+    $unit -: $value
+    AlPri64.NL: $unit
+    compare ($unit = 0) goto_true Unknown
+    AlPri64.Found: 0
+    AlPri64.I: 0
+
+    ->Scan->
+        $base: AlPri64.I
+        $temp: AlPri64.N
+        compare ($base >= $temp) goto_true ScanDone
+        _: AlSeg[$base]
+        $temp: AlPri64.Seg
+        compare (_ != $temp) goto_true NextI
+        _: AlNLen[$base]
+        $unit: AlPri64.NL
+        compare (_ != $unit) goto_true NextI
+
+        // Compare names
+        $temp: 0
+        ->Cn->
+            compare ($temp >= $unit) goto_true Same
+            $value: AlName[$base]
+            $value +: $temp
+            _: IO.Source[$value]
+            AlPri64.C: _
+            $value: AlPri64.NS
+            $value +: $temp
+            _: IO.Source[$value]
+            $value: AlPri64.C
+            compare (_ != $value) goto_true NextI
+            $temp++
+            goto Cn↑
+
+        ->Same
+            _: AlPri64.Found
+            compare (_ = 0) goto_true First
+            call RegEq(_, base, temp, value, unit)
+            _: AlPri64.R
+            compare (_ = 0) goto_true Ambiguous
+            goto NextI
+
+            ->First
+                AlPri64.Found: 1
+                AlPri64.FI: $base
+
+        ->NextI
+            $base: AlPri64.I
+            $base++
+            AlPri64.I: $base
+            goto Scan↑
+
+    ->ScanDone
+    _: AlPri64.Found
+    compare (_ = 0) goto_true Unknown
+
+    // Write "$" and register name
+    $base: AlPri64.FI
+    $value: AlReg[$base]
+    $unit: AlRLen[$base]
+    $temp: 36
+    AlBuf[$counter]: $temp
+    $counter++
+    $temp: 0
+
+    ->Wr->
+        compare ($temp >= $unit) goto_true Written
+        $base: $value
+        $base +: $temp
+        _: IO.Source[$base]
+        AlBuf[$counter]: _
+        $counter++
+        $temp++
+        goto Wr↑
+
+    ->Written
+    AlPri64.R: 0
+    return
+
+    ->Ambiguous
+        AlPri64.R: 2
+        return
+
+    ->Unknown
+        AlPri64.R: 1
+}
+
+// Two entries (AlPri64.FI, AlPri64.I): same register name? Result AlPri64.R = 1 (equal) / 0
+private methode RegEq(_, base, temp, value, unit){
+    $base: AlPri64.FI
+    $temp: AlPri64.I
+    _: AlRLen[$base]
+    $unit: AlRLen[$temp]
+    compare (_ != $unit) goto_true No
+    $value: AlReg[$base]
+    AlPri64.A: $value
+    $value: AlReg[$temp]
+    AlPri64.B: $value
+    $value: 0
+
+    ->Ch->
+        compare ($value >= $unit) goto_true Yes
+        $base: AlPri64.A
+        $base +: $value
+        _: IO.Source[$base]
+        AlPri64.C: _
+        $base: AlPri64.B
+        $base +: $value
+        _: IO.Source[$base]
+        $base: AlPri64.C
+        compare (_ != $base) goto_true No
+        $value++
+        goto Ch↑
+
+    ->Yes
+        AlPri64.R: 1
+        return
+
+    ->No
+        AlPri64.R: 0
+}
+
+// rax = character. carry = letter, digit or _
+private methode IsNameChar(_, base){
+    compare (_ = 95) goto_true Yes
+    compare (_ < 48) goto_true No
+    compare (_ <= 57) goto_true Yes
+    compare (_ < 65) goto_true No
+    compare (_ <= 90) goto_true Yes
+    compare (_ < 97) goto_true No
+    compare (_ <= 122) goto_true Yes
+
+    ->No
+        unset_carry
+        return
+
+    ->Yes
+        set_carry
+}

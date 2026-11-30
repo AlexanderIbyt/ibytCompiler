@@ -1,0 +1,107 @@
+// INI.ibyt — settings of the compiler (defines only)
+//
+// Purpose:    All sizes and limits of the compiler are defined here in one place:
+//             name lengths (*_LENGTH), bit shifts for pool steps (BS_LENGTH_32 to 256), maximum counts of the tables (*_MAX),
+//             pool sizes (*_POOL) and the version texts (IBYT_VERSION, ASM_IBYT_VERSION).
+// Notes:      When a table gets full, raise the matching define here. ibyt_print (Debug/General.txt) shows how full
+//             each table is. Only defines, no methods.
+//             "overflow check implemented" means: the compiler stops with a message when the table is full.
+
+// Name lengths (bytes)
+public define SMALL_VALUE_LENGTH: 16
+public define UNI_NAME_LENGTH: 64
+public define VARIABLE_NAME_LENGTH: 32
+public define MEDIUM_NAME_LENGTH: 128
+public define PATH_NAME_LENGTH: 254
+public define CHAR_POSITION_LENGTH: 254
+public define UNIVERSAL_STRING_LENGTH: 254      // Careful: not longer! For longer strings use another define.
+public define ASM_BODY_LENGTH: 20000            // asm body length; overflow check implemented
+
+// Bit shifts for pool steps: 5 = 32 bytes per entry, 6 = 64, 7 = 128, 8 = 256
+public define BS_LENGTH_32: 5
+public define BS_LENGTH_64: 6
+public define BS_LENGTH_128: 7
+public define BS_LENGTH_256: 8
+
+// Numbers for condition and assignment
+public define NO_MODULE_PREFIX: 255             // module marker for names that belong to no module (system variables, valid in every module)
+
+// Maximum counts and pools
+public define IMPORT_MAX: 127                   // not an array size: the maximum number of imports that are read. Careful: keep the message in sync!!!
+public define MODULE_MAX: 128                   // at most 254, because 255 = no ID; reserves the memory of the arrays
+public define IMPORT_NAME_POOL: 10000
+public define IMPORT_PATH_POOL: 10000
+public define EXTERN_MAX: 16                    // extern: at most this many different system libraries
+public define EXTERN_NAME_MAX: 62               // extern: a file name is at most this long
+public define LIBRARY_ROOT_MAX: 62              // ibyt_library: the path is at most this long (with "/" and file name it fits into one entry of the import path pool of 128 bytes)
+
+public define COMPARE_MAX: 12000                // overflow check implemented
+public define IF_MAX: 5000                      // overflow check implemented
+public define VARIABLE_MODUL_MAX: 4096          // overflow check implemented (for all modules together)
+public define VARIABLE_POOL: 131_072
+public define VARIABLE_VALUE_POOL: 1_048_576
+public define REGISTER_MAX: 64
+public define DEFINE_MAX: 1024                  // overflow check implemented
+public define DEFINE_NAME_POOL: 50000
+public define DEFINE_VALUE_POOL: 262_144
+public define METH_MAX: 2048                    // overflow check implemented
+public define DUP_TABLE_SIZE: 16384             // hash table for the duplicate check; must be more than twice as big as all entries together
+public define METH_NAME_POOL: 100_000
+public define METH_PREPARE_POOL: 100_000
+public define METH_DC_POOL: 100_000
+public define METH_RL_MAX: 16000                // register lists
+public define POWER_MAX: 1024                   // power regions per program (more: a region transfers all registers)
+public define HEAP_MAX: 1000
+public define HEAP_NAME_POOL: 100_000
+public define ENUM_MAX: 256                     // overflow check implemented
+public define ENUM_TYPE_POOL: 8192
+public define ENUM_FIELD_MAX: 4096              // overflow check implemented
+public define ENUM_FIELD_POOL: 131_072
+public define STREAM_FILE_MAX: 600_000          // overflow check implemented; does not work inside MethLoop
+public define LABEL_MAX: 12000                  // overflow check implemented
+public define LABEL_POOL: 384_000
+public define CONDITION_MAX: 16000              // overflow check implemented
+public define COND_BODY: 9998                   // jump target of a partial condition: the body of the if/loop (only a marker number, no index)
+public define COND_END: 9999                    // jump target: the end of the if/loop
+public define BX_MAX: 60                        // and/or: nodes (partial conditions and brackets) per condition
+public define BX_NONE: 255
+public define CONDITION_NAME_POOL: 500_000
+public define GOTOFLAG_MAX: 2048                // is an overflow check needed? To be checked
+public define ASM_METHODE_MAX: 1250             // overflow check implemented
+public define ASM_BODY_POOL: 305_000
+public define ASM_CODE_MAX: 1024                // asm "...": overflow check implemented, not tested
+public define ASM_CODE_POOL: 100_000
+public define DEBUG_MAX: 512
+public define XUSER_MAX: 60000                  // overflow check implemented
+public define XUSER_NAME_POOL: 1_920_000
+public define XUSER_VALUENAME_POOL: 15_360_000  // = XUSER_MAX * 256
+public define XUSER_VALUENAME2_POOL: 1_920_000  // = XUSER_MAX * 32
+public define JUMP_MAX: 60000                   // overflow check implemented, but it does not work yet!!!
+public define JUMP_POOL: 1_920_000
+public define JUMP_RL_MAX: 180000
+public define LOOP_MAX: 2048                    // overflow check implemented
+public define BLOCK_DEPTH_MAX: 32
+public define OPERATOR_MAX: 60000               // overflow check implemented
+public define ARRAYIDX_MAX: 32768               // overflow check implemented
+public define ARRAYIDX_POOL: 1_048_576
+public define DIMSIZE_MAX: 3                    // at most this many dimensions per array; overflow check implemented
+public define ARRAY_INDEX_MAX: 2048             // number of all dimensions of all array declarations; overflow check implemented
+public define REGISTER_LISTE_MAX: 23            // accepted filters for registers ($temp, $base)
+public define CORE_MAX: 128
+public define REGISTERLIST_POOL: 10000          // methods * 5
+public define PREPARE_MAX: 2000
+public define REGISTERLABEL_MAX: 4096
+public define REGISTERLABEL_POOL: 10000
+
+// General parameters
+public define IBYT_VERSION: "ibyt Compiler 1.37 - written by Alexander Zima"    // the compiler message on the screen
+public define ASM_IBYT_VERSION: ";Generated by ibyt Compiler 1.37"              // the first line in the asm file
+public define MAIN_MODUL_ID: 0
+public define MAIN_MODULE_FILE_NAME: "Main.ibyt"
+public define MAIN_FILE_NAME_LENGTH: 9
+public define MAIN_FUNC_NAME: "Start"           // not needed any more?
+public define MAIN_FUNC_NAME_LENGTH: 5          // not needed either?
+public define IBYT_PREFIX_FILE: ".ibyt"         // the file extension of ibyt sources
+public define IBYT_PREFIX_LENGTH: 5
+public define DEBUG_METHODE: "IbytDebugMethode"
+public define DEBUG_DIR: "Debug"                // the directory where the debug data is written

@@ -1,0 +1,2568 @@
+// RegCheck.ibyt — check of the register lists. Mandatory since p82: findings A and B stop the translation.
+//
+// Always active. The directive ibyt_regcheck (in Main.ibyt) switches on the full report (also C, D and the total).
+// Flow:         Lexer     sets BodyStart / BodyEnd / BodyMethode / BodyLine for every method and calls ScanBody()
+//               Main      calls Run() after the Lexer: effect of the calls up to the fixed point, then the report
+//
+// Rules:        not listed    = the methode does not touch the register
+//               keep          = value at the exit equals the value at the entry (saving + writing back counts)
+//               bare / focus  = may be changed
+//               effect of a call = declaration of the callee (keep does not change)
+//               Error.Fatal never returns and does not count
+//
+// Register numbers: 0 = _ (rax), 1 base, 2 temp, 3 work, 4 index, 5 counter, 6 slot, 7 value, 8 unit,
+//                   9..22 = xmm2..xmm15, 23 item (rsi), 24 admin (rdi), 25 peta (rbp)
+//
+// Findings: A = used, but not listed (without a list: "no list")
+//           B = keep, but changed
+//           C = focus, but never written
+//           D = listed, but never used
+//           A methode with at least one asm line gets no C and no D: asm is invisible (RC_HasAsm). A and B still apply.
+
+public define RC_REGS: 26
+public define RC_TABLE: 65536       // METH_MAX (2048) * 32
+public define RC_CALL_MAX: 30000
+public define RC_SAVE_MAX: 64
+
+// ── Interface to the Lexer ─────────────────────────────────────────────
+public int32 RegCheckPub32{ BodyStart, BodyEnd, PW_Start, PW_End, PW_Mask, PW_Poison, PW_UnitIdx, PW_Err, PW_ListRC, PW_Check, PW_Bad, PW_UnitUsed, PW_PipeN }
+public int16 RegCheckPub16{ BodyMethode, BodyLine }
+//   RegCheckPub8.Skip  1 = skip the check completely (ibyt_reglist_free without ibyt_regcheck)
+public byte RegCheckPub8{ Free, Verbose, Skip: 0 }
+
+// ── State of the scanner ───────────────────────────────────────────────
+private int32 RegCheckPri32{ TokStart, TokEnd, SaveSlot, PW_SaveSlot, PW_OuterSlot: 0 }
+private int16 RegCheckPri16{ TokReg, SaveCount, CallTotal, HeaderDone, CntMeth, CntA, CntB, CntC, CntD, PW_Listed, FirstM: 0, HaveFirst: 0 }
+private byte RegCheckPri8{ PW_Straight, PW_Full }
+private flag Chk{
+    Changed
+}
+
+public byte PW_PipeR[4]        // power list: register with | (RC number)
+public int32 PW_PipeA[4]       // start value of unit 0
+public int32 PW_PipeB[4]       // start value of unit 1
+private byte RC_Word[32]       // the word that ReadWord has read (lower case, 0-terminated)
+public byte RC_MsgF[700]    // error text: which registers are missing or too many
+public byte RC_MsgH[300]    // hint: the new register list
+public byte RC_MsgS[96]     // statement: Module.Methode
+private byte CM_DT[40]       // call message: token of the declaration
+private byte CM_DP[40]       // property of the declaration (0 bare, 1 keep, 2 focus)
+private byte CM_CT[40]       // token of the call
+private byte CM_CP[40]       // property of the call
+public int16 RegCheckPubCM{ DN, CN, Meth, Jump, Cnt: 0 }
+private byte RC_TokBit[256]
+private byte RC_Out[32]
+private byte RC_AnyRestore[32]
+private byte RC_LastRestore[32]
+private int16 RC_SaveReg[RC_SAVE_MAX]
+private int32 RC_SaveLoc[RC_SAVE_MAX]
+
+// 32 entries per methode (registers 0..22)
+private byte RC_Read[RC_TABLE]       // read directly
+private byte RC_Write[RC_TABLE]      // changed directly
+private byte RC_Pres[RC_TABLE]       // saved and written back
+private byte RC_ReadT[RC_TABLE]      // with the effect of the calls
+private byte RC_WriteT[RC_TABLE]
+private byte RC_List[RC_TABLE]       // 0 = not listed, 1 = bare, 2 = keep, 3 = focus
+
+private bit1 RC_Scanned[METH_MAX]
+private bit1 RC_HasAsm[METH_MAX]        // the methode contains at least one asm line: C and D are not reported for it
+private byte RC_HasList[METH_MAX]
+private int16 RC_Line[METH_MAX]
+private int16 RC_CallStart[METH_MAX]
+private int16 RC_CallCount[METH_MAX]
+private int16 RC_CallTarget[RC_CALL_MAX]
+
+// power region (Iron-80), methods further down at PowerScan
+private byte PW_State[32]      // 0 not seen, 1 read first, 2 written first
+
+// words that end a straight line of code in power regions (the compare covers the first characters of the word, see PW_BranchLen)
+private byte PW_BranchWord[]: "goto    jump    else    loop    exit    if      end     return  "     // 8 characters per word
+private int16 PW_BranchLen[]: {4, 4, 4, 4, 4, 2, 3, 6}
+
+// register names, 8 bytes per entry (0-padded): Lo = RC register numbers 0..12, Hi = 13..25 (a text is limited to 253 characters)
+private byte RC_RegNameLo[]: "_\0\0\0\0\0\0\0base\0\0\0\0temp\0\0\0\0work\0\0\0\0index\0\0\0counter\0slot\0\0\0\0value\0\0\0unit\0\0\0\0xmm2\0\0\0\0xmm3\0\0\0\0xmm4\0\0\0\0xmm5\0\0\0\0"
+private byte RC_RegNameHi[]: "xmm6\0\0\0\0xmm7\0\0\0\0xmm8\0\0\0\0xmm9\0\0\0\0xmm10\0\0\0xmm11\0\0\0xmm12\0\0\0xmm13\0\0\0xmm14\0\0\0xmm15\0\0\0item\0\0\0\0admin\0\0\0peta\0\0\0\0"
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Scanner: reads the text of a methode and notes for every register: read / write / save
+// ══════════════════════════════════════════════════════════════════════
+
+// Reads a word from $slot on (letters, digits, _ ; with $counter = 1 also '.'), written in lower case to RC_Word.
+// Entry: $counter = 1: a '.' belongs to the word, 0: it does not
+// Exit:  $slot behind the word, $counter = length, RC_Word 0-terminated (cut after 31 characters)
+prepare $slot@SourcePos, $counter@Dots
+private methode ReadWord(_, temp, focus slot, focus counter){
+    $temp@Dots: $counter
+    $counter@WordLen: 0
+
+    // one character after the other, as long as it can be part of a word
+    _: IO.Source[$slot]
+    loop ((_ >= ZERO_SIGN and _ <= NINE_SIGN) or (_ >= 65 and _ <= 90) or _ = UNDERSCORE or (_ >= 97 and _ <= 122) or (_ = POINT_SIGN and $temp != 0)){
+        // upper case letters are stored as lower case
+        if (_ >= 65 and _ <= 90){
+            _ +: 32
+        }
+
+        // only the first 31 characters are stored, the rest is counted
+        if ($counter < 31){
+            RC_Word[ $counter ]: _
+        }
+        $counter++
+        $slot++
+        _: IO.Source[$slot]
+    }
+
+    // close the word with the 0 byte (at the latest at position 31)
+    _: 0
+    $temp@End: $counter
+    if ($temp > 31){
+        $temp: 31
+    }
+    RC_Word[ $temp ]: _
+}
+
+
+// Skips blanks, tabs, line breaks and comments (// and /* */) from $slot on.
+// Exit: $slot on the next significant character, _ = this character
+prepare $slot@SourcePos
+private methode SkipBlank(_, temp, focus slot){
+    ->Next->
+        _: IO.Source[$slot]
+
+        // white space: step over it
+        if (_ = SPACE_SIGN or _ = TAB or _ = NEWLINE or _ = 13){
+            $slot++
+            goto Next↑
+        }
+
+        // everything except '/' is significant (also the 0 byte at the end of the text)
+        if (_ != SLASH_SIGN){
+            return
+        }
+
+        // a '/' starts a comment if another '/' or a '*' follows
+        $temp@NextPos: $slot +1
+        _: IO.Source[$temp]
+        if (_ = SLASH_SIGN){
+            // line comment: up to the end of the line (the line break is skipped in the next round)
+            _: IO.Source[$slot]
+            loop (_ != 0 and _ != NEWLINE){
+                $slot++
+                _: IO.Source[$slot]
+            }
+            goto Next↑
+        }
+
+        if (_ = STAR_SIGN){
+            // block comment: up to the closing */ (without it up to the end of the text)
+            $slot +: 2
+            _: IO.Source[$slot]
+            loop (_ != 0){
+                if (_ = STAR_SIGN){
+                    $temp: $slot +1
+                    _: IO.Source[$temp]
+                    if (_ = SLASH_SIGN){
+                        $slot +: 2
+                        goto Next↑
+                    }
+                }
+                $slot++
+                _: IO.Source[$slot]
+            }
+            return                                  // end of the text inside the comment: _ = 0
+        }
+
+        // a single slash (division) or /# : significant character
+        _: SLASH_SIGN
+}
+
+
+// Hash of the word in RC_Word -> $temp
+private methode HashWord(_, focus temp, counter){
+    $temp@Hash: 7
+    $counter@WordPos: 0
+
+    // polynomial hash over all characters of the word
+    _: RC_Word[ $counter ]
+    loop (_ != 0){
+        $temp *: 31
+        $temp +: _
+        $temp %: 100000007
+        $counter++
+        _: RC_Word[ $counter ]
+    }
+
+    $temp +: 5000
+}
+
+
+// Name in RC_Word (lower case, length in $counter) -> register number in $value (carry = it is a register)
+// A leading p (pBase, pTemp ...) is skipped.
+prepare $counter@InCounter
+private methode RegLookup(_, base, temp, work, counter, focus value, admin){
+    $value@RegNumber: 0
+
+    // peta itself starts with p: check it before the pointer prefix is handled
+    if ($counter = 4){
+        $pBase: RC_Word
+        $pTemp: "peta"
+        prepare $base, $temp, $work: 4 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            $value: 25
+            goto Found
+        }
+    }
+
+    // pBase -> base : move the text one character to the front
+    _: RC_Word[0]
+    if (_ = 112 and $counter >= 2){
+        $work@WritePos: 0
+        $temp@ReadPos: 1
+        _: RC_Word[ $temp ]
+        loop (_ != 0){
+            RC_Word[ $work ]: _
+            $work++
+            $temp++
+            _: RC_Word[ $temp ]
+        }
+        RC_Word[ $work ]: _                         // the 0 byte
+        $counter--
+    }
+
+    // the name is compared by its length
+    $pBase: RC_Word
+    if ($counter = 4){
+        $pTemp: "base"
+        prepare $base, $temp, $work: 4 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            $value: 1
+            goto Found
+        }
+        $pTemp: "temp"
+        prepare $base, $temp, $work: 4 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            $value: 2
+            goto Found
+        }
+        $pTemp: "work"
+        prepare $base, $temp, $work: 4 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            $value: 3
+            goto Found
+        }
+        $pTemp: "slot"
+        prepare $base, $temp, $work: 4 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            $value: 6
+            goto Found
+        }
+        $pTemp: "unit"
+        prepare $base, $temp, $work: 4 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            $value: 8
+            goto Found
+        }
+        $pTemp: "item"
+        prepare $base, $temp, $work: 4 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            $value: 23
+            goto Found
+        }
+        $pTemp: "peta"
+        prepare $base, $temp, $work: 4 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            $value: 25
+            goto Found
+        }
+        goto XmmCheck
+    }
+
+    if ($counter = 5){
+        $pTemp: "index"
+        prepare $base, $temp, $work: 5 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            $value: 4
+            goto Found
+        }
+        $pTemp: "value"
+        prepare $base, $temp, $work: 5 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            $value: 7
+            goto Found
+        }
+        $pTemp: "admin"
+        prepare $base, $temp, $work: 5 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            $value: 24
+            goto Found
+        }
+        goto XmmCheck
+    }
+
+    if ($counter = 7){
+        $pTemp: "counter"
+        prepare $base, $temp, $work: 7 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            $value: 5
+            goto Found
+        }
+    }
+    goto NotFound
+
+    // xmm2 .. xmm15: "xmm" followed by one or two digits
+    ->XmmCheck
+        $pTemp: "xmm"
+        prepare $base, $temp, $work: 3 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        goto_flag not_carry NotFound
+
+        // first digit
+        _: RC_Word[3]
+        if (_ < ZERO_SIGN or _ > NINE_SIGN){
+            goto NotFound
+        }
+        _ -: ZERO_SIGN
+        $value: _
+
+        // second digit (optional), then the word must end
+        _: RC_Word[4]
+        if (_ != 0){
+            if (_ < ZERO_SIGN or _ > NINE_SIGN){
+                goto NotFound
+            }
+            _ -: ZERO_SIGN
+            $value *: 10
+            $value +: _
+            _: RC_Word[5]
+            if (_ != 0){
+                goto NotFound
+            }
+        }
+
+        // only xmm2 .. xmm15 exist as registers
+        if ($value < 2 or $value > 15){
+            goto NotFound
+        }
+        $value +: 7                                 // xmm2 = 9 ... xmm15 = 22
+
+    ->Found
+        set_carry
+        return
+
+    ->NotFound
+        unset_carry
+}
+
+
+// Jumps from $slot (on '(') behind the matching ')'
+prepare $slot@SourcePos
+private methode SkipParen(_, focus slot){
+    _: IO.Source[$slot]
+    loop (_ != 0){
+        $slot++
+        if (_ = ROUND_BRACKET_R){
+            return
+        }
+        _: IO.Source[$slot]
+    }
+}
+
+
+// Skips blanks, the target (letters, digits, _ and .) and blanks again. Exit: $slot behind them, _ = this character
+prepare $slot@SourcePos
+private methode SkipTarget(_, focus slot){
+    // blanks and tabs in front of the target
+    _: IO.Source[$slot]
+    loop (_ = SPACE_SIGN or _ = TAB){
+        $slot++
+        _: IO.Source[$slot]
+    }
+
+    // the target: letters, digits, _ and .
+    loop (_ = POINT_SIGN or _ = UNDERSCORE or (_ >= ZERO_SIGN and _ <= NINE_SIGN) or (_ >= 65 and _ <= 90) or (_ >= 97 and _ <= 122)){
+        $slot++
+        _: IO.Source[$slot]
+    }
+
+    // blanks and tabs behind the target
+    loop (_ = SPACE_SIGN or _ = TAB){
+        $slot++
+        _: IO.Source[$slot]
+    }
+}
+
+
+// Behind call / inline: skips the target and the (list), so that the registers of the list do not count
+prepare $slot@SourcePos
+private methode SkipCall(_, focus slot){
+    prepare $slot call SkipTarget(_, focus slot)
+
+    // the list in round brackets
+    if (_ = ROUND_BRACKET_L){
+        prepare $slot call SkipParen(_, focus slot)
+    }
+}
+
+
+// Comment / mute block from $slot on (stands on '/'). Carry = skipped, no carry = only a slash
+prepare $slot@InSlot
+private methode SkipComment(_, temp, work, focus slot){
+    $temp@NextPos: $slot +1
+    _: IO.Source[$temp]
+
+    // //  line comment: up to the end of the line
+    if (_ = SLASH_SIGN){
+        _: IO.Source[$slot]
+        loop (_ != 0 and _ != NEWLINE){
+            $slot++
+            _: IO.Source[$slot]
+        }
+        goto Yes
+    }
+
+    // /* */  block comment: up to the closing */ (without it up to the end of the text)
+    if (_ = STAR_SIGN){
+        $slot +: 2
+        _: IO.Source[$slot]
+        loop (_ != 0){
+            if (_ = STAR_SIGN){
+                $temp: $slot +1
+                _: IO.Source[$temp]
+                if (_ = SLASH_SIGN){
+                    $slot +: 2
+                    goto Yes
+                }
+            }
+            $slot++
+            _: IO.Source[$slot]
+        }
+        goto Yes
+    }
+
+    // /# ... { ... } : run forward to the first {, then count the brackets (like Comment_Parse2)
+    if (_ = HASH_TAG){
+        $slot +: 2
+        _: IO.Source[$slot]
+        loop (_ != 0 and _ != CURLY_BRACKET_L){
+            $slot++
+            _: IO.Source[$slot]
+        }
+        if (_ = 0){
+            goto Yes
+        }
+
+        // count { and } until the bracket that closes the block
+        $work@Depth: 0
+        loop (_ != 0){
+            if (_ = CURLY_BRACKET_L){
+                $work++
+            }
+            if (_ = CURLY_BRACKET_R){
+                $work--
+                if ($work = 0){
+                    goto MuteDone
+                }
+            }
+            $slot++
+            _: IO.Source[$slot]
+        }
+        goto Yes
+    }
+
+    // only a single slash
+    unset_carry
+    return
+
+    // behind the closing bracket: a closing #/ right behind the block belongs to it and is skipped too
+    ->MuteDone
+        $slot++
+        prepare $slot call SkipBlank(_, temp, focus slot)
+        if (_ = HASH_TAG){
+            $slot +: 2
+        }
+
+    ->Yes
+        set_carry
+}
+
+
+// Steps back from $slot-1 over blanks / tabs / line breaks.
+// Exit: $slot on the last significant character in front of it
+prepare $slot@SourcePos
+private methode BackBlank(_, focus slot){
+    _: IO.Source[$slot]
+    loop (_ = SPACE_SIGN or _ = TAB or _ = NEWLINE or _ = 13){
+        // stop at the beginning of the text
+        if ($slot = 0){
+            return
+        }
+        $slot--
+        _: IO.Source[$slot]
+    }
+}
+
+
+// Appends a fixed index "[constant]" to the word in RC_Word (from $slot on '[').
+// Fixed is: number, define or enum field. Not fixed: [$Reg], [_], [] or an expression.
+// Carry = fixed ($slot behind ']', RC_Word and $counter longer by "[...]"); no carry = not fixed.
+prepare $counter@InCounter, $slot@InSlot
+private methode ReadIndex(_, temp, focus slot, counter){
+    // look ahead up to the closing bracket: only letters, digits, _ and . may stand in between
+    $temp@LookPos: $slot
+    $temp++
+    _: IO.Source[$temp]
+    loop (_ = UNDERSCORE or _ = POINT_SIGN or (_ >= ZERO_SIGN and _ <= NINE_SIGN) or (_ >= 65 and _ <= 90) or (_ >= 97 and _ <= 122)){
+        $temp++
+        _: IO.Source[$temp]
+    }
+    if (_ != SQUARE_BRACKET_R){
+        goto NotFixed
+    }
+
+    // [] and [_] are no fixed index
+    $temp: $slot +1
+    _: IO.Source[$temp]
+    if (_ = SQUARE_BRACKET_R){
+        goto NotFixed
+    }
+    if (_ = UNDERSCORE){
+        $temp++
+        _: IO.Source[$temp]
+        if (_ = SQUARE_BRACKET_R){
+            goto NotFixed
+        }
+    }
+
+    // take over [ ... ] (cut after 31 characters like in ReadWord): first everything up to the closing bracket
+    _: IO.Source[$slot]
+    loop (_ != SQUARE_BRACKET_R){
+        if ($counter < 31){
+            RC_Word[ $counter ]: _
+        }
+        $counter++
+        $slot++
+        _: IO.Source[$slot]
+    }
+
+    // then the closing bracket itself
+    if ($counter < 31){
+        RC_Word[ $counter ]: _
+    }
+    $counter++
+    $slot++
+
+    // close the word with the 0 byte (at the latest at position 31)
+    _: 0
+    $temp@End: $counter
+    if ($temp > 31){
+        $temp: 31
+    }
+    RC_Word[ $temp ]: _
+    set_carry
+    return
+
+    ->NotFixed
+        unset_carry
+}
+
+
+// Notes whether "place : $Reg" stands in front of the register (saving a register into $xmmN or a variable)
+// Entry: TokStart (position of the $), TokReg, TokEnd. Result: an entry in RC_SaveReg / RC_SaveLoc
+private methode SaveCheck(_, base, temp, work, index, counter, slot, value, admin){
+    // 1. in front of the register must stand a single ':' (blanks in between are allowed)
+    $slot@Pos: RegCheckPri32.TokStart
+    if ($slot = 0){
+        return
+    }
+    $slot--
+    prepare $slot call BackBlank(_, focus slot)
+    _: IO.Source[$slot]
+    if (_ != DOUBLE_DOT or $slot = 0){
+        return
+    }
+    $slot--
+    prepare $slot call BackBlank(_, focus slot)
+
+    // 2. the place ends with a word character (not +: <<: ...) or with a ']' of a fixed index
+    _: IO.Source[$slot]
+    if (_ = SQUARE_BRACKET_R){
+        // Name[index]: back to the '[' (only letters, digits, _ and . may stand in the index) ...
+        if ($slot = 0){
+            return
+        }
+        $slot--
+        _: IO.Source[$slot]
+        loop (_ = UNDERSCORE or _ = POINT_SIGN or (_ >= ZERO_SIGN and _ <= NINE_SIGN) or (_ >= 65 and _ <= 90) or (_ >= 97 and _ <= 122)){
+            if ($slot = 0){
+                return
+            }
+            $slot--
+            _: IO.Source[$slot]
+        }
+        if (_ != SQUARE_BRACKET_L){
+            return
+        }
+
+        // ... then on with the name in front of it
+        if ($slot = 0){
+            return
+        }
+        $slot--
+        _: IO.Source[$slot]
+    }
+    if (_ = UNDERSCORE or (_ >= ZERO_SIGN and _ <= NINE_SIGN) or (_ >= 65 and _ <= 90) or (_ >= 97 and _ <= 122)){
+        goto WordEnd
+    }
+    return
+
+    // 3. back to the start of the word (letters, digits, _ and .)
+    ->WordEnd
+        $index@WordStart: $slot
+        loop ($index != 0){
+            $temp@Before: $index -1
+            _: IO.Source[$temp]
+            if (_ = POINT_SIGN or _ = UNDERSCORE or (_ >= ZERO_SIGN and _ <= NINE_SIGN) or (_ >= 65 and _ <= 90) or (_ >= 97 and _ <= 122)){
+                $index--
+            } else{
+                goto WordStart
+            }
+        }
+
+    // 4. in front of the word may stand a '$' (register as place), but no other word character, ']' ...
+    ->WordStart
+        $work@HasDollar: 0                          // 1 = a $ stands in front of the word
+        if ($index != 0){
+            $temp: $index -1
+            _: IO.Source[$temp]
+            if (_ = DOLLAR_SIGN){
+                $work: 1
+                if ($temp != 0){
+                    $temp--
+                    _: IO.Source[$temp]
+                    if (_ = POINT_SIGN or _ = SQUARE_BRACKET_R or _ = DOLLAR_SIGN or _ = UNDERSCORE or (_ >= ZERO_SIGN and _ <= NINE_SIGN) or (_ >= 65 and _ <= 90) or (_ >= 97 and _ <= 122)){
+                        return
+                    }
+                }
+            } else{
+                if (_ = SQUARE_BRACKET_R){
+                    return
+                }
+            }
+        }
+
+    // 5. read the place: a variable (with a fixed index) or a register
+    $slot: $index
+    prepare $slot, $counter: 1 call ReadWord(_, temp, focus slot, focus counter)
+    if ($counter = 0){
+        return
+    }
+    if ($work = 1){
+        goto IsRegister
+    }
+
+    // variable: the name must not start with a digit
+    _: RC_Word[0]
+    if (_ >= ZERO_SIGN and _ <= NINE_SIGN){
+        return
+    }
+
+    // Name[fixed index] is a place like a variable; Name[$Reg] is not
+    _: IO.Source[$slot]
+    if (_ = SQUARE_BRACKET_L){
+        prepare $counter, $slot call ReadIndex(_, temp, focus slot, counter)
+        if_flag not_carry{
+            return
+        }
+    }
+    call HashWord(_, focus temp, counter)
+    $value@Place: $temp
+    goto Record
+
+    // $xmmN as place
+    ->IsRegister
+        // read again without dots, so that "Reg.x" does not count as a register
+        $slot: $index
+        prepare $slot, $counter: 0 call ReadWord(_, temp, focus slot, focus counter)
+        _: RC_Word[0]
+        if (_ != 120){                              // x
+            return
+        }
+        prepare $counter call RegLookup(_, base, temp, work, counter, focus value, admin)
+        if_flag not_carry{
+            return
+        }
+
+        // only xmm registers (not the saved register itself) can be a place
+        if ($value < 9 or $value = RegCheckPri16.TokReg){
+            return
+        }
+        $value +: 1000                              // registers get numbers from 1000 on, variables use the hash
+
+    // 6. the saved register must not be followed by an operation
+    ->Record
+        $slot: RegCheckPri32.TokEnd
+        prepare $slot call SkipBlank(_, temp, focus slot)
+        if (_ = PLUS_SIGN or _ = MINUS_SIGN or _ = STAR_SIGN or _ = SLASH_SIGN or _ = PERCENT_SIGN or _ = LESS_SIGN or _ = GREATER_SIGN){
+            return
+        }
+
+        // store the pair (register, place)
+        $index@SaveNr: RegCheckPri16.SaveCount
+        if ($index = RC_SAVE_MAX){
+            return
+        }
+        _: RegCheckPri16.TokReg
+        RC_SaveReg[ $index ]: _
+        RC_SaveLoc[ $index ]: $value
+        RegCheckPri16.SaveCount++
+}
+
+
+// Was the register $temp saved to the place $value before?  Carry = yes
+prepare $temp@Reg, $value@Place
+private methode SaveFound(_, counter, keep temp, keep value){
+    $counter@SaveNr: 0
+    loop ($counter < RegCheckPri16.SaveCount){
+        _: RC_SaveReg[ $counter ]
+        if (_ = $temp){
+            _: RC_SaveLoc[ $counter ]
+            if (_ = $value){
+                set_carry
+                return
+            }
+        }
+        $counter++
+    }
+    unset_carry
+}
+
+
+// A register token was found (TokStart / TokEnd / TokReg): read, write or write back?
+// $slot is kept (it is saved and written back)
+prepare $slot@SaveSlot
+private methode Event(_, base, temp, work, index, counter, keep slot, value, unit, admin){
+    RegCheckPri32.SaveSlot: $slot
+
+    // recognize saving: "place : $Reg" (only for $ registers)
+    $slot: RegCheckPri32.TokStart
+    _: IO.Source[$slot]
+    if (_ = DOLLAR_SIGN){
+        call SaveCheck(_, base, temp, work, index, counter, slot, value, admin)
+    }
+
+    // place of this register in the tables of the methode
+    $work@TableIdx: RegCheckPub16.BodyMethode
+    $work <<: 5
+    $work +: RegCheckPri16.TokReg
+    $unit@Assign: 0                                 // 1 = assignment ':' (writing back is possible)
+
+    // what follows the register decides: read or write?
+    $slot: RegCheckPri32.TokEnd
+    prepare $slot call SkipBlank(_, temp, focus slot)
+
+    // ':' but not '::' is an assignment
+    if (_ = DOUBLE_DOT){
+        $temp@NextPos: $slot +1
+        _: IO.Source[$temp]
+        if (_ = DOUBLE_DOT){
+            goto IsRead
+        }
+        $unit: 1
+        goto IsWrite
+    }
+
+    // ++  or  +:
+    if (_ = PLUS_SIGN){
+        $temp: $slot +1
+        _: IO.Source[$temp]
+        if (_ = PLUS_SIGN or _ = DOUBLE_DOT){
+            goto IsWrite
+        }
+        goto IsRead
+    }
+
+    // --  or  -:
+    if (_ = MINUS_SIGN){
+        $temp: $slot +1
+        _: IO.Source[$temp]
+        if (_ = MINUS_SIGN or _ = DOUBLE_DOT){
+            goto IsWrite
+        }
+        goto IsRead
+    }
+
+    // *:  /:  %:
+    if (_ = STAR_SIGN or _ = SLASH_SIGN or _ = PERCENT_SIGN){
+        $temp: $slot +1
+        _: IO.Source[$temp]
+        if (_ = DOUBLE_DOT){
+            goto IsWrite
+        }
+        goto IsRead
+    }
+
+    // <<:  >>:
+    if (_ = LESS_SIGN or _ = GREATER_SIGN){
+        $temp: $slot +1
+        _: IO.Source[$temp]
+        if (_ = LESS_SIGN or _ = GREATER_SIGN){
+            $temp++
+            _: IO.Source[$temp]
+            if (_ = DOUBLE_DOT){
+                goto IsWrite
+            }
+        }
+    }
+
+    // everything else ('[' and the rest) only reads the register
+    ->IsRead
+        RC_Read[ $work ]: 1
+        goto Done
+
+    ->IsWrite
+        // only "Reg : source" can write back a saved copy
+        if ($unit = 0){
+            goto RealWrite
+        }
+        $slot: RegCheckPri32.TokEnd
+        prepare $slot call SkipBlank(_, temp, focus slot)      // on the ':'
+        $slot++
+        prepare $slot call SkipBlank(_, temp, focus slot)      // the source
+        _: IO.Source[$slot]
+
+        if (_ = DOLLAR_SIGN){
+            // the source is a register: the place is its number (+ 1000)
+            $slot++
+            prepare $slot, $counter: 0 call ReadWord(_, temp, focus slot, focus counter)
+            if ($counter = 0){
+                goto RealWrite
+            }
+            $unit@SourceEnd: $slot
+            prepare $counter call RegLookup(_, base, temp, work, counter, focus value, admin)
+            if_flag not_carry{
+                goto RealWrite
+            }
+            $value +: 1000
+        } else{
+            // the source is a name (a letter or _); a digit or another character is no saved copy
+            if (_ != UNDERSCORE and (_ < 65 or (_ > 90 and _ < 97) or _ > 122)){
+                goto RealWrite
+            }
+            prepare $slot, $counter: 1 call ReadWord(_, temp, focus slot, focus counter)
+            $unit: $slot
+
+            // Name[fixed index] is a saved place like a variable; Name[$Reg] is not
+            _: IO.Source[$slot]
+            if (_ = SQUARE_BRACKET_L){
+                prepare $counter, $slot call ReadIndex(_, temp, focus slot, counter)
+                if_flag not_carry{
+                    goto RealWrite
+                }
+                $unit: $slot
+            }
+            call HashWord(_, focus temp, counter)
+            $value@Place: $temp
+        }
+
+        // no operation may follow the source
+        $slot: $unit
+        prepare $slot call SkipBlank(_, temp, focus slot)
+        if (_ = PLUS_SIGN or _ = MINUS_SIGN or _ = STAR_SIGN or _ = SLASH_SIGN or _ = PERCENT_SIGN or _ = LESS_SIGN or _ = GREATER_SIGN){
+            goto RealWrite
+        }
+
+        // was this register saved to this place before?
+        prepare $temp: RegCheckPri16.TokReg, $value call SaveFound(_, counter, keep temp, keep value)
+        if_flag not_carry{
+            goto RealWrite
+        }
+
+        // writing back: counts as reading; notes "the last write access was a write back"
+        $work: RegCheckPub16.BodyMethode
+        $work <<: 5
+        $work +: RegCheckPri16.TokReg
+        RC_Read[ $work ]: 1
+        $temp: RegCheckPri16.TokReg
+        RC_AnyRestore[ $temp ]: 1
+        RC_LastRestore[ $temp ]: 1
+        goto Done
+
+    // a real write: the register is changed
+    ->RealWrite
+        $work: RegCheckPub16.BodyMethode
+        $work <<: 5
+        $work +: RegCheckPri16.TokReg
+        RC_Write[ $work ]: 1
+        $temp: RegCheckPri16.TokReg
+        RC_LastRestore[ $temp ]: 0
+
+    ->Done
+        $slot: RegCheckPri32.SaveSlot
+}
+
+
+// Scans the text BodyStart .. BodyEnd of the methode BodyMethode
+public methode ScanBody(_, base, temp, work, index, counter, slot, value, unit, admin){
+    // methods beyond the tables are not scanned
+    _: RegCheckPub16.BodyMethode
+    if (_ >= METH_MAX){
+        return
+    }
+    RegCheckPri16.SaveCount: 0
+
+    // forget the write back marks of the last methode
+    $counter@Reg: 0
+    loop ($counter < 32){
+        RC_AnyRestore[ $counter ]: 0
+        RC_LastRestore[ $counter ]: 0
+        $counter++
+    }
+
+    // one character after the other
+    $slot@SourcePos: RegCheckPub32.BodyStart
+    loop ($slot < RegCheckPub32.BodyEnd){
+        _: IO.Source[$slot]
+        if (_ = 0){
+            goto Finish                             // end of the text
+        }
+
+        // $name : a register?
+        if (_ = DOLLAR_SIGN){
+            RegCheckPri32.TokStart: $slot
+            $slot++
+            prepare $slot, $counter: 0 call ReadWord(_, temp, focus slot, focus counter)
+            if ($counter != 0){
+                RegCheckPri32.TokEnd: $slot
+                prepare $counter call RegLookup(_, base, temp, work, counter, focus value, admin)
+                if_flag carry{
+                    RegCheckPri16.TokReg: $value
+                    prepare $slot call Event(_, base, temp, work, index, counter, keep slot, value, unit, admin)
+                }
+            }
+            goto NextChar
+        }
+
+        // '/' : a comment is skipped, a single slash is a normal character
+        if (_ = SLASH_SIGN){
+            prepare $slot call SkipComment(_, temp, work, focus slot)
+            if_flag not_carry{
+                $slot++
+            }
+            goto NextChar
+        }
+
+        // a text in quotation marks is skipped
+        if (_ = QUAOTATION_MARKS){
+            $slot++
+            _: IO.Source[$slot]
+            loop (_ != 0 and _ != QUAOTATION_MARKS){
+                $slot++
+                _: IO.Source[$slot]
+            }
+            if (_ != 0){
+                $slot++                             // behind the closing quotation mark
+            }
+            goto NextChar
+        }
+
+        // any other character that cannot start a word: step over it
+        if (_ != UNDERSCORE and (_ < ZERO_SIGN or (_ > NINE_SIGN and _ < 65) or (_ > 90 and _ < 97) or _ > 122)){
+            $slot++
+            goto NextChar
+        }
+
+        // a word: _ (rax), call, inline or any name
+        $index@WordStart: $slot
+        prepare $slot, $counter: 0 call ReadWord(_, temp, focus slot, focus counter)
+
+        // a word behind a point belongs to a name (Module.call)
+        if ($index != 0){
+            $temp: $index -1
+            _: IO.Source[$temp]
+            if (_ = POINT_SIGN){
+                goto NextChar
+            }
+        }
+
+        // asm: the text of the line is free, this check does not see the registers in it
+        if ($counter = 3){
+            $pBase: RC_Word
+            $pTemp: "asm"
+            prepare $base, $temp, $work: 3 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+            if_flag carry{
+                $work: RegCheckPub16.BodyMethode
+                RC_HasAsm[ $work ]: true
+            }
+            goto NextChar
+        }
+
+        // call / inline: the target and its (list) are skipped, the registers of the list do not count
+        if ($counter = 4){
+            $pBase: RC_Word
+            $pTemp: "call"
+            prepare $base, $temp, $work: 4 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+            if_flag carry{
+                prepare $slot call SkipCall(_, focus slot)
+            }
+            goto NextChar
+        }
+        if ($counter = 6){
+            $pBase: RC_Word
+            $pTemp: "inline"
+            prepare $base, $temp, $work: 6 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+            if_flag carry{
+                prepare $slot call SkipCall(_, focus slot)
+            }
+            goto NextChar
+        }
+
+        // power_start sets $unit (r9) to 0 or 1: counts as a write to unit
+        if ($counter = 11){
+            $pBase: RC_Word
+            $pTemp: "power_start"
+            prepare $base, $temp, $work: 11 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+            if_flag carry{
+                $work: RegCheckPub16.BodyMethode
+                $work <<: 5
+                $work +: 8
+                RC_Write[ $work ]: 1
+            }
+        }
+
+        // power: $reg ( ... ){ sets the unit register $reg (0 or 1) like power_start $unit: counts as a write
+        if ($counter = 5){
+            $pBase: RC_Word
+            $pTemp: "power"
+            prepare $base, $temp, $work: 5 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+            goto_flag not_carry NextChar
+            _: IO.Source[$slot]
+            if (_ != DOUBLE_DOT){
+                goto NextChar
+            }
+            $slot++
+            prepare $slot call SkipBlank(_, temp, focus slot)
+            if (_ != DOLLAR_SIGN){
+                goto NextChar
+            }
+            $slot++
+            prepare $slot, $counter: 0 call ReadWord(_, temp, focus slot, focus counter)
+            prepare $counter call RegLookup(_, base, temp, work, counter, focus value, admin)
+            goto_flag not_carry NextChar
+            $work: RegCheckPub16.BodyMethode
+            $work <<: 5
+            $work +: $value
+            RC_Write[ $work ]: 1
+            goto NextChar
+        }
+
+        // ('_' (rax) and all other words are volatile: they are not counted and not checked)
+        ->NextChar
+    }
+
+    // saved + written back (the last write access is a write back): keep instead of changed
+    ->Finish
+        $counter: 0
+        loop ($counter < RC_REGS){
+            _: RC_AnyRestore[ $counter ]
+            if (_ != 0){
+                _: RC_LastRestore[ $counter ]
+                if (_ != 0){
+                    $work: RegCheckPub16.BodyMethode
+                    $work <<: 5
+                    $work +: $counter
+                    RC_Write[ $work ]: 0
+                    RC_Pres[ $work ]: 1
+                }
+            }
+            $counter++
+        }
+
+    // the scan of this methode is done
+    $work: RegCheckPub16.BodyMethode
+    RC_Scanned[ $work ]: true
+    _: RegCheckPub16.BodyLine
+    RC_Line[ $work ]: _
+}
+
+
+
+// ══════════════════════════════════════════════════════════════════════
+// power: $unit (...){ }: read the register list -> PW_Mask (registers that go to the sibling)
+// $slot stands on '(' and afterwards behind ')'. Bit layout like power_start:
+//   _ = 0, base..value = 1..7, xmm2..xmm15 = 9..22, item = 25, admin = 26, peta = 28
+// unit never belongs in the mask (every unit has its own). Carry = ok, no carry = unknown register
+// ══════════════════════════════════════════════════════════════════════
+
+// Bit mask 1 << n (n in $counter) -> $work. The counter is counted down to 0.
+prepare $counter@Shift
+private methode BitOf(focus work, counter){
+    $work@Bit: 1
+    loop ($counter != 0){
+        $work <<: 1
+        $counter--
+    }
+}
+
+
+// Reads a decimal number (no sign, at most 9 digits). Carry = ok, $value = the number
+prepare $slot@PI_Slot
+private methode PL_Int(_, temp, work, counter, focus slot, focus value){
+    $value@Number: 0
+    $counter@Digits: 0
+
+    _: IO.Source[$slot]
+    loop (_ >= ZERO_SIGN and _ <= NINE_SIGN){
+        $work: _
+        $work -: ZERO_SIGN
+        $value *: 10
+        $value +: $work
+        $counter++
+        $slot++
+
+        // more than 9 digits: too long
+        if ($counter > 9){
+            unset_carry
+            return
+        }
+        _: IO.Source[$slot]
+    }
+
+    // at least one digit is needed
+    if ($counter = 0){
+        unset_carry
+    } else{
+        set_carry
+    }
+}
+
+prepare $slot@PL_Slot
+public methode PowerList(_, base, temp, work, index, counter, focus slot, value, unit, admin){
+    RegCheckPub32.PW_Mask: 0
+    RegCheckPub32.PW_ListRC: 0
+    RegCheckPub32.PW_PipeN: 0
+    $slot++                                         // behind the '('
+
+    // one entry after the other, up to the closing bracket
+    _: IO.Source[$slot]
+    loop (_ != ROUND_BRACKET_R){
+        // the list is not closed
+        if (_ = 0){
+            goto Fail
+        }
+
+        // blanks, commas and '_' (rax) are skipped
+        if (_ <= SPACE_SIGN or _ = COMMA_SIGN or _ = UNDERSCORE){
+            $slot++
+            goto NextEntry
+        }
+
+        // an optional $ in front of the name
+        if (_ = DOLLAR_SIGN){
+            $slot++
+        }
+        prepare $slot, $counter: 0 call ReadWord(_, temp, focus slot, focus counter)
+        if ($counter = 0){
+            goto Fail
+        }
+        prepare $counter call RegLookup(_, base, temp, work, counter, focus value, admin)
+        if_flag not_carry{
+            goto Fail
+        }
+
+        // the unit register must not stand in the list, r9 is not the unit register and cannot go to the sibling
+        $work: RegCheckPub32.PW_UnitIdx
+        if ($value = $work){
+            goto FailUnit
+        }
+        if ($value = 8){
+            goto FailR9
+        }
+
+        // remember the register number for the check "used in the block, but not listed" (bit = RC number)
+        prepare $counter: $value call BitOf(focus work, counter)
+        $counter: RegCheckPub32.PW_ListRC
+        $counter |: $work
+        RegCheckPub32.PW_ListRC: $counter
+
+        // optional: = A | B  (start value per unit)
+        $index@RegNr: $value
+        prepare $slot call SkipBlank(_, temp, focus slot)
+        if (_ = EQUAL_SIGN){
+            // A: the start value of unit 0
+            $slot++
+            prepare $slot call SkipBlank(_, temp, focus slot)
+            prepare $slot call PL_Int(_, temp, work, counter, focus slot, focus value)
+            if_flag not_carry{
+                goto FailPipe
+            }
+            $work: RegCheckPub32.PW_PipeN
+            if ($work >= 4){
+                goto FailPipeMany
+            }
+            PW_PipeA[ $work ]: $value
+
+            // the separator |
+            prepare $slot call SkipBlank(_, temp, focus slot)
+            if (_ != PIPE_SIGN){
+                goto FailPipe
+            }
+
+            // B: the start value of unit 1
+            $slot++
+            prepare $slot call SkipBlank(_, temp, focus slot)
+            prepare $slot call PL_Int(_, temp, work, counter, focus slot, focus value)
+            if_flag not_carry{
+                goto FailPipe
+            }
+            $work: RegCheckPub32.PW_PipeN
+            PW_PipeB[ $work ]: $value
+            $value: $index
+            PW_PipeR[ $work ]: $value
+            $work++
+            RegCheckPub32.PW_PipeN: $work
+        }
+
+        // the bit of the register in the mask: item 23 -> 25, admin 24 -> 26, peta 25 -> 28
+        $value: $index
+        if ($value >= 23){
+            $value +: 2
+            if ($value = 27){
+                $value: 28
+            }
+        }
+        prepare $counter: $value call BitOf(focus work, counter)
+        $value: RegCheckPub32.PW_Mask
+        $value |: $work
+        RegCheckPub32.PW_Mask: $value
+
+        ->NextEntry
+        _: IO.Source[$slot]
+    }
+
+    // behind the ')'
+    $slot++
+    set_carry
+    return
+
+    ->Fail
+        RegCheckPub32.PW_Err: 1
+        unset_carry
+        return
+
+    // '= A | B' is wrong: two numbers with a | in between, one per unit
+    ->FailPipe
+        RegCheckPub32.PW_Err: 5
+        unset_carry
+        return
+
+    ->FailPipeMany
+        RegCheckPub32.PW_Err: 6
+        unset_carry
+        return
+
+    // the unit register stands in the list
+    ->FailUnit
+        RegCheckPub32.PW_Err: 2
+        unset_carry
+        return
+
+    // r9 is not the unit register and cannot go to the sibling
+    ->FailR9
+        RegCheckPub32.PW_Err: 3
+        unset_carry
+}
+
+// power: $reg ( ... ): reads the unit register. $slot stands behind "power:", afterwards on '('.
+// Carry = ok, RegCheckPub32.PW_UnitIdx = register number. No carry: PW_Err 1 = '$name' missing or unknown, 4 = register not allowed
+prepare $slot@PU_Slot
+public methode PowerUnit(_, base, temp, work, index, counter, focus slot, value, unit, admin){
+    RegCheckPub32.PW_Err: 1
+    prepare $slot call SkipBlank(_, temp, focus slot)
+    if (_ != DOLLAR_SIGN){
+        goto Fail
+    }
+    $slot++
+    prepare $slot, $counter: 0 call ReadWord(_, temp, focus slot, focus counter)
+    if ($counter = 0){
+        goto Fail
+    }
+    prepare $counter call RegLookup(_, base, temp, work, counter, focus value, admin)
+    if_flag not_carry{
+        goto Fail
+    }
+
+    // allowed as unit register: base .. unit (1..8) and item, admin, peta (23..25)
+    RegCheckPub32.PW_Err: 4
+    if ($value = 0 or ($value > 8 and $value < 23) or $value > 25){
+        goto Fail
+    }
+
+    // the list in round brackets must follow
+    RegCheckPub32.PW_UnitIdx: $value
+    prepare $slot call SkipBlank(_, temp, focus slot)
+    RegCheckPub32.PW_Err: 1
+    if (_ != ROUND_BRACKET_L){
+        goto Fail
+    }
+    set_carry
+    return
+
+    ->Fail
+        unset_carry
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// power region: which registers does the region need from outside? (Iron-80)
+// The text between power_start and power_end is read in source order.
+//   read first                                     = input (is handed over to the sibling)
+//   written first, before every branch             = not handed over (poison value in the solo branch)
+//   written first, behind label/goto/if/loop/{     = handed over (the way there is open)
+//   call/inline with a list: every register of the list counts as read
+//   call/inline with an empty or silent list, asm, call_flag: everything is handed over
+// ══════════════════════════════════════════════════════════════════════
+
+// A register token in the region (TokStart / TokEnd / TokReg): only the first event of a register counts
+prepare $slot@PW_SaveSlot
+private methode PW_Event(_, base, temp, work, index, counter, keep slot, value, unit, admin){
+    RegCheckPri32.PW_SaveSlot: $slot
+    $work@Reg: RegCheckPri16.TokReg
+    _: PW_State[ $work ]
+    if (_ != 0){
+        goto Done                                   // this register already had its first event
+    }
+
+    // what follows the register? Everything but ':' (also ++, +:, <<: ... and '[') reads first
+    $slot: RegCheckPri32.TokEnd
+    prepare $slot call SkipBlank(_, temp, focus slot)
+    if (_ != DOUBLE_DOT){
+        goto IsRead
+    }
+
+    // ':' but not '::'
+    $temp@NextPos: $slot +1
+    _: IO.Source[$temp]
+    if (_ = DOUBLE_DOT){
+        goto IsRead
+    }
+
+    // assignment: does the same register stand on the right side again (up to the end of the line)? Then it reads first.
+    $slot: $temp
+    _: IO.Source[$slot]
+    loop (_ != 0 and _ != NEWLINE){
+        if (_ = DOLLAR_SIGN){
+            $slot++
+            prepare $slot, $counter: 0 call ReadWord(_, temp, focus slot, focus counter)
+            if ($counter != 0){
+                prepare $counter call RegLookup(_, base, temp, work, counter, focus value, admin)
+                if_flag carry{
+                    if ($value = RegCheckPri16.TokReg){
+                        goto IsRead
+                    }
+                }
+            }
+        } else{
+            // rax: every _ on the right counts (careful)
+            if (_ = UNDERSCORE){
+                $work: RegCheckPri16.TokReg
+                if ($work = 0){
+                    goto IsRead
+                }
+            }
+            $slot++
+        }
+        _: IO.Source[$slot]
+    }
+
+    // first access is a write (only in a straight line, after a branch it is read to be safe)
+    _: RegCheckPri8.PW_Straight
+    if (_ != 0){
+        $work: RegCheckPri16.TokReg
+        PW_State[ $work ]: 2
+        goto Done
+    }
+
+    ->IsRead
+        $work: RegCheckPri16.TokReg
+        PW_State[ $work ]: 1
+
+    ->Done
+        $slot: RegCheckPri32.PW_SaveSlot
+}
+
+
+// Behind call / inline ($slot behind the word): skip the target, read the list.
+// Every register of the list counts as read. No list, empty list or (=): PW_Full.
+prepare $slot@SourcePos
+private methode PW_Call(_, base, temp, work, index, counter, focus slot, value, unit, admin){
+    RegCheckPri16.PW_Listed: 0
+    prepare $slot call SkipTarget(_, focus slot)
+
+    // the list: read up to ')'
+    if (_ = ROUND_BRACKET_L){
+        $slot++
+        _: IO.Source[$slot]
+        loop (_ != ROUND_BRACKET_R){
+            if (_ = 0){
+                goto NoList                         // the list is not closed
+            }
+
+            // a word: a register name (or the single '_' for rax)
+            if (_ = UNDERSCORE or (_ >= ZERO_SIGN and _ <= NINE_SIGN) or (_ >= 65 and _ <= 90) or (_ >= 97 and _ <= 122)){
+                prepare $slot, $counter: 0 call ReadWord(_, temp, focus slot, focus counter)
+                if ($counter = 1){
+                    // a word with one character can only be '_'
+                    $value: 0
+                    _: RC_Word[0]
+                    if (_ != UNDERSCORE){
+                        goto NextItem
+                    }
+                } else{
+                    prepare $counter call RegLookup(_, base, temp, work, counter, focus value, admin)
+                    if_flag not_carry{
+                        goto NextItem
+                    }
+                }
+
+                // a register of the list: it counts as read (if it has no state yet)
+                RegCheckPri16.PW_Listed++
+                $work@Reg: $value
+                _: PW_State[ $work ]
+                if (_ = 0){
+                    PW_State[ $work ]: 1
+                }
+            } else{
+                $slot++
+            }
+
+            ->NextItem
+            _: IO.Source[$slot]
+        }
+
+        // behind the ')': an empty list is the same as no list
+        $slot++
+        _: RegCheckPri16.PW_Listed
+        if (_ != 0){
+            return
+        }
+    }
+
+    // no list, empty list or (=): everything goes to the sibling
+    ->NoList
+        RegCheckPri8.PW_Full: 1
+}
+
+
+// Scans PW_Start .. PW_End. Result: PW_Mask and PW_Poison
+prepare $slot@PW_OuterSlot
+public methode PowerScan(_, base, temp, work, index, counter, slot, value, unit, admin){
+    RegCheckPri32.PW_OuterSlot: $slot
+    RegCheckPub32.PW_Mask: 0
+    RegCheckPub32.PW_Poison: 0
+    RegCheckPri8.PW_Full: 0
+    RegCheckPri8.PW_Straight: 1
+
+    // without forced register lists the call lists cannot be trusted: everything is handed over
+    if (Data.Modus.isRegFree){
+        RegCheckPri8.PW_Full: 1
+    }
+
+    // forget the states of the last region
+    $counter@Reg: 0
+    loop ($counter < 32){
+        PW_State[ $counter ]: 0
+        $counter++
+    }
+
+    // one character after the other
+    $slot@SourcePos: RegCheckPub32.PW_Start
+    loop ($slot < RegCheckPub32.PW_End){
+        _: IO.Source[$slot]
+        if (_ = 0){
+            goto Finish                             // end of the text
+        }
+
+        // $name : a register?
+        if (_ = DOLLAR_SIGN){
+            RegCheckPri32.TokStart: $slot
+            $slot++
+            prepare $slot, $counter: 0 call ReadWord(_, temp, focus slot, focus counter)
+            if ($counter != 0){
+                RegCheckPri32.TokEnd: $slot
+                prepare $counter call RegLookup(_, base, temp, work, counter, focus value, admin)
+                if_flag carry{
+                    RegCheckPri16.TokReg: $value
+                    prepare $slot call PW_Event(_, base, temp, work, index, counter, keep slot, value, unit, admin)
+                }
+            }
+            goto NextChar
+        }
+
+        // '/' : a comment is skipped, a single slash is a normal character
+        if (_ = SLASH_SIGN){
+            prepare $slot call SkipComment(_, temp, work, focus slot)
+            if_flag not_carry{
+                $slot++
+            }
+            goto NextChar
+        }
+
+        // a text in quotation marks is skipped
+        if (_ = QUAOTATION_MARKS){
+            $slot++
+            _: IO.Source[$slot]
+            loop (_ != 0 and _ != QUAOTATION_MARKS){
+                $slot++
+                _: IO.Source[$slot]
+            }
+            if (_ != 0){
+                $slot++                             // behind the closing quotation mark
+            }
+            goto NextChar
+        }
+
+        // a character in single quotes is skipped (it ends at the line break at the latest)
+        if (_ = SINGLE_QUOTE){
+            $slot++
+            _: IO.Source[$slot]
+            loop (_ != 0 and _ != NEWLINE and _ != SINGLE_QUOTE){
+                $slot++
+                _: IO.Source[$slot]
+            }
+            if (_ = SINGLE_QUOTE){
+                $slot++
+            }
+            goto NextChar
+        }
+
+        // "->" is a label: the code behind it can be reached from other places
+        if (_ = MINUS_SIGN){
+            $temp: $slot +1
+            _: IO.Source[$temp]
+            if (_ = GREATER_SIGN){
+                RegCheckPri8.PW_Straight: 0
+                $slot +: 2
+            } else{
+                $slot++
+            }
+            goto NextChar
+        }
+
+        // a block bracket opens or closes a branch
+        if (_ = CURLY_BRACKET_L or _ = CURLY_BRACKET_R){
+            RegCheckPri8.PW_Straight: 0
+            $slot++
+            goto NextChar
+        }
+
+        // any other character that cannot start a word: step over it
+        if (_ != UNDERSCORE and (_ < ZERO_SIGN or (_ > NINE_SIGN and _ < 65) or (_ > 90 and _ < 97) or _ > 122)){
+            $slot++
+            goto NextChar
+        }
+
+        // a word: _ (rax), call, inline, asm, branches, otherwise any name
+        $index@WordStart: $slot
+        prepare $slot, $counter: 0 call ReadWord(_, temp, focus slot, focus counter)
+
+        // a word behind a point belongs to a name (Module.Name)
+        if ($index != 0){
+            $temp: $index -1
+            _: IO.Source[$temp]
+            if (_ = POINT_SIGN){
+                goto NextChar
+            }
+        }
+
+        // asm: the content is unknown
+        $pBase: RC_Word
+        $pTemp: "asm"
+        prepare $base, $temp, $work: 3 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            RegCheckPri8.PW_Full: 1
+        }
+
+        // call_flag: the target stands behind the flag, the list cannot be read
+        $pTemp: "call_"
+        prepare $base, $temp, $work: 5 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            RegCheckPri8.PW_Full: 1
+            RegCheckPri8.PW_Straight: 0
+        }
+
+        // branches: goto goto_true goto_false goto_flag jump if if_flag else loop return end exit
+        $value@Branch: 0
+        loop ($value < 8){
+            $work: $value << 3
+            $pTemp: PW_BranchWord[ $work ]
+            $work: PW_BranchLen[ $value ]
+            prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+            if_flag carry{
+                RegCheckPri8.PW_Straight: 0
+                goto NextChar
+            }
+            $value++
+        }
+
+        // call / inline with a list
+        $value@IsCall: 0
+        if ($counter = 4){
+            $pBase: RC_Word
+            $pTemp: "call"
+            prepare $base, $temp, $work: 4 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+            if_flag carry{ $value: 1 }
+        }
+        if ($counter = 6){
+            $pBase: RC_Word
+            $pTemp: "inline"
+            prepare $base, $temp, $work: 6 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+            if_flag carry{ $value: 1 }
+        }
+        if ($value != 0){
+            prepare $slot call PW_Call(_, base, temp, work, index, counter, focus slot, value, unit, admin)
+        } else{
+            // a word with one character: only '_' (rax) counts as a register
+            if ($counter = 1){
+                _: RC_Word[0]
+                if (_ = UNDERSCORE){
+                    RegCheckPri32.TokStart: $index
+                    RegCheckPri32.TokEnd: $slot
+                    RegCheckPri16.TokReg: 0
+                    prepare $slot call PW_Event(_, base, temp, work, index, counter, keep slot, value, unit, admin)
+                }
+            }
+        }
+
+        ->NextChar
+    }
+
+    // build the masks from the states (registers 0..22; unit = 8 never counts)
+    ->Finish
+        $work@Bit: 1
+        $counter: 0
+        loop ($counter < RC_REGS){
+            // unit and item / admin / peta (23 and up) are not part of the power mask
+            if ($counter != 8 and $counter < 23){
+                _: PW_State[ $counter ]
+                if (_ = 1){
+                    $value: RegCheckPub32.PW_Mask
+                    $value |: $work
+                    RegCheckPub32.PW_Mask: $value
+                }
+                if (_ = 2 and $counter <= 7){
+                    $value: RegCheckPub32.PW_Poison
+                    $value |: $work
+                    RegCheckPub32.PW_Poison: $value
+                }
+            }
+            $work <<: 1
+            $counter++
+        }
+
+    // power: block: every used register must stand in the list (except the unit register)
+    RegCheckPub32.PW_Bad: 0
+    _: RegCheckPub32.PW_Check
+    if (_ != 0){
+        // was the unit register used in the block? (for the warning "power shares nothing")
+        $value: RegCheckPub32.PW_UnitIdx
+        _: PW_State[ $value ]
+        RegCheckPub32.PW_UnitUsed: _
+
+        $counter: 1
+        $work@Bit: 2
+        loop ($counter < RC_REGS){
+            _: PW_State[ $counter ]
+            if (_ != 0){
+                $value: RegCheckPub32.PW_UnitIdx
+                if ($counter != $value){
+                    // used, but not in the list: bad
+                    $value: RegCheckPub32.PW_ListRC
+                    $value &: $work
+                    if ($value = 0){
+                        $value: RegCheckPub32.PW_Bad
+                        $value |: $work
+                        RegCheckPub32.PW_Bad: $value
+                    }
+                }
+            }
+            $work <<: 1
+            $counter++
+        }
+    }
+
+    // a region with asm, call_flag or without a readable list hands everything over
+    _: RegCheckPri8.PW_Full
+    if (_ != 0){
+        RegCheckPub32.PW_Mask: POWER_FULL
+        RegCheckPub32.PW_Poison: 0
+    }
+    $slot: RegCheckPri32.PW_OuterSlot
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// Evaluation after the Lexer
+// ══════════════════════════════════════════════════════════════════════
+
+
+// Table token ID -> register number + 1 (0 = no register)
+private methode InitTokBit(work, counter){
+    // '_' (rax) is volatile and not checked (register number 0 = no register); in lists it is only a note
+    RC_TokBit[ Token.ID.Rax ]: 0
+    RC_TokBit[ Token.ID.BaseRegister ]: 2
+    RC_TokBit[ Token.ID.pBaseRegister ]: 2
+    RC_TokBit[ Token.ID.TempRegister ]: 3
+    RC_TokBit[ Token.ID.pTempRegister ]: 3
+    RC_TokBit[ Token.ID.WorkRegister ]: 4
+    RC_TokBit[ Token.ID.pWorkRegister ]: 4
+    RC_TokBit[ Token.ID.IndexRegister ]: 5
+    RC_TokBit[ Token.ID.pIndexRegister ]: 5
+    RC_TokBit[ Token.ID.CounterRegister ]: 6
+    RC_TokBit[ Token.ID.pCounterRegister ]: 6
+    RC_TokBit[ Token.ID.SlotRegister ]: 7
+    RC_TokBit[ Token.ID.pSlotRegister ]: 7
+    RC_TokBit[ Token.ID.ValueRegister ]: 8
+    RC_TokBit[ Token.ID.pValueRegister ]: 8
+    RC_TokBit[ Token.ID.UnitRegister ]: 9
+    RC_TokBit[ Token.ID.ItemRegister ]: 24
+    RC_TokBit[ Token.ID.AdminRegister ]: 25
+    RC_TokBit[ Token.ID.PetaRegister ]: 26
+
+    // xmm2 .. xmm15 follow each other in the enum
+    $work@Token: Token.ID.XmmRegister2
+    $counter@Number: 10
+    loop ($counter < 24){
+        RC_TokBit[ $work ]: $counter
+        $work++
+        $counter++
+    }
+}
+
+
+// Take over the declared lists of all methods into RC_List
+private methode BuildLists(_, temp, work, index, counter, slot, value, unit){
+    $slot@Method: 0
+    loop ($slot < Data.DataPub16.MethodeIndex){
+        $temp@ListCount: Data.MethodeRegisterListCount[ $slot ]
+        if ($temp != 0){
+            RC_HasList[ $slot ]: 1
+            $index@ListStart: Data.MethodeRegisterListStart[ $slot ]
+            $counter@Entry: 0
+            loop ($counter < $temp){
+                $work@ListPos: $index + $counter
+                $value@Token: Data.MethodeRegisterListTokenID[ $work ]
+                $unit@Prop: Data.MethodeRegisterListProperty[ $work ]
+                $unit++                         // 1 bare, 2 keep, 3 focus
+                _: RC_TokBit[ $value ]
+                if (_ != 0){
+                    _--                         // register number
+                    $work@Cell: $slot << 5
+                    $work +: _
+                    RC_List[ $work ]: $unit
+                }
+                $counter++
+            }
+        }
+        $slot++
+    }
+}
+
+
+// Resolve call number $work of the caller $unit by its name and record the callee for the caller.
+// Error.Fatal, noreturn methods and core methods do not count.
+prepare $work@CallNo, $unit@Caller
+private methode AddCall(_, base, temp, work, counter, slot, value, keep unit, admin){
+    $temp: $work << 5
+    $pBase: Data.JumpTargetName_Pool[ $temp ]
+    $slot@ModuleID: Data.JumpModulID[ $work ]
+    prepare $slot
+    call Data.FindMethode(_, keep base, temp, work, focus counter, keep slot, value, keep unit, admin)
+    if_flag carry{
+        // $counter = the callee. A noreturn methode never returns
+        _: Data.MethodeIsNoReturn[ $counter ]
+        if (_ != 1){
+            // a core methode runs on the other core: its registers are none of the caller's business
+            _: Data.MethodeCoreID[ $counter ]
+            if (_ = 0){
+                // Error.Fatal never returns
+                $temp: $counter << 5
+                $pBase: Data.MethodeName_Pool[ $temp ]
+                $pTemp: "Fatal"
+                prepare $base, $temp, $work: 5 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+                if_flag carry{
+                    $temp: Data.MethodeIModulID[ $counter ]
+                    $temp <<: 5
+                    $pBase: Data.ImportModulName_Pool[ $temp ]
+                    $pTemp: "Error"
+                    prepare $base, $temp, $work: 5 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+                    if_flag carry{ return }
+                }
+
+                // record the call (the table is limited)
+                $work: RegCheckPri16.CallTotal
+                if ($work < RC_CALL_MAX){
+                    RC_CallTarget[ $work ]: $counter
+                    RegCheckPri16.CallTotal++
+                    _: RC_CallCount[ $unit ]
+                    _ +: 1
+                    RC_CallCount[ $unit ]: _
+                }
+            }
+        }
+    }
+}
+
+
+// Fetch the calls of every method from the stream and resolve them by name
+private methode BuildCalls(_, base, temp, work, index, counter, slot, value, unit, admin){
+    RegCheckPri16.CallTotal: 0
+    $unit@Caller: 0
+    loop ($unit < Data.DataPub16.MethodeIndex){
+        $work: RegCheckPri16.CallTotal
+        RC_CallStart[ $unit ]: $work
+        RC_CallCount[ $unit ]: 0
+        $temp: RC_Scanned[ $unit ]
+        if ($temp != 0){
+            // stream: skip the head of the methode (3 entries), then up to Methode_End
+            $index@StreamPos: Data.MethodeStreamID[ $unit ]
+            $index +: 3
+            loop ($index < Data.DataPub32.StreamIndex){
+                _: Data.StreamData[ $index ]
+                if (_ = Token.ID.Methode_End){ goto NextMeth }
+                if (_ = Token.ID.Call or _ = Token.ID.Inline){
+                    // number in the call table = the two entries behind the token
+                    $temp: $index + 1
+                    $work@CallNo: Data.StreamData[ $temp ]
+                    $temp++
+                    _: Data.StreamData[ $temp ]
+                    _ <<: 8
+                    $work +: _
+                    prepare $work, $unit
+                    call AddCall(_, base, temp, work, counter, slot, value, keep unit, admin)
+                }
+                $index +: 3
+            }
+        }
+
+        ->NextMeth
+        $unit++
+    }
+}
+
+
+// Apply the effect of the callee $base to every register of the caller $slot
+prepare $base@Callee, $slot@Caller
+private methode ApplyCall(_, keep base, temp, counter, keep slot, value){
+    $counter@Reg: 0
+    loop ($counter < RC_REGS){
+        // what the callee does with the register: 1 = reads, 2 = changes
+        $temp@CalleeCell: $base << 5
+        $temp +: $counter
+        $value@Effect: 0
+        _: RC_HasList[ $base ]
+        if (_ != 0){
+            // declared list: keep only reads, bare and focus may change
+            _: RC_List[ $temp ]
+            if (_ = 2){
+                $value: 1
+            } else{
+                if (_ != 0){ $value: 2 }
+            }
+        } else{
+            // no list: the effect with its own calls
+            _: RC_ReadT[ $temp ]
+            if (_ != 0){ $value: 1 }
+            _: RC_WriteT[ $temp ]
+            if (_ != 0){ $value: 2 }
+        }
+
+        $temp@CallerCell: $slot << 5
+        $temp +: $counter
+        if ($value = 1){
+            _: RC_ReadT[ $temp ]
+            if (_ = 0){
+                RC_ReadT[ $temp ]: 1
+                Chk.Changed: true
+            }
+        }
+        if ($value = 2){
+            // a saved and restored register is not changed for the caller
+            _: RC_Pres[ $temp ]
+            if (_ = 0){
+                _: RC_WriteT[ $temp ]
+                if (_ = 0){
+                    RC_WriteT[ $temp ]: 1
+                    Chk.Changed: true
+                }
+            }
+        }
+        $counter++
+    }
+}
+
+
+// Effect of the calls up to the fixed point: read / written with calls (RC_ReadT / RC_WriteT)
+private methode Propagate(_, base, temp, work, index, counter, slot, value, unit){
+    // start values = the direct values
+    $temp: Data.DataPub16.MethodeIndex
+    $temp <<: 5
+    $counter: 0
+    loop ($counter < $temp){
+        _: RC_Read[ $counter ]
+        RC_ReadT[ $counter ]: _
+        _: RC_Write[ $counter ]
+        RC_WriteT[ $counter ]: _
+        $counter++
+    }
+
+    $unit@Round: 0
+    ->Round->
+        Chk.Changed: false
+        $slot@Caller: 0
+        loop ($slot < Data.DataPub16.MethodeIndex){
+            $temp: RC_Scanned[ $slot ]
+            if ($temp != 0){
+                $work@CallCount: RC_CallCount[ $slot ]
+                $index@CallNo: 0
+                loop ($index < $work){
+                    $temp: RC_CallStart[ $slot ]
+                    $temp +: $index
+                    $base@Callee: RC_CallTarget[ $temp ]
+                    prepare $base, $slot
+                    call ApplyCall(_, keep base, temp, counter, keep slot, value)
+                    $index++
+                }
+            }
+            $slot++
+        }
+
+        // at most 60 rounds
+        $unit++
+        if ($unit < 60){
+            compare (Chk.Changed) goto_flag carry Round↑
+        }
+}
+
+
+// Write the name of the register $value (0..25)
+prepare $value@RegNo
+private methode PrintRegName(_, base, temp, work, keep value, item, admin){
+    prepare $work: $value call RegWord(_, work, focus temp)
+    prepare $base: $temp call Basic.Print(keep base, item, admin)
+}
+
+
+// Write all registers marked in RC_Out, separated by commas
+private methode PrintOut(_, base, temp, work, counter, value, item, admin){
+    $counter@Printed: 0
+    $value@RegNo: 0
+    loop ($value < RC_REGS){
+        _: RC_Out[ $value ]
+        if (_ != 0){
+            if ($counter != 0){
+                prepare $pBase: ", " call Basic.Print(keep base, item, admin)
+            }
+            $counter++
+            prepare $value
+            call PrintRegName(_, base, temp, work, keep value, item, admin)
+        }
+        $value++
+    }
+}
+
+
+// Mark in RC_Out the registers of category $unit (0 = A, 1 = B, 2 = C, 3 = D) of the method $slot.
+// $index returns how many were marked.
+prepare $slot@Method, $unit@Category
+private methode MarkCat(_, temp, work, focus index, counter, value, keep slot, keep unit){
+    $index@Marked: 0
+    $counter@Reg: 0
+    loop ($counter < RC_REGS){
+        $work@Cell: $slot << 5
+        $work +: $counter
+        $temp@Reads: RC_ReadT[ $work ]
+        $value@Writes: RC_WriteT[ $work ]
+        _@ListEntry: RC_List[ $work ]           // 0 not listed, 1 bare, 2 keep, 3 focus
+        RC_Out[ $counter ]: 0
+
+        // does the register belong to the category?
+        $work@Hit: 0
+        if ($unit = 0){                         // A: used, but not listed
+            if (_ = 0){
+                if ($temp != 0 or $value != 0){ $work: 1 }
+            }
+        }
+        if ($unit = 1){                         // B: keep, but changed
+            if (_ = 2 and $value != 0){ $work: 1 }
+        }
+        if ($unit = 2){                         // C: focus, but never written
+            if (_ = 3 and $value = 0){ $work: 1 }
+        }
+        if ($unit = 3){                         // D: listed, but not used
+            if (_ != 0 and $temp = 0 and $value = 0){ $work: 1 }
+        }
+        if ($work != 0){
+            RC_Out[ $counter ]: 1
+            $index++
+        }
+        $counter++
+    }
+}
+
+
+// One line "    X  text: register, register" for the category $unit (0 = A, 1 = B, 2 = C, 3 = D) of the method $slot
+prepare $slot@Method, $unit@Category
+private methode ReportCategory(_, base, temp, work, index, counter, keep slot, value, keep unit, item, admin){
+    // a methode with an asm line: C (focus never written) and D (listed, not used) would be wrong, because asm is invisible
+    $work: RC_HasAsm[ $slot ]
+    if ($unit < 2 or $work = 0){
+        prepare $slot, $unit
+        call MarkCat(_, temp, work, focus index, counter, value, keep slot, keep unit)
+        if ($index != 0){
+            // write the header line of the methode once
+            _: RegCheckPri16.HeaderDone
+            if (_ = 0){
+                RegCheckPri16.HeaderDone: 1
+                prepare $pBase: "RegCheck: " call Basic.Print(keep base, item, admin)
+                $temp: Data.MethodeIModulID[ $slot ]
+                $temp <<: 5
+                prepare $pBase: Data.ImportModulName_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+                prepare $base: POINT_SIGN call Basic.PrintChar(keep base, item, admin)
+                $temp: $slot << 5
+                prepare $pBase: Data.MethodeName_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+                prepare $pBase: "  (Zeile " call Basic.Print(keep base, item, admin)
+                prepare $base: RC_Line[ $slot ] call Basic.PrintInt(keep base, item, admin)
+                prepare $pBase: ")" call Basic.Print(keep base, item, admin)
+                prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+            }
+
+            // the text of the category
+            if ($unit = 0){
+                RegCheckPri16.CntA++
+                prepare $slot
+                call NoteFirst(_, keep slot)
+                _: RC_HasList[ $slot ]
+                if (_ = 0){
+                    $pBase: "    A  keine Liste, benutzt: "
+                } else{
+                    $pBase: "    A  nicht gelistet: "
+                }
+            }
+            if ($unit = 1){
+                RegCheckPri16.CntB++
+                prepare $slot
+                call NoteFirst(_, keep slot)
+                $pBase: "    B  keep, aber veraendert: "
+            }
+            if ($unit = 2){
+                RegCheckPri16.CntC++
+                $pBase: "    C  focus, aber nie geschrieben: "
+            }
+            if ($unit = 3){
+                RegCheckPri16.CntD++
+                $pBase: "    D  gelistet, aber ungenutzt: "
+            }
+            prepare $base call Basic.Print(keep base, item, admin)
+            call PrintOut(_, base, temp, work, counter, value, item, admin)
+            prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+        }
+    }
+}
+
+
+// List suggestion: used + only read = keep, used + written = bare (focus stays focus)
+prepare $slot@Method
+private methode ReportSuggestion(_, base, temp, work, counter, keep slot, value, unit, item, admin){
+    prepare $pBase: "    Vorschlag: (" call Basic.Print(keep base, item, admin)
+    $unit@Printed: 0
+    $counter@Reg: 0
+    loop ($counter < RC_REGS){
+        $work@Cell: $slot << 5
+        $work +: $counter
+        $temp@Reads: RC_ReadT[ $work ]
+        $value@Writes: RC_WriteT[ $work ]
+        if ($temp != 0 or $value != 0){
+            if ($unit != 0){
+                prepare $pBase: ", " call Basic.Print(keep base, item, admin)
+            }
+            $unit++
+            if ($value = 0){
+                prepare $pBase: "keep " call Basic.Print(keep base, item, admin)
+            } else{
+                _: RC_List[ $work ]
+                if (_ = 3){
+                    prepare $pBase: "focus " call Basic.Print(keep base, item, admin)
+                }
+            }
+            prepare $value: $counter
+            call PrintRegName(_, base, temp, work, keep value, item, admin)
+        }
+        $counter++
+    }
+    prepare $pBase: ")" call Basic.Print(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+}
+
+
+// Append the text at $pTemp to the text at $pBase (find the end, copy, 0). Limit 600 characters.
+prepare $base@Dest, $temp@Source
+private methode StrCat(_, keep base, keep temp, work, index){
+    // find the end of the destination
+    $index@End: 0
+    _: $pBase[ $index ]
+    loop (_ != 0 and $index < 600){
+        $index++
+        _: $pBase[ $index ]
+    }
+
+    if ($index < 600){
+        // copy (at most 100 characters), then the 0
+        $work@Pos: 0
+        loop ($work < 100){
+            _: $pTemp[ $work ]
+            $pBase[ $index ]: _
+            if (_ = 0){ return }
+            $index++
+            $work++
+        }
+        $pBase[ $index ]: 0
+    }
+}
+
+// Name of the register $work (0..25) as text to $pTemp
+prepare $work@RegNo
+private methode RegWord(_, work, focus temp){
+    if ($work < 13){
+        $work <<: 3
+        $pTemp: RC_RegNameLo[ $work ]
+    } else{
+        $work -: 13
+        $work <<: 3
+        $pTemp: RC_RegNameHi[ $work ]
+    }
+}
+
+// Append the names of the registers marked in RC_Out, separated by commas, to RC_MsgF
+private methode AppendNames(_, base, temp, work, index, counter, value){
+    $counter@Reg: 0
+    $value@Names: 0
+    loop ($counter < RC_REGS){
+        _: RC_Out[ $counter ]
+        if (_ != 0){
+            if ($value != 0){
+                prepare $pBase: RC_MsgF, $pTemp: ", " call StrCat(_, keep base, keep temp, work, index)
+            }
+            $value++
+            prepare $work: $counter call RegWord(_, work, focus temp)
+            prepare $pBase: RC_MsgF, $temp call StrCat(_, keep base, keep temp, work, index)
+        }
+        $counter++
+    }
+}
+
+// Statement "Module.Methode" of the method $slot to RC_MsgS
+prepare $slot@Method
+private methode StatementMsg(_, base, temp, work, index, keep slot){
+    $temp: Data.MethodeIModulID[ $slot ]
+    $temp <<: 5
+    prepare $pBase: RC_MsgS, $pTemp: Data.ImportModulName_Pool[ $temp ] call StrCat(_, keep base, keep temp, work, index)
+    prepare $pBase: RC_MsgS, $pTemp: "." call StrCat(_, keep base, keep temp, work, index)
+    $temp: $slot << 5
+    prepare $pBase: RC_MsgS, $pTemp: Data.MethodeName_Pool[ $temp ] call StrCat(_, keep base, keep temp, work, index)
+}
+
+// Build statement (RC_MsgS), error text (RC_MsgF) and hint (RC_MsgH) for the first faulty method $slot
+prepare $slot@Method
+private methode BuildMsg(_, base, temp, work, index, counter, keep slot, value, unit){
+    RC_MsgF[0]: 0
+    RC_MsgH[0]: 0
+    RC_MsgS[0]: 0
+    prepare $slot
+    call StatementMsg(_, base, temp, work, index, keep slot)
+
+    // error text: one group per finding
+    prepare $pBase: RC_MsgF, $pTemp: "The register list does not match what the methode does. " call StrCat(_, keep base, keep temp, work, index)
+    $unit@Category: 0
+    loop ($unit < 4){
+        prepare $slot, $unit
+        call MarkCat(_, temp, work, focus index, counter, value, keep slot, keep unit)
+        if ($index != 0){
+            if ($unit = 0){
+                _: RC_HasList[ $slot ]
+                if (_ = 0){
+                    $pTemp: "The methode has no register list, but it uses: "
+                } else{
+                    $pTemp: "Used, but missing in the list: "
+                }
+            }
+            if ($unit = 1){ $pTemp: "Listed as keep, but changed (write focus or leave out keep): " }
+            if ($unit = 2){ $pTemp: "Listed as focus, but never written: " }
+            if ($unit = 3){ $pTemp: "Listed, but not used (too many): " }
+            $pBase: RC_MsgF
+            prepare $base, $temp call StrCat(_, keep base, keep temp, work, index)
+            call AppendNames(_, base, temp, work, index, counter, value)
+            prepare $pBase: RC_MsgF, $pTemp: ". " call StrCat(_, keep base, keep temp, work, index)
+        }
+        $unit++
+    }
+
+    // more methods with a wrong list?
+    $work: RegCheckPri16.CntA
+    $temp: RegCheckPri16.CntB
+    if ($work > 1 or $temp > 1){
+        prepare $pBase: RC_MsgF, $pTemp: "More methods with a wrong list are shown above." call StrCat(_, keep base, keep temp, work, index)
+    }
+
+    // hint: the new list (used + only read = keep, used + written = bare, focus stays focus)
+    prepare $pBase: RC_MsgH, $pTemp: "Use this list: (" call StrCat(_, keep base, keep temp, work, index)
+    $counter@Reg: 0
+    $value@Names: 0
+    loop ($counter < RC_REGS){
+        $work@Cell: $slot << 5
+        $work +: $counter
+        $temp@Reads: RC_ReadT[ $work ]
+        $unit@Writes: RC_WriteT[ $work ]
+        if ($temp != 0 or $unit != 0){
+            if ($value != 0){
+                prepare $pBase: RC_MsgH, $pTemp: ", " call StrCat(_, keep base, keep temp, work, index)
+            }
+            $value++
+            if ($unit = 0){
+                prepare $pBase: RC_MsgH, $pTemp: "keep " call StrCat(_, keep base, keep temp, work, index)
+            } else{
+                $work: $slot << 5
+                $work +: $counter
+                _: RC_List[ $work ]
+                if (_ = 3){
+                    prepare $pBase: RC_MsgH, $pTemp: "focus " call StrCat(_, keep base, keep temp, work, index)
+                }
+            }
+            prepare $work: $counter call RegWord(_, work, focus temp)
+            prepare $pBase: RC_MsgH, $temp call StrCat(_, keep base, keep temp, work, index)
+        }
+        $counter++
+    }
+    prepare $pBase: RC_MsgH, $pTemp: ")  (the calls need the same entries)" call StrCat(_, keep base, keep temp, work, index)
+}
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Error text for a call whose register list does not match the declaration
+// ══════════════════════════════════════════════════════════════════════
+
+// Append "keep|focus Name" for token $slot and property $index (0 bare, 1 keep, 2 focus) to the text at $pBase
+prepare $base@Dest, $slot@Token, $index@Prop
+private methode EmitEntry(_, keep base, temp, work, index, keep slot){
+    if ($index = 1){
+        prepare $base, $pTemp: "keep " call StrCat(_, keep base, keep temp, work, index)
+    } else{
+        if ($index = 2){
+            prepare $base, $pTemp: "focus " call StrCat(_, keep base, keep temp, work, index)
+        }
+    }
+
+    // the register name
+    if ($slot = Token.ID.Rax){
+        prepare $base, $pTemp: "_" call StrCat(_, keep base, keep temp, work, index)
+    } else{
+        $work@RegNo: RC_TokBit[ $slot ]
+        $work--
+        prepare $work
+        call RegWord(_, work, focus temp)
+        prepare $base, $temp call StrCat(_, keep base, keep temp, work, index)
+    }
+}
+
+// Write the entries of a list to RC_MsgF: $unit = 0 declaration, 1 call
+prepare $unit@Which
+private methode EmitList(_, base, temp, work, index, counter, slot, keep unit){
+    $counter@Entry: 0
+    if ($unit = 0){
+        loop ($counter < RegCheckPubCM.DN){
+            if ($counter != 0){
+                prepare $pBase: RC_MsgF, $pTemp: ", " call StrCat(_, keep base, keep temp, work, index)
+            }
+            $slot@Token: CM_DT[ $counter ]
+            $index@Prop: CM_DP[ $counter ]
+            prepare $pBase: RC_MsgF, $slot, $index
+            call EmitEntry(_, keep base, temp, work, index, keep slot)
+            $counter++
+        }
+    } else{
+        loop ($counter < RegCheckPubCM.CN){
+            if ($counter != 0){
+                prepare $pBase: RC_MsgF, $pTemp: ", " call StrCat(_, keep base, keep temp, work, index)
+            }
+            $slot: CM_CT[ $counter ]
+            $index: CM_CP[ $counter ]
+            prepare $pBase: RC_MsgF, $slot, $index
+            call EmitEntry(_, keep base, temp, work, index, keep slot)
+            $counter++
+        }
+    }
+}
+
+// Search the token $slot in the other list than the own one ($unit 0 and 2: own = declaration, search in the calls;
+// $unit 1: own = calls, search in the declaration). $work returns 0 = not found, otherwise the property there + 1.
+prepare $slot@Token, $unit@Mode
+private methode FindOther(_, temp, focus work, keep slot, keep unit){
+    $work: 0
+    $temp@Pos: 0
+    if ($unit = 1){
+        loop ($temp < RegCheckPubCM.DN){
+            _: CM_DT[ $temp ]
+            if (_ = $slot){
+                $work: CM_DP[ $temp ]
+                $work++
+                return
+            }
+            $temp++
+        }
+    } else{
+        loop ($temp < RegCheckPubCM.CN){
+            _: CM_CT[ $temp ]
+            if (_ = $slot){
+                $work: CM_CP[ $temp ]
+                $work++
+                return
+            }
+            $temp++
+        }
+    }
+}
+
+// Entries of the own list to RC_MsgH. $unit = mode:
+//   0 = declaration entries missing in the call, 1 = call entries missing in the declaration,
+//   2 = declaration entries with a different keep/focus property in the call
+// "-" if there is no entry.
+prepare $unit@Mode
+private methode EmitDiff(_, base, temp, work, index, counter, slot, value, keep unit){
+    RegCheckPubCM.Cnt: 0
+    if ($unit = 1){
+        $value@Limit: RegCheckPubCM.CN
+    } else{
+        $value: RegCheckPubCM.DN
+    }
+
+    $counter@Entry: 0
+    loop ($counter < $value){
+        // token of the own entry, search it in the other list
+        if ($unit = 1){
+            $slot@Token: CM_CT[ $counter ]
+        } else{
+            $slot: CM_DT[ $counter ]
+        }
+        prepare $slot, $unit
+        call FindOther(_, temp, focus work, keep slot, keep unit)
+
+        // does the entry belong to the report?
+        $temp@Hit: 0
+        if ($unit = 2){
+            if ($work != 0){
+                $work--
+                $index@OwnProp: CM_DP[ $counter ]
+                if ($work != $index){ $temp: 1 }
+            }
+        } else{
+            if ($work = 0){ $temp: 1 }
+        }
+
+        if ($temp != 0){
+            _: RegCheckPubCM.Cnt
+            if (_ != 0){
+                prepare $pBase: RC_MsgH, $pTemp: ", " call StrCat(_, keep base, keep temp, work, index)
+            }
+            RegCheckPubCM.Cnt++
+            if ($unit = 1){
+                $index: CM_CP[ $counter ]
+            } else{
+                $index: CM_DP[ $counter ]
+            }
+            prepare $pBase: RC_MsgH, $slot, $index
+            call EmitEntry(_, keep base, temp, work, index, keep slot)
+        }
+        $counter++
+    }
+
+    _: RegCheckPubCM.Cnt
+    if (_ = 0){
+        prepare $pBase: RC_MsgH, $pTemp: "-" call StrCat(_, keep base, keep temp, work, index)
+    }
+}
+
+// Error text for a call list that does not fit the declaration: fills RC_MsgS, RC_MsgF, RC_MsgH
+// Input: RegCheckPubCM.Meth (methode), RegCheckPubCM.Jump (call)
+public methode CallMsg(_, base, temp, work, index, counter, slot, value, unit){
+    call InitTokBit(work, counter)
+    RC_MsgF[0]: 0
+    RC_MsgH[0]: 0
+    RC_MsgS[0]: 0
+
+    // copy both lists into the helper fields
+    RegCheckPubCM.DN: Data.MethodeRegisterListCount[ RegCheckPubCM.Meth ]
+    RegCheckPubCM.CN: Data.JumpRegisterListCount[ RegCheckPubCM.Jump ]
+    $slot@DeclStart: Data.MethodeRegisterListStart[ RegCheckPubCM.Meth ]
+    $value@CallStart: Data.JumpRegisterListStart[ RegCheckPubCM.Jump ]
+    $counter@Entry: 0
+    loop ($counter < RegCheckPubCM.DN){
+        $index: $slot + $counter
+        CM_DT[ $counter ]: Data.MethodeRegisterListTokenID[ $index ]
+        CM_DP[ $counter ]: Data.MethodeRegisterListProperty[ $index ]
+        $counter++
+    }
+    $counter: 0
+    loop ($counter < RegCheckPubCM.CN){
+        $index: $value + $counter
+        CM_CT[ $counter ]: Data.JumpRLTokenID[ $index ]
+        CM_CP[ $counter ]: Data.JumpRLProperty[ $index ]
+        $counter++
+    }
+
+    // statement: Module.Methode
+    prepare $slot: RegCheckPubCM.Meth
+    call StatementMsg(_, base, temp, work, index, keep slot)
+
+    // error text: both lists
+    prepare $pBase: RC_MsgF, $pTemp: "The register list of this call does not match the declaration. Declaration: (" call StrCat(_, keep base, keep temp, work, index)
+    prepare $unit: 0
+    call EmitList(_, base, temp, work, index, counter, slot, keep unit)
+    prepare $pBase: RC_MsgF, $pTemp: ").  This call: (" call StrCat(_, keep base, keep temp, work, index)
+    prepare $unit: 1
+    call EmitList(_, base, temp, work, index, counter, slot, keep unit)
+    prepare $pBase: RC_MsgF, $pTemp: ")." call StrCat(_, keep base, keep temp, work, index)
+
+    // hint: the differences
+    prepare $pBase: RC_MsgH, $pTemp: "Missing in the call: " call StrCat(_, keep base, keep temp, work, index)
+    prepare $unit: 0
+    call EmitDiff(_, base, temp, work, index, counter, slot, value, keep unit)
+    prepare $pBase: RC_MsgH, $pTemp: "  Not in the declaration: " call StrCat(_, keep base, keep temp, work, index)
+    prepare $unit: 1
+    call EmitDiff(_, base, temp, work, index, counter, slot, value, keep unit)
+    prepare $pBase: RC_MsgH, $pTemp: "  keep/focus differs: " call StrCat(_, keep base, keep temp, work, index)
+    prepare $unit: 2
+    call EmitDiff(_, base, temp, work, index, counter, slot, value, keep unit)
+    prepare $pBase: RC_MsgH, $pTemp: "  (the declaration is the boss, or use (=))" call StrCat(_, keep base, keep temp, work, index)
+}
+
+// Error text for power: registers used in the block but not in the list (RegCheckPub32.PW_Bad = bits of the RC numbers)
+public methode PowerBadMsg(_, base, temp, work, index, counter, value, unit){
+    RC_MsgF[0]: 0
+    RC_MsgH[0]: 0
+    prepare $pBase: RC_MsgF, $pTemp: "The power block uses registers that are not in its register list: " call StrCat(_, keep base, keep temp, work, index)
+    $counter@Reg: 1
+    $value@Names: 0
+    $unit@Bit: 2
+    loop ($counter < RC_REGS){
+        $work: RegCheckPub32.PW_Bad
+        $work &: $unit
+        if ($work != 0){
+            if ($value != 0){
+                prepare $pBase: RC_MsgF, $pTemp: ", " call StrCat(_, keep base, keep temp, work, index)
+            }
+            $value++
+            prepare $work: $counter call RegWord(_, work, focus temp)
+            prepare $pBase: RC_MsgF, $temp call StrCat(_, keep base, keep temp, work, index)
+        }
+        $unit <<: 1
+        $counter++
+    }
+    prepare $pBase: RC_MsgF, $pTemp: "." call StrCat(_, keep base, keep temp, work, index)
+    prepare $pBase: RC_MsgH, $pTemp: "The sibling thread only gets the registers of the list. Add them to the list in power: $unit (...). Without it the sibling would run with empty registers." call StrCat(_, keep base, keep temp, work, index)
+}
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Report
+// ══════════════════════════════════════════════════════════════════════
+
+// Report over all scanned methods and code blocks (a code block counts like a method)
+private methode Report(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    RegCheckPri16.CntMeth: 0
+    RegCheckPri16.CntA: 0
+    RegCheckPri16.CntB: 0
+    RegCheckPri16.CntC: 0
+    RegCheckPri16.CntD: 0
+
+    $slot@Method: 0
+    loop ($slot < Data.DataPub16.MethodeIndex){
+        $temp: RC_Scanned[ $slot ]
+        if ($temp != 0){
+            RegCheckPri16.CntMeth++
+            RegCheckPri16.HeaderDone: 0
+
+            // A and B always, C and D only in the verbose report
+            $unit@Category: 0
+            loop ($unit < 4){
+                prepare $slot, $unit
+                call ReportCategory(_, base, temp, work, index, counter, keep slot, value, keep unit, item, admin)
+                $unit++
+                if ($unit = 2){
+                    _: RegCheckPub8.Verbose
+                    if (_ = 0){ $unit: 4 }
+                }
+            }
+            _: RegCheckPri16.HeaderDone
+            if (_ != 0){
+                prepare $slot
+                call ReportSuggestion(_, base, temp, work, counter, keep slot, value, unit, item, admin)
+            }
+        }
+        $slot++
+    }
+
+    _: RegCheckPub8.Verbose
+    if (_ != 0){
+        prepare $pBase: "RegCheck: " call Basic.Print(keep base, item, admin)
+        prepare $base: RegCheckPri16.CntMeth call Basic.PrintInt(keep base, item, admin)
+        prepare $pBase: " Methoden geprueft, A=" call Basic.Print(keep base, item, admin)
+        prepare $base: RegCheckPri16.CntA call Basic.PrintInt(keep base, item, admin)
+        prepare $pBase: " B=" call Basic.Print(keep base, item, admin)
+        prepare $base: RegCheckPri16.CntB call Basic.PrintInt(keep base, item, admin)
+        prepare $pBase: " C=" call Basic.Print(keep base, item, admin)
+        prepare $base: RegCheckPri16.CntC call Basic.PrintInt(keep base, item, admin)
+        prepare $pBase: " D=" call Basic.Print(keep base, item, admin)
+        prepare $base: RegCheckPri16.CntD call Basic.PrintInt(keep base, item, admin)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    }
+
+    // The register list is mandatory: A (used, not listed) and B (keep, but changed) stop the translation
+    ->Check
+    _: RegCheckPub8.Free
+    if (_ = 0){
+        $work: RegCheckPri16.CntA
+        $work +: RegCheckPri16.CntB
+        if ($work != 0){
+            $slot: RegCheckPri16.FirstM
+            _: Data.MethodeIModulID[ $slot ]
+            Lexer.LexerPub8.CurrentModulID: _
+            _: RC_Line[ $slot ]
+            Lexer.LexerPub32.CurrentLine: _
+            prepare $slot
+            call BuildMsg(_, base, temp, work, index, counter, keep slot, value, unit)
+            $pItem: RC_MsgF
+            $pAdmin: RC_MsgH
+            $pPeta: RC_MsgS
+            prepare $item, $admin, $peta
+            call Error.Fatal(=)
+        }
+    }
+}
+
+
+// Remember the first methode with finding A or B: the error box then shows its module and line (N-019)
+prepare $slot@Method
+private methode NoteFirst(_, keep slot){
+    _: RegCheckPri16.HaveFirst
+    if (_ = 0){
+        RegCheckPri16.HaveFirst: 1
+        RegCheckPri16.FirstM: $slot
+    }
+}
+
+// After the Lexer: evaluate lists and calls, compute the effect, print the report
+public methode Run(_, base, temp, work, index, counter, slot, value, unit, admin, item, peta){
+    call InitTokBit(work, counter)
+    call BuildLists(_, temp, work, index, counter, slot, value, unit)
+    call BuildCalls(_, base, temp, work, index, counter, slot, value, unit, admin)
+    call Propagate(_, base, temp, work, index, counter, slot, value, unit)
+    call Report(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+}

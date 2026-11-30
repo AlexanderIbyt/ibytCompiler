@@ -1,0 +1,2367 @@
+// LabelCheck.ibyt — check the registers of a methode (Ibyt-113, stage 2). Warnings only, the compiler keeps running.
+// Since 1.31 labels are optional. Checked are: registers that a call made undefined, input registers without a
+// prepare, prepare lines that are never used, and the keep registers of asm methods.
+//
+// Purpose:    Answers the question "does the reader know at this point what the register holds?". The source is read
+//             line by line and every access to a register ($name) becomes an event: read, written, call, "forget
+//             everything" (label, else, return) or start of a methode with its declared inputs. After the Lexer
+//             (Replay) the events are played: a register that the callee of a call changed (bare in its register
+//             list) is undefined until it is written again. A register that is read without being written, declared
+//             in the register list or named in a prepare line is an input without a declaration.
+// Flow:       File.Read_All calls Run before StripLabels removes the labels. Active by default (mandatory); switched off
+//             with the line "ibyt_label_free" in Main.ibyt. Only own modules are checked (not library/). An asm methode is skipped.
+//             An asm line in a normal methode (event 6) ends the check of that methode from this line on: no more prepare
+//             and input warnings, stale marks cleared. prepare before a call and the effect of the calls stay checked.
+// Output:     Warn.Add (Debug/Warnings.txt), for every finding "$register" and the line in the module.
+// Reference:  tools/labelcheck.py does the same (same findings).
+
+private byte  LC_Code[8192]            // one line without strings and comments
+private byte  LC_Names[]: "base temp work index counter slot value unit item admin peta "
+private int64 LabelCheckPri64{ LC_On: 1, LC_Free: 0, LC_Line: 0, LC_InComment: 0, LC_State: 0, LC_Depth: 0, LC_Started: 0, PrepBits: 0, EvN: 0, EvNameN: 0, EvModCur: 0, RpDecl: 0, RpWrit: 0, RpRead: 0, RpSeen: 0, RpMI: 0, RpI: 0, StaleMask: 0, AsSrc: 0, AsA: 0, AsSolid: 0, AsWr: 0, AsPush: 0, AsPop: 0, AsOther: 0 }
+
+// Events for the stale check (Replay runs after the Lexer, when the declarations are known)
+public define LC_EV_MAX: 600000
+private byte  EvKind[LC_EV_MAX]         // 1 = read, 2 = written, 3 = call/inline, 4 = forget state (label, start of methode, else), 5 = declared inputs, 6 = asm line
+private int32 EvArg[LC_EV_MAX]          // register 0..10 or start of the call name in EvNames
+private int32 EvLine[LC_EV_MAX]
+private byte  EvMod[LC_EV_MAX]
+private byte  EvNames[1048576]          // call names (without module prefix, 0-terminated)
+private int64 LcTok[11]                 // token ID per register
+private int32 JHead[65536]              // calls by (line, module): first entry + 1
+private int32 JNext[JUMP_MAX]
+private int32 StaleName[11]
+private byte  StaleMsg[128]
+
+// check keep in an asm methode (RunAsm)
+private byte  AsLn[1024]
+private byte  AsTab[]: "r14 r14d r14w r14b;r15 r15d r15w r15b;rbx ebx bx bl bh;r13 r13d r13w r13b;r12 r12d r12w r12b;r10 r10d r10w r10b;r8 r8d r8w r8b;r9 r9d r9w r9b;rsi esi si sil;rdi edi di dil;rbp ebp bp bpl;"
+private int64 AsAdd[11]
+private int64 AsSub[11]
+
+
+// ============================================================
+//  Run — check one source file that was just read
+// ============================================================
+public methode Run(_, base, temp, work, index, counter, slot, value, unit, item){
+    // Library modules (path starts with "lib", i.e. library/) are not checked
+    $base@Path: IO.ioPub64.FilePathAdr
+    _: $pBase[0]
+    compare (_ != 108) goto_true Start             // 'l'
+
+    _: $pBase[1]
+    compare (_ != 105) goto_true Start             // 'i'
+
+    _: $pBase[2]
+    compare (_ != 98) goto_true Start              // 'b'
+    return
+
+    ->Start
+        // start values for this file
+        _: Lexer.LexerPub8.CurrentModulID
+        LabelCheckPri64.EvModCur: _
+        LabelCheckPri64.LC_Line: 0
+        LabelCheckPri64.LC_InComment: 0
+        LabelCheckPri64.LC_State: 0
+        LabelCheckPri64.LC_Depth: 0
+
+    // line by line until the source ends (unit = position in the source)
+    $unit@SrcPos: 0
+    prepare $unit
+    call NextLine(=)
+
+    loop (_ != 0){
+        // the directive "ibyt_label_free" is looked for until it was seen once
+        _: LabelCheckPri64.LC_Free
+        if (_ = 0){ call CheckDirective(=) }
+
+        // switched off: lines are only read, not checked
+        _: LabelCheckPri64.LC_On
+        if (_ != 0){ call Process(=) }
+
+        prepare $unit
+        call NextLine(=)
+    }
+}
+
+// ============================================================
+//  NextLine — next line into LC_Code (strings and comments become blanks)
+// ============================================================
+// in: unit = position in the source.  out: unit = behind the line, _ = 1 if a line was read, 0 at the end of the source
+prepare $unit@SrcPos
+private methode NextLine(focus _, focus unit, temp, work, counter, slot){
+    _: IO.Source[$unit]
+    compare (_ = 0) goto_true NoMore
+
+    LabelCheckPri64.LC_Line++
+    $counter@OutPos: 0                // write position in LC_Code
+    $work@Mode: 0                     // 0 = code, 1 = string, 2 = character, 3 = line comment
+    _: LabelCheckPri64.LC_InComment
+    compare (_ = 0) goto_true Next
+
+    $work: 4                          // 4 = inside a block comment (continued from the last line)
+
+    ->Next->
+        // end of the line or of the source
+        _: IO.Source[$unit]
+        compare (_ = 0) goto_true EndLine
+        compare (_ = 10) goto_true EndLine
+
+        $slot@Char: _
+        // the line buffer is full: the rest of the line is dropped
+        compare ($counter >= 8190) goto_true Skip
+
+        // dispatch by mode
+        compare ($work = 4) goto_true InBlock
+        compare ($work = 3) goto_true Blank
+        compare ($work = 1) goto_true InString
+        compare ($work = 2) goto_true InChar
+
+        // mode 0 = code: a quote or a comment start changes the mode
+        compare ($slot = 34) goto_true StartString      // "
+        compare ($slot = 39) goto_true StartChar        // '
+        compare ($slot != 47) goto_true Copy            // not a '/'
+
+        $temp@NextPos: $unit + 1
+        _: IO.Source[$temp]
+        compare (_ = 47) goto_true StartLine            // //
+        compare (_ != 42) goto_true Copy                // not /*
+
+        // a block comment begins: two blanks for "/*"
+        LC_Code[$counter]: 32
+        $counter++
+        LC_Code[$counter]: 32
+        $counter++
+        $unit++
+        $work: 4
+        LabelCheckPri64.LC_InComment: 1
+        goto Skip
+
+        ->StartLine
+            // a line comment: blank from here to the end of the line
+            $work: 3
+            LC_Code[$counter]: 32
+            $counter++
+            goto Skip
+
+        ->StartString
+            $work: 1
+            goto Blank
+
+        ->StartChar
+            $work: 2
+            goto Blank
+
+        ->InString
+            compare ($slot = 92) goto_true Escape       // backslash
+            compare ($slot = 34) goto_true CloseQuote   // closing "
+            goto Blank
+
+        ->InChar
+            compare ($slot = 92) goto_true Escape
+            compare ($slot = 39) goto_true CloseQuote   // closing '
+            goto Blank
+
+        ->Escape
+            // a backslash hides the next character as well
+            LC_Code[$counter]: 32
+            $counter++
+            $unit++
+
+            _: IO.Source[$unit]
+            compare (_ = 0) goto_true EndLine
+            compare (_ = 10) goto_true EndLine
+            goto Blank
+
+        ->CloseQuote
+            $work: 0
+            goto Blank
+
+        ->InBlock
+            // inside /* ... */: only "*/" ends it
+            compare ($slot != 42) goto_true Blank
+            $temp: $unit + 1
+            _: IO.Source[$temp]
+            compare (_ != 47) goto_true Blank
+            LC_Code[$counter]: 32
+            $counter++
+            $unit++
+            $work: 0
+            LabelCheckPri64.LC_InComment: 0
+
+        ->Blank
+            LC_Code[$counter]: 32
+            $counter++
+            goto Skip
+
+        ->Copy
+            // a code character: tabs become blanks
+            if ($slot = 9){ $slot: 32 }
+            LC_Code[$counter]: $slot
+            $counter++
+
+        ->Skip
+            $unit++
+            goto Next↑
+
+    ->EndLine
+        // close the line buffer; skip the line feed
+        LC_Code[$counter]: 0
+        _: IO.Source[$unit]
+        if (_ = 10){ $unit++ }
+        _: 1
+        return
+
+    ->NoMore
+        _: 0
+}
+
+// ============================================================
+//  CheckDirective — does this line contain "ibyt_label_free"? Then the check is off (LC_On: 0)
+// ============================================================
+private methode CheckDirective(_, temp, work, index, counter, slot){
+    // skip the leading blanks
+    $index@LinePos: 0
+    _: LC_Code[$index]
+    loop (_ = 32){
+        $index++
+        _: LC_Code[$index]
+    }
+
+    // compare "ibyt_label_free" (15 characters) with the line
+    $pTemp: "ibyt_label_free"
+    $counter@Pos: 0
+    loop ($counter < 15){
+        $work: $index + $counter
+        _: LC_Code[$work]
+        $slot@WantChar: $pTemp[$counter]
+
+        // a different character: not the directive
+        if (_ != $slot){ return }
+        $counter++
+    }
+
+    LabelCheckPri64.LC_On: 0
+    LabelCheckPri64.LC_Free: 1
+}
+
+// ============================================================
+//  SkipSpaces — cursor behind the blanks
+// ============================================================
+prepare $index@Pos
+private methode SkipSpaces(_, focus index){
+    _: LC_Code[$index]
+    loop (_ = 32){
+        $index++
+        _: LC_Code[$index]
+    }
+}
+
+// ============================================================
+//  ReadIdent — word [A-Za-z0-9_]* at the cursor: index = behind the word, counter = length (0 = no word)
+// ============================================================
+prepare $index@Pos
+private methode ReadIdent(_, focus index, focus counter){
+    $counter: 0
+
+    ->Next->
+        // is the character part of a word? '_' 0-9 A-Z a-z
+        _: LC_Code[$index]
+        compare (_ = 95) goto_true Take
+        compare (_ < 48) goto_true End
+        compare (_ <= 57) goto_true Take
+        compare (_ < 65) goto_true End
+        compare (_ <= 90) goto_true Take
+        compare (_ < 97) goto_true End
+        compare (_ <= 122) goto_true Take
+        goto End
+
+        ->Take
+            $index++
+            $counter++
+            goto Next↑
+
+    ->End
+}
+
+// ============================================================
+//  LitAt — does the text in $pTemp stand at the cursor as a whole word? carry = yes (counter = length of the text)
+// ============================================================
+prepare $temp@Text, $index@Pos
+private methode LitAt(_, keep temp, keep index, focus counter, work, slot){
+    $counter: 0
+
+    ->Next->
+        // compare the text character by character
+        $work@TextChar: $pTemp[$counter]
+        compare ($work = 0) goto_true Ends
+        $slot@At: $index + $counter
+        _: LC_Code[$slot]
+        compare (_ != $work) goto_true No
+        $counter++
+        goto Next
+
+    ->Ends
+        // the text is over: the next character must not belong to a word
+        $slot: $index + $counter
+        _: LC_Code[$slot]
+        compare (_ = 95) goto_true No
+        compare (_ < 48) goto_true Yes
+        compare (_ <= 57) goto_true No
+        compare (_ < 65) goto_true Yes
+        compare (_ <= 90) goto_true No
+        compare (_ < 97) goto_true Yes
+        compare (_ <= 122) goto_true No
+
+    ->Yes
+        set_carry
+        return
+
+    ->No
+        unset_carry
+}
+
+// ============================================================
+//  RegOf — register number of the word that ends at the cursor: 0..10 (base ... peta) or 99
+// ============================================================
+// in: index = behind the word, counter = length of the word.  "pBase" and the like count as the register behind the p.
+prepare $index@WordEnd, $counter@Length
+private methode RegOf(_, base, temp, work, keep index, keep counter, slot, focus value){
+    $temp@Skip: 0                     // 1 = pointer name (pBase ...): the p is skipped
+    $work@Compared: $index
+    $work -: $counter
+    _: LC_Code[$work]
+    if (_ = 112){                     // 'p'
+        $slot: $work + 1
+        _: LC_Code[$slot]
+        if (_ >= 65 and _ <= 90){     // 'p' must be followed by an upper case letter
+            _ +: 32                   // pBase -> pbase
+            LC_Code[$slot]: _
+            $temp: 1
+        }
+    }
+
+    $base@NamePos: 0                  // position in LC_Names
+    $value@NameNo: 0                  // number of the name
+    $work +: $temp                    // first character that is compared
+
+    ->Cmp->
+        // compare the name character by character with the word
+        _: LC_Names[$base]
+        compare (_ = 0) goto_true No                  // all names tried
+        compare (_ = 32) goto_true NameEnds
+        $slot@NameChar: _
+        compare ($work >= $index) goto_true NextName  // the word is shorter than the name
+        _: LC_Code[$work]
+        compare (_ != $slot) goto_true NextName
+        $base++
+        $work++
+        goto Cmp
+
+    ->NameEnds
+        // the name is over: it fits only if the word ends here as well
+        compare ($work = $index) goto_true Found
+
+    ->NextName
+        // to the start of the next name
+        _: LC_Names[$base]
+        loop (_ != 32){
+            $base++
+            _: LC_Names[$base]
+        }
+        $base++
+        $value++
+        $work: $index
+        $work -: $counter
+        $work +: $temp
+        goto Cmp↑
+
+    ->No
+        $value: 99
+
+    ->Found
+}
+
+// ============================================================
+//  Process — one line in the state LC_State (0 = outside, 2 = body of a methode, 3 = body of an asm methode)
+// ============================================================
+private methode Process(_, base, temp, work, index, counter, slot, value, item){
+    _: LabelCheckPri64.LC_State
+    compare (_ != 0) goto_true Inside
+
+    // outside of a methode: look for the next header
+    call Header(=)
+    _: LabelCheckPri64.LC_State
+    compare (_ = 0) goto_true Done
+
+    // header found: the header line is the first line of the body for the brace depth
+    LabelCheckPri64.LC_Depth: 0
+    LabelCheckPri64.LC_Started: 0
+    call BraceDepth(=)
+    return
+
+    ->Inside
+        // inside a normal methode: collect the events (an asm methode is only tracked)
+        $slot@LineState: _
+        call BraceDepth(=)
+        compare ($slot != 2) goto_true Done
+        call BodyLine(=)
+
+    ->Done
+}
+
+// Keep the brace depth up to date; the body ends when its bracket is closed again
+private methode BraceDepth(_, index, counter, value){
+    // count the "{" and "}" of the line
+    $index@Pos: 0
+    $counter@Open: 0
+    $value@Close: 0
+    _: LC_Code[$index]
+    loop (_ != 0){
+        if (_ = 123){ $counter++ }                  // {
+        if (_ = 125){ $value++ }                    // }
+        $index++
+        _: LC_Code[$index]
+    }
+
+    $index@Depth: LabelCheckPri64.LC_Depth
+    $index +: $counter
+    $index -: $value
+    LabelCheckPri64.LC_Depth: $index
+
+    // the first "{" starts the body
+    if ($counter != 0){ LabelCheckPri64.LC_Started: 1 }
+
+    _: LabelCheckPri64.LC_Started
+    if (_ != 0 and $index <= 0){ LabelCheckPri64.LC_State: 0 }
+}
+
+// ============================================================
+//  Header — does a methode / codeblock / Start begin here?
+// ============================================================
+private methode Header(_, base, temp, work, index, counter, slot, value, item){
+    $index@Pos: 0
+    prepare $index
+    call SkipSpaces(=)
+    $item@Asm: 0                                   // 1 = asm methode
+
+    ->Word->
+        // the word at the cursor decides: modifiers are skipped, then the real header word follows
+        prepare $pTemp: "public", $index
+        call LitAt(=) goto_flag carry Modifier
+
+        prepare $pTemp: "private", $index
+        call LitAt(=) goto_flag carry Modifier
+
+        prepare $pTemp: "prepare", $index
+        call LitAt(=) goto_flag carry IsPrepare
+
+        prepare $pTemp: "asm", $index
+        call LitAt(=) goto_flag carry IsAsm
+
+        prepare $pTemp: "methode", $index
+        call LitAt(=) goto_flag carry IsMethode
+
+        prepare $pTemp: "codeblock", $index
+        call LitAt(=) goto_flag carry IsCodeblock
+
+        prepare $pTemp: "Start", $index
+        call LitAt(=) goto_flag carry IsStart
+        return                                     // no header
+
+        ->IsAsm
+            $item: 1
+
+        ->Modifier
+            // next word of the header line
+            $index +: $counter
+            prepare $index
+            call SkipSpaces(=)
+            goto Word↑
+
+        ->IsPrepare
+            // a prepare line in front of a methode: remember its labels
+            $index +: $counter
+            prepare $index
+            call PrepDecl(=)
+            return
+
+        ->IsMethode
+            $index +: $counter
+            $base@Kind: 0                          // 0 = methode, 1 = codeblock, 2 = Start
+            goto Begin
+
+        ->IsCodeblock
+            $index +: $counter
+            $base: 1
+            goto Begin
+
+        ->IsStart
+            // "Start{" is a header only with the brace behind it
+            $index +: $counter
+            prepare $index
+            call SkipSpaces(=)
+            _: LC_Code[$index]
+            compare (_ != 123) goto_true NoHeader
+            $base: 2
+
+    ->Begin
+        compare ($item != 0) goto_true IsAsmHeader
+        prepare $index, $base
+        call StartMethod(=)
+        return
+
+    ->IsAsmHeader
+        call StartAsm(=)
+
+    ->NoHeader
+}
+
+// ============================================================
+//  PrepDecl — line "prepare $pBase@Suffix, $work@Count, rsi@Flag" in front of a methode: remember the labels
+// ============================================================
+// A register with a label counts as declared at the start of the methode (like a label in the register list). Nothing is
+// checked for an asm methode (see StartAsm). Hardware names (rsi, rdx ...) carry a label for documentation only, they are
+// no ibyt register and are ignored. The registers are remembered as bits (bit r and bit r + 16) in PrepBits.
+prepare $index@Pos
+private methode PrepDecl(_, base, temp, work, focus index, counter, slot, value, item){
+    $item@Marked: 0
+
+    ->Item->
+        // one item: [$]name[@Label]
+        prepare $index
+        call SkipSpaces(=)
+
+        _: LC_Code[$index]
+        compare (_ = 0) goto_true Done
+        compare (_ != 36) goto_true NoDollar            // '$'
+        $index++
+
+        ->NoDollar
+            prepare $index
+            call ReadIdent(=)
+            prepare $index, $counter
+            call RegOf(=)
+
+            // a label follows after '@'
+            _: LC_Code[$index]
+            compare (_ != 64) goto_true SkipItem        // no '@'
+
+            $index++
+            prepare $index
+            call ReadIdent(=)
+            compare ($counter = 0) goto_true SkipItem
+
+            // only real registers count (0..10)
+            compare ($value >= 11) goto_true SkipItem
+            $work@Bit: 1
+            $work <<: $value
+            $item |: $work
+            $work <<: 16
+            $item |: $work
+
+        ->SkipItem->
+            // to the next ',' or to the end of the line
+            _: LC_Code[$index]
+            compare (_ = 0) goto_true Done
+            $index++
+            compare (_ = 44) goto_true Item↑
+            goto SkipItem↑
+
+    ->Done
+        LabelCheckPri64.PrepBits: $item
+}
+
+// ============================================================
+//  StartAsm — header of an asm methode: forget everything, the body is only tracked
+// ============================================================
+private methode StartAsm(_, base, work, slot){
+    // at the start of a methode everything is forgotten (event 4)
+    $work@Kind: 4
+    $slot@Arg: 0
+    prepare $work, $slot
+    call Ev(=)
+
+    // an asm methode takes no labels from a prepare line
+    LabelCheckPri64.PrepBits: 0
+    LabelCheckPri64.LC_State: 3
+}
+
+// ============================================================
+//  StartMethod — header of a methode / codeblock / Start: read the declared inputs, start the check of the body
+// ============================================================
+// in: index = cursor behind the header word, base = kind (0 = methode, 1 = codeblock, 2 = Start).
+// The declared registers go into event 5: bits 0..10 declared, bits 16..26 declared with a label, bit 15 codeblock or Start.
+prepare $index@Pos, $base@Kind
+private methode StartMethod(_, base, temp, work, index, counter, slot, value, item){
+    // the registers with a label from the prepare line before the header
+    $item@Declared: LabelCheckPri64.PrepBits
+    LabelCheckPri64.PrepBits: 0
+    if ($base != 0){ $item |: 32768 }
+
+    // at the start of a methode everything is forgotten (event 4)
+    $work@Kind: 4
+    $slot@Arg: 0
+    prepare $work, $slot
+    call Ev(=)
+
+    // list "( ... )" on this line: entries "[keep|focus] name[@Label]"
+    _: LC_Code[$index]
+    loop (_ != 0 and _ != 40){
+        $index++
+        _: LC_Code[$index]
+    }
+    compare (_ = 0) goto_true NoList                    // no '(' on the line
+    $index++
+
+    ->Item->
+        prepare $index
+        call SkipSpaces(=)
+
+        _: LC_Code[$index]
+        compare (_ = 0) goto_true NoList                // end of the line
+        compare (_ = 41) goto_true NoList               // ')'
+
+        // qualifier: keep (solid) marks a solid register, focus is skipped
+        prepare $pTemp: "solid", $index
+        call LitAt(=) goto_flag carry QSolid
+        prepare $pTemp: "keep", $index
+        call LitAt(=) goto_flag carry QSolid
+        prepare $pTemp: "focus", $index
+        call LitAt(=) goto_flag carry QFocus
+
+        // no qualifier: the word is the register name
+        prepare $index
+        call ReadIdent(=)
+        compare ($counter = 0) goto_true SkipItem
+        prepare $index, $counter
+        call RegOf(=)
+        goto Label
+
+        ->QSolid
+            // the register name follows the qualifier; a solid register is a declared input
+            $index +: $counter
+            prepare $index
+            call SkipSpaces(=)
+            prepare $index
+            call ReadIdent(=)
+            prepare $index, $counter
+            call RegOf(=)
+            compare ($value >= 11) goto_true Label
+            $work: 1
+            $work <<: $value
+            $item |: $work
+            goto Label
+
+        ->QFocus
+            $index +: $counter
+            prepare $index
+            call SkipSpaces(=)
+            prepare $index
+            call ReadIdent(=)
+            prepare $index, $counter
+            call RegOf(=)
+
+        ->Label
+            // a label follows after '@': the register counts as declared with a label
+            _: LC_Code[$index]
+            compare (_ != 64) goto_true SkipItem        // no '@'
+            $index++
+            prepare $index
+            call ReadIdent(=)
+            compare ($counter = 0) goto_true SkipItem
+            compare ($value >= 11) goto_true SkipItem
+            $work: 1
+            $work <<: $value
+            $item |: $work
+            $work <<: 16
+            $item |: $work
+
+        ->SkipItem->
+            // to the next ',' (next entry) or ')' (end of the list)
+            _: LC_Code[$index]
+            compare (_ = 0) goto_true NoList
+            compare (_ = 41) goto_true NoList
+            $index++
+            compare (_ = 44) goto_true Item↑
+            goto SkipItem↑
+
+    ->NoList
+        // event 5: the inputs that are declared at the start of the methode
+        $work: 5
+        $slot: $item
+        prepare $work, $slot
+        call Ev(=)
+
+        // the body of the methode is checked
+        LabelCheckPri64.LC_State: 2
+}
+
+// ============================================================
+//  BodyLine — one line in the body of a methode: collect the events
+// ============================================================
+private methode BodyLine(_, base, temp, work, index, counter, slot, value, item){
+    // "already" at the start of the line is only a note: it becomes blanks, the line then counts as without it
+    $index@Pos: 0
+    prepare $index
+    call SkipSpaces(=)
+    prepare $pTemp: "already", $index
+    call LitAt(=) goto_flag not_carry Dash
+
+    $work@WordEnd: $index + $counter
+    loop ($index < $work){
+        LC_Code[$index]: 32
+        $index++
+    }
+
+    ->Dash
+        // "->Name": a jump can come from anywhere, the knowledge is gone (event 4)
+        _: LC_Code[$index]
+        compare (_ != 45) goto_true Asm                 // '-'
+        $temp@NextPos: $index + 1
+        _: LC_Code[$temp]
+        compare (_ != 62) goto_true Asm                 // '>'
+        $work@Kind: 4
+        $slot@Arg: 0
+        prepare $work, $slot
+        call Ev(=)
+
+    ->Asm
+        // asm line: its text is free and is not read here. From this line on the methode is left alone (event 6)
+        $index: 0
+        prepare $index
+        call SkipSpaces(=)
+
+        // the word "asm" followed by a blank or the end of the line
+        _: LC_Code[$index]
+        compare (_ != 97) goto_true Power               // 'a'
+        $temp: $index + 1
+        _: LC_Code[$temp]
+        compare (_ != 115) goto_true Power              // 's'
+        $temp++
+        _: LC_Code[$temp]
+        compare (_ != 109) goto_true Power              // 'm'
+        $temp++
+        _: LC_Code[$temp]
+        compare (_ = 0) goto_true AsmEvent
+        compare (_ != 32) goto_true Power
+
+        ->AsmEvent
+            $work: 6
+            $slot: 0
+            prepare $work, $slot
+            call Ev(=)
+
+    ->Power
+        // "power: $reg (": the unit register is written. "power:" becomes blanks, a ':' follows the name (as in "$reg: ...")
+        $index: 0
+        prepare $index
+        call SkipSpaces(=)
+        prepare $pTemp: "power", $index
+        call LitAt(=) goto_flag not_carry Scan
+
+        // a ':' directly behind "power", then blanks, then the '$' of the unit register
+        $temp: $index + $counter
+        _: LC_Code[$temp]
+        compare (_ != 58) goto_true Scan                // ':'
+        $temp++
+        _: LC_Code[$temp]
+        loop (_ = 32){
+            $temp++
+            _: LC_Code[$temp]
+        }
+        compare (_ != 36) goto_true Scan                // the '$' of the unit register
+
+        // blank out "power:" up to the '$'
+        $work: $index
+        loop ($work < $temp){
+            LC_Code[$work]: 32
+            $work++
+        }
+
+        // the end of the register name: a ':' takes the place of the blank behind it
+        $temp++
+        _: LC_Code[$temp]
+        loop (_ > 41){
+            $temp++
+            _: LC_Code[$temp]
+        }
+        compare (_ != 32) goto_true Scan
+        LC_Code[$temp]: 58
+
+    ->Scan
+        // scan the line: '$' = register, blank = next position, otherwise a word (keyword, call)
+        $index: 0
+        $item@PendingReg: 99                            // register of an open assignment (99 = none)
+
+        ->Next->
+            _: LC_Code[$index]
+            compare (_ = 0) goto_true Done
+            compare (_ = 36) goto_true IsReg
+            compare (_ = 32) goto_true Step
+
+            prepare $index, $item
+            call WordAt(=) goto_flag carry Next↑        // a keyword was taken, the cursor is behind it
+
+            ->Step
+                $index++
+                goto Next↑
+
+            ->IsReg
+                prepare $index, $item
+                call Token(=)
+                goto Next↑
+
+    ->Done
+        // an open assignment at the end of the line: the register is written now
+        prepare $item
+        call FlushW(=)
+}
+
+// ============================================================
+//  Token — "$name[@Label]" at the cursor: the register is read or written
+// ============================================================
+// in: index = at the '$'.  out: index = behind name and label.  item = register of an open assignment.
+prepare $index@Pos, $item@Open
+private methode Token(_, base, temp, work, focus index, counter, slot, value, focus item){
+    $index++                                            // the '$'
+    prepare $index
+    call ReadIdent(=)
+    compare ($counter = 0) goto_true Done
+
+    prepare $index, $counter
+    call RegOf(=)
+    compare ($value = 99) goto_true Done                // not a register name
+
+    // a label behind '@' belongs to the register: it is skipped (a label starts with '_' or a letter)
+    _: LC_Code[$index]
+    compare (_ != 64) goto_true Event                   // no '@'
+    $temp@LabelPos: $index + 1
+    _: LC_Code[$temp]
+    compare (_ = 95) goto_true Label
+    compare (_ < 65) goto_true Event
+    compare (_ <= 90) goto_true Label
+    compare (_ < 97) goto_true Event
+    compare (_ > 122) goto_true Event
+
+    ->Label
+        $index: $temp
+        prepare $index
+        call ReadIdent(=)
+
+    ->Event
+        prepare $index, $value, $item
+        call TokenEvent(=)
+
+    ->Done
+}
+
+// ============================================================
+//  TokenEvent — the register $value stands at the cursor (behind name and label): read or written?
+// ============================================================
+prepare $index@Pos, $value@Reg, $item@Open
+private methode TokenEvent(_, base, temp, work, keep index, keep value, slot, focus item){
+    // the operator behind the register: $slot = first character, $work = second character
+    $temp@OpPos: $index
+    _: LC_Code[$temp]
+    loop (_ = 32){
+        $temp++
+        _: LC_Code[$temp]
+    }
+    $slot@Op1: _
+    $temp++
+    _: LC_Code[$temp]
+    $work@Op2: _
+
+    compare ($slot = 58) goto_true Colon                // :
+    compare ($slot = 43) goto_true PlusMinus            // +
+    compare ($slot = 45) goto_true PlusMinus            // -
+    compare ($slot = 42) goto_true OpColon              // *
+    compare ($slot = 47) goto_true OpColon              // /
+    compare ($slot = 38) goto_true OpColon              // &
+    compare ($slot = 124) goto_true OpColon             // |
+    compare ($slot = 94) goto_true OpColon              // ^
+    compare ($slot = 37) goto_true OpColon              // %
+    compare ($slot = 60) goto_true Shift                // <
+    compare ($slot = 62) goto_true Shift                // >
+
+    ->Read->
+        // no write operator: the register is read
+        $work: 1
+        $slot: $value
+        prepare $work, $slot
+        call Ev(=)
+        return
+
+    ->Colon
+        // "$reg: ..." writes the register (the event follows when the assignment is closed)
+        prepare $item
+        call FlushW(=)
+        $item: $value
+        return
+
+    ->PlusMinus
+        compare ($work = $slot) goto_true Inc           // "++" / "--"
+        compare ($work = 58) goto_true Rmw              // "+:" / "-:"
+        goto Read
+
+    ->OpColon
+        compare ($work = 58) goto_true Rmw
+        goto Read
+
+    ->Shift
+        compare ($work != $slot) goto_true Read         // "<<:" / ">>:"
+        $temp++
+        _: LC_Code[$temp]
+        compare (_ != 58) goto_true Read
+
+    ->Rmw
+        // read and write (a calculation with the register itself)
+        $work: 1
+        $slot: $value
+        prepare $work, $slot
+        call Ev(=)
+        prepare $item
+        call FlushW(=)
+        $item: $value
+        return
+
+    ->Inc
+        // "++" / "--": read, then written
+        $work: 1
+        $slot: $value
+        prepare $work, $slot
+        call Ev(=)
+        $work: 2
+        prepare $work, $slot
+        call Ev(=)
+}
+
+// ============================================================
+//  FlushW — close an open assignment: the register is written now (event 2)
+// ============================================================
+prepare $item@Open
+private methode FlushW(_, base, work, slot, focus item){
+    if ($item < 11){
+        $work@Kind: 2
+        $slot@Arg: $item
+        prepare $work, $slot
+        call Ev(=)
+        $item: 99
+    }
+}
+
+// ============================================================
+//  WordAt — a keyword (call, inline, else, prepare, return) at the cursor?
+// ============================================================
+// carry = yes: the event is added and the cursor is behind the keyword. A call or inline is followed by the name of the callee.
+prepare $index@Pos, $item@Open
+private methode WordAt(_, base, temp, work, focus index, counter, slot, focus item){
+    // the character before must not belong to a word
+    compare ($index = 0) goto_true Start
+    $temp@Before: $index - 1
+    _: LC_Code[$temp]
+    compare (_ = 95) goto_true No
+    compare (_ < 48) goto_true Start
+    compare (_ <= 57) goto_true No
+    compare (_ < 65) goto_true Start
+    compare (_ <= 90) goto_true No
+    compare (_ < 97) goto_true Start
+    compare (_ <= 122) goto_true No
+
+    ->Start
+        // the first letter decides which word is tried
+        _: LC_Code[$index]
+        compare (_ = 99) goto_true TryCall                // c
+        compare (_ = 105) goto_true TryInline             // i
+        compare (_ = 101) goto_true TryElse               // e
+        compare (_ = 112) goto_true TryPrepare            // p
+        compare (_ = 114) goto_true TryReturn             // r
+
+    ->No->
+        unset_carry
+        return
+
+    // return: after a return in the block the way behind it only counts without the call in front of it, the state list is forgotten (as for else)
+    ->TryReturn
+        prepare $pTemp: "return", $index
+        call LitAt(=) goto_flag not_carry No
+        $index +: $counter
+        goto Forget
+
+    ->TryElse
+        // else: the way is another one, the state list is forgotten
+        prepare $pTemp: "else", $index
+        call LitAt(=) goto_flag not_carry No
+        $index +: $counter
+
+    ->Forget
+        prepare $item
+        call FlushW(=)
+        $work: 4
+        $slot: 0
+        prepare $work, $slot
+        call Ev(=)
+        goto Taken
+
+    ->TryPrepare
+        prepare $pTemp: "prepare", $index
+        call LitAt(=) goto_flag not_carry No
+        $index +: $counter
+
+        // an open assignment before it ("$pBase: text prepare $base call ...") is finished before the prepare reads
+        prepare $item
+        call FlushW(=)
+        goto Taken
+
+    ->TryCall
+        prepare $pTemp: "call", $index
+        call LitAt(=) goto_flag carry Name
+        goto No
+
+    ->TryInline
+        prepare $pTemp: "inline", $index
+        call LitAt(=) goto_flag not_carry No
+
+    ->Name
+        // call / inline: store the name of the callee (without module prefix) in EvNames and add the event
+        $index +: $counter
+        prepare $item
+        call FlushW(=)
+        prepare $index
+        call SkipSpaces(=)
+
+        $counter@NamePos: LabelCheckPri64.EvNameN
+        compare ($counter >= 1047000) goto_true Taken       // EvNames is full
+        $temp@NameStart: $counter
+
+        ->NLoop->
+            _: LC_Code[$index]
+            compare (_ = 46) goto_true Dot
+            compare (_ = 95) goto_true Take
+            compare (_ < 48) goto_true NEnd
+            compare (_ <= 57) goto_true Take
+            compare (_ < 65) goto_true NEnd
+            compare (_ <= 90) goto_true Take
+            compare (_ < 97) goto_true NEnd
+            compare (_ <= 122) goto_true Take
+            goto NEnd
+
+            ->Dot
+                // "Module.": the prefix is dropped, the name starts again
+                $counter: $temp
+                $index++
+                goto NLoop↑
+
+            ->Take
+                EvNames[$counter]: _
+                $counter++
+                $index++
+                goto NLoop↑
+
+        ->NEnd
+            EvNames[$counter]: 0
+            $counter++
+            LabelCheckPri64.EvNameN: $counter
+            $work: 3
+            $slot: $temp
+            prepare $work, $slot
+            call Ev(=)
+
+    ->Taken
+        set_carry
+}
+
+// ============================================================
+//  Ev — append an event to the list
+// ============================================================
+// Kinds: 1 = read, 2 = written, 3 = call/inline (arg = start of the name in EvNames), 4 = forget state, 5 = declared inputs, 6 = asm line
+prepare $work@Kind, $slot@Arg
+private methode Ev(_, keep work, keep slot, base){
+    $base@EventNo: LabelCheckPri64.EvN
+
+    // the event list is limited: further events are dropped
+    if ($base < LC_EV_MAX){
+        EvKind[$base]: $work
+        EvArg[$base]: $slot
+        _: LabelCheckPri64.LC_Line
+        EvLine[$base]: _
+        _: LabelCheckPri64.EvModCur
+        EvMod[$base]: _
+        $base++
+        LabelCheckPri64.EvN: $base
+    }
+}
+
+// ============================================================
+//  Replay — after the Lexer: play the events and report registers that are read while undefined
+// ============================================================
+// Determine the token ID per register (LcTok) from the register names
+private methode BuildTok(_, base, temp, work, index, counter, slot, value, unit){
+    $index@Reg: 0
+    loop ($index < 11){
+        LcTok[$index]: 0
+        $index++
+    }
+
+    // every alias of the compiler's table is compared with the 11 names
+    $unit@AliasNo: 0
+    $counter@AliasCount: Data.DataPub8.RegisterAliasIndex
+    loop ($unit < $counter){
+        $base@NamePos: 0                    // position of the register name in LC_Names
+        $value@RegNo: 0
+        loop ($value < 11){
+            // character of LC_Names against the character of the alias name
+            $temp@Pos: 0
+
+            ->Cmp->
+                $work: $base + $temp
+                $slot@RegChar: LC_Names[$work]
+                $work: $unit << 4
+                $work +: $temp
+                _: Data.RegisterAliasName_Pool[$work]
+                compare ($slot = 32) goto_true NameEnds
+                compare (_ != $slot) goto_true NextName
+                $temp++
+                goto Cmp
+
+            ->NameEnds
+                // the register name is over: it fits only if the alias name ends here as well
+                compare (_ != 0) goto_true NextName
+                _: Data.RegisterAliasType[$unit]
+                LcTok[$value]: _
+                goto NextAlias
+
+            ->NextName
+                // to the start of the next register name (0 = end of the list)
+                $work: $base
+                _: LC_Names[$work]
+                loop (_ != 32){
+                    compare (_ = 0) goto_true NextAlias
+                    $work++
+                    _: LC_Names[$work]
+                }
+                $work++
+                $base: $work
+                $value++
+        }
+
+        ->NextAlias
+        $unit++
+    }
+}
+
+// Chain the calls by (line, module)
+private methode BuildJump(_, work, index, counter, unit){
+    $index@Slot: 0
+    loop ($index < 65536){
+        JHead[$index]: 0
+        $index++
+    }
+
+    $unit@JumpNo: 0
+    $counter@JumpCount: Data.DataPub16.JumpIndex
+    loop ($unit < $counter){
+        // only call and inline are of interest
+        _: Data.JumpTokenID[$unit]
+        if (_ = Token.ID.Call or _ = Token.ID.Inline){
+            // hash = (line * 7 + module) mod 65536; the new entry becomes the head of the chain
+            $work@Hash: Data.JumpSourceLine[$unit]
+            $work *: 7
+            _: Data.JumpCurrentModulID[$unit]
+            $work +: _
+            $work &: 65535
+            _: JHead[$work]
+            JNext[$unit]: _
+            $index: $unit + 1
+            JHead[$work]: $index
+        }
+        $unit++
+    }
+}
+
+// Are the names EvNames[NamePos] and JumpTargetName_Pool[PoolPos] equal? carry = yes
+prepare $slot@NamePos, $temp@PoolPos
+private methode NameEq(_, base, focus slot, focus temp){
+    ->Cmp->
+        $base@NameChar: EvNames[$slot]
+        _: Data.JumpTargetName_Pool[$temp]
+        compare (_ != $base) goto_true No                 // different: not equal
+        compare (_ = 0) goto_true Yes                     // both end here: equal
+        $slot++
+        $temp++
+        goto Cmp
+
+    ->No
+        unset_carry
+        return
+
+    ->Yes
+        set_carry
+}
+
+// The register with the bit $counter was written: it counts as seen and written in this methode
+prepare $counter@Bit
+private methode MarkWritten(_, keep counter, admin){
+    $admin@Bits: LabelCheckPri64.RpWrit
+    $admin |: $counter
+    LabelCheckPri64.RpWrit: $admin
+    $admin: LabelCheckPri64.RpSeen
+    $admin |: $counter
+    LabelCheckPri64.RpSeen: $admin
+}
+
+// The call in the event $unit: the bare registers of the declaration become undefined, focus registers are defined
+prepare $unit@EventNo
+private methode DoCall(_, base, temp, work, index, counter, slot, value, keep unit, item, admin){
+    // data of the event: line and module
+    $value@Line: EvLine[$unit]
+    $counter@Module: EvMod[$unit]
+
+    // the calls of this line (chain in JHead)
+    $work@Hash: $value
+    $work *: 7
+    $work +: $counter
+    $work &: 65535
+    $item@Link: JHead[$work]
+    loop ($item != 0){
+        $index@JumpNo: $item - 1
+        // the call must be in the same module and the same line
+        _: Data.JumpCurrentModulID[$index]
+        compare (_ != $counter) goto_true NextJ
+        _: Data.JumpSourceLine[$index]
+        compare (_ != $value) goto_true NextJ
+
+        // and the name must be the same
+        $temp@PoolPos: $index << 5
+        $slot@NamePos: EvArg[$unit]
+        prepare $slot, $temp
+        call NameEq(=) goto_flag carry Found
+
+        ->NextJ
+        $item: JNext[$index]
+    }
+    return
+
+    ->Found
+        // find the declaration of the callee by its name and module
+        $temp: $index << 5
+        $pBase: Data.JumpTargetName_Pool[ $temp ]
+        $slot@ModuleID: Data.JumpModulID[ $index ]
+        prepare $slot
+        call Data.FindMethode(=)
+        goto_flag not_carry Done
+
+        // core call: the worker runs on the other core with its own registers, nothing changes here
+        _: Data.MethodeCoreID[ $counter ]
+        compare (_ > 0) goto_true Done
+
+        // the register list of the callee
+        $slot@ListCount: Data.MethodeRegisterListCount[ $counter ]
+        $base@ListStart: Data.MethodeRegisterListStart[ $counter ]
+        $item@EntryNo: 0
+        loop ($item < $slot){
+            $temp@ListPos: $base + $item
+            $value@Token: Data.MethodeRegisterListTokenID[ $temp ]
+            $work@Property: Data.MethodeRegisterListProperty[ $temp ]
+
+            // which of our 11 registers is it?
+            $index: 0
+            loop ($index < 11){
+                $counter: LcTok[$index]
+                if ($counter != 0 and $counter = $value){ goto Hit }
+                $index++
+            }
+            goto NextEntry
+
+            ->Hit
+                // solid registers are kept and stay as they are
+                compare ($work = RL_SOLID) goto_true NextEntry
+
+                // the register counts as written by the call and is seen
+                $counter@Bit: 1
+                $counter <<: $index
+                prepare $counter
+                call MarkWritten(=)
+                $admin@Mask: LabelCheckPri64.StaleMask
+                compare ($work = RL_FOCUS) goto_true Clear
+
+                // bare: the value is undefined from now on (remember the call for the message)
+                $admin |: $counter
+                LabelCheckPri64.StaleMask: $admin
+                _: EvArg[$unit]
+                StaleName[$index]: _
+                goto NextEntry
+
+            ->Clear
+                // focus: the register is defined again (the bit is cleared)
+                $admin |: $counter
+                $admin ^: $counter
+                LabelCheckPri64.StaleMask: $admin
+
+            ->NextEntry
+                $item++
+        }
+
+    ->Done
+}
+
+// Append the text at $pBase (0-terminated) to StaleMsg at position index; index = behind the text (at the 0)
+prepare $base@Text, $index@Pos
+private methode MsgAdd(_, keep base, focus index, counter){
+    $counter@Src: 0
+
+    // copy up to the 0 or up to 120 characters
+    _: $pBase[$counter]
+    loop (_ != 0 and $index < 120){
+        StaleMsg[$index]: _
+        $index++
+        $counter++
+        _: $pBase[$counter]
+    }
+    StaleMsg[$index]: 0
+}
+
+// Text "$name" of the register $value to StaleMsg, 0-terminated; index = behind the text
+prepare $value@Reg
+private methode RegNameMsg(_, focus index, keep value, temp, slot){
+    StaleMsg[0]: 36                                 // '$'
+
+    // skip the names in front of the register in LC_Names (names are separated by blanks)
+    $slot@NameNo: 0
+    $temp@Pos: 0
+    loop ($slot < $value){
+        _: LC_Names[$temp]
+        $temp++
+        loop (_ != 32){
+            _: LC_Names[$temp]
+            $temp++
+        }
+        $slot++
+    }
+
+    // copy the name up to the blank
+    $index@OutPos: 1
+    _: LC_Names[$temp]
+    loop (_ != 32){
+        StaleMsg[$index]: _
+        $index++
+        $temp++
+        _: LC_Names[$temp]
+    }
+    StaleMsg[$index]: 0
+}
+
+// Warning at the line $counter of the module $slot: message $pBase, hint $pTemp, statement = the text in StaleMsg
+prepare $base@Msg, $temp@Hint, $counter@Line, $slot@Module
+private methode WarnAt(_, base, temp, work, index, counter, slot, value, unit){
+    Lexer.LexerPub32.CurrentLine: $counter
+    Lexer.LexerPub8.CurrentModulID: $slot
+    $pValue: StaleMsg
+    prepare $base, $temp, $value
+    call Warn.Add(=)
+}
+
+// Warning: the register $value was read in the event $unit although a call made it undefined
+prepare $unit@EventNo, $value@Reg
+private methode Report(_, base, temp, work, index, counter, slot, value, unit){
+    // message text: "$name after call Name"
+    prepare $value
+    call RegNameMsg(=)
+    prepare $pBase: " after call ", $index
+    call MsgAdd(=)
+    $temp@NameStart: StaleName[$value]
+    prepare $pBase: EvNames[ $temp ], $index
+    call MsgAdd(=)
+
+    // the warning belongs to the line of the read
+    _: Warn.WarnPub32.StrictCount
+    if (_ = 0){
+        _: Warn.WarnPub32.Count                     // N-020: the error box of Main names the first finding
+        Warn.WarnPub32.StrictFirst: _
+    }
+    Warn.WarnPub32.StrictCount ++
+    $counter@Line: EvLine[$unit]
+    $slot@Module: EvMod[$unit]
+    prepare $pBase: Message.LabelCheck_Stale, $pTemp: Message.LabelCheck_Stale_Hint, $counter, $slot
+    call WarnAt(=)
+}
+
+// Read of the register $value in the event $unit: if it comes from no call or assignment of the methode
+// and is not declared, it is an input without a prepare line. Only one warning per register and methode.
+prepare $unit@EventNo, $value@Reg
+private methode InputCheck(_, base, temp, work, index, counter, slot, value, unit){
+    $work@Bit: 1
+    $work <<: $value
+
+    // after an asm line (bit 15 of RpDecl) nothing is checked
+    $slot@DeclBits: LabelCheckPri64.RpDecl
+    $temp@Check: $slot
+    $temp &: 32768
+    compare ($temp != 0) goto_true Done
+
+    // declared or written in the methode: fine
+    $temp: LabelCheckPri64.RpWrit
+    $temp |: $slot
+    $temp &: $work
+    compare ($temp != 0) goto_true Done
+
+    // reported: from now on the register counts as known
+    $temp: LabelCheckPri64.RpWrit
+    $temp |: $work
+    LabelCheckPri64.RpWrit: $temp
+
+    prepare $value
+    call RegNameMsg(=)
+
+    // the warning belongs to the line of the read
+    $counter@Line: EvLine[$unit]
+    $slot@Module: EvMod[$unit]
+    prepare $pBase: Message.LabelCheck_Input, $pTemp: Message.LabelCheck_Input_Hint, $counter, $slot
+    call WarnAt(=)
+
+    ->Done
+}
+
+// Play all collected events in order (after the Lexer, when the declarations of all methods are known)
+public methode Replay(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    // nothing to do if the check is off or no event was collected
+    _: LabelCheckPri64.LC_Free
+    compare (_ != 0) goto_true Done
+    _: LabelCheckPri64.LC_On
+    compare (_ = 0) goto_true Done
+    _: LabelCheckPri64.EvN
+    compare (_ = 0) goto_true Done
+
+    call BuildTok(=)
+    call BuildJump(=)
+
+    LabelCheckPri64.StaleMask: 0                    // bit r = register r is undefined after a call
+    LabelCheckPri64.RpDecl: 32768                   // outside of a methode nothing is checked
+    LabelCheckPri64.RpWrit: 0                       // bit r = register r was written in the methode (or declared)
+    LabelCheckPri64.RpI: 0
+
+    ->Each->
+        $unit@EventNo: LabelCheckPri64.RpI
+        $work@EventCount: LabelCheckPri64.EvN
+        compare ($unit >= $work) goto_true Done
+
+        // dispatch by the kind of the event
+        $slot@Kind: EvKind[$unit]
+        compare ($slot = 4) goto_true Reset
+        compare ($slot = 5) goto_true MStart
+        compare ($slot = 1) goto_true Rd
+        compare ($slot = 2) goto_true Wr
+        compare ($slot = 6) goto_true AsmSeen
+
+        // kind 3: call / inline
+        prepare $unit
+        call DoCall(=)
+        goto Step
+
+        ->Reset
+            // label, start of a methode or else: the state is forgotten
+            LabelCheckPri64.StaleMask: 0
+            goto Step
+
+        // asm line: no more checks of inputs and prepare, registers are unknown afterwards
+        ->AsmSeen
+            $slot@DeclBits: LabelCheckPri64.RpDecl
+            $slot |: 32768
+            LabelCheckPri64.RpDecl: $slot
+            LabelCheckPri64.StaleMask: 0
+            goto Step
+
+        ->MStart
+            // start of a methode: finish the last one, take over the declared registers
+            call PrepUnused(=)
+            $unit: LabelCheckPri64.RpI
+            LabelCheckPri64.RpMI: $unit
+            _: EvArg[$unit]
+            LabelCheckPri64.RpDecl: _
+            LabelCheckPri64.RpWrit: 0
+            LabelCheckPri64.RpRead: 0
+            LabelCheckPri64.RpSeen: 0
+            goto Step
+
+        ->Wr
+            // write: the register is seen, written and defined again
+            $value@Reg: EvArg[$unit]
+            $counter@Bit: 1
+            $counter <<: $value
+            prepare $counter
+            call MarkWritten(=)
+            $slot@Bits: LabelCheckPri64.StaleMask
+            $slot |: $counter
+            $slot ^: $counter                       // clear the bit
+            LabelCheckPri64.StaleMask: $slot
+            goto Step
+
+        ->Rd
+            // read: the first read of the register in the methode is also noted for PrepUnused
+            $value@Reg: EvArg[$unit]
+            $counter@Bit: 1
+            $counter <<: $value
+            $slot@SeenBits: LabelCheckPri64.RpSeen
+            $temp@Check: $slot
+            $temp &: $counter
+            if ($temp = 0){
+                $slot |: $counter
+                LabelCheckPri64.RpSeen: $slot
+                $slot: LabelCheckPri64.RpRead
+                $slot |: $counter
+                LabelCheckPri64.RpRead: $slot
+            }
+
+            prepare $unit, $value
+            call InputCheck(=)
+
+            // is the register undefined after a call? Then report it once and mark it defined
+            $unit: LabelCheckPri64.RpI
+            $value: EvArg[$unit]
+            $counter: 1
+            $counter <<: $value
+            $slot: LabelCheckPri64.StaleMask
+            $temp: $slot
+            $temp &: $counter
+            compare ($temp = 0) goto_true Step
+            $slot |: $counter
+            $slot ^: $counter
+            LabelCheckPri64.StaleMask: $slot
+            prepare $unit, $value
+            call Report(=)
+
+    ->Step
+        LabelCheckPri64.RpI++
+        goto Each↑
+
+    ->Done
+        // the last methode
+        call PrepUnused(=)
+}
+
+// End of a methode: declared registers (prepare or label in the list) that the methode never reads as input
+private methode PrepUnused(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    // after an asm line nothing is checked
+    $slot@DeclBits: LabelCheckPri64.RpDecl
+    $work@Check: $slot
+    $work &: 32768
+    compare ($work != 0) goto_true Done
+
+    // declared registers (bits 16..26) that were never read (RpRead)
+    $admin@Unread: $slot
+    $admin >>: 16
+    $admin &: 2047
+    $slot: LabelCheckPri64.RpRead
+    $slot ^: 2047
+    $admin &: $slot
+    compare ($admin = 0) goto_true Done
+
+    // one warning per register
+    $item@Reg: 0
+    loop ($item < 11){
+        $work@Bit: 1
+        $work <<: $item
+        $work &: $admin
+        if ($work != 0){
+            $value: $item
+            prepare $value
+            call RegNameMsg(=)
+
+            // the warning belongs to the line of the methode header
+            $unit: LabelCheckPri64.RpMI
+            $counter: EvLine[$unit]
+            $slot: EvMod[$unit]
+            prepare $pBase: Message.LabelCheck_PrepUnused, $pTemp: Message.LabelCheck_PrepUnused_Hint, $counter, $slot
+            call WarnAt(=)
+        }
+        $item++
+    }
+
+    ->Done
+}
+// ============================================================
+//  Asm methods: check the keep registers (RunAsm / ReplayAsm)
+//  The values travel in registers: index = cursor in the line AsLn, item/admin = start and length of the
+//  current word, slot = register number 0..10 (11 and more = not one of ours), value = kind of the write.
+// ============================================================
+
+// Next line from the source (pointer in AsSrc) into AsLn; carry = line read. Lines longer than 1000 characters are cut.
+private methode AsRead(_, base, index, counter){
+    $base@Source: LabelCheckPri64.AsSrc
+    _: $pBase[0]
+    compare (_ = 0) goto_true End
+    $index@Pos: 0
+    $counter@Len: 0
+
+    ->Ch->
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Fin
+        compare (_ = 10) goto_true Nl
+        compare ($counter >= 1000) goto_true Skip
+
+        AsLn[$counter]: _
+        $counter++
+
+        ->Skip
+            $index++
+            goto Ch
+
+    ->Nl
+        $index++
+
+    ->Fin
+        AsLn[$counter]: 0
+        $base +: $index
+        LabelCheckPri64.AsSrc: $base
+        set_carry
+        return
+
+    ->End
+        unset_carry
+}
+
+// Cursor behind blanks and tabs
+prepare $index@Pos
+private methode AsSkip(_, focus index){
+    _: AsLn[$index]
+    loop (_ = 32 or _ = 9){
+        $index++
+        _: AsLn[$index]
+    }
+}
+
+// Word (letters, digits, _ and .) at the cursor: item = start, admin = length, index = behind the word
+prepare $index@Pos
+private methode AsWord(_, focus index, focus item, focus admin){
+    $item@Start: $index
+
+    ->Next->
+        // is the character part of a word?
+        _: AsLn[$index]
+        compare (_ = 46) goto_true Take
+        compare (_ = 95) goto_true Take
+        compare (_ < 48) goto_true End
+        compare (_ <= 57) goto_true Take
+        compare (_ < 65) goto_true End
+        compare (_ <= 90) goto_true Take
+        compare (_ < 97) goto_true End
+        compare (_ <= 122) goto_true Take
+        goto End
+
+        ->Take
+            $index++
+            goto Next
+
+    ->End
+        $admin@Len: $index - $item
+}
+
+// Is the word (item/admin) in the list $pTemp (words separated by blanks)? carry = yes
+prepare $temp@List, $item@Start, $admin@Len
+private methode AsInList(_, keep temp, work, counter, slot, value, unit, keep item, keep admin){
+    $unit@ListPos: 0
+
+    ->Word->
+        // compare the word with the list word at ListPos
+        $counter@Pos: 0
+
+        ->Cmp->
+            $work: $unit + $counter
+            $slot@ListChar: $pTemp[$work]
+            $value@WordChar: 0
+            if ($counter < $admin){
+                $work: $item + $counter
+                $value: AsLn[$work]
+            }
+            compare ($slot = 0) goto_true No              // end of the list: not found
+            compare ($slot = 32) goto_true WordEnds
+            compare ($slot != $value) goto_true NextWord
+
+            $counter++
+            goto Cmp
+
+        ->WordEnds
+            // the list word is over: it fits only if the word ends here as well
+            compare ($value = 0) goto_true Yes
+
+        ->NextWord
+            // to the start of the next list word
+            $work: $unit + $counter
+
+            ->Adv->
+                _: $pTemp[$work]
+                compare (_ = 0) goto_true No
+                $work++
+                compare (_ != 32) goto_true Adv
+                $unit: $work
+                goto Word
+
+    ->Yes
+        set_carry
+        return
+
+    ->No
+        unset_carry
+}
+
+// Is the word (item/admin) an x86 register name? slot = register number 0..10 (LC_Names) or 99
+prepare $item@WordStart, $admin@WordLen
+private methode X86Reg(_, temp, work, counter, focus slot, unit, keep item, keep admin){
+    $unit@TabPos: 0                                   // position in AsTab
+    $slot@RegNo: 0                                    // number of the group (= register)
+
+    ->Variant->
+        // one variant (rax, eax, ax, al ...) against the word
+        $counter@Pos: 0
+
+        ->Cmp->
+            $work: $unit + $counter
+            _: AsTab[$work]
+            $temp@WordChar: 0
+            if ($counter < $admin){
+                $work: $item + $counter
+                $temp: AsLn[$work]
+            }
+            compare (_ = 0) goto_true Done                // end of the table
+            compare (_ = 32) goto_true VarEnd             // end of the variant
+            compare (_ = 59) goto_true VarEnd             // end of the group
+            compare (_ != $temp) goto_true Adv
+
+            $counter++
+            goto Cmp
+
+        ->VarEnd
+            // the variant is over: it fits only if the word ends here as well
+            compare ($temp != 0) goto_true Adv
+            return
+
+    ->Adv
+        // to the next variant; a ';' starts the next group
+        $work: $unit + $counter
+
+        ->Skip->
+            _: AsTab[$work]
+            compare (_ = 0) goto_true Done
+            $work++
+            compare (_ = 32) goto_true SameGroup
+            compare (_ != 59) goto_true Skip
+            $slot++
+
+            ->SameGroup
+                $unit: $work
+                goto Variant
+
+    ->Done
+        $slot: 99
+}
+
+// Which of our registers has the token $value? slot = 0..10, 11 = none
+prepare $value@Token
+private methode AsTokReg(_, work, focus slot, keep value){
+    $slot@RegNo: 0
+    loop ($slot < 11){
+        $work: LcTok[$slot]
+        compare ($work = 0) goto_true Next
+        compare ($work = $value) goto_true Found
+
+        ->Next
+            $slot++
+    }
+
+    ->Found
+}
+
+// The word (item/admin) is the first word of the first operand: a register? Directly before "[" it is a
+// size word (byte, dword ...) = memory. slot = register number or 99
+prepare $index@Pos, $item@Start, $admin@Len
+private methode AsFirstReg(_, keep index, keep item, keep admin, temp, work, counter, focus slot, unit){
+    $slot@RegNo: 99
+    _: AsLn[$index]
+    if (_ != 91){
+        prepare $item, $admin
+        call X86Reg(=)
+    }
+}
+
+// Is there another comma behind the cursor? carry = yes
+prepare $index@Pos
+private methode AsHasComma(_, keep index, work){
+    $work@Scan: $index
+    _: AsLn[$work]
+    loop (_ != 0 and _ != 44){
+        $work++
+        _: AsLn[$work]
+    }
+    compare (_ = 44) goto_true Yes
+    unset_carry
+    return
+
+    ->Yes
+        set_carry
+}
+
+// The register slot is written by something that add/sub cannot undo: written and "other"
+prepare $slot@Reg
+private methode AsMarkOther(_, work, keep slot, unit){
+    $work@Bit: 1
+    $work <<: $slot
+
+    $unit@Bits: LabelCheckPri64.AsWr
+    $unit |: $work
+    LabelCheckPri64.AsWr: $unit
+    $unit: LabelCheckPri64.AsOther
+    $unit |: $work
+    LabelCheckPri64.AsOther: $unit
+}
+
+// The register slot is written; value = 1 add/inc, 2 sub/dec (counted), anything else = "other"
+prepare $slot@Reg, $value@Kind
+private methode AsMarkWrite(_, work, keep slot, keep value, unit){
+    compare ($value = 1) goto_true IsAdd
+    compare ($value = 2) goto_true IsSub
+    prepare $slot
+    call AsMarkOther(=)
+    return
+
+    ->IsAdd
+        AsAdd[$slot]++
+        goto Wrote
+
+    ->IsSub
+        AsSub[$slot]++
+
+    ->Wrote
+        // the register counts as written
+        $work@Bit: 1
+        $work <<: $slot
+        $unit@Bits: LabelCheckPri64.AsWr
+        $unit |: $work
+        LabelCheckPri64.AsWr: $unit
+}
+
+// movs / stos / lods / cmps / scas without operands: they change the source (item = 8) and/or the destination (admin = 9)
+// The mnemonic is the word item/admin.
+private methode AsStringOp(_, temp, work, counter, slot, value, unit, keep item, keep admin){
+    // the first letter decides
+    _: AsLn[$item]
+    compare (_ = 109) goto_true Movs                          // m
+    compare (_ = 115) goto_true Stos                          // s
+    compare (_ = 108) goto_true Lods                          // l
+    compare (_ = 99) goto_true Cmps                           // c
+    return
+
+    ->Movs
+        prepare $pTemp: "movsb movsw movsd movsq ", $item, $admin
+        call AsInList(=) goto_flag not_carry Done
+        goto Both
+
+    ->Cmps
+        prepare $pTemp: "cmpsb cmpsw cmpsd cmpsq ", $item, $admin
+        call AsInList(=) goto_flag not_carry Done
+
+    ->Both
+        // movs and cmps change the source (item = 8) and the destination (admin = 9)
+        prepare $slot: 8
+        call AsMarkOther(=)
+        prepare $slot: 9
+        call AsMarkOther(=)
+        return
+
+    ->Stos
+        // stos and scas change the destination (admin = 9)
+        prepare $pTemp: "stosb stosw stosd stosq scasb scasw scasd scasq ", $item, $admin
+        call AsInList(=) goto_flag not_carry Done
+        prepare $slot: 9
+        call AsMarkOther(=)
+        return
+
+    ->Lods
+        // lods changes the source (item = 8)
+        prepare $pTemp: "lodsb lodsw lodsd lodsq ", $item, $admin
+        call AsInList(=) goto_flag not_carry Done
+        prepare $slot: 8
+        call AsMarkOther(=)
+
+    ->Done
+}
+
+// A line of the body (the cursor is at its first character): label, prefix, mnemonic, first operand
+prepare $index@Pos
+private methode AsBody(_, temp, work, index, counter, slot, value, unit, item, admin){
+    prepare $index
+    call AsWord(=)
+
+    // skip a label at the start of the line ("name:")
+    _: AsLn[$index]
+    compare (_ != 58) goto_true HaveMn
+
+    $index++
+    prepare $index
+    call AsSkip(=)
+    _: AsLn[$index]
+    compare (_ = 0) goto_true Done
+
+    prepare $index
+    call AsWord(=)
+
+    ->HaveMn
+        // the word is the mnemonic (item/admin)
+        compare ($admin = 0) goto_true Done
+
+        prepare $index
+        call AsSkip(=)
+
+        // rep / repe / repne: the real command follows
+        prepare $pTemp: "rep repe repne repz repnz ", $item, $admin
+        call AsInList(=) goto_flag not_carry NoRep
+
+        prepare $index
+        call AsWord(=)
+        prepare $index
+        call AsSkip(=)
+
+    ->NoRep
+        // string commands without operands: movs* stos* lods* cmps* scas*
+        _: AsLn[$index]
+        compare (_ != 0) goto_true General
+
+        call AsStringOp(=)
+        return
+
+    ->General
+        // push, pop and xchg are handled separately
+        prepare $pTemp: "push ", $item, $admin
+        call AsInList(=) goto_flag carry IsPush
+
+        prepare $pTemp: "pop ", $item, $admin
+        call AsInList(=) goto_flag carry IsPop
+
+        prepare $pTemp: "xchg ", $item, $admin
+        call AsInList(=) goto_flag carry IsXchg
+
+        // jcc: no write
+        _: AsLn[$item]
+        compare (_ = 106) goto_true Done                      // 'j'
+
+        // commands that only read
+        prepare $pTemp: "cmp test bt call ret nop div idiv mul jmp syscall cpuid hlt cli sti lfence mfence sfence ud2 ", $item, $admin
+        call AsInList(=) goto_flag carry Done
+
+        // imul with several operands writes the first one, with a single one it does not
+        prepare $pTemp: "imul ", $item, $admin
+        call AsInList(=) goto_flag not_carry Write
+
+        prepare $index
+        call AsHasComma(=) goto_flag not_carry Done
+
+    ->Write
+        // all other commands write their first operand; add/inc and sub/dec are counted (value = kind)
+        prepare $pTemp: "add inc ", $item, $admin
+        call AsInList(=) goto_flag carry IsAdd
+
+        prepare $pTemp: "sub dec ", $item, $admin
+        call AsInList(=) goto_flag carry IsSub
+
+        $value@Kind: 0
+        goto Operand
+
+        ->IsAdd
+            $value: 1
+            goto Operand
+
+        ->IsSub
+            $value: 2
+
+        ->Operand
+            prepare $index
+            call AsWord(=)
+            prepare $index, $item, $admin
+            call AsFirstReg(=)
+            compare ($slot >= 11) goto_true Done              // not one of our registers
+
+            prepare $slot, $value
+            call AsMarkWrite(=)
+            return
+
+    ->IsPush
+        // push: remember the register (restored later by a pop)
+        prepare $index
+        call AsWord(=)
+        prepare $item, $admin
+        call X86Reg(=)
+        compare ($slot >= 11) goto_true Done
+
+        $work@Bit: 1
+        $work <<: $slot
+        $unit@Bits: LabelCheckPri64.AsPush
+        $unit |: $work
+        LabelCheckPri64.AsPush: $unit
+        return
+
+    ->IsPop
+        // pop: the register is restored
+        prepare $index
+        call AsWord(=)
+        prepare $item, $admin
+        call X86Reg(=)
+        compare ($slot >= 11) goto_true Done
+
+        $work: 1
+        $work <<: $slot
+        $unit: LabelCheckPri64.AsPop
+        $unit |: $work
+        LabelCheckPri64.AsPop: $unit
+        return
+
+    ->IsXchg
+        // xchg writes both operands
+        prepare $index
+        call AsWord(=)
+        prepare $index, $item, $admin
+        call AsFirstReg(=)
+        compare ($slot >= 11) goto_true Second
+
+        prepare $slot
+        call AsMarkOther(=)
+
+        ->Second
+            // the second operand follows the comma
+            ->FindComma->
+                _: AsLn[$index]
+                compare (_ = 0) goto_true Done
+                $index++
+                compare (_ != 44) goto_true FindComma
+
+            prepare $index
+            call AsSkip(=)
+            prepare $index
+            call AsWord(=)
+            prepare $index, $item, $admin
+            call AsFirstReg(=)
+            compare ($slot >= 11) goto_true Done
+
+            prepare $slot
+            call AsMarkOther(=)
+
+    ->Done
+}
+
+// Evaluate the line AsLn: cut the comment, an empty line has nothing to check
+private methode AsLine(_, temp, work, index, counter, slot, value, unit, item, admin){
+    // cut the comment (';')
+    $index@Pos: 0
+    _: AsLn[$index]
+    loop (_ != 0 and _ != 59){
+        $index++
+        _: AsLn[$index]
+    }
+    if (_ = 59){ AsLn[$index]: 0 }
+
+    $index: 0
+    prepare $index
+    call AsSkip(=)
+    _: AsLn[$index]
+    if (_ != 0){
+        prepare $index
+        call AsBody(=)
+    }
+}
+
+// Warning: the keep register $item is changed in the asm methode
+prepare $item@Reg
+private methode AsReport(_, base, temp, work, index, counter, slot, value, unit, keep item){
+    // message text: "$name in Methode"
+    $value@Reg: $item
+    prepare $value
+    call RegNameMsg(=)
+    prepare $pBase: " in ", $index
+    call MsgAdd(=)
+
+    // the name of the methode is read from the pool
+    $work@AsmNo: LabelCheckPri64.AsA
+    $temp@NamePos: Data.AsmMethodeMeth[ $work ]
+    $temp <<: 5
+    $pBase: Data.MethodeName_Pool[ $temp ]
+    prepare $base, $index
+    call MsgAdd(=)
+
+    // the warning belongs to the header line of the methode
+    _: Warn.WarnPub32.StrictCount
+    if (_ = 0){
+        _: Warn.WarnPub32.Count                     // N-020: the error box of Main names the first finding
+        Warn.WarnPub32.StrictFirst: _
+    }
+    Warn.WarnPub32.StrictCount ++
+    $work: LabelCheckPri64.AsA
+    $temp: Data.AsmMethodeMeth[ $work ]
+    $counter@Line: Data.MethodeLine[ $temp ]
+    $slot@Module: Data.AsmMethodeModul[ $work ]
+    prepare $pBase: Message.AsmSolid_Changed, $pTemp: Message.AsmSolid_Changed_Hint, $counter, $slot
+    call WarnAt(=)
+}
+
+// End of the asm methode: check every keep register
+private methode AsEval(_, base, temp, work, index, counter, slot, value, unit, item){
+    $item@Reg: 0
+    loop ($item < 11){
+        // only keep registers that were written are of interest
+        $work@Bit: 1
+        $work <<: $item
+        $slot@Bits: LabelCheckPri64.AsSolid
+        $slot &: $work
+        compare ($slot = 0) goto_true Next
+
+        $slot: LabelCheckPri64.AsWr
+        $slot &: $work
+        compare ($slot = 0) goto_true Next
+
+        // push + pop of the same register restores it
+        $slot: LabelCheckPri64.AsPush
+        $slot &: $work
+        compare ($slot = 0) goto_true NoSave
+
+        $slot: LabelCheckPri64.AsPop
+        $slot &: $work
+        compare ($slot != 0) goto_true Next
+
+        ->NoSave
+        // only add/inc and sub/dec, equally often: balances out
+        $slot: LabelCheckPri64.AsOther
+        $slot &: $work
+        compare ($slot != 0) goto_true Bad
+
+        $slot@AddCount: AsAdd[$item]
+        $work@SubCount: AsSub[$item]
+        compare ($slot = $work) goto_true Next
+
+        ->Bad
+            // the keep register is changed and not restored
+            prepare $item
+            call AsReport(=)
+
+        ->Next
+            $item++
+    }
+}
+
+// Prepare the check of the asm methode index: empty marks and the keep registers (AsSolid); carry = there are some
+prepare $index@MethodeNo
+private methode AsSetup(_, work, keep index, counter, slot, value, unit, temp){
+    LabelCheckPri64.AsSolid: 0
+    LabelCheckPri64.AsWr: 0
+    LabelCheckPri64.AsPush: 0
+    LabelCheckPri64.AsPop: 0
+    LabelCheckPri64.AsOther: 0
+
+    $slot@Reg: 0
+    loop ($slot < 11){
+        AsAdd[$slot]: 0
+        AsSub[$slot]: 0
+        $slot++
+    }
+
+    // the register list of the methode
+    $counter@ListCount: Data.MethodeRegisterListCount[ $index ]
+    compare ($counter = 0) goto_true None
+
+    $unit@ListStart: Data.MethodeRegisterListStart[ $index ]
+    $temp@Entry: 0
+    loop ($temp < $counter){
+        // only keep entries (solid) are of interest
+        $work: $unit + $temp
+        _: Data.MethodeRegisterListProperty[ $work ]
+        compare (_ != RL_SOLID) goto_true NextEntry
+
+        // which of our 11 registers is it?
+        $value@Token: Data.MethodeRegisterListTokenID[ $work ]
+        prepare $value
+        call AsTokReg(=)
+        compare ($slot >= 11) goto_true NextEntry
+
+        $work@Bit: 1
+        $work <<: $slot
+        $value@Bits: LabelCheckPri64.AsSolid
+        $value |: $work
+        LabelCheckPri64.AsSolid: $value
+
+        ->NextEntry
+            $temp++
+    }
+
+    _: LabelCheckPri64.AsSolid
+    compare (_ = 0) goto_true None
+    set_carry
+    return
+
+    ->None
+        unset_carry
+}
+
+// Module for the module name Data.AsmCallBuf[0 .. index): carry = found, item = module number
+prepare $index@Len
+private methode AsFindModul(_, temp, work, keep index, slot, value, unit, focus item){
+    $value@ModCount: Data.DataPub8.ImportModulIndex
+    $item@ModNo: 0
+    loop ($item < $value){
+        $unit@PoolPos: $item << 5
+        $temp@Pos: 0
+
+        ->Cmp->
+            // compare the module name with the buffer, character by character
+            $work: $unit + $temp
+            $slot@PoolChar: Data.ImportModulName_Pool[ $work ]
+            $work@BufChar: Data.AsmCallBuf[ $temp ]
+            compare ($temp >= $index) goto_true AtEnd
+            compare ($slot != $work) goto_true NextMod
+
+            $temp++
+            goto Cmp
+
+        ->AtEnd
+            // the buffer is over: the pool name must end here as well
+            compare ($slot != 0) goto_true NextMod
+            set_carry
+            return
+
+        ->NextMod
+            $item++
+    }
+    unset_carry
+}
+
+// The methode with the name Data.AsmCallBuf[AsmCallMethodStart ..] in the module item: carry = found, counter = methode number
+prepare $item@Module
+private methode AsFindMeth(_, temp, work, index, focus counter, slot, value, unit, keep item){
+    $value@MethodeCount: Data.DataPub16.MethodeIndex
+    $counter@MethodeNo: 0
+    $index@NameStart: Data.DataPub32.AsmCallMethodStart
+    loop ($counter < $value){
+        // only methods of the module
+        _: Data.MethodeIModulID[ $counter ]
+        compare (_ != $item) goto_true NextM
+        $unit@PoolPos: $counter << 5
+        $temp@Pos: 0
+
+        ->Cmp->
+            // compare the name with the buffer, character by character
+            $work: $unit + $temp
+            $slot@PoolChar: Data.MethodeName_Pool[ $work ]
+            $work: $index + $temp
+            $work@BufChar: Data.AsmCallBuf[ $work ]
+            compare ($slot != $work) goto_true NextM
+            compare ($slot = 0) goto_true Yes
+
+            $temp++
+            goto Cmp
+
+        ->NextM
+            $counter++
+    }
+    unset_carry
+    return
+
+    ->Yes
+        set_carry
+}
+
+// Calls and jumps in the body: the registers that the callee changes (bare or focus) count as written
+private methode AsCalls(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    $index@Body: LabelCheckPri64.AsA
+    $work@BodyStart: Data.AsmMethodeBodyStart[ $index ]
+    $pBase: Data.AsmMethodeBody_Pool[ $work ]
+    Data.DataPub64.AsmScanBodyAdr: $base
+    Data.DataPub32.AsmScanPos: 0
+
+    ->NextCall->
+        call Data.AsmNextCall(_, base, temp, work, counter, value, unit, admin, item)
+        goto_flag not_carry Done
+
+        // module: with a prefix ("Module_Name") the named one, otherwise our own
+        $index: Data.DataPub32.AsmCallMethodStart
+        compare ($index = 0) goto_true Own
+
+        $index--
+        prepare $index
+        call AsFindModul(=)
+        goto_flag not_carry NextCall
+        goto Resolve
+
+        ->Own
+            $work: LabelCheckPri64.AsA
+            $item: Data.AsmMethodeModul[ $work ]
+
+        ->Resolve
+            prepare $item
+            call AsFindMeth(=)
+            goto_flag not_carry NextCall
+
+        // the register list of the callee (counter = its number)
+        $index@ListStart: Data.MethodeRegisterListStart[ $counter ]
+        $counter@ListCount: Data.MethodeRegisterListCount[ $counter ]
+        $temp@EntryNo: 0
+        loop ($temp < $counter){
+            // keep entries: the callee does not change them
+            $work: $index + $temp
+            _: Data.MethodeRegisterListProperty[ $work ]
+            compare (_ = RL_SOLID) goto_true NextEntry
+
+            // the register counts as written
+            $value@Token: Data.MethodeRegisterListTokenID[ $work ]
+            prepare $value
+            call AsTokReg(=)
+            compare ($slot >= 11) goto_true NextEntry
+
+            prepare $slot
+            call AsMarkOther(=)
+
+            ->NextEntry
+                $temp++
+        }
+        goto NextCall
+
+    ->Done
+}
+
+// ============================================================
+//  ReplayAsm — after the Lexer: check keep in every asm methode (also libraries and code blocks).
+//  If a keep register is changed (write access in the text or effect of a call/jmp to another
+//  methode), it must be restored with push/pop (or balancing add/sub). Warnings only.
+// ============================================================
+public methode ReplayAsm(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    call BuildTok(_, base, temp, work, index, counter, slot, value, unit)
+    LabelCheckPri64.AsA: 0
+
+    ->Each->
+        // next asm methode
+        $index@AsmNo: LabelCheckPri64.AsA
+        $work@AsmCount: Data.DataPub16.AsmMethodeIndex
+        compare ($index >= $work) goto_true Done
+
+        // does the methode have keep registers at all?
+        $index: Data.AsmMethodeMeth[ $index ]
+        prepare $index
+        call AsSetup(=)
+        goto_flag not_carry Next
+
+        // the lines of the body
+        $index: LabelCheckPri64.AsA
+        $work: Data.AsmMethodeBodyStart[ $index ]
+        $pBase: Data.AsmMethodeBody_Pool[ $work ]
+        LabelCheckPri64.AsSrc: $base
+
+        ->Lines->
+            call AsRead(=)
+            goto_flag not_carry LinesDone
+            call AsLine(=)
+            goto Lines
+
+        ->LinesDone
+            call AsCalls(=)
+            call AsEval(=)
+
+    ->Next
+        LabelCheckPri64.AsA++
+        goto Each
+
+    ->Done
+}

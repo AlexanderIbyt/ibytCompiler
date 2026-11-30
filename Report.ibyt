@@ -1,0 +1,2308 @@
+// Report.ibyt — overview of methods and code blocks, and dumps of the compiler tables, for ibyt_print
+//
+// Switch on:    directive  ibyt_print  (in Main.ibyt)
+// Flow:         Main calls Run() after the lexer (and after the DeadCode follow-up run).
+// Output:       Debug/Methods.txt   all methods and code blocks per module:
+//                                   kind, public/private, line of the declaration, register list (keep/focus), prepare, used (DeadCode),
+//                                   "called by" and "calls"
+//               Debug/CallTree.txt  whole flow: tree starting at Start, then everything that Start does not reach
+//               Debug/General.txt   load of all tables and pools
+//               Debug/Stream.txt, Define.txt, Modul.txt, Enums.txt, Variable.txt, Jump.txt, Conditions.txt, XUser.txt,
+//               XUserArrayTarget.txt, XUserArrayValue.txt   dumps of the compiler tables (see the method names below)
+// Selection:    ibyt_print Module   or   ibyt_print Module.Method   limits Methods.txt, CallTree.txt and Stream.txt
+//
+// Where the calls come from:
+//   ibyt methods / code blocks   from the stream (token Call, CallFlag, Inline), target found with FindMethode (name + module)
+//   asm methods                  "call Name" and "jmp/jcc Module_Name" in the asm body (like the DeadCode follow-up run)
+// Several calls of the same method count once per caller.
+//
+// Note: the texts of the report files are German and are written exactly as they are; only the comments are English.
+
+public define RP_EDGE_MAX: 60000     // call relations in total
+public define RP_DEPTH_MAX: 200      // depth of the flow tree
+
+// General.txt (Report.General)
+public define RP_NAME_WIDTH: 38          // width of the name column
+public define RP_VARARRAY_POOL: 500000   // VariableArrayIndexName_Pool in Data.ibyt (fixed)
+public define RP_DEBUG_POOL: 100000      // DebugName_Pool in Data.ibyt (fixed)
+
+// Values that are handed to a methode go through prepare and registers, not through variables. The variables below
+// keep what has to survive many calls or loop rounds.
+//
+// ReportPri64: OutNameAdr = name of the file that OpenOut opened
+private int64 ReportPri64{ OutNameAdr }
+// ReportPri16: states of the reports
+//   GR_NWarn   number of rows with a warning in General.txt
+//   RP_CurMeth method whose relations are collected
+//   RP_AsmNr, RP_AsmModul   asm method and its module while the asm bodies are scanned
+//   RP_ModLoop, RP_PrefixLen   search of a module by its prefix
+//   RP_Count   methods of the current module written so far (module head only at the first one)
+//   RP_NMeth ... RP_NDead   counters for the summary of Methods.txt
+private int16 ReportPri16{ GR_NWarn: 0, RP_CurMeth: 0, RP_AsmNr: 0, RP_AsmModul: 0, RP_ModLoop: 0, RP_PrefixLen: 0, RP_Count: 0, RP_NMeth: 0, RP_NBlock: 0, RP_NAsm: 0, RP_NPublic: 0, RP_NDead: 0 }
+
+// Table dumps (Debug/*.txt)
+private int16 RP_TokName[256]       // token ID -> number of its enum field + 1 (0 = no name), built by BuildTokNames
+// ReportPri8: RP_TokReady = 1 after BuildTokNames ran, RP_FilterOn = a selection is set, RP_FPart = 1 behind the dot of
+//             the selection, RP_Skip = 1 while the stream dump is inside a method that the selection hides
+private byte ReportPri8{ RP_TokReady: 0, RP_FilterOn: 0, RP_FPart: 0, RP_Skip: 0 }
+// ReportPri32: RP_Col = column of the output line (counted by the Put* methods), RP_Ord = running number of the entry
+//              in the method, RP_EdgeTotal / RP_EdgeLost = relations stored / lost, RP_Pos = position in the stream
+private int32 ReportPri32{ RP_Col: 0, RP_Ord: 0, RP_EdgeTotal: 0, RP_EdgeLost: 0, RP_Pos: 0 }
+
+// ── Call relations: one connected block in RP_EdgeTarget per method ──
+private int32 RP_EdgeStart[METH_MAX]      // start of the block of this method in RP_EdgeTarget
+private int16 RP_EdgeCount[METH_MAX]      // number of methods that this method calls
+private int16 RP_EdgeTarget[RP_EDGE_MAX]  // the methods that are called
+private int16 RP_CallerCount[METH_MAX]    // number of methods that call this method
+private byte RP_Seen[METH_MAX]            // 1 = already shown in the flow tree
+
+// ── Stack for the tree ──
+private int16 RP_StkMeth[RP_DEPTH_MAX]    // method on this level
+private int16 RP_StkPos[RP_DEPTH_MAX]     // next child of this method
+
+// ── State (registers do not survive the IO calls everywhere, so it is kept here) ──
+private byte RP_FMod[64]         // selection: module name
+private byte RP_FMeth[64]        // selection: method name
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Entry
+// ══════════════════════════════════════════════════════════════════════
+public methode Run(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    // reports for people
+    call General(base, temp, work, index, counter, slot, value, unit, item, admin)
+
+    // table dumps (read the token names first)
+    call BuildTokNames(_, base, temp, work, index, counter, value, unit, admin)
+    call FilterInit(_, base, temp, work, index, counter, slot, item, admin)
+    call Defines(base, work, index, counter, slot, unit, item, admin)
+    call Moduls(base, work, index, counter, slot, unit, item, admin)
+    call Enums(base, temp, work, index, counter, slot, value, unit, item, admin)
+    call Variables(base, work, index, counter, slot, unit, item, admin)
+    call Jumps(base, work, index, counter, slot, unit, item, admin)
+    call Conditions(base, work, index, counter, slot, unit, item, admin)
+    call XUsers(base, work, index, counter, slot, unit, item, admin)
+    call XUserArrayTarget(base, work, index, counter, slot, unit, item, admin)
+    call XUserArrayValue(base, work, index, counter, slot, unit, item, admin)
+    call Stream(base, temp, work, index, counter, slot, value, unit, item, admin)
+
+    // methods and whole flow
+    call BuildStreamEdges(_, base, temp, work, index, counter, slot, value, keep unit, admin)
+    call BuildAsmEdges(_, base, temp, work, index, counter, slot, value, unit, admin, item)
+    call WriteMethods(base, temp, work, index, counter, slot, value, unit, item, admin)
+    call WriteTree(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+}
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Selection:  ibyt_print Module   or   ibyt_print Module.Method
+// ══════════════════════════════════════════════════════════════════════
+
+// Splits the selection from Data.PrintFilter into module name (RP_FMod) and method name (RP_FMeth).
+// If the selection hits no method, a note is printed and everything is written.
+private methode FilterInit(_, base, temp, work, index, counter, slot, item, admin){
+    ReportPri8.RP_FilterOn: 0
+    ReportPri8.RP_FPart: 0
+    RP_FMod[ 0 ]: 0
+    RP_FMeth[ 0 ]: 0
+    _: Data.DataPub8.PrintFilterLen
+    compare (_ = 0) goto_true Done              // no selection: everything is written
+    ReportPri8.RP_FilterOn: 1
+
+    // Copy the text: in front of the dot the module name, behind it the method name
+    $index@ReadPos: 0                           // read position in Data.PrintFilter
+    $counter@WritePos: 0                         // write position in the current part
+    _: Data.PrintFilter[ $index ]
+    loop (_ != 0){
+        if (_ = POINT_SIGN){
+            // the dot ends the module name, the method name starts
+            RP_FMod[ $counter ]: 0
+            $counter: 0
+            ReportPri8.RP_FPart: 1
+        } else{
+            $work: ReportPri8.RP_FPart
+            if ($work = 1){
+                RP_FMeth[ $counter ]: _
+            } else{
+                RP_FMod[ $counter ]: _
+            }
+            $counter++
+        }
+        $index++
+        _: Data.PrintFilter[ $index ]
+    }
+
+    // end of the text: close the part that was written last
+    $work: ReportPri8.RP_FPart
+    if ($work = 1){
+        RP_FMeth[ $counter ]: 0
+    } else{
+        RP_FMod[ $counter ]: 0
+    }
+
+    // Does the selection hit a method? If not: note, then everything is written
+    $slot@Method: 0
+    loop ($slot < Data.DataPub16.MethodeIndex){
+        prepare $index: $slot call InSelection(_, base, temp, work, keep index, admin)
+        goto_flag carry Done                    // a hit: the selection is fine
+        $slot++
+    }
+
+    // no hit
+    prepare $pBase: "Hinweis: ibyt_print " call Basic.Print(keep base, item, admin)
+    prepare $pBase: Data.PrintFilter call Basic.Print(keep base, item, admin)
+    prepare $pBase: " - dazu gibt es kein Modul bzw. keine Methode (Schreibweise: Modul oder Modul.Methode). Es wird alles ausgegeben.\n" call Basic.Print(keep base, item, admin)
+    ReportPri8.RP_FilterOn: 0
+
+    ->Done
+}
+
+
+// Does the method in $index belong to the selection?  Carry = yes (without a selection always yes)
+prepare $index@Method
+private methode InSelection(_, base, temp, work, keep index, admin){
+    _: ReportPri8.RP_FilterOn
+    compare (_ = 0) goto_true Yes
+
+    // the module name must match
+    $work: Data.MethodeIModulID[ $index ]
+    _: $work << BS_LENGTH_32
+    $pBase: Data.ImportModulName_Pool[ _ ]
+    $pTemp: RP_FMod
+    prepare $base, $temp, $work: 64 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    goto_flag not_carry No
+
+    // only a module named: all its methods
+    _: ReportPri8.RP_FPart
+    compare (_ = 0) goto_true Yes
+
+    // module and method named: the method name must match too (the Start method has no name in the pool)
+    _: Lexer.LexerPub8.StartMethodeID
+    if (_ = $index){
+        $pBase: "Start"
+    } else{
+        _: $index << BS_LENGTH_32
+        $pBase: Data.MethodeName_Pool[ _ ]
+    }
+    $pTemp: RP_FMeth
+    prepare $base, $temp, $work: 64 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    return                                      // the result of the comparison is the result
+
+    ->Yes
+        set_carry
+        return
+
+    ->No
+        unset_carry
+}
+
+
+// Line "Auswahl: ..." (only if a selection is set), followed by an empty line
+private methode FilterNote(_, base, counter, item, admin){
+    _: ReportPri8.RP_FilterOn
+    if (_ != 0){
+        $pBase: "Auswahl (ibyt_print " prepare $base call PutB(_, keep base, counter, item, admin)
+        $pBase: Data.PrintFilter prepare $base call PutB(_, keep base, counter, item, admin)
+        $pBase: "): nur diese Methoden. Die Nummern [Nr] bleiben die des ganzen Programms." prepare $base call Ln(base, item, admin)
+    }
+}
+
+
+// Clear RP_Seen for all methods
+private methode ClearSeen(work, index){
+    $index@Method: 0
+    $work@MethodCount: Data.DataPub16.MethodeIndex
+
+    loop ($index < $work){
+        RP_Seen[ $index ]: 0
+        $index++
+    }
+}
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Collect the call relations
+// ══════════════════════════════════════════════════════════════════════
+
+// Walks over the stream: the token Methode sets the current method, Call/CallFlag/Inline store a relation.
+// Every stream entry has 3 bytes: token ID, parameter (low byte, high byte).
+private methode BuildStreamEdges(_, base, temp, work, index, counter, slot, value, keep unit, admin){
+    ReportPri32.RP_Pos: 0
+    ReportPri16.RP_CurMeth: 0
+
+    $slot@StreamPos: ReportPri32.RP_Pos
+    $work@StreamEnd: Data.DataPub32.StreamIndex
+    loop ($slot < $work){
+        // read one entry: token ID in $value, parameter in $index
+        $value@Token: Data.StreamData[ $slot ]
+        $slot++
+        $counter@ParamLow: Data.StreamData[ $slot ]
+        $slot++
+
+        $index@Param: Data.StreamData[ $slot ]
+        $index <<: 8
+        $index +: $counter
+        $slot++
+        ReportPri32.RP_Pos: $slot
+
+        // only three kinds of entries matter
+        compare ($value = Token.ID.Methode) goto_true OnMethode
+        compare ($value = Token.ID.Call) goto_true OnCall
+        compare ($value = Token.ID.CallFlag) goto_true OnCall
+        compare ($value = Token.ID.Inline) goto_true OnCall
+        goto NextTok
+
+        // a new method starts: its block of relations starts at the end of the table
+        ->OnMethode
+            ReportPri16.RP_CurMeth: $index
+            $temp: ReportPri32.RP_EdgeTotal
+            RP_EdgeStart[ $index ]: $temp
+            RP_EdgeCount[ $index ]: 0
+            goto NextTok
+
+        // a call: $index = entry in the jump table (name and module of the target method)
+        ->OnCall
+            $temp@NameOffset: $index << BS_LENGTH_32
+            $pBase: Data.JumpTargetName_Pool[ $temp ]
+
+            $slot: Data.JumpModulID[ $index ]
+            prepare $slot
+            call Data.FindMethode(_, keep base, temp, work, focus counter, keep slot, value, keep unit, admin)
+            goto_flag not_carry NextTok             // target not found: no relation
+
+            prepare $work: ReportPri16.RP_CurMeth, $value: $counter call AddEdge(_, temp, work, index, counter, slot, value)
+
+        ->NextTok
+            $slot: ReportPri32.RP_Pos
+            $work: Data.DataPub32.StreamIndex
+    }
+}
+
+
+// Calls inside asm bodies: "call Name" (same module) and "jmp Module_Name" (the module comes from the prefix)
+private methode BuildAsmEdges(_, base, temp, work, index, counter, slot, value, unit, admin, item){
+    ReportPri16.RP_AsmNr: 0
+
+    $index@AsmMeth: ReportPri16.RP_AsmNr
+    $work@AsmCount: Data.DataPub16.AsmMethodeIndex
+    loop ($index < $work){
+        // the block of relations of this asm method starts at the end of the table
+        $slot: Data.AsmMethodeMeth[ $index ]
+        ReportPri16.RP_CurMeth: $slot
+        $temp: ReportPri32.RP_EdgeTotal
+        RP_EdgeStart[ $slot ]: $temp
+        RP_EdgeCount[ $slot ]: 0
+        _: Data.AsmMethodeModul[ $index ]
+        ReportPri16.RP_AsmModul: _
+
+        // start the scan at the beginning of the asm body
+        $work@BodyStart: Data.AsmMethodeBodyStart[ $index ]
+        $pBase: Data.AsmMethodeBody_Pool[ $work ]
+        Data.DataPub64.AsmScanBodyAdr: $pBase
+        Data.DataPub32.AsmScanPos: 0
+
+        // one call after the other until the body ends
+        ->NextCall->
+            call Data.AsmNextCall(_, base, temp, work, counter, value, unit, admin, item)
+            goto_flag not_carry AsmDone
+
+            // name without a module prefix = method in the own module
+            $work@NameLen: Data.DataPub32.AsmCallNameLen
+            $work -: Data.DataPub32.AsmCallMethodStart
+            compare ($work = 0) goto_true NextCall↑
+
+            _: Data.DataPub32.AsmCallMethodStart
+            compare (_ = 0) goto_true OwnModul
+
+            // with a prefix: search the module whose name is exactly the prefix
+            $work@PrefixLen: _
+            $work--                                 // length of the prefix without '_'
+            ReportPri16.RP_PrefixLen: $work
+            ReportPri16.RP_ModLoop: 0
+
+            $slot@Modul: ReportPri16.RP_ModLoop
+            $work@ModulCount: Data.DataPub8.ImportModulIndex
+            loop ($slot < $work){
+                $temp@NameOffset: $slot << BS_LENGTH_32
+                $pBase: Data.AsmCallBuf
+                $pTemp: Data.ImportModulName_Pool[ $temp ]
+
+                prepare $base, $temp, $work: ReportPri16.RP_PrefixLen call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+                goto_flag not_carry ModNext
+
+                // the module name must end here (otherwise it is only the beginning of a longer name)
+                $temp: $slot << BS_LENGTH_32
+                $work: ReportPri16.RP_PrefixLen
+                $temp +: $work
+
+                _: Data.ImportModulName_Pool[ $temp ]
+                compare (_ != 0) goto_true ModNext
+
+                goto Resolve                        // module found: $slot is its number
+
+                ->ModNext
+                    ReportPri16.RP_ModLoop++
+                    $slot: ReportPri16.RP_ModLoop
+                    $work: Data.DataPub8.ImportModulIndex
+            }
+            goto NextCall↑                          // no module with this name: no relation
+
+        ->OwnModul
+            $slot: ReportPri16.RP_AsmModul
+
+        // find the method (name behind the prefix, module in $slot) and store the relation
+        ->Resolve
+            $temp: Data.DataPub32.AsmCallMethodStart
+            $pBase: Data.AsmCallBuf[ $temp ]
+            prepare $slot
+            call Data.FindMethode(_, keep base, temp, work, focus counter, keep slot, value, keep unit, admin)
+            goto_flag not_carry NextCall↑
+
+            prepare $work: ReportPri16.RP_CurMeth, $value: $counter call AddEdge(_, temp, work, index, counter, slot, value)
+
+            goto NextCall↑
+
+        // the next asm method
+        ->AsmDone
+        ReportPri16.RP_AsmNr++
+        $index: ReportPri16.RP_AsmNr
+        $work: Data.DataPub16.AsmMethodeIndex
+    }
+}
+
+
+// Stores the relation $work (caller) -> $value (target), once per caller
+prepare $work@Caller, $value@Target
+private methode AddEdge(_, temp, work, index, counter, slot, value){
+    $slot@Start: RP_EdgeStart[ $work ]
+    $counter@Count: RP_EdgeCount[ $work ]
+
+    // already stored for this caller? Then nothing to do
+    $index@Pos: 0
+    loop ($index < $counter){
+        $temp@EdgePos: $slot + $index
+
+        _: RP_EdgeTarget[ $temp ]
+        compare (_ = $value) goto_true Done
+        $index++
+    }
+
+    $temp: ReportPri32.RP_EdgeTotal
+    if ($temp >= RP_EDGE_MAX){
+        // the table is full: only count what is lost
+        ReportPri32.RP_EdgeLost++
+    } else{
+        // append the target to the block of this caller
+        $slot +: $counter
+        RP_EdgeTarget[ $slot ]: $value
+        $counter++
+        RP_EdgeCount[ $work ]: $counter
+        ReportPri32.RP_EdgeTotal++
+
+        // the target has one caller more
+        $counter: RP_CallerCount[ $value ]
+        $counter++
+        RP_CallerCount[ $value ]: $counter
+    }
+
+    ->Done
+}
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Helpers for the output (the method number comes in $index, see the prepare line of each helper)
+// ══════════════════════════════════════════════════════════════════════
+
+// Module.Method of the method in $index
+prepare $index@Method
+private methode PrintMeth(_, base, keep index, item, admin){
+    _: Data.MethodeIModulID[ $index ]
+    _ <<: BS_LENGTH_32
+    prepare $pBase: Data.ImportModulName_Pool[ _ ] call IO.AddBuf(keep base, item, admin)
+    prepare $base: POINT_SIGN call IO.AddBufChar(keep base, item, admin)
+
+    // the Start method has no name in the pool
+    _: Lexer.LexerPub8.StartMethodeID
+    if (_ = $index){
+        prepare $pBase: "Start" call IO.AddBuf(keep base, item, admin)
+    } else{
+        _: $index << BS_LENGTH_32
+        prepare $pBase: Data.MethodeName_Pool[ _ ] call IO.AddBuf(keep base, item, admin)
+    }
+}
+
+
+// Is the method in $index written or removed?  Result in _:
+//   0 = needed, 1 = Start, 2 = core, 3 = ibyt_deadcode (everything stays), 4 = dead code (removed)
+prepare $index@Method
+private methode CheckUsed(focus _, work, keep index){
+    // Start and core methods are always written
+    _: Lexer.LexerPub8.StartMethodeID
+    compare (_ = $index) goto_true IsStart
+    _: Data.MethodeCoreID[ $index ]
+    compare (_ > 0) goto_true IsCore
+    compare (Data.Modus.isDeadCode) goto_flag carry IsDeadMode
+
+    // otherwise the result of the DeadCode run decides
+    $work: Data.MethodeIDCID[ $index ]
+    _: Data.MethodeDCIsUse[ $work ]
+    if (_ = false){
+        _: 4
+    } else{
+        _: 0
+    }
+    return
+
+    ->IsStart
+        _: 1
+        return
+
+    ->IsCore
+        _: 2
+        return
+
+    ->IsDeadMode
+        _: 3
+}
+
+
+// Register name of the token ID in $work (the first alias of this kind, e.g. temp); "_" for rax
+prepare $work@Token
+private methode PrintTokenName(_, base, work, index, unit, item, admin){
+    compare ($work = Token.ID.Rax) goto_true Under
+
+    // search the first alias with this token ID
+    $index@Alias: 0
+    $unit@AliasCount: Data.DataPub8.RegisterAliasIndex
+    loop ($index < $unit){
+        _: Data.RegisterAliasType[ $index ]
+        compare (_ = $work) goto_true Found
+        $index++
+    }
+
+    // no alias with this ID
+    prepare $pBase: "?" call IO.AddBuf(keep base, item, admin)
+    return
+
+    ->Found
+        _: $index << 4                              // the alias names are 16 bytes each
+        prepare $pBase: Data.RegisterAliasName_Pool[ _ ] call IO.AddBuf(keep base, item, admin)
+        return
+
+    ->Under
+        prepare $pBase: "_" call IO.AddBuf(keep base, item, admin)
+}
+
+
+// Register list of the method in $index: (_, keep base, focus work, ...)
+prepare $index@Method
+private methode PrintRegList(_, base, temp, work, index, counter, unit, item, admin){
+    $counter: Data.MethodeRegisterListCount[ $index ]
+    compare ($counter = 0) goto_true NoList
+    $temp@Entry: Data.MethodeRegisterListStart[ $index ]  // current entry in the list table
+    $counter@End +: $temp                           // end of the entries of this method
+    prepare $base: ROUND_BRACKET_L call IO.AddBufChar(keep base, item, admin)
+
+    loop ($temp < $counter){
+        // the property of the entry: "keep ", "focus " or nothing
+        _: Data.MethodeRegisterListProperty[ $temp ]
+        if (_ = RL_SOLID){
+            prepare $pBase: "keep " call IO.AddBuf(keep base, item, admin)
+        } else{
+            if (_ = RL_FOCUS){
+                prepare $pBase: "focus " call IO.AddBuf(keep base, item, admin)
+            }
+        }
+
+        // the register name
+        prepare $work: Data.MethodeRegisterListTokenID[ $temp ] call PrintTokenName(_, base, work, index, unit, item, admin)
+
+        // separator behind every entry except the last
+        $temp++
+        if ($temp < $counter){
+            prepare $pBase: ", " call IO.AddBuf(keep base, item, admin)
+        }
+    }
+    prepare $base: ROUND_BRACKET_R call IO.AddBufChar(keep base, item, admin)
+    return
+
+    ->NoList
+        prepare $pBase: "keine" call IO.AddBuf(keep base, item, admin)
+}
+
+
+// prepare registers of the method in $index
+prepare $index@Method
+private methode PrintPrepare(_, base, temp, work, keep index, counter, item, admin){
+    $counter: Data.MethodePrepareCount[ $index ]
+    compare ($counter = 0) goto_true NoPrepare
+    $temp@Entry: Data.MethodePrepareStartID[ $index ]     // current entry in the name pool
+    $counter@End +: $temp                           // end of the entries of this method
+
+    loop ($temp < $counter){
+        _: $temp << 4                               // the names are 16 bytes each
+        prepare $pBase: Data.MethodePrepareName_Pool[ _ ] call IO.AddBuf(keep base, item, admin)
+
+        // separator behind every entry except the last
+        $temp++
+        if ($temp < $counter){
+            prepare $pBase: ", " call IO.AddBuf(keep base, item, admin)
+        }
+    }
+    return
+
+    ->NoPrepare
+        prepare $pBase: "keine" call IO.AddBuf(keep base, item, admin)
+}
+
+
+// "Called by": all methods that call the method in $unit
+prepare $unit@Method
+private methode PrintCallers(_, base, temp, work, index, counter, keep unit, item, admin){
+    $work@Printed: 0                                // number of callers printed so far
+
+    // every method: does its block of relations contain the method?
+    $index@Caller: 0
+    loop ($index < Data.DataPub16.MethodeIndex){
+        $temp@Edge: RP_EdgeStart[ $index ]               // current relation of this method
+        $counter: RP_EdgeCount[ $index ]
+        $counter@End +: $temp                       // end of its relations
+        loop ($temp < $counter){
+            _: RP_EdgeTarget[ $temp ]
+            compare (_ = $unit) goto_true Hit
+            $temp++
+        }
+        goto NextMeth
+
+        // this method calls the one in $unit: print it (", " in front of all but the first)
+        ->Hit
+            if ($work != 0){
+                prepare $pBase: ", " call IO.AddBuf(keep base, item, admin)
+            }
+            $work++
+            prepare $index call PrintMeth(_, base, keep index, item, admin)
+
+        ->NextMeth
+        $index++
+    }
+}
+
+
+// "Ruft auf": all targets of the method in $index
+prepare $index@Method
+private methode PrintCallees(_, base, temp, work, index, counter, item, admin){
+    $temp@Edge: RP_EdgeStart[ $index ]                   // current relation of this method
+    $counter: RP_EdgeCount[ $index ]
+    $counter@End +: $temp                           // end of its relations
+
+    loop ($temp < $counter){
+        prepare $index: RP_EdgeTarget[ $temp ] call PrintMeth(_, base, keep index, item, admin)
+
+        // separator behind every target except the last
+        $temp++
+        if ($temp < $counter){
+            prepare $pBase: ", " call IO.AddBuf(keep base, item, admin)
+        }
+    }
+}
+
+
+// Kind of the method in $index: methode / asm methode / codeblock / asm codeblock, public / private, core
+prepare $index@Method
+private methode PrintKind(_, base, keep index, item, admin){
+    // asm?
+    _: Data.MethodeIsASM[ $index ]
+    if (_ != false){
+        prepare $pBase: "asm " call IO.AddBuf(keep base, item, admin)
+    }
+
+    // methode or codeblock?
+    _: Data.MethodeIsCodeblock[ $index ]
+    if (_ = true){
+        prepare $pBase: "codeblock" call IO.AddBuf(keep base, item, admin)
+    } else{
+        prepare $pBase: "methode" call IO.AddBuf(keep base, item, admin)
+    }
+
+    // public or private?
+    _: Data.MethodeIsPublic[ $index ]
+    if (_ = true){
+        prepare $pBase: ", public" call IO.AddBuf(keep base, item, admin)
+    } else{
+        prepare $pBase: ", private" call IO.AddBuf(keep base, item, admin)
+    }
+
+    // core method?
+    _: Data.MethodeCoreID[ $index ]
+    if (_ != 0){
+        prepare $pBase: ", core" call IO.AddBuf(keep base, item, admin)
+    }
+}
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Debug/Methods.txt
+// ══════════════════════════════════════════════════════════════════════
+private methode WriteMethods(base, temp, work, index, counter, slot, value, unit, item, admin){
+    // create the Debug directory and open the file (write only, create, truncate; mode rw-r--r--)
+    $pItem: DEBUG_DIR
+    IO.ioPub64.FilePathAdr: $item
+    call IO.MakeDir(_, item, admin)
+    IO.ioPub32.Flag: 577
+    IO.ioPub32.Mode: 420
+    prepare $pBase: "Debug/Methods.txt" call IO.Open2(keep base, item, admin)
+
+    // ---- Count: methods, code blocks, asm methods, public methods, dead code ----
+    ReportPri16.RP_NMeth: 0
+    ReportPri16.RP_NBlock: 0
+    ReportPri16.RP_NAsm: 0
+    ReportPri16.RP_NPublic: 0
+    ReportPri16.RP_NDead: 0
+
+    $slot@Method: 0                                // the method
+    loop ($slot < Data.DataPub16.MethodeIndex){
+        ReportPri16.RP_NMeth++
+
+        _: Data.MethodeIsCodeblock[ $slot ]
+        if (_ != false){
+            ReportPri16.RP_NBlock++
+        }
+
+        _: Data.MethodeIsASM[ $slot ]
+        if (_ != false){
+            ReportPri16.RP_NAsm++
+        }
+
+        _: Data.MethodeIsPublic[ $slot ]
+        if (_ != false){
+            ReportPri16.RP_NPublic++
+        }
+
+        prepare $index: $slot call CheckUsed(focus _, work, keep index)
+        if (_ = 4){
+            ReportPri16.RP_NDead++
+        }
+
+        $slot++
+    }
+
+    // ---- Summary at the top of the file ----
+    prepare $pBase: "Methoden und Codeblöcke: " call IO.AddBuf(keep base, item, admin)
+    prepare $base: ReportPri16.RP_NMeth call IO.AddBufInt(keep base, focus unit, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "  davon Codeblöcke: " call IO.AddBuf(keep base, item, admin)
+    prepare $base: ReportPri16.RP_NBlock call IO.AddBufInt(keep base, focus unit, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "  davon asm: " call IO.AddBuf(keep base, item, admin)
+    prepare $base: ReportPri16.RP_NAsm call IO.AddBufInt(keep base, focus unit, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "  davon public: " call IO.AddBuf(keep base, item, admin)
+    prepare $base: ReportPri16.RP_NPublic call IO.AddBufInt(keep base, focus unit, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "  nicht benutzt (Dead Code): " call IO.AddBuf(keep base, item, admin)
+    prepare $base: ReportPri16.RP_NDead call IO.AddBufInt(keep base, focus unit, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Aufrufbeziehungen: " call IO.AddBuf(keep base, item, admin)
+    prepare $base: ReportPri32.RP_EdgeTotal call IO.AddBufInt(keep base, focus unit, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+    // warning if the table of relations was too small
+    _: ReportPri32.RP_EdgeLost
+    if (_ != 0){
+        prepare $pBase: "WARNUNG: Limit RP_EDGE_MAX erreicht, nicht eingetragen: " call IO.AddBuf(keep base, item, admin)
+        prepare $base: ReportPri32.RP_EdgeLost call IO.AddBufInt(keep base, focus unit, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    }
+
+    call FilterNote(_, base, counter, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+    // ---- All methods of every module ----
+    $value@Modul: 0                                 // the module
+    loop ($value < Data.DataPub8.ImportModulIndex){
+        ReportPri16.RP_Count: 0                     // methods of this module written so far
+
+        $slot@Method: 0                             // the method
+        loop ($slot < Data.DataPub16.MethodeIndex){
+            // only methods of this module and of the selection
+            _: Data.MethodeIModulID[ $slot ]
+            compare (_ != $value) goto_true MethNext
+            prepare $index: $slot call InSelection(_, base, temp, work, keep index, admin)
+            goto_flag not_carry MethNext
+
+            // module header at the first hit
+            _: ReportPri16.RP_Count
+            if (_ = 0){
+                prepare $pBase: "================ Modul " call IO.AddBuf(keep base, item, admin)
+                prepare $base: $value call IO.AddBufInt(keep base, focus unit, admin)
+                prepare $pBase: ": " call IO.AddBuf(keep base, item, admin)
+                _: $value << BS_LENGTH_32
+                prepare $pBase: Data.ImportModulName_Pool[ _ ] call IO.AddBuf(keep base, item, admin)
+                prepare $pBase: " ================" call IO.AddBuf(keep base, item, admin)
+                prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+                prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+            }
+
+            // line 1: [number] Module.Method
+            ReportPri16.RP_Count++
+            prepare $pBase: "[" call IO.AddBuf(keep base, item, admin)
+            prepare $base: $slot call IO.AddBufInt(keep base, focus unit, admin)
+            prepare $pBase: "] " call IO.AddBuf(keep base, item, admin)
+            prepare $index: $slot call PrintMeth(_, base, keep index, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+            // kind
+            prepare $pBase: "    Art:      " call IO.AddBuf(keep base, item, admin)
+            prepare $index: $slot call PrintKind(_, base, keep index, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+            // line of the declaration
+            prepare $pBase: "    Zeile:    " call IO.AddBuf(keep base, item, admin)
+            prepare $base: Data.MethodeLine[ $slot ] call IO.AddBufInt(keep base, focus unit, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+            // register list and prepare registers
+            prepare $pBase: "    Liste:    " call IO.AddBuf(keep base, item, admin)
+            prepare $index: $slot call PrintRegList(_, base, temp, work, index, counter, unit, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+            prepare $pBase: "    prepare:  " call IO.AddBuf(keep base, item, admin)
+            prepare $index: $slot call PrintPrepare(_, base, temp, work, keep index, counter, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+            // used? (DeadCode result and the reason)
+            prepare $pBase: "    Benutzt:  " call IO.AddBuf(keep base, item, admin)
+            prepare $index: $slot call CheckUsed(focus _, work, keep index)
+            compare (_ = 4) goto_true WriteDead
+            compare (_ = 1) goto_true WhyStart
+            compare (_ = 2) goto_true WhyCore
+            compare (_ = 3) goto_true WhyMode
+            _: Data.MethodeIsCodeblock[ $slot ]
+            compare (_ = true) goto_true WhyBlock
+            prepare $pBase: "ja" call IO.AddBuf(keep base, item, admin)
+            goto WhyEnd
+
+            ->WhyBlock
+                prepare $pBase: "ja (wird eingesetzt, eigener Code entfällt)" call IO.AddBuf(keep base, item, admin)
+                goto WhyEnd
+
+            ->WhyStart
+                prepare $pBase: "ja (Start)" call IO.AddBuf(keep base, item, admin)
+                goto WhyEnd
+
+            ->WhyCore
+                prepare $pBase: "ja (core)" call IO.AddBuf(keep base, item, admin)
+                goto WhyEnd
+
+            ->WhyMode
+                prepare $pBase: "ja (ibyt_deadcode: alles bleibt)" call IO.AddBuf(keep base, item, admin)
+                goto WhyEnd
+
+            ->WriteDead
+                prepare $pBase: "NEIN (Dead Code, wird beim Übersetzen ausgeklammert)" call IO.AddBuf(keep base, item, admin)
+
+            ->WhyEnd
+                prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+            // who calls this method?
+            prepare $pBase: "    Aufgerufen von" call IO.AddBuf(keep base, item, admin)
+            $work@CallerCount: RP_CallerCount[ $slot ]
+            if ($work = 0){
+                prepare $pBase: ": niemand" call IO.AddBuf(keep base, item, admin)
+            } else{
+                prepare $pBase: " (" call IO.AddBuf(keep base, item, admin)
+                prepare $base: $work call IO.AddBufInt(keep base, focus unit, admin)
+                prepare $pBase: "): " call IO.AddBuf(keep base, item, admin)
+                prepare $unit: $slot call PrintCallers(_, base, temp, work, index, counter, keep unit, item, admin)
+            }
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+            // what does this method call?
+            prepare $pBase: "    Ruft auf" call IO.AddBuf(keep base, item, admin)
+            $work@CalleeCount: RP_EdgeCount[ $slot ]
+            if ($work = 0){
+                prepare $pBase: ": nichts" call IO.AddBuf(keep base, item, admin)
+            } else{
+                prepare $pBase: " (" call IO.AddBuf(keep base, item, admin)
+                prepare $base: $work call IO.AddBufInt(keep base, focus unit, admin)
+                prepare $pBase: "): " call IO.AddBuf(keep base, item, admin)
+                prepare $index: $slot call PrintCallees(_, base, temp, work, index, counter, item, admin)
+            }
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+            ->MethNext
+            $slot++
+        }
+
+        $value++
+    }
+
+    call IO.SetBuf(_, item, admin)
+    call IO.Close(_, admin)
+}
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Debug/CallTree.txt — the whole flow
+// ══════════════════════════════════════════════════════════════════════
+
+// One line of the tree: indentation (depth * 4), name, tag. $index = method, $counter = depth.
+prepare $index@Method, $counter@Depth
+private methode PrintTreeLine(_, base, work, keep index, counter, item, admin){
+    // indentation: 4 blanks per level
+    $work@Level: 0
+    loop ($work < $counter){
+        prepare $pBase: "    " call IO.AddBuf(keep base, item, admin)
+        $work++
+    }
+
+    prepare $index call PrintMeth(_, base, keep index, item, admin)
+
+    // tag: [codeblock], [asm codeblock] or [asm]
+    _: Data.MethodeIsCodeblock[ $index ]
+    if (_ != false){
+        _: Data.MethodeIsASM[ $index ]
+        if (_ = true){
+            prepare $pBase: "   [asm codeblock]" call IO.AddBuf(keep base, item, admin)
+        } else{
+            prepare $pBase: "   [codeblock]" call IO.AddBuf(keep base, item, admin)
+        }
+    } else{
+        _: Data.MethodeIsASM[ $index ]
+        if (_ != false){
+            prepare $pBase: "   [asm]" call IO.AddBuf(keep base, item, admin)
+        }
+    }
+
+    // removed by the DeadCode run?
+    prepare $index call CheckUsed(focus _, work, keep index)
+    if (_ = 4){
+        prepare $pBase: "   [Dead Code]" call IO.AddBuf(keep base, item, admin)
+    }
+}
+
+
+// Tree starting at the method in $index; every method is expanded only the first time.
+// Works with a stack: RP_StkMeth = method on this level, RP_StkPos = next child of this method.
+// $slot = depth (number of levels on the stack)
+prepare $index@Root
+private methode WriteTreeFrom(_, base, work, index, counter, slot, value, item, admin){
+    // the root
+    RP_Seen[ $index ]: 1
+    RP_StkMeth[ 0 ]: $index
+    RP_StkPos[ 0 ]: 0
+    prepare $index, $counter: 0 call PrintTreeLine(_, base, work, keep index, counter, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    $slot@Depth: 1
+
+    // as long as the stack is not empty: next child of the method on top
+    loop ($slot != 0){
+        $value@Top: $slot
+        $value--                                    // the level on top
+        $index@Method: RP_StkMeth[ $value ]
+        $counter@ChildPos: RP_StkPos[ $value ]
+        $work@ChildCount: RP_EdgeCount[ $index ]
+        compare ($counter >= $work) goto_true Pop
+
+        // take the next child
+        $work@EdgePos: RP_EdgeStart[ $index ]
+        $work +: $counter
+        $index: RP_EdgeTarget[ $work ]
+        $counter++
+        RP_StkPos[ $value ]: $counter
+
+        // every method appears only once in the tree: methods shown before are skipped
+        _: RP_Seen[ $index ]
+        compare (_ != 0) goto_true NextRound
+        RP_Seen[ $index ]: 1
+        prepare $index, $counter: $slot call PrintTreeLine(_, base, work, keep index, counter, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+        // push the child (if the stack is full, it is shown but not expanded)
+        if ($slot < RP_DEPTH_MAX){
+            RP_StkMeth[ $slot ]: $index
+            RP_StkPos[ $slot ]: 0
+            $slot++
+        }
+        goto NextRound
+
+        // all children done: one level back
+        ->Pop
+            $slot--
+
+        ->NextRound
+    }
+}
+
+
+// Debug/CallTree.txt
+private methode WriteTree(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    $pItem: DEBUG_DIR
+    IO.ioPub64.FilePathAdr: $item
+    call IO.MakeDir(_, item, admin)
+    IO.ioPub32.Flag: 577
+    IO.ioPub32.Mode: 420
+    prepare $pBase: "Debug/CallTree.txt" call IO.Open2(keep base, item, admin)
+
+    prepare $pBase: "Gesamtablauf ab Start (jede Methode steht nur einmal im Baum, beim ersten Aufruf)" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+    _: ReportPri8.RP_FilterOn
+    compare (_ != 0) goto_true FilterTree
+
+    // ---- Without a selection: the tree of Start ----
+    prepare $index: Lexer.LexerPub8.StartMethodeID call WriteTreeFrom(_, base, work, index, counter, slot, value, item, admin)
+
+    // Methods that Start does not reach and that nobody calls (dead, core, or reached only through asm)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Von Start nicht erreicht, ohne Aufrufer:" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    $unit@Method: 0
+    loop ($unit < Data.DataPub16.MethodeIndex){
+        // only methods not shown yet and without a caller are roots of their own tree
+        _: RP_Seen[ $unit ]
+        compare (_ != 0) goto_true RootNext
+        _: RP_CallerCount[ $unit ]
+        compare (_ != 0) goto_true RootNext
+        prepare $index: $unit call WriteTreeFrom(_, base, work, index, counter, slot, value, item, admin)
+
+        ->RootNext
+        $unit++
+    }
+
+    // Rest: methods that only call each other (in a circle)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Von Start nicht erreicht, nur von anderen nicht erreichten Methoden aufgerufen:" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    $unit@Method: 0
+    loop ($unit < Data.DataPub16.MethodeIndex){
+        _: RP_Seen[ $unit ]
+        if (_ = 0){
+            prepare $index: $unit call WriteTreeFrom(_, base, work, index, counter, slot, value, item, admin)
+        }
+        $unit++
+    }
+    goto Finish
+
+    // ---- With a selection: every chosen method gets its own tree (what it calls), each tree on its own ----
+    ->FilterTree
+        call FilterNote(_, base, counter, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        $unit@Method: 0
+        loop ($unit < Data.DataPub16.MethodeIndex){
+            prepare $index: $unit call InSelection(_, base, temp, work, keep index, admin)
+            goto_flag not_carry FNext
+            call ClearSeen(work, index)
+            prepare $index: $unit call WriteTreeFrom(_, base, work, index, counter, slot, value, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+            ->FNext
+            $unit++
+        }
+
+    ->Finish
+        call IO.SetBuf(_, item, admin)
+        call IO.Close(_, admin)
+}
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Debug/General.txt — load of all tables and pools
+// ══════════════════════════════════════════════════════════════════════
+// One row per table: used, maximum (the defines from INI.ibyt / IO.ibyt), load in percent.
+// From 90 % (the hash table from 50 %) a warning follows; whoever runs full raises the define in INI.ibyt.
+// Pools: used = entries * space per entry (16, 32, 64, 128 or 256 bytes, see Data.ibyt).
+
+
+// The number in $work, right-aligned in $counter places
+prepare $work@Value, $counter@Width
+private methode PrintNumW(base, work, index, counter, unit, item, admin){
+    $unit@Number: $work                                 // keep the number for the output
+
+    // count the digits
+    $index@Digits: 1
+    loop ($work >= 10){
+        $work /: 10
+        $index++
+    }
+
+    // blanks in front, until the width is reached
+    loop ($index < $counter){
+        prepare $pBase: " " call IO.AddBuf(keep base, item, admin)
+        $index++
+    }
+
+    prepare $base: $unit call IO.AddBufInt(keep base, focus unit, admin)
+}
+
+
+// One table row with the default warning threshold (90 %)
+prepare $base@Name, $slot@Used, $value@Max
+private methode Row(base, work, index, counter, unit, slot, value, temp, item, admin){
+    prepare $base, $slot, $value, $temp: 90 call RowWarn(base, work, index, counter, unit, slot, value, temp, item, admin)
+}
+
+
+// One table row: name ($base), used ($slot), maximum ($value). From $temp percent on a warning follows.
+prepare $base@Name, $slot@Used, $value@Max, $temp@WarnPercent
+private methode RowWarn(base, work, index, counter, unit, slot, value, temp, item, admin){
+    // the name, padded with blanks up to RP_NAME_WIDTH (the length is counted in $counter)
+    $counter@NameLen: 0
+    _: $pBase[ $counter ]
+    loop (_ != 0){
+        $counter++
+        _: $pBase[ $counter ]
+    }
+    prepare $base call IO.AddBuf(keep base, item, admin)
+    loop ($counter < RP_NAME_WIDTH){
+        prepare $pBase: " " call IO.AddBuf(keep base, item, admin)
+        $counter++
+    }
+
+    // columns: used and maximum, 11 places each
+    prepare $work: $slot, $counter: 11 call PrintNumW(base, work, index, counter, unit, item, admin)
+    prepare $work: $value, $counter: 11 call PrintNumW(base, work, index, counter, unit, item, admin)
+
+    // load, only if there is a maximum
+    if ($value != 0){
+        // load in tenths of a percent: used * 1000 / max (afterwards kept in $value)
+        $work@Load: $slot
+        $work *: 1000
+        $work /: $value
+        $value@Load: $work
+
+        // whole part, a comma, one decimal place
+        $work /: 10
+        prepare $work, $counter: 6 call PrintNumW(base, work, index, counter, unit, item, admin)
+        prepare $pBase: "," call IO.AddBuf(keep base, item, admin)
+        $work: $value
+        $work %: 10
+        prepare $base: $work call IO.AddBufInt(keep base, focus unit, admin)
+        prepare $pBase: " %" call IO.AddBuf(keep base, item, admin)
+
+        // warning from $temp percent on (compared in tenths of a percent)
+        $temp *: 10
+        if ($value >= $temp){
+            prepare $pBase: "   <-- fast voll" call IO.AddBuf(keep base, item, admin)
+            ReportPri16.GR_NWarn++
+        }
+    }
+
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+}
+
+
+// Used places of the hash table for the duplicate check (result in $slot)
+private methode CountDup(_, index, focus slot){
+    $slot@Used: 0
+    $index@Entry: 0
+    loop ($index < DUP_TABLE_SIZE){
+        _: Data.DupName[ $index ]
+        if (_ != 0){
+            $slot++
+        }
+        $index++
+    }
+}
+
+
+// Debug/General.txt: head, then one row per table
+public methode General(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $pItem: DEBUG_DIR
+    IO.ioPub64.FilePathAdr: $item
+    call IO.MakeDir(_, item, admin)
+    IO.ioPub32.Flag: 577                  // O_WRONLY | O_CREAT | O_TRUNC
+    IO.ioPub32.Mode: 420                  // 0644
+    prepare $pBase: "Debug/General.txt" call IO.Open2(keep base, item, admin)
+    ReportPri16.GR_NWarn: 0
+
+    // Head: version, switched-on directives, the biggest module
+    prepare $pBase: IBYT_VERSION call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Direktiven:" call IO.AddBuf(keep base, item, admin)
+    // (one text per directive that is switched on)
+    if (Data.Modus.isDebugSign){ $pBase: " ibyt_debug" prepare $base call IO.AddBuf(keep base, item, admin) }
+    if (Data.Modus.isBounds){ $pBase: " ibyt_bounds" prepare $base call IO.AddBuf(keep base, item, admin) }
+    if (Data.Modus.isPrint){ $pBase: " ibyt_print" prepare $base call IO.AddBuf(keep base, item, admin) }
+    if (Data.Modus.isRegCheck){ $pBase: " ibyt_regcheck" prepare $base call IO.AddBuf(keep base, item, admin) }
+    if (Data.Modus.isRegFree){ $pBase: " ibyt_reglist_free" prepare $base call IO.AddBuf(keep base, item, admin) }
+    if (Data.Modus.isASMOnly){ $pBase: " ibyt_asm_only" prepare $base call IO.AddBuf(keep base, item, admin) }
+    if (Data.Modus.isDeadCode){ $pBase: " ibyt_deadcode" prepare $base call IO.AddBuf(keep base, item, admin) }
+    if (Data.Modus.isMultiCore){ $pBase: " ibyt_multicore" prepare $base call IO.AddBuf(keep base, item, admin) }
+    if (Data.Modus.isPowerDirective){ $pBase: " ibyt_power" prepare $base call IO.AddBuf(keep base, item, admin) }
+    if (Data.Modus.isPowerTwin){ $pBase: "_twin" prepare $base call IO.AddBuf(keep base, item, admin) }
+    if (Data.Modus.isBare){ $pBase: " ibyt_bare" prepare $base call IO.AddBuf(keep base, item, admin) }
+    if (Data.Modus.isApp){ $pBase: " ibyt_app" prepare $base call IO.AddBuf(keep base, item, admin) }
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Groesstes Modul: " call IO.AddBuf(keep base, item, admin)
+    $index@BiggestModul: Data.DataPub8.SourceBytesModul
+    _: $index << BS_LENGTH_32
+    prepare $pBase: Data.ImportModulName_Pool[ _ ] call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: " (Modul " call IO.AddBuf(keep base, item, admin)
+    prepare $base: Data.DataPub8.SourceBytesModul call IO.AddBufInt(keep base, focus unit, admin)
+    prepare $pBase: ")" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+    // Column head
+    // Spaltenkopf
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "                                           belegt        max  Auslastung" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+    // ---- Source text and modules (one row per table or pool; indented rows belong to the row above) ----
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Quelltext und Module" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Groesstes Modul (Bytes)", $slot: Data.DataPub32.SourceBytesMax, $value: IO.MAX_BYTES call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Module", $slot: Data.DataPub8.ImportModulIndex, $value: IMPORT_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub8.ImportModulIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Namen-Pool (Byte)", $slot: $work, $value: IMPORT_NAME_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub8.ImportModulIndex
+    $work@Bytes <<: 7
+    prepare $pBase: "  Pfad-Pool (Byte)", $slot: $work, $value: IMPORT_PATH_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    // ---- Declarations ----
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Deklarationen" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Define", $slot: Data.DataPub16.DefineIndex, $value: DEFINE_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.DefineIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Namen-Pool (Byte)", $slot: $work, $value: DEFINE_NAME_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.DefineIndex
+    $work@Bytes <<: 8
+    prepare $pBase: "  Wert-Pool (Byte)", $slot: $work, $value: DEFINE_VALUE_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Enum-Typen", $slot: Data.DataPub16.EnumTypeIndex, $value: ENUM_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.EnumTypeIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Pool (Byte)", $slot: $work, $value: ENUM_TYPE_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Enum-Felder", $slot: Data.DataPub16.EnumFieldIndex, $value: ENUM_FIELD_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.EnumFieldIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Pool (Byte)", $slot: $work, $value: ENUM_FIELD_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Variablen", $slot: Data.DataPub16.VariableIndex, $value: VARIABLE_MODUL_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.VariableIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Namen-Pool (Byte)", $slot: $work, $value: VARIABLE_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.VariableIndex
+    $work@Bytes <<: 8
+    prepare $pBase: "  Startwert-Pool (Byte)", $slot: $work, $value: VARIABLE_VALUE_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Array-Dimensionen (Deklaration)", $slot: Data.DataPub16.VariableArrayIndex, $value: ARRAY_INDEX_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.VariableArrayIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Pool (Byte)", $slot: $work, $value: RP_VARARRAY_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Heap-Arrays", $slot: Data.DataPub16.HeapIndex, $value: HEAP_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.HeapIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Pool (Byte)", $slot: $work, $value: HEAP_NAME_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Free-Eintraege", $slot: Data.DataPub16.FreeIndex, $value: HEAP_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.FreeIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Pool (Byte)", $slot: $work, $value: HEAP_NAME_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    // ---- Methods ----
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Methoden" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Methoden und Codebloecke", $slot: Data.DataPub16.MethodeIndex, $value: METH_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.MethodeIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Namen-Pool (Byte)", $slot: $work, $value: METH_NAME_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "  Registerlisten-Eintraege", $slot: Data.DataPub16.MethodeRegisterListIndex, $value: METH_RL_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.MethodePrepareIndex
+    $work@Bytes <<: 4
+    prepare $pBase: "  prepare-Pool (Byte)", $slot: $work, $value: METH_PREPARE_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Dead-Code-Tabelle", $slot: Data.DataPub16.MethodeDCIndex, $value: METH_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.MethodeDCIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Pool (Byte)", $slot: $work, $value: METH_DC_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "core-Methoden", $slot: Data.DataPub16.CoreIndex, $value: CORE_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "asm-Methoden", $slot: Data.DataPub16.AsmMethodeIndex, $value: ASM_METHODE_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work: Data.DataPub16.AsmMethodeIndex
+    _: Data.AsmMethodeBodyStart[ $work ]
+    prepare $pBase: "  Rumpf-Pool (Byte)", $slot: _, $value: ASM_BODY_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "asm-Zeilen (asm Text)", $slot: Data.DataPub16.AsmCodeIndex, $value: ASM_CODE_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.AsmCodeIndex
+    $work@Bytes <<: 6
+    prepare $pBase: "  Pool (Byte)", $slot: $work, $value: ASM_CODE_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    // ---- Statements ----
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Anweisungen" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Anweisungen (XUser)", $slot: Data.DataPub16.XuserIndex, $value: XUSER_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.XuserIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Ziel-Pool (Byte)", $slot: $work, $value: XUSER_NAME_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.XuserIndex
+    $work@Bytes <<: 8
+    prepare $pBase: "  Wert-Pool (Byte)", $slot: $work, $value: XUSER_VALUENAME_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.XuserIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Feld-/Wert2-Pool (Byte)", $slot: $work, $value: XUSER_VALUENAME2_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Operatoren", $slot: Data.DataPub16.OperatorIndex, $value: OPERATOR_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Array-Index, Ziel-Seite", $slot: Data.DataPub16.XuserTargetArrayIdxIndex, $value: ARRAYIDX_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.XuserTargetArrayIdxIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Pool (Byte)", $slot: $work, $value: ARRAYIDX_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Array-Index, Wert-Seite", $slot: Data.DataPub16.XuserValueArrayIdxIndex, $value: ARRAYIDX_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.XuserValueArrayIdxIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Pool (Byte)", $slot: $work, $value: ARRAYIDX_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Register-Labels", $slot: Data.DataPub16.XuserRegisterLabelIndex, $value: REGISTERLABEL_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.XuserRegisterLabelIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Pool (Byte)", $slot: $work, $value: REGISTERLABEL_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    // ---- Calls and jumps ----
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Aufrufe und Spruenge" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Spruenge und Aufrufe", $slot: Data.DataPub16.JumpIndex, $value: JUMP_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.JumpIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Namen-Pool (Byte)", $slot: $work, $value: JUMP_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "  Registerlisten-Eintraege", $slot: Data.DataPub16.JumpRLIndex, $value: JUMP_RL_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "prepare-Aufrufe", $slot: Data.DataPub16.PrepareIndex, $value: JUMP_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Labels", $slot: Data.DataPub16.LabelIndex, $value: LABEL_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.LabelIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Pool (Byte)", $slot: $work, $value: LABEL_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    // ---- Control flow ----
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Kontrollfluss" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Bedingungen", $slot: Data.DataPub16.ConditionIndex, $value: CONDITION_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.ConditionIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Namen-Pool (Byte, je Pool)", $slot: $work, $value: CONDITION_NAME_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "if", $slot: Data.DataPub16.IfIndex, $value: IF_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "compare", $slot: Data.DataPub16.CompareIndex, $value: COMPARE_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "loop", $slot: Data.DataPub16.LoopIndex, $value: LOOP_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    prepare $pBase: "Debug-Zeichen", $slot: Data.DataPub16.DebugIndex, $value: DEBUG_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    $work@Entries: Data.DataPub16.DebugIndex
+    $work@Bytes <<: 5
+    prepare $pBase: "  Pool (Byte)", $slot: $work, $value: RP_DEBUG_POOL call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    // ---- Stream and duplicate check ----
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Stream und Doppelpruefung" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "Stream (Byte)", $slot: Data.DataPub32.StreamIndex, $value: STREAM_FILE_MAX call Row(base, work, index, counter, unit, slot, value, temp, item, admin)
+    call CountDup(_, index, focus slot)
+    prepare $pBase: "Hash-Tabelle Doppelpruefung", $slot, $value: DUP_TABLE_SIZE, $temp: 50 call RowWarn(base, work, index, counter, unit, slot, value, temp, item, admin)
+
+
+    // Closing line: how many rows are nearly full
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    _: ReportPri16.GR_NWarn
+    if (_ = 0){
+        prepare $pBase: "Keine Tabelle ueber der Warnschwelle." call IO.AddBuf(keep base, item, admin)
+    } else{
+        prepare $base: ReportPri16.GR_NWarn call IO.AddBufInt(keep base, focus unit, admin)
+        prepare $pBase: " Eintraege fast voll: das passende define in INI.ibyt (bzw. IO.MAX_BYTES) erhoehen." call IO.AddBuf(keep base, item, admin)
+    }
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+    call IO.SetBuf(_, item, admin)
+    call IO.Close(_, admin)
+}
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Shared output helpers for the table dumps (Debug/*.txt)
+// All texts go through Put*, so the column (RP_Col) is counted and Pad can align the columns.
+// Put* change _ , $work , $counter , $base (PutTok / PutModul also $index, PutNum / PutTok also $unit); the dumps therefore
+// keep their loop counters in $slot, $value and $temp, which no Put* method touches.
+// ══════════════════════════════════════════════════════════════════════
+
+// Open the file: $pBase = file name (e.g. "Debug/Define.txt")
+prepare $base@InBase
+private methode OpenOut(keep base, item, admin){
+    ReportPri64.OutNameAdr: $pBase
+    $pItem: DEBUG_DIR
+    IO.ioPub64.FilePathAdr: $item
+    call IO.MakeDir(_, item, admin)
+    IO.ioPub32.Flag: 577                  // O_WRONLY | O_CREAT | O_TRUNC
+    IO.ioPub32.Mode: 420                  // 0644
+    prepare $base: ReportPri64.OutNameAdr call IO.Open2(keep base, item, admin)
+    ReportPri32.RP_Col: 0
+}
+
+
+// Flush the buffer and close the file
+private methode CloseOut(item, admin){
+    call IO.SetBuf(_, item, admin)
+    call IO.Close(_, admin)
+}
+
+
+// New line
+private methode Nl(base, item, admin){
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    ReportPri32.RP_Col: 0
+}
+
+
+// $pBase = text: write it and count the column
+prepare $base@InBase
+private methode PutB(_, keep base, counter, item, admin){
+    // length of the text
+    $counter@TextLen: 0
+    _: $pBase[ $counter ]
+    loop (_ != 0){
+        $counter++
+        _: $pBase[ $counter ]
+    }
+
+    _: ReportPri32.RP_Col
+    _ +: $counter
+    ReportPri32.RP_Col: _
+    prepare $base call IO.AddBuf(keep base, item, admin)
+}
+
+
+// $pBase = text: write it and end the line
+prepare $base@InBase
+private methode Ln(base, item, admin){
+    prepare $base call IO.AddBuf(keep base, item, admin)
+    call Nl(base, item, admin)
+}
+
+
+// The character in $base
+prepare $base@Char
+private methode PutC(base, item, admin){
+    prepare $base call IO.AddBufChar(keep base, item, admin)
+    ReportPri32.RP_Col++
+}
+
+
+// The number in $base (unsigned): written, the column is counted
+prepare $base@Number
+private methode PutNum(base, work, counter, unit, admin){
+    // count the digits for the column
+    $work@Rest: $base
+    $counter@Digits: 1
+    loop ($work >= 10){
+        $work /: 10
+        $counter++
+    }
+
+    _: ReportPri32.RP_Col
+    _ +: $counter
+    ReportPri32.RP_Col: _
+    prepare $base call IO.AddBufInt(keep base, focus unit, admin)
+}
+
+
+// Blanks up to the column in $work (at least one blank)
+prepare $work@Column
+private methode Pad(_, base, work, item, admin){
+    prepare $pBase: " " call IO.AddBuf(keep base, item, admin)
+    ReportPri32.RP_Col++
+
+    _: ReportPri32.RP_Col
+    loop (_ < $work){
+        prepare $pBase: " " call IO.AddBuf(keep base, item, admin)
+        ReportPri32.RP_Col++
+        _: ReportPri32.RP_Col
+    }
+}
+
+
+// Module name of the module ID in $index ("-" if there is none, e.g. 255 = no module prefix)
+prepare $index@ModulID
+private methode PutModul(_, base, work, index, counter, item, admin){
+    $work@ModulCount: Data.DataPub8.ImportModulIndex
+    if ($index < $work){
+        _: $index << BS_LENGTH_32
+        $pBase: Data.ImportModulName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+    } else{
+        $pBase: "-" prepare $base call PutB(_, keep base, counter, item, admin)
+    }
+}
+
+
+// Reads the names of the token IDs (Token.ID) from the enum tables of the compiler, once per run.
+// Result: RP_TokName[token ID] = number of the enum field + 1 (0 = no name).
+private methode BuildTokNames(_, base, temp, work, index, counter, value, unit, admin){
+    _: ReportPri8.RP_TokReady
+    compare (_ != 0) goto_true Done
+    ReportPri8.RP_TokReady: 1
+
+    // find the module "Token" ($index = its number)
+    $index@Modul: 0
+    loop ($index < Data.DataPub8.ImportModulIndex){
+        _: $index << BS_LENGTH_32
+        $pBase: Data.ImportModulName_Pool[ _ ]
+        $pTemp: "Token"
+        prepare $base, $temp, $work: 6 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        goto_flag carry ModFound
+        $index++
+    }
+    goto Done                                       // no module Token: no names
+
+    // the enum type "ID" in this module ($counter = its number)
+    ->ModFound
+        $counter@EnumType: 0
+        loop ($counter < Data.DataPub16.EnumTypeIndex){
+            _: Data.EnumTypeModulID[ $counter ]
+            compare (_ != $index) goto_true TypNext
+            _: $counter << BS_LENGTH_32
+            $pBase: Data.EnumTypeName_Pool[ _ ]
+            $pTemp: "ID"
+            prepare $base, $temp, $work: 3 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+            goto_flag carry TypFound
+
+            ->TypNext
+            $counter++
+        }
+        goto Done                                   // no enum type ID: no names
+
+    // all fields of the enum type: field number + 1 goes to the table at the index of the field value
+    ->TypFound
+        $value: Data.EnumTypeFieldStart[ $counter ] // current field
+        $unit@FieldEnd: $value
+        _: Data.EnumTypeFieldCount[ $counter ]
+        $unit +: _                                  // end of the fields
+
+        loop ($value < $unit){
+            $work@TokenID: Data.EnumFieldValue[ $value ]
+            if ($work <= 255){                      // only IDs that fit into the table
+                _: $value
+                _ +: 1
+                RP_TokName[ $work ]: _
+            }
+            $value++
+        }
+
+    ->Done
+}
+
+
+// Token name of the token ID in $index (otherwise "Token#number")
+prepare $index@TokenID
+private methode PutTok(base, work, index, counter, unit, item, admin){
+    _: RP_TokName[ $index ]
+    if (_ != 0){
+        _ -: 1                                      // number of the enum field
+        _ <<: 5                                     // the field names are 32 bytes each
+        $work@NameOffset: _
+        $pBase: Data.EnumFieldName_Pool[ $work ] prepare $base call PutB(_, keep base, counter, item, admin)
+    } else{
+        $pBase: "Token#" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: $index call PutNum(base, work, counter, unit, admin)
+    }
+}
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Stream.txt
+// ══════════════════════════════════════════════════════════════════════
+
+// The table that the index of the token in $value points to (0 = none). Carry = there is one, name at $pBase.
+prepare $value@Token
+private methode TableOf(_, focus base, keep value){
+    compare ($value = Token.ID.XUser) goto_true TXUser
+    compare ($value = Token.ID.Cmov) goto_true TXUser
+    compare ($value = Token.ID.Mask) goto_true TXUser
+    compare ($value = Token.ID.Call) goto_true TJump
+    compare ($value = Token.ID.CallFlag) goto_true TJump
+    compare ($value = Token.ID.Inline) goto_true TJump
+    compare ($value = Token.ID.Goto) goto_true TJump
+    compare ($value = Token.ID.GotoFlag) goto_true TJump
+    compare ($value = Token.ID.Label) goto_true TLabel
+    compare ($value = Token.ID.LabelExt) goto_true TLabel
+    compare ($value = Token.ID.Loop) goto_true TLoop
+    compare ($value = Token.ID.Loop_End) goto_true TLoop
+    compare ($value = Token.ID.If) goto_true TIf
+    compare ($value = Token.ID.If_End) goto_true TIf
+    compare ($value = Token.ID.Else) goto_true TIf
+    compare ($value = Token.ID.Else_End) goto_true TIf
+    compare ($value = Token.ID.Compare) goto_true TCompare
+    compare ($value = Token.ID.AsmMethode) goto_true TAsm
+    compare ($value = Token.ID.AsmCode) goto_true TAsmCode
+    compare ($value = Token.ID.PrepareArg) goto_true TPrep
+    compare ($value = Token.ID.Heap) goto_true THeap
+    compare ($value = Token.ID.Free) goto_true TFree
+    compare ($value = Token.ID.DebugSign) goto_true TDebug
+    unset_carry                                     // no table for this token
+    return
+
+    // every table sets its name and ends at Found
+    ->TXUser
+        $pBase: "XUser"
+        goto Found
+
+    ->TJump
+        $pBase: "Jump"
+        goto Found
+
+    ->TLabel
+        $pBase: "Label"
+        goto Found
+
+    ->TLoop
+        $pBase: "Loop"
+        goto Found
+
+    ->TIf
+        $pBase: "If"
+        goto Found
+
+    ->TCompare
+        $pBase: "Compare"
+        goto Found
+
+    ->TAsm
+        $pBase: "AsmMethode"
+        goto Found
+
+    ->TAsmCode
+        $pBase: "AsmCode"
+        goto Found
+
+    ->TPrep
+        $pBase: "Prepare"
+        goto Found
+
+    ->THeap
+        $pBase: "Heap"
+        goto Found
+
+    ->TFree
+        $pBase: "Free"
+        goto Found
+
+    ->TDebug
+        $pBase: "Debug"
+
+    ->Found
+        set_carry
+}
+
+
+// Debug/Stream.txt: explanation of the format, then every method with its entries
+public methode Stream(base, temp, work, index, counter, slot, value, unit, item, admin){
+    call BuildTokNames(_, base, temp, work, index, counter, value, unit, admin)
+    $pBase: "Debug/Stream.txt" prepare $base call OpenOut(keep base, item, admin)
+
+    // ---- Explanation at the top of the file (texts are German, like all report texts) ----
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Stream - der Befehlsfaden vom Lexer zum Codegenerator" prepare $base call Ln(base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "So entsteht er: Der Lexer liest den Quelltext und schreibt fuer jede Anweisung einen Eintrag in den Stream." prepare $base call Ln(base, item, admin)
+    $pBase: "Der Codegenerator liest den Stream danach von vorn nach hinten und schreibt daraus den Assembler." prepare $base call Ln(base, item, admin)
+    $pBase: "Ein Eintrag besteht aus drei Bytes: Token-ID, Nummer (low), Nummer (high)." prepare $base call Ln(base, item, admin)
+    $pBase: "  - Der Token sagt, WAS getan wird (Call, If, XUser, Label ...)." prepare $base call Ln(base, item, admin)
+    $pBase: "  - Die Nummer (0..65535) sagt, WO die Einzelheiten stehen: eine Zeile in der Tabelle zum Token." prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $pBase: "So liest man diese Datei: Der Stream ist nach Methoden und Codebloecken geordnet." prepare $base call Ln(base, item, admin)
+    $pBase: "Jeder Block beginnt mit  [Nr] Modul.Name  (Art, benutzt / Dead Code); Nr ist die Nummer aus Methods.txt." prepare $base call Ln(base, item, admin)
+    $pBase: "Darunter steht pro Zeile ein Eintrag in der Reihenfolge, in der der Quelltext ausgefuehrt wird:" prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $pBase: "   Pos  Token         Quellzeile   Tabelle     Einzelheit" prepare $base call Ln(base, item, admin)
+    $pBase: "   12   Call          Z. 107       Jump #9     Timer.Start" prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $pBase: "  Pos           laufende Nummer des Eintrags in der Methode (Anfang = 0)" prepare $base call Ln(base, item, admin)
+    $pBase: "  Token         Name aus der Enum Token.ID (die Zahl steht in Enums.txt)" prepare $base call Ln(base, item, admin)
+    $pBase: "  Quellzeile    Zeile im Quelltext des Moduls, in dem die Methode steht" prepare $base call Ln(base, item, admin)
+    $pBase: "  Tabelle  #Nr  Tabelle und Zeile mit den Einzelheiten, z. B. Jump #9 = Zeile [9] in Jump.txt," prepare $base call Ln(base, item, admin)
+    $pBase: "                XUser #7 = Zeile [7] in XUser.txt (Zuweisung oder Rechnung), Label, Loop, If, Compare ..." prepare $base call Ln(base, item, admin)
+    $pBase: "  Einzelheit    wenn lesbar: Ziel eines Aufrufs oder Sprungs, Name eines Labels, Ziel einer Zuweisung" prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $pBase: "Die wichtigsten Token:" prepare $base call Ln(base, item, admin)
+    $pBase: "  Call / CallFlag / Inline   Aufruf einer Methode, Aufruf mit Flag-Pruefung, Einsetzen eines Codeblocks" prepare $base call Ln(base, item, admin)
+    $pBase: "  Goto / GotoFlag            Sprung zu einem Label (auch goto_true / goto_flag)" prepare $base call Ln(base, item, admin)
+    $pBase: "  Label                      Sprungziel  ->Name" prepare $base call Ln(base, item, admin)
+    $pBase: "  XUser                      Zuweisung oder Rechnung   Ziel Operator Wert   (Cmov = bedingte Zuweisung)" prepare $base call Ln(base, item, admin)
+    $pBase: "  Compare / If / Else        Bedingung; If_End und Else_End schliessen den Block" prepare $base call Ln(base, item, admin)
+    $pBase: "  Loop / Loop_End            Schleife" prepare $base call Ln(base, item, admin)
+    $pBase: "  PrepareArg                 Wert, der vor einem Aufruf in ein Register geladen wird (prepare)" prepare $base call Ln(base, item, admin)
+    $pBase: "  AsmMethode / AsmCode       Assembler-Rumpf / asm-Zeile" prepare $base call Ln(base, item, admin)
+    $pBase: "  Return / End / Exit        Methode verlassen / Codeblock beenden / Programm beenden" prepare $base call Ln(base, item, admin)
+    $pBase: "  Methode_End                Ende der Methode" prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $pBase: "Tote Methoden (Dead Code) stehen auch hier; der Codegenerator ueberspringt sie." prepare $base call Ln(base, item, admin)
+    call FilterNote(_, base, counter, item, admin)
+    $pBase: "------------------------------------------------------------------------------" prepare $base call Ln(base, item, admin)
+
+    // ---- The entries ----
+    ReportPri32.RP_Ord: 0                           // running number of the entry in the current method
+
+    // $slot = position of the entry in the stream, $value = token ID, $temp = its number (table line / method)
+    $slot@StreamPos: 0
+    loop ($slot < Data.DataPub32.StreamIndex){
+        // read the entry: token, number (low, high)
+        $value@Token: Data.StreamData[ $slot ]
+        $temp@Pos: $slot
+        $temp++
+        $counter@ParamLow: Data.StreamData[ $temp ]
+        $temp++
+        $index@Param: Data.StreamData[ $temp ]
+        $index <<: 8
+        $index +: $counter
+        $temp@Number: $index
+
+        // a new method starts: block header; entries of hidden methods are skipped
+        compare ($value = Token.ID.Methode) goto_true Header
+        _: ReportPri8.RP_Skip
+        compare (_ != 0) goto_true NextTok
+
+        // line: Pos, token, source line, table, detail
+        prepare $base: ReportPri32.RP_Ord call PutNum(base, work, counter, unit, admin)
+        prepare $work: 7 call Pad(_, base, work, item, admin)
+        prepare $index: $value call PutTok(base, work, index, counter, unit, item, admin)
+        prepare $work: 26 call Pad(_, base, work, item, admin)
+        $pBase: "Z. " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: Data.StreamSourceLine[ $slot ] call PutNum(base, work, counter, unit, admin)
+        prepare $work: 38 call Pad(_, base, work, item, admin)
+
+        // the table and the line in it (e.g. "Jump #9"), if the token has one
+        prepare $value call TableOf(_, focus base, keep value)
+        goto_flag not_carry Detail
+        prepare $base
+        call PutB(_, keep base, counter, item, admin)
+        $pBase: " #" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: $temp call PutNum(base, work, counter, unit, admin)
+
+        ->Detail
+            prepare $work: 52 call Pad(_, base, work, item, admin)
+            prepare $value, $temp call StreamDetail(base, work, index, counter, unit, keep value, keep temp, item, admin)
+            call Nl(base, item, admin)
+            ReportPri32.RP_Ord++
+
+            // an empty line behind the end of a method
+            if ($value = Token.ID.Methode_End){
+                call Nl(base, item, admin)
+            }
+            goto NextTok
+
+        // block header:  [Nr] Module.Name   kind, used / dead code ($value = the method)
+        ->Header
+            $value@Method: $temp
+            ReportPri32.RP_Ord: 0
+            prepare $index: $value call InSelection(_, base, temp, work, keep index, admin)
+            goto_flag carry HShow
+            ReportPri8.RP_Skip: 1                   // not in the selection: skip its entries
+            goto NextTok
+
+            ->HShow
+            ReportPri8.RP_Skip: 0
+            $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+            prepare $pBase: "[" call IO.AddBuf(keep base, item, admin)
+            prepare $base: $value call IO.AddBufInt(keep base, focus unit, admin)
+            prepare $pBase: "] " call IO.AddBuf(keep base, item, admin)
+            prepare $index: $value call PrintMeth(_, base, keep index, item, admin)
+            prepare $pBase: "      (" call IO.AddBuf(keep base, item, admin)
+            prepare $index: $value call PrintKind(_, base, keep index, item, admin)
+            prepare $pBase: ", " call IO.AddBuf(keep base, item, admin)
+            prepare $index: $value call CheckUsed(focus _, work, keep index)
+            if (_ = 4){
+                prepare $pBase: "Dead Code)" call IO.AddBuf(keep base, item, admin)
+            } else{
+                prepare $pBase: "benutzt)" call IO.AddBuf(keep base, item, admin)
+            }
+            call Nl(base, item, admin)
+            $pBase: "------------------------------------------------------------------------------" prepare $base call Ln(base, item, admin)
+
+        ->NextTok
+        $slot +: 3
+    }
+
+    call CloseOut(item, admin)
+}
+
+
+// Column "Einzelheit": target of a call/jump, name of a label, target of an assignment.
+// $value = token ID, $temp = its number (line in the table of the token)
+prepare $value@Token, $temp@Number
+private methode StreamDetail(base, work, index, counter, unit, keep value, keep temp, item, admin){
+    compare ($value = Token.ID.Call) goto_true DJumpModul
+    compare ($value = Token.ID.CallFlag) goto_true DJumpModul
+    compare ($value = Token.ID.Inline) goto_true DJumpModul
+    compare ($value = Token.ID.Goto) goto_true DJump
+    compare ($value = Token.ID.GotoFlag) goto_true DJump
+    compare ($value = Token.ID.Label) goto_true DLabel
+    compare ($value = Token.ID.LabelExt) goto_true DLabel
+    compare ($value = Token.ID.XUser) goto_true DXUser
+    compare ($value = Token.ID.Cmov) goto_true DXUser
+    return                                          // no detail for the other tokens
+
+    // call: "Module." in front of the name (continues with the name)
+    ->DJumpModul
+        prepare $index: Data.JumpModulID[ $temp ] call PutModul(_, base, work, index, counter, item, admin)
+        $pBase: "." prepare $base call PutB(_, keep base, counter, item, admin)
+
+    // target name of a jump or call
+    ->DJump
+        _: $temp << BS_LENGTH_32
+        $pBase: Data.JumpTargetName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        return
+
+    // label name
+    ->DLabel
+        _: $temp << BS_LENGTH_32
+        $pBase: Data.LabelName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        return
+
+    // assignment: target, two blanks, operator
+    ->DXUser
+        _: $temp << BS_LENGTH_32
+        $work@NameOffset: _
+        _: Data.XuserTargetName_Pool[ $work ]
+        if (_ != 0){
+            $pBase: Data.XuserTargetName_Pool[ $work ] prepare $base call PutB(_, keep base, counter, item, admin)
+        } else{
+            // register target without a name: the kind of the target in brackets, e.g. (Rax)
+            $pBase: "(" prepare $base call PutB(_, keep base, counter, item, admin)
+            prepare $index: Data.XuserTargetTokenID[ $temp ] call PutTok(base, work, index, counter, unit, item, admin)
+            $pBase: ")" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+
+        $pBase: "  " prepare $base call PutB(_, keep base, counter, item, admin)
+        $work@Operator: Data.XuserOperatorID[ $temp ]
+        prepare $index: Data.OperatorTokenID[ $work ] call PutTok(base, work, index, counter, unit, item, admin)
+}
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Table dumps: one file per compiler table. Every dump writes a text block as explanation at the top
+// (German, like all report texts), then one line per table entry.
+// ══════════════════════════════════════════════════════════════════════
+
+// Debug/Define.txt: all define constants
+public methode Defines(base, work, index, counter, slot, unit, item, admin){
+    $pBase: "Debug/Define.txt" prepare $base call OpenOut(keep base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Define - alle define-Konstanten" prepare $base call Ln(base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Jede Zeile:  [Nr] Modul.NAME   = Wert" prepare $base call Ln(base, item, admin)
+    $pBase: "Nr ist die Nummer in der Define-Tabelle. Zeichenketten stehen in Anfuehrungszeichen, Zahlen ohne." prepare $base call Ln(base, item, admin)
+    $pBase: "private bedeutet: nur im eigenen Modul sichtbar. Ein define ohne Zahlenwert wird erst beim Einsetzen aufgeloest." prepare $base call Ln(base, item, admin)
+    $pBase: "------------------------------------------------------------------------------" prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $slot@Define: 0
+
+    $work@Count: Data.DataPub16.DefineIndex
+    loop ($slot < $work){
+        // [Nr] Module.NAME
+        $pBase: "[" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: $slot call PutNum(base, work, counter, unit, admin)
+        $pBase: "] " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.DefineModulID[ $slot ] call PutModul(_, base, work, index, counter, item, admin)
+        $pBase: "." prepare $base call PutB(_, keep base, counter, item, admin)
+        _: $slot << BS_LENGTH_32
+        $pBase: Data.DefineName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $work: 48 call Pad(_, base, work, item, admin)
+
+        // = value (a string in quotation marks)
+        $pBase: "= " prepare $base call PutB(_, keep base, counter, item, admin)
+        _: Data.DefineIsString[ $slot ]
+        if (_ != 0){
+            prepare $base: QUAOTATION_MARKS call PutC(base, item, admin)
+        }
+        _: $slot << BS_LENGTH_256
+        $pBase: Data.DefineValue_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        _: Data.DefineIsString[ $slot ]
+        if (_ != 0){
+            prepare $base: QUAOTATION_MARKS call PutC(base, item, admin)
+        }
+
+        // private defines are marked
+        _: Data.DefineIsPublic[ $slot ]
+        if (_ = 0){
+            $pBase: "   (private)" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        call Nl(base, item, admin)
+
+        $slot++
+        $work: Data.DataPub16.DefineIndex
+    }
+    call CloseOut(item, admin)
+}
+
+
+// Debug/Modul.txt: all modules that were read
+public methode Moduls(base, work, index, counter, slot, unit, item, admin){
+    $pBase: "Debug/Modul.txt" prepare $base call OpenOut(keep base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Module - alle eingelesenen Dateien" prepare $base call Ln(base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Jede Zeile:  [Nr] Name   Art   Pfad" prepare $base call Ln(base, item, admin)
+    $pBase: "Nr ist die ModulID, die in allen anderen Debug-Dateien als 'Modul' auftaucht (0 = Main.ibyt)." prepare $base call Ln(base, item, admin)
+    $pBase: "Art: Main = Startdatei, Library = import <...>, User = import '...'." prepare $base call Ln(base, item, admin)
+    $pBase: "------------------------------------------------------------------------------" prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $slot@Modul: 0
+
+    $work@Count: Data.DataPub8.ImportModulIndex
+    loop ($slot < $work){
+        // [Nr] Name
+        $pBase: "[" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: $slot call PutNum(base, work, counter, unit, admin)
+        $pBase: "] " prepare $base call PutB(_, keep base, counter, item, admin)
+        _: $slot << BS_LENGTH_32
+        $pBase: Data.ImportModulName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $work: 22 call Pad(_, base, work, item, admin)
+
+        // kind: module 0 is Main, the others are Library (type 1) or User
+        if ($slot = 0){
+            $pBase: "Main" prepare $base call PutB(_, keep base, counter, item, admin)
+        } else{
+            _: Data.ImportModulTyp[ $slot ]
+            if (_ = 1){
+                $pBase: "Library" prepare $base call PutB(_, keep base, counter, item, admin)
+            } else{
+                $pBase: "User" prepare $base call PutB(_, keep base, counter, item, admin)
+            }
+        }
+
+        // path (128 bytes per entry in the pool)
+        prepare $work: 32 call Pad(_, base, work, item, admin)
+        _: $slot << 7
+        $pBase: Data.ImportModulPath_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        call Nl(base, item, admin)
+
+        $slot++
+        $work: Data.DataPub8.ImportModulIndex
+    }
+    call CloseOut(item, admin)
+}
+
+
+// Debug/Enums.txt: all enum types with their fields
+public methode Enums(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $pBase: "Debug/Enums.txt" prepare $base call OpenOut(keep base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Enums - alle enum-Typen mit ihren Feldern" prepare $base call Ln(base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Je enum ein Block:  enum Modul.Name   (public/private, flag)" prepare $base call Ln(base, item, admin)
+    $pBase: "darunter jedes Feld mit seinem Zahlenwert:  Feld = Wert." prepare $base call Ln(base, item, admin)
+    $pBase: "Der Compiler kennt seine eigenen Namen (z. B. die Token-Namen im Stream) aus diesen Tabellen." prepare $base call Ln(base, item, admin)
+    $pBase: "------------------------------------------------------------------------------" prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $slot@EnumType: 0
+
+    $work@Count: Data.DataPub16.EnumTypeIndex
+    loop ($slot < $work){
+        // block head: enum Module.Name   (private) (Flag-Container)
+        $pBase: "enum " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.EnumTypeModulID[ $slot ] call PutModul(_, base, work, index, counter, item, admin)
+        $pBase: "." prepare $base call PutB(_, keep base, counter, item, admin)
+        _: $slot << BS_LENGTH_32
+        $pBase: Data.EnumTypeName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        _: Data.EnumTypeIsPublic[ $slot ]
+        if (_ = 0){
+            $pBase: "   (private)" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.EnumTypeIsFlag[ $slot ]
+        if (_ != 0){
+            $pBase: "   (Flag-Container)" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        call Nl(base, item, admin)
+
+        // the fields: $value = current field, $temp = end of the fields of this type
+        $value@Field: Data.EnumTypeFieldStart[ $slot ]
+        $temp@FieldEnd: $value
+        _: Data.EnumTypeFieldCount[ $slot ]
+        $temp +: _
+
+        loop ($value < $temp){
+            $pBase: "    " prepare $base call PutB(_, keep base, counter, item, admin)
+            _: $value << BS_LENGTH_32
+            $pBase: Data.EnumFieldName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+            prepare $work: 36 call Pad(_, base, work, item, admin)
+            $pBase: "= " prepare $base call PutB(_, keep base, counter, item, admin)
+            prepare $base: Data.EnumFieldValue[ $value ] call PutNum(base, work, counter, unit, admin)
+            call Nl(base, item, admin)
+            $value++
+        }
+        call Nl(base, item, admin)
+
+        $slot++
+        $work: Data.DataPub16.EnumTypeIndex
+    }
+    call CloseOut(item, admin)
+}
+
+
+// Debug/Variable.txt: all module variables
+public methode Variables(base, work, index, counter, slot, unit, item, admin){
+    $pBase: "Debug/Variable.txt" prepare $base call OpenOut(keep base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Variablen - alle Modulvariablen" prepare $base call Ln(base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Jede Zeile:  [Nr] Modul.Name   Typ   Eigenschaften   = Startwert" prepare $base call Ln(base, item, admin)
+    $pBase: "Typ ist der Token-Name (Byte, Int16, Int32, Int64, Float32, Bit1 ...)." prepare $base call Ln(base, item, admin)
+    $pBase: "Eigenschaften: public/private, pointer, array (Groesse in Elementen), const, string, heap, bitpack, flag." prepare $base call Ln(base, item, admin)
+    $pBase: "Der Startwert steht nur, wenn einer deklariert ist (Zeiger und Puffer haben keinen)." prepare $base call Ln(base, item, admin)
+    $pBase: "------------------------------------------------------------------------------" prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $slot@Variable: 0
+
+    $work@Count: Data.DataPub16.VariableIndex
+    loop ($slot < $work){
+        // [Nr] Module.Name
+        $pBase: "[" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: $slot call PutNum(base, work, counter, unit, admin)
+        $pBase: "] " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.VariableModulID[ $slot ] call PutModul(_, base, work, index, counter, item, admin)
+        $pBase: "." prepare $base call PutB(_, keep base, counter, item, admin)
+        _: $slot << BS_LENGTH_32
+        $pBase: Data.VariableName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+
+        // type (token name)
+        prepare $work: 40 call Pad(_, base, work, item, admin)
+        prepare $index: Data.VariableTokenID[ $slot ] call PutTok(base, work, index, counter, unit, item, admin)
+
+        // properties: public / private, then one word per property that is set
+        prepare $work: 52 call Pad(_, base, work, item, admin)
+        _: Data.VariableIsPublic[ $slot ]
+        if (_ != 0){
+            $pBase: "public" prepare $base call PutB(_, keep base, counter, item, admin)
+        } else{
+            $pBase: "private" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.VariableIsHeap[ $slot ]
+        if (_ != 0){
+            $pBase: " heap" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.VariableIsArray[ $slot ]
+        if (_ != 0){
+            $pBase: " array[" prepare $base call PutB(_, keep base, counter, item, admin)
+            prepare $base: Data.VariableArrayTotalSize[ $slot ] call PutNum(base, work, counter, unit, admin)
+            $pBase: "]" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.VariableIsConst[ $slot ]
+        if (_ != 0){
+            $pBase: " const" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.VariableIsString[ $slot ]
+        if (_ != 0){
+            $pBase: " string" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        // NOTE: heap is written a second time here (the output of the report has always been like this)
+        _: Data.VariableIsHeap[ $slot ]
+        if (_ != 0){
+            $pBase: " heap" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.VariableIsBitpack[ $slot ]
+        if (_ != 0){
+            $pBase: " bitpack" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.VariableIsFlagContainer[ $slot ]
+        if (_ != 0){
+            $pBase: " flag" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+
+        // start value (256 bytes per entry in the pool), only if one is declared
+        _: $slot << BS_LENGTH_256
+        $work: _
+        _: Data.VariableReadValue_Pool[ $work ]
+        if (_ != 0){
+            $pBase: "   = " prepare $base call PutB(_, keep base, counter, item, admin)
+            _: $slot << BS_LENGTH_256
+            $pBase: Data.VariableReadValue_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        call Nl(base, item, admin)
+
+        $slot++
+        $work: Data.DataPub16.VariableIndex
+    }
+    call CloseOut(item, admin)
+}
+
+
+// Debug/Jump.txt: all jump and call targets
+public methode Jumps(base, work, index, counter, slot, unit, item, admin){
+    $pBase: "Debug/Jump.txt" prepare $base call OpenOut(keep base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Jump - alle Sprung- und Aufrufziele" prepare $base call Ln(base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Jede Zeile:  [Nr] Art   Ziel   in Modul, Zeile N" prepare $base call Ln(base, item, admin)
+    $pBase: "Art: Call = call, Inline = inline Codeblock, Goto/GotoFlag = Sprung zu einem Label (goto, goto_flag, goto_true)." prepare $base call Ln(base, item, admin)
+    $pBase: "Bei Call und Inline steht das Ziel als Modul.Methode. Zeile und Modul zeigen, WO der Aufruf im Quelltext steht." prepare $base call Ln(base, item, admin)
+    $pBase: "Die Nr ist die Zahl, die der Stream bei Call/Inline/Goto angibt (Stream.txt, Spalte 'Tabelle')." prepare $base call Ln(base, item, admin)
+    $pBase: "------------------------------------------------------------------------------" prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $slot@Jump: 0
+
+    $work@Count: Data.DataPub16.JumpIndex
+    loop ($slot < $work){
+        // [Nr] kind
+        $pBase: "[" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: $slot call PutNum(base, work, counter, unit, admin)
+        $pBase: "] " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $work: 8 call Pad(_, base, work, item, admin)
+        prepare $index: Data.JumpTokenID[ $slot ] call PutTok(base, work, index, counter, unit, item, admin)
+        prepare $work: 20 call Pad(_, base, work, item, admin)
+
+        // target: calls and inline blocks have "Module." in front of the name
+        _: Data.JumpTokenID[ $slot ]
+        if (_ = Token.ID.Call or _ = Token.ID.CallFlag or _ = Token.ID.Inline){
+            prepare $index: Data.JumpModulID[ $slot ] call PutModul(_, base, work, index, counter, item, admin)
+            $pBase: "." prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: $slot << BS_LENGTH_32
+        $pBase: Data.JumpTargetName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+
+        // where the call stands: in Module, line N
+        prepare $work: 58 call Pad(_, base, work, item, admin)
+        $pBase: "in " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.JumpCurrentModulID[ $slot ] call PutModul(_, base, work, index, counter, item, admin)
+        $pBase: ", Zeile " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: Data.JumpSourceLine[ $slot ] call PutNum(base, work, counter, unit, admin)
+        call Nl(base, item, admin)
+
+        $slot++
+        $work: Data.DataPub16.JumpIndex
+    }
+    call CloseOut(item, admin)
+}
+
+
+// Debug/Conditions.txt: all conditions (compare, if, loop, goto_true)
+public methode Conditions(base, work, index, counter, slot, unit, item, admin){
+    $pBase: "Debug/Conditions.txt" prepare $base call OpenOut(keep base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Conditions - alle Bedingungen (compare, if, loop, goto_true)" prepare $base call Ln(base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Jede Zeile:  [Nr] links  Operator  rechts   Kennzeichen" prepare $base call Ln(base, item, admin)
+    $pBase: "Jede Seite:  Name (Token-Art, Modul). Eine Zahl hat kein Modul (-), ein Register steht mit seinem Namen." prepare $base call Ln(base, item, admin)
+    $pBase: "Kennzeichen: signed = vorzeichenrichtig, test = Bit-Maske (&), neg = rechte Zahl mit Minus, array = Index/Element." prepare $base call Ln(base, item, admin)
+    $pBase: "Die Nr steht in der compare-, if- und loop-Tabelle (ConditionID)." prepare $base call Ln(base, item, admin)
+    $pBase: "------------------------------------------------------------------------------" prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $slot@Condition: 0
+
+    $work@Count: Data.DataPub16.ConditionIndex
+    loop ($slot < $work){
+        // [Nr] left side: name (kind, module)
+        $pBase: "[" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: $slot call PutNum(base, work, counter, unit, admin)
+        $pBase: "] " prepare $base call PutB(_, keep base, counter, item, admin)
+        _: $slot << BS_LENGTH_32
+        $pBase: Data.ConditionLeftName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        $pBase: " (" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.ConditionLeftTokenID[ $slot ] call PutTok(base, work, index, counter, unit, item, admin)
+        $pBase: ", " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.ConditionLeftModulID[ $slot ] call PutModul(_, base, work, index, counter, item, admin)
+        $pBase: ")" prepare $base call PutB(_, keep base, counter, item, admin)
+
+        // operator
+        prepare $work: 50 call Pad(_, base, work, item, admin)
+        prepare $index: Data.ConditionOperatorTokenID[ $slot ] call PutTok(base, work, index, counter, unit, item, admin)
+
+        // right side: name (kind, module)
+        prepare $work: 64 call Pad(_, base, work, item, admin)
+        _: $slot << BS_LENGTH_32
+        $pBase: Data.ConditionRightName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        $pBase: " (" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.ConditionRightTokenID[ $slot ] call PutTok(base, work, index, counter, unit, item, admin)
+        $pBase: ", " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.ConditionRightModulID[ $slot ] call PutModul(_, base, work, index, counter, item, admin)
+        $pBase: ")" prepare $base call PutB(_, keep base, counter, item, admin)
+
+        // marks: one word per property that is set
+        _: Data.ConditionIsSigned[ $slot ]
+        if (_ != 0){
+            $pBase: "   signed" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.ConditionIsTest[ $slot ]
+        if (_ != 0){
+            $pBase: " test" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.ConditionRightNeg[ $slot ]
+        if (_ != 0){
+            $pBase: " neg" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.ConditionLeftIsArray[ $slot ]
+        if (_ != 0){
+            $pBase: " left-array" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.ConditionRightIsArray[ $slot ]
+        if (_ != 0){
+            $pBase: " right-array" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        call Nl(base, item, admin)
+
+        $slot++
+        $work: Data.DataPub16.ConditionIndex
+    }
+    call CloseOut(item, admin)
+}
+
+
+// Debug/XUser.txt: all statements of the form  target operator value
+public methode XUsers(base, work, index, counter, slot, unit, item, admin){
+    $pBase: "Debug/XUser.txt" prepare $base call OpenOut(keep base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "XUser - alle Anweisungen der Form  Ziel Operator Wert" prepare $base call Ln(base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Jede Zeile:  [Nr] Ziel (Art, Modul) Eigenschaften   Operator   Wert (Art, Modul) Eigenschaften" prepare $base call Ln(base, item, admin)
+    $pBase: "Beispiel  $work +: 5  ->  work (WorkRegister) register  PlusEq  5 (Number)" prepare $base call Ln(base, item, admin)
+    $pBase: "Operator: Assign = ':', PlusEq = '+:', PlusPlus = '++' usw. Eigenschaften: array, pointer, register," prepare $base call Ln(base, item, admin)
+    $pBase: "signed (vorzeichenrichtig), arith (der Wert ist ein Ausdruck wie a + b)." prepare $base call Ln(base, item, admin)
+    $pBase: "Die Nr ist die Zahl, die der Stream bei XUser angibt (Stream.txt). Ein cmov belegt drei aufeinanderfolgende Nummern." prepare $base call Ln(base, item, admin)
+    $pBase: "------------------------------------------------------------------------------" prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $slot@Xuser: 0
+
+    $work@Count: Data.DataPub16.XuserIndex
+    loop ($slot < $work){
+        // [Nr]
+        $pBase: "[" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: $slot call PutNum(base, work, counter, unit, admin)
+        $pBase: "] " prepare $base call PutB(_, keep base, counter, item, admin)
+
+        // target: name (kind, module) and properties
+        prepare $work: 8 call Pad(_, base, work, item, admin)
+        _: $slot << BS_LENGTH_32
+        $pBase: Data.XuserTargetName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        $pBase: " (" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.XuserTargetTokenID[ $slot ] call PutTok(base, work, index, counter, unit, item, admin)
+        $pBase: ", " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.XuserTargetHomeModulID[ $slot ] call PutModul(_, base, work, index, counter, item, admin)
+        $pBase: ")" prepare $base call PutB(_, keep base, counter, item, admin)
+        _: Data.XuserTargetIsArray[ $slot ]
+        if (_ != 0){
+            $pBase: " array" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.XuserTargetIsPointer[ $slot ]
+        if (_ != 0){
+            $pBase: " pointer" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.XuserTargetIsRegister[ $slot ]
+        if (_ != 0){
+            $pBase: " register" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.XuserTargetIsSigned[ $slot ]
+        if (_ != 0){
+            $pBase: " signed" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+
+        // operator
+        prepare $work: 64 call Pad(_, base, work, item, admin)
+        $work@Operator: Data.XuserOperatorID[ $slot ]
+        prepare $index: Data.OperatorTokenID[ $work ] call PutTok(base, work, index, counter, unit, item, admin)
+
+        // value: name (kind, module) and properties (the names are 256 bytes each)
+        prepare $work: 78 call Pad(_, base, work, item, admin)
+        _: $slot << BS_LENGTH_256
+        $pBase: Data.XuserValueName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        $pBase: " (" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.XuserValueTokenID[ $slot ] call PutTok(base, work, index, counter, unit, item, admin)
+        $pBase: ", " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.XuserValueHomeModulID[ $slot ] call PutModul(_, base, work, index, counter, item, admin)
+        $pBase: ")" prepare $base call PutB(_, keep base, counter, item, admin)
+        _: Data.XuserValueIsArray[ $slot ]
+        if (_ != 0){
+            $pBase: " array" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.XuserValueIsPointer[ $slot ]
+        if (_ != 0){
+            $pBase: " pointer" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.XuserValueIsRegister[ $slot ]
+        if (_ != 0){
+            $pBase: " register" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.XuserValueIsArith[ $slot ]
+        if (_ != 0){
+            $pBase: " arith" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        _: Data.XuserValueIsSigned[ $slot ]
+        if (_ != 0){
+            $pBase: " signed" prepare $base call PutB(_, keep base, counter, item, admin)
+        }
+        call Nl(base, item, admin)
+
+        $slot++
+        $work: Data.DataPub16.XuserIndex
+    }
+    call CloseOut(item, admin)
+}
+
+
+// Debug/XUserArrayTarget.txt: array indexes on the target side (left of the ':')
+public methode XUserArrayTarget(base, work, index, counter, slot, unit, item, admin){
+    $pBase: "Debug/XUserArrayTarget.txt" prepare $base call OpenOut(keep base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Array-Index, Ziel (links vom ':')" prepare $base call Ln(base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Jede Zeile:  [Nr] Index-Name (Art, Modul)" prepare $base call Ln(base, item, admin)
+    $pBase: "Zu einem Array-Zugriff wie  Tab[ $index ]  oder  Tab[ Enum.Feld ]  gehoert hier ein Eintrag je Index." prepare $base call Ln(base, item, admin)
+    $pBase: "Die Nr steht in XUser.txt unter ArrayIdx. Vor dem Codegenerator werden Enum-Indizes zu Zahlen aufgeloest;" prepare $base call Ln(base, item, admin)
+    $pBase: "diese Datei zeigt den Stand NACH dem Aufloesen (Art Number)." prepare $base call Ln(base, item, admin)
+    $pBase: "------------------------------------------------------------------------------" prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $slot@Entry: 0
+
+    $work@Count: Data.DataPub16.XuserTargetArrayIdxIndex
+    loop ($slot < $work){
+        // [Nr] index name (kind, module)
+        $pBase: "[" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: $slot call PutNum(base, work, counter, unit, admin)
+        $pBase: "] " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $work: 8 call Pad(_, base, work, item, admin)
+        _: $slot << BS_LENGTH_32
+        $pBase: Data.XuserTargetArrayIdxName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        $pBase: " (" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.XuserTargetArrayIdxTokenID[ $slot ] call PutTok(base, work, index, counter, unit, item, admin)
+        $pBase: ", " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.XuserTargetArrayIdxModulID[ $slot ] call PutModul(_, base, work, index, counter, item, admin)
+        $pBase: ")" prepare $base call PutB(_, keep base, counter, item, admin)
+
+        // source line of the access
+        $pBase: "   Zeile " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: Data.XuserTargetArrayIdxLine[ $slot ] call PutNum(base, work, counter, unit, admin)
+        call Nl(base, item, admin)
+
+        $slot++
+        $work: Data.DataPub16.XuserTargetArrayIdxIndex
+    }
+    call CloseOut(item, admin)
+}
+
+
+// Debug/XUserArrayValue.txt: array indexes on the value side (right of the ':')
+public methode XUserArrayValue(base, work, index, counter, slot, unit, item, admin){
+    $pBase: "Debug/XUserArrayValue.txt" prepare $base call OpenOut(keep base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Array-Index, Wert (rechts vom ':')" prepare $base call Ln(base, item, admin)
+    $pBase: "==============================================================================" prepare $base call Ln(base, item, admin)
+    $pBase: "Jede Zeile:  [Nr] Index-Name (Art, Modul)" prepare $base call Ln(base, item, admin)
+    $pBase: "Zu einem Array-Zugriff wie  Tab[ $index ]  oder  Tab[ Enum.Feld ]  gehoert hier ein Eintrag je Index." prepare $base call Ln(base, item, admin)
+    $pBase: "Die Nr steht in XUser.txt unter ArrayIdx. Vor dem Codegenerator werden Enum-Indizes zu Zahlen aufgeloest;" prepare $base call Ln(base, item, admin)
+    $pBase: "diese Datei zeigt den Stand NACH dem Aufloesen (Art Number)." prepare $base call Ln(base, item, admin)
+    $pBase: "------------------------------------------------------------------------------" prepare $base call Ln(base, item, admin)
+    call Nl(base, item, admin)
+    $slot@Entry: 0
+
+    $work@Count: Data.DataPub16.XuserValueArrayIdxIndex
+    loop ($slot < $work){
+        // [Nr] index name (kind, module)
+        $pBase: "[" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: $slot call PutNum(base, work, counter, unit, admin)
+        $pBase: "] " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $work: 8 call Pad(_, base, work, item, admin)
+        _: $slot << BS_LENGTH_32
+        $pBase: Data.XuserValueArrayIdxName_Pool[ _ ] prepare $base call PutB(_, keep base, counter, item, admin)
+        $pBase: " (" prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.XuserValueArrayIdxTokenID[ $slot ] call PutTok(base, work, index, counter, unit, item, admin)
+        $pBase: ", " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $index: Data.XuserValueArrayIdxModulID[ $slot ] call PutModul(_, base, work, index, counter, item, admin)
+        $pBase: ")" prepare $base call PutB(_, keep base, counter, item, admin)
+
+        // source line of the access
+        $pBase: "   Zeile " prepare $base call PutB(_, keep base, counter, item, admin)
+        prepare $base: Data.XuserValueArrayIdxLine[ $slot ] call PutNum(base, work, counter, unit, admin)
+        call Nl(base, item, admin)
+
+        $slot++
+        $work: Data.DataPub16.XuserValueArrayIdxIndex
+    }
+    call CloseOut(item, admin)
+}

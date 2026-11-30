@@ -1,0 +1,225 @@
+// Error.ibyt — error message with location, then the compiler ends
+//
+// Task:      Error.Fatal prints an error message: module, line, the source line (region), the affected
+//             statement, the cause (Faulty) and a hint (Hint), then it ends the compiler.
+// Usage:  $pItem:  text from Message.ibyt
+//             $pPeta:  affected word (saved, because the pointer may point into the source buffer; 0 = none)
+//             $pAdmin: suggestion for a solution (0 = none)
+//             call Error.Fatal(=)
+//             Error.Where is set by the compiler before every call Error.Fatal (line "Where")
+// Notes:   All texts are in Message.ibyt. Region_Load reads the line anew from the file.
+
+public int64 Err{ MsgAdr, StmtAdr, HintAdr, Where }   // MsgAdr: from $item, StmtAdr: from $peta, HintAdr: from $admin, Where: set by the compiler before Error.Fatal
+public byte Region[256]      // Source line of the error location
+public byte Fat{ InFatal: 0 }
+public byte StatementBuf[128]   // Copy of the statement (the pointer may point into the source buffer)
+
+
+// The statement sometimes points into the source buffer (IO.Source), which is overwritten when the region is loaded:
+// copy the text into StatementBuf beforehand and redirect the statement there
+public asm methode Statement_Save{
+    mov  rsi, [Error_Err+8]
+    test rsi, rsi
+    jz   .ss_done
+    lea  rdi, [Error_StatementBuf]
+    xor  ecx, ecx
+.ss_loop:
+    movzx eax, byte [rsi + rcx]
+    mov  byte [rdi + rcx], al
+    test eax, eax
+    jz   .ss_set
+    inc  ecx
+    cmp  ecx, 120
+    jb   .ss_loop
+    mov  byte [rdi + rcx], 0
+.ss_set:
+    mov  qword [Error_Err+8], rdi
+.ss_done:
+    ret
+}
+
+
+// Searches the line Lexer.CurrentLine in IO.Source and copies it without indentation and without line end to Region
+public asm methode Region_Extract{
+    lea  rsi, [IO_Source]
+    mov  ecx, dword [Lexer_LexerPub32]
+    lea  rdi, [Error_Region]
+    mov  byte [rdi], 0
+    cmp  ecx, 1
+    jb   .re_done
+    dec  ecx
+.re_skip:
+    test ecx, ecx
+    jz   .re_lead
+.re_find:
+    movzx eax, byte [rsi]
+    test eax, eax
+    jz   .re_done
+    inc  rsi
+    cmp  al, 10
+    jne  .re_find
+    dec  ecx
+    jmp  .re_skip
+.re_lead:
+    movzx eax, byte [rsi]
+    cmp  al, 32
+    je   .re_blank
+    cmp  al, 9
+    jne  .re_start
+.re_blank:
+    inc  rsi
+    jmp  .re_lead
+.re_start:
+    xor  edx, edx
+.re_loop:
+    movzx eax, byte [rsi]
+    test eax, eax
+    jz   .re_end
+    cmp  al, 10
+    je   .re_end
+    cmp  al, 13
+    je   .re_end
+    cmp  al, 9
+    jne  .re_store
+    mov  al, 32
+.re_store:
+    mov  byte [rdi + rdx], al
+    inc  rsi
+    inc  edx
+    cmp  edx, 200
+    jb   .re_loop
+.re_end:
+    mov  byte [rdi + rdx], 0
+.re_done:
+    ret
+}
+
+
+// Reload the source file of the module so that the error line can be shown
+// (direct IO calls, no Error.Fatal: no recursion)
+public methode Region_Load(_, base, temp, item, admin){
+
+    $temp: Lexer.LexerPub8.CurrentModulID
+    $temp <<: 7
+    _: Data.ImportModulPath_Pool[ $temp ]
+    compare (_ = 0) goto_true MainPath
+    $pItem: Data.ImportModulPath_Pool[ $temp ]
+    IO.ioPub64.FilePathAdr: $item
+    goto Open
+
+    ->MainPath
+        $pItem: "./Main.ibyt"
+        IO.ioPub64.FilePathAdr: $item
+
+    ->Open
+        IO.ioPub32.Flag: 0
+        IO.ioPub32.Mode: 0
+        call IO.Open(_, item, admin)
+        goto_flag carry Done
+
+        call IO.Read(_, item, admin)
+        goto_flag carry CloseFile
+        call Region_Extract()
+
+    ->CloseFile
+        call IO.Close(_, admin)
+
+    ->Done
+}
+
+
+prepare $item@MsgAdr, $admin@HintAdr, $peta@StmtAdr
+public methode Fatal(_, base, temp, item, admin, peta){
+
+    // Save inputs from the pointer registers (rsi/rdi/rbp are changed below by Print and others)
+    Err.MsgAdr: $item
+    Err.HintAdr: $admin
+    Err.StmtAdr: $peta
+
+    // Save the assembler code created so far (helps to find the error; empty buffer: no syscall)
+    call IO.SetBuf(_, item, admin)
+
+    // No statement set: placeholder, so that nothing is printed through a null pointer
+    _: Err.StmtAdr
+    if (_ = 0){
+        $pBase: " "
+        Err.StmtAdr: $base
+    }
+
+    // Fetch the source line (once; a second Fatal call must not load again)
+    _: Fat.InFatal
+    if (_ = 0){
+        Fat.InFatal: 1
+        call Statement_Save()
+        call Region_Load(_, base, temp, item, admin)
+    }
+
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    prepare $pBase: "=== " call Basic.Print(keep base, item, admin)
+    prepare $pBase: IBYT_VERSION call Basic.Print(keep base, item, admin)
+
+    prepare $pBase: " - Faulty" call Basic.Print(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    prepare $pBase: "| " call Basic.Print(keep base, item, admin)
+    //Basic.I8a: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    prepare $pBase: Message.Faulty_A call Basic.Print(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    prepare $pBase: "|  Modul:  " call Basic.Print(keep base, item, admin)
+    
+    _: Lexer.LexerPub8.CurrentModulID
+    _ <<: 5
+    prepare $pBase: Data.ImportModulName_Pool[ _ ] call Basic.Print(keep base, item, admin)
+
+    prepare $pBase: ", Line: " call Basic.Print(keep base, item, admin)
+    prepare $base: Lexer.LexerPub32.CurrentLine call Basic.PrintInt(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    // File path of the module (helps when several versions of the same module are lying around)
+    $temp: Lexer.LexerPub8.CurrentModulID
+    $temp <<: 7
+    _: Data.ImportModulPath_Pool[ $temp ]
+    prepare $pBase: "|  File:   " call Basic.Print(keep base, item, admin)
+    if (_ = 0){
+        prepare $pBase: "./Main.ibyt" call Basic.Print(keep base, item, admin)
+    } else {
+        prepare $pBase: Data.ImportModulPath_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+    }
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    _: Region[0]
+    if (_ != 0){
+        prepare $pBase: "|  Region: " call Basic.Print(keep base, item, admin)
+        prepare $pBase: Region[0] call Basic.Print(keep base, item, admin)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    }
+
+    prepare $pBase: "|  Statement: " call Basic.Print(keep base, item, admin)
+    prepare $base: Err.StmtAdr call Basic.Print(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    prepare $pBase: "|  Faulty: " call Basic.Print(keep base, item, admin)
+    prepare $base: Err.MsgAdr call Basic.Print(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    // Suggestion for a solution (optional)
+    _: Err.HintAdr
+    if (_ != 0){
+        prepare $pBase: "|  Hint:  " call Basic.Print(keep base, item, admin)
+        prepare $base: Err.HintAdr call Basic.Print(keep base, item, admin)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    }
+
+    // Location in the compiler: Module.Method.Label (set automatically by the compiler before every call Error.Fatal)
+    $temp: Err.Where
+    if ($temp != 0){
+        prepare $pBase: "|  Where: " call Basic.Print(keep base, item, admin)
+        prepare $base: $temp call Basic.Print(keep base, item, admin)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    }
+    
+    prepare $pBase: "==========" call Basic.Print(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    
+    exit
+}

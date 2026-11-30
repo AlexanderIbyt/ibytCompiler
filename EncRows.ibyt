@@ -1,0 +1,1937 @@
+// EncRows.ibyt - GENERATED from tiny/enc_tab.py (gen_rows.py). Do not edit by hand.
+// Each line: instruction, operand kinds (hex, - = none), encoding (hex).
+
+public methode Init(_, base, temp, work, index, counter, slot, value, unit){
+    $pBase: "add 0C12 050409"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0C13 050409"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0612 058007000009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0613 058007000009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0712 01058307000009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0812 058307000009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0912 04058307000009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0D14 0105050A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0E16 05050B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0F15 0405050B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0714 0105810700000A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0816 05810700000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0915 0405810700000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0601 0500060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0702 010501060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0803 0501060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 0904 040501060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 010A 0502060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 020A 010503060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 030A 0503060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "add 040A 040503060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0C12 050C09"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0C13 050C09"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0612 058007010009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0613 058007010009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0712 01058307010009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0812 058307010009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0912 04058307010009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0D14 01050D0A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0E16 050D0B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0F15 04050D0B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0714 0105810701000A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0816 05810701000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0915 0405810701000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0601 0508060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0702 010509060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0803 0509060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 0904 040509060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 010A 050A060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 020A 01050B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 030A 050B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "or 040A 04050B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0C12 051409"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0C13 051409"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0612 058007020009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0613 058007020009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0712 01058307020009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0812 058307020009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0912 04058307020009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0D14 0105150A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0E16 05150B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0F15 0405150B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0714 0105810702000A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0816 05810702000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0915 0405810702000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0601 0510060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0702 010511060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0803 0511060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 0904 040511060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 010A 0512060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 020A 010513060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 030A 0513060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "adc 040A 040513060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0C12 051C09"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0C13 051C09"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0612 058007030009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0613 058007030009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0712 01058307030009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0812 058307030009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0912 04058307030009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0D14 01051D0A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0E16 051D0B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0F15 04051D0B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0714 0105810703000A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0816 05810703000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0915 0405810703000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0601 0518060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0702 010519060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0803 0519060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 0904 040519060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 010A 051A060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 020A 01051B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 030A 051B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sbb 040A 04051B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0C12 052409"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0C13 052409"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0612 058007040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0613 058007040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0712 01058307040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0812 058307040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0912 04058307040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0D14 0105250A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0E16 05250B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0F15 0405250B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0714 0105810704000A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0816 05810704000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0915 0405810704000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0601 0520060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0702 010521060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0803 0521060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 0904 040521060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 010A 0522060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 020A 010523060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 030A 0523060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "and 040A 040523060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0C12 052C09"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0C13 052C09"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0612 058007050009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0613 058007050009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0712 01058307050009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0812 058307050009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0912 04058307050009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0D14 01052D0A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0E16 052D0B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0F15 04052D0B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0714 0105810705000A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0816 05810705000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0915 0405810705000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0601 0528060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0702 010529060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0803 0529060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 0904 040529060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 010A 052A060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 020A 01052B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 030A 052B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sub 040A 04052B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0C12 053409"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0C13 053409"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0612 058007060009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0613 058007060009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0712 01058307060009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0812 058307060009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0912 04058307060009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0D14 0105350A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0E16 05350B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0F15 0405350B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0714 0105810706000A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0816 05810706000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0915 0405810706000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0601 0530060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0702 010531060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0803 0531060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 0904 040531060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 010A 0532060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 020A 010533060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 030A 0533060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xor 040A 040533060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0C12 053C09"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0C13 053C09"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0612 058007070009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0613 058007070009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0712 01058307070009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0812 058307070009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0912 04058307070009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0D14 01053D0A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0E16 053D0B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0F15 04053D0B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0714 0105810707000A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0816 05810707000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0915 0405810707000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0601 0538060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0702 010539060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0803 0539060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 0904 040539060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 010A 053A060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 020A 01053B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 030A 053B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmp 040A 04053B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0601 0588060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0702 010589060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0803 0589060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0904 040589060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 010A 058A060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 020A 01058B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 030A 058B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 040A 04058B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0113 05B0080009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0112 05B0080009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0214 0105B808000A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0316 05B808000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0417 05B808000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0418 0405C70700000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0419 0405B808000C"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0613 05C607000009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0612 05C607000009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0714 0105C70700000A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0816 05C70700000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mov 0915 0405C70700000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "lea 020A 01058D060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "lea 030A 058D060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "lea 040A 04058D060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movzx 0206 01050F05B6060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movzx 0306 050F05B6060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movzx 0406 04050F05B6060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movzx 0307 050F05B7060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movzx 0407 04050F05B7060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movzx 0207 01050F05B7060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movsx 0206 01050F05BE060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movsx 0306 050F05BE060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movsx 0406 04050F05BE060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movsx 0307 050F05BF060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movsx 0407 04050F05BF060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movsx 0207 01050F05BF060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movsxd 0408 040563060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0C13 05A809"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0C12 05A809"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0613 05F607000009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0612 05F607000009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0D14 0105A90A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0E16 05A90B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0F15 0405A90B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0714 0105F70700000A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0816 05F70700000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0915 0405F70700000B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0601 0584060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0702 010585060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0803 0585060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "test 0904 040585060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "inc 06 05FE070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "inc 07 0105FF070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "inc 08 05FF070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "inc 09 0405FF070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "dec 06 05FE070100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "dec 07 0105FF070100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "dec 08 05FF070100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "dec 09 0405FF070100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "not 06 05F6070200"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "not 07 0105F7070200"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "not 08 05F7070200"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "not 09 0405F7070200"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "neg 06 05F6070300"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "neg 07 0105F7070300"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "neg 08 05F7070300"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "neg 09 0405F7070300"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mul 06 05F6070400"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mul 07 0105F7070400"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mul 08 05F7070400"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mul 09 0405F7070400"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "div 06 05F6070600"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "div 07 0105F7070600"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "div 08 05F7070600"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "div 09 0405F7070600"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "idiv 06 05F6070700"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "idiv 07 0105F7070700"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "idiv 08 05F7070700"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "idiv 09 0405F7070700"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rol 061A 05D0070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rol 071A 0105D1070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rol 081A 05D1070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rol 091A 0405D1070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rol 0613 05C007000009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rol 0713 0105C107000009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rol 0813 05C107000009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rol 0913 0405C107000009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rol 0610 05D2070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rol 0710 0105D3070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rol 0810 05D3070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rol 0910 0405D3070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "ror 061A 05D0070100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "ror 071A 0105D1070100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "ror 081A 05D1070100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "ror 091A 0405D1070100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "ror 0613 05C007010009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "ror 0713 0105C107010009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "ror 0813 05C107010009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "ror 0913 0405C107010009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "ror 0610 05D2070100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "ror 0710 0105D3070100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "ror 0810 05D3070100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "ror 0910 0405D3070100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shl 061A 05D0070400"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shl 071A 0105D1070400"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shl 081A 05D1070400"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shl 091A 0405D1070400"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shl 0613 05C007040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shl 0713 0105C107040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shl 0813 05C107040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shl 0913 0405C107040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shl 0610 05D2070400"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shl 0710 0105D3070400"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shl 0810 05D3070400"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shl 0910 0405D3070400"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shr 061A 05D0070500"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shr 071A 0105D1070500"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shr 081A 05D1070500"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shr 091A 0405D1070500"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shr 0613 05C007050009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shr 0713 0105C107050009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shr 0813 05C107050009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shr 0913 0405C107050009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shr 0610 05D2070500"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shr 0710 0105D3070500"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shr 0810 05D3070500"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shr 0910 0405D3070500"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sar 061A 05D0070700"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sar 071A 0105D1070700"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sar 081A 05D1070700"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sar 091A 0405D1070700"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sar 0613 05C007070009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sar 0713 0105C107070009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sar 0813 05C107070009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sar 0913 0405C107070009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sar 0610 05D2070700"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sar 0710 0105D3070700"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sar 0810 05D3070700"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sar 0910 0405D3070700"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "imul 0207 01050F05AF060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "imul 0308 050F05AF060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "imul 0409 04050F05AF060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "imul 020712 01056B06000109"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "imul 030812 056B06000109"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "imul 040912 04056B06000109"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "imul 020714 0105690600010A"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "imul 030816 05690600010B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "imul 040915 0405690600010B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bt 0702 01050F05A3060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bt 0803 050F05A3060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bt 0904 04050F05A3060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bt 0713 01050F05BA07040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bt 0813 050F05BA07040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bt 0913 04050F05BA07040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bts 0702 01050F05AB060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bts 0803 050F05AB060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bts 0904 04050F05AB060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bts 0713 01050F05BA07050009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bts 0813 050F05BA07050009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bts 0913 04050F05BA07050009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "btr 0702 01050F05B3060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "btr 0803 050F05B3060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "btr 0904 04050F05B3060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "btr 0713 01050F05BA07060009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "btr 0813 050F05BA07060009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "btr 0913 04050F05BA07060009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "btc 0702 01050F05BB060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "btc 0803 050F05BB060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "btc 0904 04050F05BB060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "btc 0713 01050F05BA07070009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "btc 0813 050F05BA07070009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "btc 0913 04050F05BA07070009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "seto 06 050F0590070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovo 0207 01050F0540060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovo 0308 050F0540060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovo 0409 04050F0540060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setno 06 050F0591070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovno 0207 01050F0541060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovno 0308 050F0541060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovno 0409 04050F0541060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setb 06 050F0592070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovb 0207 01050F0542060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovb 0308 050F0542060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovb 0409 04050F0542060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setc 06 050F0592070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovc 0207 01050F0542060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovc 0308 050F0542060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovc 0409 04050F0542060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setnae 06 050F0592070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnae 0207 01050F0542060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnae 0308 050F0542060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnae 0409 04050F0542060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setae 06 050F0593070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovae 0207 01050F0543060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovae 0308 050F0543060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovae 0409 04050F0543060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setnb 06 050F0593070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnb 0207 01050F0543060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnb 0308 050F0543060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnb 0409 04050F0543060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setnc 06 050F0593070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnc 0207 01050F0543060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnc 0308 050F0543060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnc 0409 04050F0543060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sete 06 050F0594070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmove 0207 01050F0544060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmove 0308 050F0544060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmove 0409 04050F0544060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setz 06 050F0594070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovz 0207 01050F0544060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovz 0308 050F0544060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovz 0409 04050F0544060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setne 06 050F0595070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovne 0207 01050F0545060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovne 0308 050F0545060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovne 0409 04050F0545060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setnz 06 050F0595070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnz 0207 01050F0545060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnz 0308 050F0545060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnz 0409 04050F0545060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setbe 06 050F0596070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovbe 0207 01050F0546060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovbe 0308 050F0546060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovbe 0409 04050F0546060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setna 06 050F0596070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovna 0207 01050F0546060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovna 0308 050F0546060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovna 0409 04050F0546060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "seta 06 050F0597070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmova 0207 01050F0547060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmova 0308 050F0547060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmova 0409 04050F0547060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setnbe 06 050F0597070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnbe 0207 01050F0547060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnbe 0308 050F0547060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnbe 0409 04050F0547060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sets 06 050F0598070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovs 0207 01050F0548060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovs 0308 050F0548060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovs 0409 04050F0548060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setns 06 050F0599070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovns 0207 01050F0549060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovns 0308 050F0549060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovns 0409 04050F0549060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setp 06 050F059A070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovp 0207 01050F054A060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovp 0308 050F054A060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovp 0409 04050F054A060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setnp 06 050F059B070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnp 0207 01050F054B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnp 0308 050F054B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovnp 0409 04050F054B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setl 06 050F059C070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovl 0207 01050F054C060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovl 0308 050F054C060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovl 0409 04050F054C060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setge 06 050F059D070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovge 0207 01050F054D060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovge 0308 050F054D060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovge 0409 04050F054D060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setle 06 050F059E070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovle 0207 01050F054E060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovle 0308 050F054E060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovle 0409 04050F054E060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "setg 06 050F059F070000"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovg 0207 01050F054F060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovg 0308 050F054F060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmovg 0409 04050F054F060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "lidt 0A 050F0501070300"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "lgdt 0A 050F0501070200"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "jmp 09 05FF070400"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "call 09 05FF070200"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "push 04 05500800"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pop 04 05580800"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "push 12 056A09"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "push 15 05680B"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "ret - 05C3"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "syscall - 050F0505"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "stc - 05F9"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "clc - 05F8"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cld - 05FC"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "std - 05FD"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cqo - 040599"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rdtsc - 050F0531"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "nop - 0590"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movsb - 05A4"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "stosb - 05AA"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "stosq - 0405AB"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movsq - 0405A5"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pushfq - 059C"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "popfq - 059D"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "hlt - 05F4"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cli - 05FA"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sti - 05FB"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pause - 020590"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movsw - 0105A5"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movsd - 05A5"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "stosw - 0105AB"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "stosd - 05AB"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "lodsb - 05AC"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "lodsw - 0105AD"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "lodsd - 05AD"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "lodsq - 0405AD"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmpsb - 05A6"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmpsq - 0405A7"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "scasb - 05AE"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "scasq - 0405AF"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "int3 - 05CC"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cpuid - 050F05A2"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "retfq - 0405CB"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "iretq - 0405CF"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rdrand 04 04050F05C7070600"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "rdrand 03 050F05C7070600"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xchg 040F 0405900800"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xchg 0F04 0405900801"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xchg 030E 05900800"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xchg 0E03 05900801"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xchg 0601 0586060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xchg 0702 010587060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xchg 0803 0587060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xchg 0904 040587060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bsf 0207 01050F05BC060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bsf 0308 050F05BC060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bsf 0409 04050F05BC060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bsr 0207 01050F05BD060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bsr 0308 050F05BD060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bsr 0409 04050F05BD060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "popcnt 0308 02050F05B8060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "popcnt 0409 0204050F05B8060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movq 0509 0104050F056E060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movq 0905 0104050F057E060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movd 0508 01050F056E060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movd 0805 01050F057E060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movdqa 050B 01050F056F060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movdqa 0A05 01050F057F060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movdqu 050B 02050F056F060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movdqu 0A05 02050F057F060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movaps 050B 050F0528060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movaps 0A05 050F0529060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pcmpeqb 050B 01050F0574060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pxor 050B 01050F05EF060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pmovmskb 0305 01050F05D7060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pshufd 050B13 01050F057006000109"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "punpcklbw 050B 01050F0560060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "punpcklwd 050B 01050F0561060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "punpckldq 050B 01050F0562060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "punpcklqdq 050B 01050F056C060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "punpckhbw 050B 01050F0568060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "punpckhwd 050B 01050F0569060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "punpckhdq 050B 01050F056A060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "punpckhqdq 050B 01050F056D060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "paddb 050B 01050F05FC060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "paddw 050B 01050F05FD060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "paddd 050B 01050F05FE060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "paddq 050B 01050F05D4060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psubb 050B 01050F05F8060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psubw 050B 01050F05F9060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psubd 050B 01050F05FA060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psubq 050B 01050F05FB060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pmaxub 050B 01050F05DE060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pminub 050B 01050F05DA060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pmaxsw 050B 01050F05EE060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pminsw 050B 01050F05EA060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pcmpeqw 050B 01050F0575060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pcmpeqd 050B 01050F0576060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pcmpgtb 050B 01050F0564060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pcmpgtw 050B 01050F0565060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pcmpgtd 050B 01050F0566060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pand 050B 01050F05DB060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pandn 050B 01050F05DF060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "por 050B 01050F05EB060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pmullw 050B 01050F05D5060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pmuludq 050B 01050F05F4060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "packuswb 050B 01050F0567060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "packsswb 050B 01050F0563060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "packssdw 050B 01050F056B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psadbw 050B 01050F05F6060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pavgb 050B 01050F05E0060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pavgw 050B 01050F05E3060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pmulhw 050B 01050F05E5060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pmulhuw 050B 01050F05E4060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pmaddwd 050B 01050F05F5060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psllw 050B 01050F05F1060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pslld 050B 01050F05F2060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psllq 050B 01050F05F3060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psrlw 050B 01050F05D1060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psrld 050B 01050F05D2060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psrlq 050B 01050F05D3060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psraw 050B 01050F05E1060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psrad 050B 01050F05E2060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "addpd 050B 01050F0558060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mulpd 050B 01050F0559060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "subpd 050B 01050F055C060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "divpd 050B 01050F055E060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sqrtpd 050B 01050F0551060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "minpd 050B 01050F055D060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "maxpd 050B 01050F055F060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "unpcklpd 050B 01050F0514060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "unpckhpd 050B 01050F0515060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "andpd 050B 01050F0554060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "andnpd 050B 01050F0555060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "orpd 050B 01050F0556060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xorpd 050B 01050F0557060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cvtpd2ps 050B 01050F055A060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cvttpd2dq 050B 01050F05E6060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cvtps2dq 050B 01050F055B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "addps 050B 050F0558060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mulps 050B 050F0559060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "subps 050B 050F055C060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "divps 050B 050F055E060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sqrtps 050B 050F0551060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "minps 050B 050F055D060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "maxps 050B 050F055F060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "unpcklps 050B 050F0514060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "unpckhps 050B 050F0515060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "andps 050B 050F0554060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "andnps 050B 050F0555060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "orps 050B 050F0556060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xorps 050B 050F0557060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cvtps2pd 050B 050F055A060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cvtdq2ps 050B 050F055B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "addss 050B 02050F0558060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mulss 050B 02050F0559060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "subss 050B 02050F055C060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "divss 050B 02050F055E060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sqrtss 050B 02050F0551060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "minss 050B 02050F055D060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "maxss 050B 02050F055F060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "addsd 050B 03050F0558060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "mulsd 050B 03050F0559060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "subsd 050B 03050F055C060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "divsd 050B 03050F055E060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "sqrtsd 050B 03050F0551060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "minsd 050B 03050F055D060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "maxsd 050B 03050F055F060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cvtdq2pd 050B 02050F05E6060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cvttps2dq 050B 02050F055B060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shufps 050B13 050F05C606000109"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "shufpd 050B13 01050F05C606000109"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pshuflw 050B13 03050F057006000109"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pshufhw 050B13 02050F057006000109"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pextrw 030513 01050F05C506000109"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pinsrw 050313 01050F05C406000109"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psllw 0513 01050F057107060009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psrlw 0513 01050F057107020009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psraw 0513 01050F057107040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pslld 0513 01050F057207060009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psrld 0513 01050F057207020009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psrad 0513 01050F057207040009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psllq 0513 01050F057307060009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psrlq 0513 01050F057307020009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "pslldq 0513 01050F057307070009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "psrldq 0513 01050F057307030009"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movups 050B 050F0510060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movups 0A05 050F0511060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movss 050B 02050F0510060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movss 0A05 02050F0511060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movsd 050B 03050F0510060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movsd 0A05 03050F0511060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movapd 050B 01050F0528060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movapd 0A05 01050F0529060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movupd 050B 01050F0510060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "movupd 0A05 01050F0511060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bswap 03 050F05C80800"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "bswap 04 04050F05C80800"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "in 0C13 05E409"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "in 0E13 05E509"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "in 0C11 05EC"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "in 0E11 05ED"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "in 0D13 0105E509"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "in 0D11 0105ED"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "out 130C 05E609"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "out 130E 05E709"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "out 110C 05EE"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "out 110E 05EF"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "out 130D 0105E709"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "out 110D 0105EF"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+}

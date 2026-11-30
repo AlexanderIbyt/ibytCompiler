@@ -1,0 +1,316 @@
+// Register names for labels in register lists ("base@Cur"), separated and terminated by blanks
+private byte  SL_Regs[]: "base temp work index counter slot value unit rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 eax ebx ecx edx esi edi r8d r9d r10d r11d r12d r13d r14d r15d "
+private int64 FilePri64{ SL_SlotSave: 0 }
+
+// ============================================================
+//  File_Read_All — load the complete file
+// Interfaces: IO.þFilePath, IO.Result, IO.FileDescriptor, IO.Source
+// ============================================================
+public methode Read_All(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    
+    // þFilePath already preloaded: IO.þFilePath
+    // Check - carry flag set on error
+    IO.ioPub32.Flag: 0
+    IO.ioPub32.Mode: 0
+    call IO.Open(_, item, admin) 
+    goto_flag carry OpenError
+    
+    // Read the file and write it into IO.Source
+    // Check - carry flag set on error
+    call IO.Read(_, item, admin) goto_flag carry ReadError
+
+    // Treat Windows line endings (CR LF) like LF (N-024)
+    call StripCR(_, base, temp, work, index, counter, slot, value, unit)
+
+    // Short register names -> long names (Ibyt-144)
+    call Short.Run(_, base, temp, work, index, counter, slot, value, unit)
+
+    // Files that hold has changed (instances, rewritten calls) replace the text just read; no effect without hold
+    call ChangeTo.Fetch(_, base, temp, work, index, counter, slot, value, unit)
+
+    // Register aliases: @Name becomes $register@Name (Ibyt-142)
+    call Alias.Run(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+    // Remove register labels ($work@Name) before the lexer sees the text (Ibyt-79)
+    call LabelCheck.Run(_, base, temp, work, index, counter, slot, value, unit, item)
+    call StripLabels(_, base, temp, work, index, counter, slot, value, unit)
+ 
+    // Close
+    call IO.Close(_, admin)
+
+    return // done
+
+    ->OpenError
+        $pItem: Message.OpenError
+        $peta: IO.ioPub64.FilePathAdr
+    	$admin: 0
+    	prepare $item, $admin, $peta
+    	call Error.Fatal(=)
+
+    ->ReadError
+    	$pItem: Message.Read_Error
+        $peta: IO.ioPub64.FilePathAdr
+    	$admin: 0
+    	prepare $item, $admin, $peta
+    	call Error.Fatal(=)
+    
+}
+
+// ============================================================
+//  StripCR — remove carriage returns (CR, character 13) from the source text
+// ============================================================
+// Files with Windows line endings (CR LF) are read like files with LF. The line numbers stay correct,
+// because the line break (LF) stays. The text in IO.Source becomes shorter in place (0-terminated).
+public methode StripCR(_, base, temp, work, index, counter, slot, value, unit){
+    $index@Read: 0                    // Leseposition
+    $counter@Write: 0                 // Schreibposition
+
+    ->Next->
+        _: IO.Source[$index]
+        compare (_ = 0) goto_true Done
+        $slot@Char: _
+        $index++
+        compare ($slot = 13) goto_true Next↑
+        IO.Source[$counter@Write]: $slot
+        $counter++
+        goto Next↑
+
+    ->Done
+        $slot@Zero: 0
+        IO.Source[$counter@Write]: $slot
+}
+
+// ============================================================
+//  StripLabels — remove register labels (Ibyt-79)
+// ============================================================
+// "$work@Position: 0" becomes "$work: 0". A label is only a hint for humans: it stands directly behind a
+// register name ($ + letters/digits/_), starts with @ and consists of letters, digits and _ (starts with a letter or _).
+// Text in "..." and '...', and in // and /* */ comments is not touched. Line breaks stay, the line numbers stay correct.
+// The text in IO.Source becomes shorter in place (0-terminated).
+// State ($work): 0 = code, 1 = line comment, 2 = block comment, 3 = text "...", 4 = character '...'
+public methode StripLabels(_, base, temp, work, index, counter, slot, value, unit){
+    $index: 0                         // Leseposition
+    $counter: 0                       // Schreibposition
+    $work: 0                          // Zustand
+
+    ->Loop->
+        _: IO.Source[$index]
+        compare (_ = 0) goto_true Done
+        $slot: _                      // current character
+        compare ($work = 0) goto_true InCode
+        compare ($work = 1) goto_true InLine
+        compare ($work = 2) goto_true InBlock
+
+        // Text "..." (3) or character '...' (4): a backslash protects the next character, the end of the line always ends it
+        compare ($slot = NEWLINE) goto_true QuoteEnd
+        compare ($slot = 92) goto_true QuoteEscape
+        $temp: QUAOTATION_MARKS
+        compare ($work = 4) goto_true QuoteWhich
+        goto QuoteCheck
+
+        ->QuoteWhich
+            $temp: SINGLE_QUOTE
+
+        ->QuoteCheck
+            compare ($slot != $temp) goto_true Copy
+            // closing quotation mark: copy it, back to the code
+            $work: 0
+            goto Copy
+
+        ->QuoteEnd
+            $work: 0
+            goto Copy
+
+        ->QuoteEscape
+            // Take over the backslash and the following character unchanged
+            IO.Source[$counter]: $slot
+            $counter++
+            $index++
+            _: IO.Source[$index]
+            compare (_ = 0) goto_true Done
+            $slot: _
+            goto Copy
+
+    ->InLine
+        compare ($slot != NEWLINE) goto_true Copy
+        $work: 0
+        goto Copy
+
+    ->InBlock
+        compare ($slot != STAR_SIGN) goto_true Copy
+        $temp: $index + 1
+        _: IO.Source[$temp]
+        compare (_ != SLASH_SIGN) goto_true Copy
+        // take over both characters of "*/"
+        IO.Source[$counter]: $slot
+        $counter++
+        $index++
+        $slot: SLASH_SIGN
+        $work: 0
+        goto Copy
+
+    ->InCode
+        compare ($slot = QUAOTATION_MARKS) goto_true StartString
+        compare ($slot = SINGLE_QUOTE) goto_true StartChar
+        compare ($slot = SLASH_SIGN) goto_true MaybeComment
+        compare ($slot = REGISTERLABEL_SIGN) goto_true MaybeLabel
+        goto Copy
+
+        ->StartString
+            $work: 3
+            goto Copy
+
+        ->StartChar
+            $work: 4
+            goto Copy
+
+        ->MaybeComment
+            $temp: $index + 1
+            _: IO.Source[$temp]
+            compare (_ = SLASH_SIGN) goto_true StartLine
+            compare (_ = STAR_SIGN) goto_true StartBlock
+            goto Copy
+
+        ->StartLine
+            // also take over the second slash
+            IO.Source[$counter]: $slot
+            $counter++
+            $index++
+            $work: 1
+            goto Copy
+
+        ->StartBlock
+            IO.Source[$counter]: $slot
+            $counter++
+            $index++
+            $slot: STAR_SIGN
+            $work: 2
+            goto Copy
+
+        ->MaybeLabel
+            // The character before it must be a name character, before that name characters up to the "$"
+            $temp: $counter
+            compare ($temp = 0) goto_true Copy
+            $value: $temp
+            ->LookBack->
+                $value--
+                _: IO.Source[$value]
+                compare (_ = DOLLAR_SIGN) goto_true BackFound
+                call StripLabels_IsNameChar(_, base)
+                goto_flag not_carry BareWord
+                compare ($value = 0) goto_true Copy
+                goto LookBack
+
+            ->BareWord
+                // No "$" before it: register name without "$" in a register list ("base@Cur", "keep work@Pos").
+                // Before it there must be a blank, "(" or ",", and the word must be a register name.
+                _: IO.Source[$value]
+                compare (_ = 32) goto_true BareHead
+                compare (_ = 40) goto_true BareHead
+                compare (_ = 44) goto_true BareHead
+                goto Copy
+
+                ->BareHead
+                    $unit: $value + 1
+                    compare ($unit = $counter) goto_true Copy
+                    FilePri64.SL_SlotSave: $slot
+                    $base: 0
+
+                    ->NextName->
+                        _: SL_Regs[$base]
+                        compare (_ = 0) goto_true NotReg
+                        $temp: 0
+
+                        ->CmpName->
+                            $work: $base
+                            $work +: $temp
+                            _: SL_Regs[$work]
+                            compare (_ = 32) goto_true NameEnds
+                            $slot: _
+                            $work: $unit
+                            $work +: $temp
+                            _: IO.Source[$work]
+                            compare (_ != $slot) goto_true SkipName
+                            $temp++
+                            goto CmpName
+
+                        ->NameEnds
+                            $work: $unit
+                            $work +: $temp
+                            compare ($work = $counter) goto_true IsReg
+
+                        ->SkipName
+                            $base +: $temp
+                            ->SkipScan->
+                                _: SL_Regs[$base]
+                                compare (_ = 32) goto_true SkipDone
+                                $base++
+                                goto SkipScan
+                            ->SkipDone
+                                $base++
+                                goto NextName
+
+                    ->NotReg
+                        $slot: FilePri64.SL_SlotSave
+                        $work: 0
+                        goto Copy
+
+                    ->IsReg
+                        $slot: FilePri64.SL_SlotSave
+                        $work: 0
+                        goto BackFound
+
+            ->BackFound
+                // "$" directly before the "@" ($@ alone is not a register name)
+                $value++
+                compare ($value = $counter) goto_true Copy
+                // after the "@" a letter or "_" must follow
+                $unit: $index + 1
+                _: IO.Source[$unit]
+                call StripLabels_IsNameChar(_, base)
+                goto_flag not_carry Copy
+                compare (_ >= ZERO_SIGN) goto_true DigitCheck
+                goto SkipLabel
+
+            ->DigitCheck
+                compare (_ <= NINE_SIGN) goto_true Copy
+
+            ->SkipLabel
+                // skip the "@" and the name characters of the label
+                $index++
+                ->SkipLoop->
+                    _: IO.Source[$index]
+                    call StripLabels_IsNameChar(_, base)
+                    goto_flag not_carry LabelEnd
+                    $index++
+                    goto SkipLoop
+                ->LabelEnd
+                    goto Loop↑
+
+    ->Copy
+        IO.Source[$counter]: $slot
+        $counter++
+        $index++
+        goto Loop↑
+
+    ->Done
+        IO.Source[$counter]: 0
+}
+
+// rax = character. carry = letter, digit or _
+private methode StripLabels_IsNameChar(_, base){
+    compare (_ = UNDERSCORE) goto_true Yes
+    compare (_ < ZERO_SIGN) goto_true No
+    compare (_ <= NINE_SIGN) goto_true Yes
+    compare (_ < 65) goto_true No
+    compare (_ <= 90) goto_true Yes
+    compare (_ < 97) goto_true No
+    compare (_ <= 122) goto_true Yes
+
+    ->No
+        unset_carry
+        return
+
+    ->Yes
+        set_carry
+}
