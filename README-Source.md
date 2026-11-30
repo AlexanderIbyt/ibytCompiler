@@ -14,8 +14,7 @@ The compiler is written in ibyt and builds itself. This archive holds its source
 | `TinyLink.ibyt`, `Asm2.ibyt`, `Enc.ibyt`, `EncRows.ibyt`, `Elf.ibyt`, `Flat.ibyt`, `Dyn.ibyt` | Own assembler, x86-64 encoder, ELF writer, flat images, dynamic linking. No nasm and no ld. |
 | `INI.ibyt` | Compiler settings (defines only). |
 | `library/` | The standard library the compiler imports. |
-| `tests/` | Regression tests, run with `tests/run.sh`. |
-| `tools/` | Helper scripts (Python 3), see below. |
+
 
 `EncRows.ibyt` is generated. Do not edit it by hand.
 
