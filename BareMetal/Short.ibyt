@@ -1,0 +1,504 @@
+// Short.ibyt — short register names ($b, $pB, $it ...) become the long names (Ibyt-144)
+//
+// Rule:       short name = first letter of the long name; if that letter is taken or is 'p', the first two letters.
+//             Pointers = 'p' + short name with a capital first letter ($pB = $pBase).
+// Order:      Pre-pass before Alias.Run (called from File.Read_All). Strings, characters and comments stay untouched.
+//             Long names stay unchanged, both spellings may be mixed.
+// Second job: BitPass rewrites "target: a & b" (also | and ^) into "target: a target &: b" on the same line (Ibyt-144).
+//
+// How it works (overview):
+//     Run         scans IO.Source once with a small state machine (Mode) and writes the result into ShortOut.
+//                 Only code is changed. Text, characters and comments are copied as they are.
+//                 "$word" is looked up in ShortNames; "_@Name" loses its "@Name" (a hint for humans only).
+//     Lookup      searches one word in the table ShortNames.
+//     IsNameChar  tells whether a character may be part of a name (letter, digit or _).
+//     BitPass     second pass over the result, line by line (BitLine decides for one line).
+//     In the end the result is copied back to IO.Source and its length goes to IO.ioPub32.I32r.
+//
+// Registers (Run and BitPass use the same pattern):
+//     $index  = SourcePos   read position in IO.Source
+//     $counter = OutPos     write position in ShortOut
+//     $work   = Mode        what is being read right now (see the MODE defines)
+//     $slot   = Char        the character at SourcePos
+
+// Size of the result buffer. The scan stops at SHORT_OUT_LIMIT, so the rest of the buffer stays free for one more line.
+private define SHORT_BUF_SIZE: 2_100_000
+private define SHORT_OUT_LIMIT: 1_999_000
+
+// Mode: where the scan is at the moment
+private define MODE_CODE: 0                 // normal code, short names are replaced here
+private define MODE_LINE_COMMENT: 1         // after "//", until the end of the line
+private define MODE_BLOCK_COMMENT: 2        // after "/*", until "*/"
+private define MODE_TEXT: 3                 // inside "..."
+private define MODE_CHAR: 4                 // inside '...'
+
+// The result of the scan (a whole copy of the source text, up to SHORT_BUF_SIZE bytes)
+private byte ShortOut[SHORT_BUF_SIZE]
+
+// State that Lookup, BitPass and BitLine share through memory (the registers are overwritten by the calls).
+//   Word fields:     WordStart = position of the first character after '$', WordLen = length of the word,
+//                    LongStart = start of the long name inside ShortNames, Found = 1 when the word is in the table.
+//   BitPass fields:  LineStart = first and LineEnd = end (newline or 0) of the current line,
+//                    Found = 1 when BitLine found "target: a & b",
+//                    TargetStart/TargetEnd = target name, OpPos = the space before the operator, OpChar = & | or ^
+private int64 ShortPri64{ WordStart: 0, WordLen: 0, LongStart: 0, Found: 0, LineStart: 0, LineEnd: 0, TargetStart: 0, OpPos: 0, TargetEnd: 0, OpChar: 0 }
+
+// Name table: "short=long" pairs, separated by '|' (124). '=' is 61. The list ends with a 0 byte.
+private byte ShortNames[]: "b=base|pB=pBase|t=temp|pT=pTemp|w=work|pW=pWork|i=index|pI=pIndex|c=counter|pC=pCounter|s=slot|pS=pSlot|v=value|pV=pValue|u=unit|pU=pUnit|it=item|pIt=pItem|a=admin|pA=pAdmin|pe=peta|pPe=pPeta"
+
+// Run: scans the source once and replaces the short names. The result goes back to IO.Source.
+public methode Run(_, base, temp, work, index, counter, slot, value, unit){
+    $index@SourcePos: 0
+    $counter@OutPos: 0
+    $work@Mode: MODE_CODE
+
+    ->NextChar->
+        _: IO.Source[$index]
+        compare (_ = 0) goto_true Finish                // 0 = end of the source
+        $slot@Char: _
+        compare ($counter >= SHORT_OUT_LIMIT) goto_true Done    // result buffer is full: leave the source unchanged
+
+        compare ($work = MODE_CODE) goto_true InCode
+        compare ($work = MODE_LINE_COMMENT) goto_true InLineComment
+        compare ($work = MODE_BLOCK_COMMENT) goto_true InBlockComment
+
+        // Text (MODE_TEXT) or character (MODE_CHAR): copy until the closing quote
+        compare ($slot = 10) goto_true QuoteEnd         // a newline ends an open text
+        compare ($slot = 92) goto_true QuoteEscape      // backslash: copy the next character as well
+        $temp@QuoteChar: 34                             // " closes a text
+        compare ($work = MODE_CHAR) goto_true QuoteWhich
+        goto QuoteCheck
+
+        ->QuoteWhich
+            $temp@QuoteChar: 39                         // ' closes a character
+
+        ->QuoteCheck
+            compare ($slot != $temp) goto_true CopyChar
+            $work@Mode: MODE_CODE                       // closing quote found
+            goto CopyChar
+
+        ->QuoteEnd
+            $work@Mode: MODE_CODE
+            goto CopyChar
+
+        ->QuoteEscape
+            // write the backslash now, the escaped character is copied by CopyChar
+            ShortOut[$counter]: $slot
+            $counter@OutPos++
+            $index@SourcePos++
+            _: IO.Source[$index]
+            compare (_ = 0) goto_true Finish
+            $slot@Char: _
+            goto CopyChar
+
+    ->InLineComment
+        compare ($slot != 10) goto_true CopyChar
+        $work@Mode: MODE_CODE                           // newline: the comment is over
+        goto CopyChar
+
+    ->InBlockComment
+        compare ($slot != 42) goto_true CopyChar        // '*'
+        $temp@PeekPos: $index + 1
+        _: IO.Source[$temp]
+        compare (_ != 47) goto_true CopyChar            // '*' not followed by '/'
+        ShortOut[$counter]: $slot                       // write '*'; the '/' is copied by CopyChar
+        $counter@OutPos++
+        $index@SourcePos++
+        $slot@Char: 47
+        $work@Mode: MODE_CODE
+        goto CopyChar
+
+    ->InCode
+        compare ($slot = 34) goto_true StartText        // "
+        compare ($slot = 39) goto_true StartChar        // '
+        compare ($slot = 47) goto_true MaybeComment     // /
+        compare ($slot = 36) goto_true Dollar           // $
+        compare ($slot = 95) goto_true Underscore       // _
+        goto CopyChar
+
+        ->StartText
+            $work@Mode: MODE_TEXT
+            goto CopyChar
+
+        ->StartChar
+            $work@Mode: MODE_CHAR
+            goto CopyChar
+
+        ->MaybeComment
+            // '/' followed by '/' or '*' starts a comment
+            $temp@PeekPos: $index + 1
+            _: IO.Source[$temp]
+            compare (_ = 47) goto_true StartLineComment
+            compare (_ = 42) goto_true StartBlockComment
+            goto CopyChar
+
+        ->StartLineComment
+            ShortOut[$counter]: $slot                   // first '/', the second one is copied by CopyChar
+            $counter@OutPos++
+            $index@SourcePos++
+            $work@Mode: MODE_LINE_COMMENT
+            goto CopyChar
+
+        ->StartBlockComment
+            ShortOut[$counter]: $slot                   // '/', the '*' is copied by CopyChar
+            $counter@OutPos++
+            $index@SourcePos++
+            $slot@Char: 42
+            $work@Mode: MODE_BLOCK_COMMENT
+            goto CopyChar
+
+        ->Underscore
+            // "_@Name": label at the result register (rax). A hint for humans only, it is removed here.
+            // Only when '_' is not part of a longer name (the character before it is no name character).
+            $temp@PeekPos: $index + 1
+            _: IO.Source[$temp]
+            compare (_ != 64) goto_true CopyChar        // not followed by '@'
+            compare ($index = 0) goto_true UnderscoreCut
+            $temp@PeekPos: $index
+            $temp@PeekPos--
+            _: IO.Source[$temp]
+            call IsNameChar(_, base)
+            goto_flag carry CopyChar                    // part of a name like "my_@x": keep it
+
+            ->UnderscoreCut
+            ShortOut[$counter]: 95                      // write '_', skip "@" and the label name
+            $counter@OutPos++
+            $index@SourcePos +: 2
+
+            ->SkipLabel->
+                _: IO.Source[$index]
+                call IsNameChar(_, base)
+                goto_flag not_carry NextChar↑
+                $index@SourcePos++
+                goto SkipLabel↑
+
+        ->Dollar
+            // Length of the word behind the '$'
+            $unit@NameStart: $index + 1
+            ShortPri64.WordStart: $unit
+            $value@Length: 0
+
+            ->MeasureWord->
+                $temp@PeekPos: ShortPri64.WordStart
+                $temp@PeekPos +: $value
+                _: IO.Source[$temp]
+                call IsNameChar(_, base)
+                goto_flag not_carry WordMeasured
+                $value@Length++
+                goto MeasureWord↑
+
+            ->WordMeasured
+            compare ($value = 0) goto_true CopyChar     // a lone '$'
+            ShortPri64.WordLen: $value
+            call Lookup(_, base, temp, value, unit)
+            _: ShortPri64.Found
+            compare (_ = 0) goto_true CopyChar          // not a short name: keep the word as it is
+
+            // Write '$' and the long name
+            ShortOut[$counter]: 36
+            $counter@OutPos++
+            $unit@TablePos: ShortPri64.LongStart
+
+            ->WriteLongName->
+                _: ShortNames[$unit]
+                compare (_ = 124) goto_true LongNameDone    // '|' ends the entry
+                compare (_ = 0) goto_true LongNameDone      // the table ends
+                ShortOut[$counter]: _
+                $counter@OutPos++
+                $unit@TablePos++
+                goto WriteLongName↑
+
+            ->LongNameDone
+            $value@Length: ShortPri64.WordLen
+            $index@SourcePos +: $value                  // skip the short word ...
+            $index@SourcePos++                          // ... and the '$'
+            goto NextChar↑
+
+    ->CopyChar
+        ShortOut[$counter]: $slot
+        $counter@OutPos++
+        $index@SourcePos++
+        goto NextChar↑
+
+    ->Finish
+        // End of the source: close the result with 0, publish its length and copy it back to IO.Source
+        ShortOut[$counter]: 0
+        IO.ioPub32.I32r: $counter
+        $index@SourcePos: 0
+
+        ->CopyBack->
+            _: ShortOut[$index]
+            IO.Source[$index]: _
+            compare ($index >= $counter) goto_true RunBitPass
+            $index@SourcePos++
+            goto CopyBack↑
+
+    ->RunBitPass
+        call BitPass(_, base, temp, work, index, counter, slot, value, unit)
+
+    ->Done
+}
+
+// Looks up the word ShortPri64.WordStart / WordLen in the table ShortNames.
+// Result: ShortPri64.Found = 1 when found, ShortPri64.LongStart = start of the long name inside ShortNames.
+private methode Lookup(_, base, temp, value, unit){
+    ShortPri64.Found: 0
+    $unit@EntryPos: 0
+
+    ->Entry->
+        _: ShortNames[$unit]
+        compare (_ = 0) goto_true Out                   // end of the table: not found
+        $base@KeyPos: 0
+
+        ->Key->
+            // compare the short name of the entry with the word, character by character
+            $temp@TablePos: $unit + $base
+            $value@TableChar: ShortNames[$temp]
+            compare ($value = 61) goto_true KeyEnd      // '=': the short name of the entry is over
+            $temp@WordPos: ShortPri64.WordStart
+            $temp@WordPos +: $base
+            _: IO.Source[$temp]
+            $temp@SourceChar: _
+            compare ($value != $temp) goto_true Skip    // different character: next entry
+            $base@KeyPos++
+            goto Key↑
+
+        ->KeyEnd
+            // all characters were equal: it is a hit when the word has the same length
+            $temp@Wanted: ShortPri64.WordLen
+            compare ($base != $temp) goto_true Skip
+            $temp@LongPos: $unit + $base
+            $temp@LongPos++                             // skip the '='
+            ShortPri64.LongStart: $temp
+            ShortPri64.Found: 1
+            return
+
+        ->Skip->
+            // move to the start of the next entry (behind the next '|')
+            _: ShortNames[$unit]
+            compare (_ = 0) goto_true Out
+            $unit@EntryPos++
+            compare (_ != 124) goto_true Skip↑
+            goto Entry↑
+
+    ->Out
+}
+
+// _ = character. Result: carry = the character is a letter, a digit or '_'
+private methode IsNameChar(_, base){
+    compare (_ = 95) goto_true Yes                      // _
+    compare (_ < 48) goto_true No
+    compare (_ <= 57) goto_true Yes                     // 0-9
+    compare (_ < 65) goto_true No
+    compare (_ <= 90) goto_true Yes                     // A-Z
+    compare (_ < 97) goto_true No
+    compare (_ <= 122) goto_true Yes                    // a-z
+
+    ->No
+        unset_carry
+        return
+
+    ->Yes
+        set_carry
+}
+
+// ============================================================
+//  BitPass — "target: a & b" (also | and ^) becomes "target: a target &: b" on the same line (Ibyt-144)
+//  The compiler form "target: a + b" does not know & | ^, so the line count stays the same.
+//  Works on IO.Source line by line and writes the result into ShortOut, then copies it back.
+// ============================================================
+private methode BitPass(_, base, temp, work, index, counter, slot, value, unit){
+    $index@SourcePos: 0
+    $counter@OutPos: 0
+
+    ->Line->
+        ShortPri64.LineStart: $index
+        $temp@ScanPos: $index
+
+        ->FindEnd->
+            // find the end of the line (newline or the 0 at the end of the source)
+            _: IO.Source[$temp]
+            compare (_ = 0) goto_true EndFound
+            compare (_ = 10) goto_true EndFound
+            $temp@ScanPos++
+            goto FindEnd↑
+
+        ->EndFound
+        ShortPri64.LineEnd: $temp
+        call BitLine(_, base, temp, work, index, value, unit)
+        $index@SourcePos: ShortPri64.LineStart
+        _: ShortPri64.Found
+        compare (_ != 0) goto_true Emit
+
+        // not a bit line: copy it unchanged
+        $slot@LimitPos: ShortPri64.LineEnd
+
+        ->CopyPlain->
+            compare ($index >= $slot) goto_true LineDone
+            _: IO.Source[$index]
+            ShortOut[$counter]: _
+            $counter@OutPos++
+            $index@SourcePos++
+            goto CopyPlain↑
+
+        ->Emit
+            // Part 1: the line up to the space before the operator [LineStart, OpPos)
+            $slot@LimitPos: ShortPri64.OpPos
+
+            ->CopyHead->
+                compare ($index >= $slot) goto_true HeadDone
+                _: IO.Source[$index]
+                ShortOut[$counter]: _
+                $counter@OutPos++
+                $index@SourcePos++
+                goto CopyHead↑
+
+            ->HeadDone
+            ShortOut[$counter]: 32                      // two spaces (the old " & " had three characters)
+            $counter@OutPos++
+            ShortOut[$counter]: 32
+            $counter@OutPos++
+            // Part 2: the target name once more [TargetStart, TargetEnd)
+            $unit@TargetPos: ShortPri64.TargetStart
+            $slot@LimitPos: ShortPri64.TargetEnd
+
+            ->CopyTarget->
+                compare ($unit >= $slot) goto_true TargetDone
+                _: IO.Source[$unit]
+                ShortOut[$counter]: _
+                $counter@OutPos++
+                $unit@TargetPos++
+                goto CopyTarget↑
+
+            ->TargetDone
+            ShortOut[$counter]: 32                      // " &:"
+            $counter@OutPos++
+            _: ShortPri64.OpChar
+            ShortOut[$counter]: _
+            $counter@OutPos++
+            ShortOut[$counter]: 58                      // ':'
+            $counter@OutPos++
+            // Part 3: the rest behind the operator and its space (from OpPos + 2)
+            $index@SourcePos: ShortPri64.OpPos
+            $index@SourcePos +: 2
+            $slot@LimitPos: ShortPri64.LineEnd
+
+            ->CopyRest->
+                compare ($index >= $slot) goto_true LineDone
+                _: IO.Source[$index]
+                ShortOut[$counter]: _
+                $counter@OutPos++
+                $index@SourcePos++
+                goto CopyRest↑
+
+        ->LineDone
+        compare ($counter >= SHORT_OUT_LIMIT) goto_true Abort
+        _: IO.Source[$index]                            // the newline (or the final 0)
+        compare (_ = 0) goto_true Finish
+        ShortOut[$counter]: _
+        $counter@OutPos++
+        $index@SourcePos++
+        goto Line↑
+
+    ->Finish
+        // Close the result with 0, publish its length and copy it back to IO.Source
+        ShortOut[$counter]: 0
+        IO.ioPub32.I32r: $counter
+        $index@SourcePos: 0
+
+        ->CopyBack->
+            _: ShortOut[$index]
+            IO.Source[$index]: _
+            compare ($index >= $counter) goto_true Abort
+            $index@SourcePos++
+            goto CopyBack↑
+
+    ->Abort
+}
+
+// Checks the line [LineStart, LineEnd) for the form "target: a & b".
+// Result: ShortPri64.Found = 1 with TargetStart, OpPos, TargetEnd, OpChar.
+private methode BitLine(_, base, temp, work, index, value, unit){
+    ShortPri64.Found: 0
+    $index@ScanPos: ShortPri64.LineStart
+
+    ->SkipBlanks->
+        _: IO.Source[$index]
+        compare (_ = 32) goto_true NextBlank            // space
+        compare (_ = 9) goto_true NextBlank             // tab
+        goto BlanksEnd
+
+        ->NextBlank
+        $index@ScanPos++
+        goto SkipBlanks↑
+
+    ->BlanksEnd
+    compare (_ = 36) goto_true TargetName               // the target starts with '$' ...
+    compare (_ = 64) goto_true TargetName               // ... or with '@' (register alias)
+    return
+
+    ->TargetName
+    ShortPri64.TargetStart: $index
+    ShortPri64.TargetEnd: 0                             // 0 = no label '@' seen yet
+    $index@ScanPos++
+
+    ->NameLoop->
+        _: IO.Source[$index]
+        compare (_ = 64) goto_true LabelAt              // '@' of a label like $base@Name
+        call IsNameChar(_, base)
+        goto_flag not_carry NameEnd
+        $index@ScanPos++
+        goto NameLoop↑
+
+        ->LabelAt
+        // the target name ends at the '@' (the label is not repeated), only one '@' is allowed
+        $temp@Seen: ShortPri64.TargetEnd
+        compare ($temp != 0) goto_true NoMatch
+        ShortPri64.TargetEnd: $index
+        $index@ScanPos++
+        goto NameLoop↑
+
+    ->NameEnd
+    _: IO.Source[$index]
+    compare (_ != 58) goto_true NoMatch                 // ':' must follow the target
+    $temp@Seen: ShortPri64.TargetEnd
+    compare ($temp != 0) goto_true TargetEndKnown
+    ShortPri64.TargetEnd: $index                        // no label: the name ends at the ':'
+
+    ->TargetEndKnown
+    $index@ScanPos++
+    _: IO.Source[$index]
+    compare (_ != 32) goto_true NoMatch                 // a space must follow the ':'
+
+    // Search the operator " & " (or | or ^). A text, a character or a comment ends the search.
+    $work@Limit: ShortPri64.LineEnd
+
+    ->Find->
+        compare ($index >= $work) goto_true NoMatch
+        _: IO.Source[$index]
+        compare (_ = 34) goto_true NoMatch              // "
+        compare (_ = 39) goto_true NoMatch              // '
+        compare (_ = 47) goto_true NoMatch              // /
+        compare (_ = 38) goto_true OperatorFound               // &
+        compare (_ = 124) goto_true OperatorFound              // |
+        compare (_ = 94) goto_true OperatorFound               // ^
+        $index@ScanPos++
+        goto Find↑
+
+    ->OperatorFound
+    ShortPri64.OpChar: _
+    // a space before and a space after the operator
+    $temp@Around: $index - 1
+    _: IO.Source[$temp]
+    compare (_ != 32) goto_true NoMatch
+    $temp@Around: $index + 1
+    _: IO.Source[$temp]
+    compare (_ != 32) goto_true NoMatch
+    $temp@Around: $index - 1
+    ShortPri64.OpPos: $temp
+    ShortPri64.Found: 1
+    return
+
+    ->NoMatch
+    ShortPri64.Found: 0
+}

@@ -1,64 +1,64 @@
 # Acpi
 
-**ACPI-Tabellen des BIOS finden und lesen: Zahl der Prozessorkerne (nur mit ibyt_bare und ibyt_app).**
+**Find and read the ACPI tables of the BIOS: number of processor cores (only with ibyt_bare and ibyt_app).**
 
-## Einbinden
+## Include
 
 ```
 import <Acpi.ibyt>
 ```
 
-Aufruf: `call Acpi.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Acpi.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Aufgabe:    Das BIOS legt Beschreibungstabellen im Speicher ab (ACPI). Die MADT ("APIC") zaehlt alle Prozessorkerne auf.
-            CPUID kennt nur den Kern, auf dem es gerade laeuft; die MADT kennt alle.
-Verfahren:  Find sucht den Wurzelzeiger (RSDP, Text "RSD PTR ") im BIOS-Datenbereich (EBDA) und in 0xE0000-0xFFFFF.
-            Table geht durch XSDT (ab ACPI 2.0) oder RSDT und gibt die Tabelle mit der gesuchten Kennung zurueck.
-            CpuCount liest die MADT und zaehlt die eingeschalteten Kerne (Local APIC und x2APIC).
-            Die Tabellen liegen oft im oberen RAM, zum Beispiel bei 3,9 GiB. ibytBMS bildet nur das erste GiB ab, deshalb
-            vorher Paging.MapAll aufrufen. Acpi prueft jeden Zeiger gegen die Obergrenze bei 0x4C18 (Standard 1 GiB,
-            Paging.MapAll setzt sie hoeher) und liest nichts, was nicht abgebildet ist. Dann kommt 0 zurueck.
-Benutzen:   call Acpi.CpuCount(keep base, focus counter, item, admin)                      → $counter = Zahl der Kerne (0: nicht gefunden oder nicht erreichbar)
-            call Acpi.Find(focus counter, item)                          → $counter = Adresse des RSDP (0: nicht gefunden)
-            prepare $base: Kennung   call Acpi.Table(keep base, keep value, keep unit, focus counter, item, admin)
-                                              → $counter = Adresse der Tabelle (0: nicht da); Kennung als Zahl,
-                                                        zum Beispiel 0x43495041 fuer "APIC" (MADT)
-Hinweise:   Nur lesen. Es wird nur geprueft, dass die Tabelle im abgebildeten Speicher liegt und ihre Summe 0 ergibt (bei der
-            MADT). Auf echter Hardware noch nicht getestet.
+Purpose:    The BIOS puts description tables into memory (ACPI). The MADT ("APIC") lists all processor cores.
+            CPUID only knows the core it is running on; the MADT knows all of them.
+Method:     Find looks for the root pointer (RSDP, text "RSD PTR ") in the BIOS data area (EBDA) and in 0xE0000-0xFFFFF.
+            Table walks through the XSDT (from ACPI 2.0) or the RSDT and returns the table with the wanted signature.
+            CpuCount reads the MADT and counts the enabled cores (Local APIC and x2APIC).
+            The tables are often in the upper RAM, for example at 3.9 GiB. ibytBMS maps only the first GiB, so call
+            Paging.MapAll first. Acpi checks every pointer against the upper limit at 0x4C18 (default 1 GiB,
+            Paging.MapAll raises it) and reads nothing that is not mapped. Then 0 is returned.
+Usage:      call Acpi.CpuCount(keep base, focus counter, item, admin)                      → $counter = number of cores (0: not found or not reachable)
+            call Acpi.Find(focus counter, item)                          → $counter = address of the RSDP (0: not found)
+            prepare $base: signature   call Acpi.Table(keep base, keep value, keep unit, focus counter, item, admin)
+                                              → $counter = address of the table (0: not there); signature as a number,
+                                                        for example 0x43495041 for "APIC" (MADT)
+Notes:      Read only. It only checks that the table lies in mapped memory and that its sum is 0 (for the
+            MADT). Not tested on real hardware yet.
 ```
 
-## Methoden
+## Methods
 
 ### `Acpi.Find(focus counter, item)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Find: sucht den RSDP → $counter (r12) = Adresse, 0 wenn keiner gefunden. Verändert: rax, rcx, rdx, rsi, r11, r12.
+Find: looks for the RSDP → $counter (r12) = address, 0 if none was found. Changes: rax, rcx, rdx, rsi, r11, r12.
 ```
 
 ### `Acpi.Table(keep base, keep value, keep unit, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Table: $base = Kennung (4 Zeichen als Zahl) → $counter (r12) = Adresse der Tabelle, 0 wenn es sie nicht gibt oder sie nicht
-abgebildet ist. $base bleibt erhalten. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+Table: $base = signature (4 characters as a number) → $counter (r12) = address of the table, 0 if it does not exist or is not
+mapped. $base is kept. Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
 ### `Acpi.CpuCount(keep base, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-CpuCount: Zahl der eingeschalteten Prozessorkerne laut MADT → $counter (r12). 0, wenn keine MADT da ist, sie nicht erreichbar
-ist oder ihre Summe nicht stimmt. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+CpuCount: number of enabled processor cores according to the MADT → $counter (r12). 0 if there is no MADT, it is not reachable
+or its sum is wrong. Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
-## Beispiel
+## Example
 
 ```
 ibyt_bare
@@ -67,7 +67,7 @@ import <Paging.ibyt>
 import <Acpi.ibyt>
 
 Start{
-    // Die ACPI-Tabellen liegen oft über 1 GiB: erst den ganzen Speicher abbilden
+    // The ACPI tables are often above 1 GiB: map all memory first
     $base@Space: 0x800000
     prepare $base@Space
     call Paging.MapAll(keep base, focus counter, item, admin)
@@ -75,6 +75,6 @@ Start{
     call Acpi.CpuCount(keep base, focus counter, item, admin)
     $base@Number: $counter@Cores
     prepare $base@Number
-    call BasicBare.PrintInt(keep base, item)          // Zahl der Prozessorkerne (0 = nicht gefunden)
+    call BasicBare.PrintInt(keep base, item)          // number of processor cores (0 = not found)
 }
 ```

@@ -1,0 +1,396 @@
+// Disk — read and write sectors, find drives (with ibyt_bare and ibyt_app).
+//
+// Purpose:    reads and writes sectors (LBA) on drives that the BIOS knows: hard disks, SSDs, USB sticks. The default is the
+//             drive the system was started from; SetDrive selects another one. Info asks for size and sector size.
+// Method:     The BIOS can do that already, but only in 16-bit mode. Read jumps back to real mode for a moment,
+//             calls INT 13h (extended read) and returns to 64-bit mode (_bare_bios_call in BootBare.inc).
+//             This is slow (every call switches the CPU twice), but it works with every drive the BIOS knows.
+//             In an ibyt_app the program brings the switching code itself (library/AppBios.inc, the compiler adds it).
+// Usage:      $base: 0   $work: 1   $pTemp: buffer   call Disk.Read(_, keep base, keep temp, keep work, focus counter, item, admin)
+//             goto_flag not_carry Error        (Write the same way; prepare $base: 0x80 call Disk.SetDrive(keep base); $base: 0x80 call Disk.Info(keep base, focus value, focus counter, admin))
+//             prepare $base: 0x81 call Disk.Boot(keep base, focus counter, item, admin)        (starts from another drive; does not return on success)
+//             Drives from number 0xE0 on are USB drives (library Usb, Usb.Mount): 0xE0 is the first, 0xE1 the second and so on.
+//             Read, Write and Info pass them on to the USB driver (Redirect redirects BIOS drives to USB drives) (512-byte sectors only). Without Usb.Mount: error 0xAA.
+// Notes:      Sector 0 is the boot sector. WARNING: Write overwrites data without asking; safety questions are up to the program. During the call interrupts are off (except
+//             briefly in the BIOS); the keyboard is blocked, a key press stays in the controller.
+
+// Read: reads $work sectors from sector number $base (LBA) to $pTemp. The target must be below 1 GiB (identity mapping).
+// Carry = 1: read, $counter = 0.  Carry = 0: error, $counter = error code of the BIOS (for example 0x01 invalid call,
+// 0x04 sector not found, 0xAA drive not ready).
+// Internally it reads in pieces of 64 sectors through a buffer at 0x70000. Changes: rax, rcx, rdx, rsi, rdi, r11.
+needs ibyt_bare
+
+// Drives 0xC0 to 0xCF: UEFI block devices (library EfiDisk, only until Efi.Boot). EfiDisk puts the entry points of its driver here.
+// Drives 0xD0 to 0xD7: NVMe (library Nvme), 0xD8 to 0xDF: SATA through AHCI (library Ahci). They put their entry points here as well (own drivers, work also after Efi.Boot).
+private int64 diskPri64{ EfiRead: 0, EfiWrite: 0, EfiInfo: 0, NvmeRead: 0, NvmeWrite: 0, NvmeInfo: 0, AhciRead: 0, AhciWrite: 0, AhciInfo: 0 }
+
+prepare $base@Sector, $temp@Target, $work@Count
+public asm methode Read(_, keep base, keep temp, keep work, focus counter, item, admin){
+%define DISK_NEEDS_THUNK 1              ; ibyt_app: the compiler then adds library/AppBios.inc
+    movzx eax, byte [_bare_drive]
+    lea  ecx, [rax - 0x80]              ; BIOS number redirected (Redirect) to NVMe, SATA or USB?
+    cmp  ecx, 15
+    ja   .Disk_Read_nr
+    movzx ecx, byte [rcx + 0x4CA8]
+    test ecx, ecx
+    jz   .Disk_Read_nr
+    mov  eax, ecx
+.Disk_Read_nr:
+    lea  ecx, [rax - 0xC0]              ; drives 0xC0 to 0xCF: UEFI block devices (EfiDisk)
+    cmp  ecx, 16
+    jb   .Disk_Read_efi
+    lea  ecx, [rax - 0xD0]              ; drives 0xD0 to 0xD7: NVMe, 0xD8 to 0xDF: AHCI
+    cmp  ecx, 8
+    jb   .Disk_Read_nvme
+    cmp  ecx, 16
+    jb   .Disk_Read_ahci
+    cmp  eax, 0xE0                      ; drives from 0xE0: USB driver (Usb.Mount)
+    jae  .Disk_Read_usb
+    lea  ecx, [rax - 0x80]              ; BIOS drive that Redirect has redirected to a USB drive?
+    cmp  ecx, 15
+    ja   .Disk_Read_bios
+    movzx ecx, byte [rcx + 0x4CA8]
+    test ecx, ecx
+    jz   .Disk_Read_bios
+    mov  eax, ecx
+.Disk_Read_usb:
+    mov  rcx, [0x4C40]
+    test rcx, rcx
+    jz   .Disk_Read_nodrv
+    jmp  rcx
+.Disk_Read_efi:
+    mov  rcx, [Disk_diskPri64+0]
+    test rcx, rcx
+    jz   .Disk_Read_nodrv
+    jmp  rcx
+.Disk_Read_nvme:
+    mov  rcx, [Disk_diskPri64+24]
+    test rcx, rcx
+    jz   .Disk_Read_nodrv
+    jmp  rcx
+.Disk_Read_ahci:
+    mov  rcx, [Disk_diskPri64+48]
+    test rcx, rcx
+    jz   .Disk_Read_nodrv
+    jmp  rcx
+.Disk_Read_nodrv:
+    mov  r12d, 0xAA
+    clc
+    ret
+.Disk_Read_bios:
+    push r14
+    push r15
+    push rbx
+
+.Disk_Read_next:
+    test rbx, rbx
+    jz   .Disk_Read_ok
+    mov  ecx, 64
+    cmp  rbx, rcx
+    jae  .Disk_Read_chunk
+    mov  ecx, ebx                       ; fewer than 64 left: only the rest
+
+.Disk_Read_chunk:                       ; ecx = sectors in this step
+    mov  [_bare_dap + 2], cx            ; count
+    mov  word [_bare_dap_off], 0
+    mov  word [_bare_dap_seg], 0x7000   ; target 0x7000:0000 = 0x70000
+    mov  [_bare_dap_lba], r14
+    push rcx
+    call _bare_bios_call
+    pop  rcx
+    cmp  byte [_bare_bios_cf], 0
+    jne  .Disk_Read_fail
+
+    mov  rsi, 0x70000
+    mov  rdi, r15
+    mov  rdx, rcx
+    shl  rdx, 6                         ; sectors * 512 / 8 = qwords
+    mov  rcx, rdx
+    cld
+    rep  movsq
+    mov  r15, rdi                       ; target moves on
+    mov  rax, rdx
+    shr  rax, 6                         ; sectors again
+    add  r14, rax
+    sub  rbx, rax
+    jmp  .Disk_Read_next
+
+.Disk_Read_ok:
+    pop  rbx
+    pop  r15
+    pop  r14
+    xor  r12d, r12d
+    stc
+    ret
+
+.Disk_Read_fail:
+    movzx r12d, byte [_bare_bios_status]
+    pop  rbx
+    pop  r15
+    pop  r14
+    clc
+    ret
+}
+
+// SetDrive: $base = BIOS drive number (0x00 floppy, 0x80 first disk, 0x81 second ...). Read and Write then use this
+// drive. Changes: nothing.
+prepare $base@Drive
+public asm methode SetDrive(keep base){
+%define DISK_NEEDS_THUNK 1
+    mov  [_bare_drive], r14b
+    ret
+}
+
+// Redirect: $base = BIOS drive (0x80..0x8F), $work = USB drive (0xE0..0xE3) or 0: Read, Write and Info then use the USB drive for this BIOS
+// drive. Needed when the system runs from a USB stick: after Usb.Init the controller belongs to the
+// driver, and the BIOS can no longer read the stick. 0 removes the redirect. Changes: rax.
+prepare $base@BiosDrive, $work@UsbDrive
+public asm methode Redirect(keep base, keep work){
+    lea  eax, [r14 - 0x80]
+    cmp  eax, 15
+    ja   .Disk_Redirect_out
+    mov  [rax + 0x4CA8], bl
+.Disk_Redirect_out:
+    ret
+}
+
+// BootDrive: → $counter (r12) = number of the drive ibytBMS was started from (it is at 0x4C10). Changes: only r12.
+public asm methode BootDrive(focus counter){
+    movzx r12d, byte [0x4C10]
+    ret
+}
+
+// Info: $base = drive number → Carry = 1: $counter (r12) = number of sectors, $value (r8) = bytes per sector.
+// Carry = 0: the BIOS does not know this drive. Asks the BIOS (INT 13h, AH=48h). Changes: rax, rcx, rdx, rsi, rdi, r11, r8, r12.
+prepare $base@Drive
+public asm methode Info(keep base, focus value, focus counter, admin){
+%define DISK_NEEDS_THUNK 1
+    mov  eax, r14d
+    lea  ecx, [rax - 0x80]              ; BIOS number redirected (Redirect) to NVMe, SATA or USB?
+    cmp  ecx, 15
+    ja   .Disk_Info_nr
+    movzx ecx, byte [rcx + 0x4CA8]
+    test ecx, ecx
+    jz   .Disk_Info_nr
+    mov  eax, ecx
+.Disk_Info_nr:
+    lea  ecx, [rax - 0xC0]
+    cmp  ecx, 16
+    jb   .Disk_Info_efi
+    lea  ecx, [rax - 0xD0]
+    cmp  ecx, 8
+    jb   .Disk_Info_nvme
+    cmp  ecx, 16
+    jb   .Disk_Info_ahci
+    cmp  eax, 0xE0
+    jae  .Disk_Info_usb
+    lea  ecx, [rax - 0x80]
+    cmp  ecx, 15
+    ja   .Disk_Info_bios
+    movzx ecx, byte [rcx + 0x4CA8]
+    test ecx, ecx
+    jz   .Disk_Info_bios
+    mov  eax, ecx
+.Disk_Info_usb:
+    mov  rcx, [0x4C50]
+    test rcx, rcx
+    jz   .Disk_Info_fail
+    jmp  rcx
+.Disk_Info_efi:
+    mov  rcx, [Disk_diskPri64+16]
+    test rcx, rcx
+    jz   .Disk_Info_fail
+    jmp  rcx
+.Disk_Info_nvme:
+    mov  rcx, [Disk_diskPri64+40]
+    test rcx, rcx
+    jz   .Disk_Info_fail
+    jmp  rcx
+.Disk_Info_ahci:
+    mov  rcx, [Disk_diskPri64+64]
+    test rcx, rcx
+    jz   .Disk_Info_fail
+    jmp  rcx
+.Disk_Info_bios:
+    mov  dword [_bare_regs], 0x4800
+    xor  eax, eax
+    mov  [_bare_regs + 4], eax
+    mov  [_bare_regs + 8], eax
+    mov  [_bare_regs + 16], eax         ; si = 0 (buffer 0x7000:0000)
+    mov  [_bare_regs + 20], eax
+    mov  [_bare_regs + 24], eax
+    mov  [_bare_regs + 28], ax          ; es = 0
+    mov  word [_bare_regs + 30], 0x7000 ; ds = 0x7000
+    mov  [_bare_regs + 12], r14d        ; dl = drive
+    mov  byte [_bare_regs + 36], 0x13
+    mov  rdi, 0x70000
+    mov  ecx, 128
+    rep  stosq                          ; clear the buffer
+    mov  word [0x70000], 0x1E           ; size of the answer block
+    call _bare_bios_int
+    test byte [_bare_regs + 32], 1      ; Carry = error
+    jnz  .Disk_Info_fail
+    mov  r12, [0x70010]                 ; sectors in total
+    movzx r8d, word [0x70018]           ; bytes per sector
+    test r12, r12
+    jz   .Disk_Info_fail
+    test r8d, r8d
+    jz   .Disk_Info_fail
+    stc
+    ret
+.Disk_Info_fail:
+    xor  r12d, r12d
+    xor  r8d, r8d
+    clc
+    ret
+}
+
+// Write: writes $work sectors from sector number $base (LBA) from $pTemp to the drive (SetDrive). Otherwise like Read.
+// WARNING: overwrites data. Carry = 1: written, $counter = 0. Carry = 0: error, $counter = error code of the BIOS
+// (0x03 write-protected, 0x04 sector not found, 0xAA drive not ready).
+prepare $base@Sector, $temp@Source, $work@Count
+public asm methode Write(_, keep base, keep temp, keep work, focus counter, item, admin){
+%define DISK_NEEDS_THUNK 1
+    movzx eax, byte [_bare_drive]
+    lea  ecx, [rax - 0x80]              ; BIOS number redirected (Redirect) to NVMe, SATA or USB?
+    cmp  ecx, 15
+    ja   .Disk_Write_nr
+    movzx ecx, byte [rcx + 0x4CA8]
+    test ecx, ecx
+    jz   .Disk_Write_nr
+    mov  eax, ecx
+.Disk_Write_nr:
+    lea  ecx, [rax - 0xC0]
+    cmp  ecx, 16
+    jb   .Disk_Write_efi
+    lea  ecx, [rax - 0xD0]              ; drives 0xD0 to 0xD7: NVMe, 0xD8 to 0xDF: AHCI
+    cmp  ecx, 8
+    jb   .Disk_Write_nvme
+    cmp  ecx, 16
+    jb   .Disk_Write_ahci
+    cmp  eax, 0xE0
+    jae  .Disk_Write_usb
+    lea  ecx, [rax - 0x80]
+    cmp  ecx, 15
+    ja   .Disk_Write_bios
+    movzx ecx, byte [rcx + 0x4CA8]
+    test ecx, ecx
+    jz   .Disk_Write_bios
+    mov  eax, ecx
+.Disk_Write_usb:
+    mov  rcx, [0x4C48]
+    test rcx, rcx
+    jz   .Disk_Write_nodrv
+    jmp  rcx
+.Disk_Write_efi:
+    mov  rcx, [Disk_diskPri64+8]
+    test rcx, rcx
+    jz   .Disk_Write_nodrv
+    jmp  rcx
+.Disk_Write_nvme:
+    mov  rcx, [Disk_diskPri64+32]
+    test rcx, rcx
+    jz   .Disk_Write_nodrv
+    jmp  rcx
+.Disk_Write_ahci:
+    mov  rcx, [Disk_diskPri64+56]
+    test rcx, rcx
+    jz   .Disk_Write_nodrv
+    jmp  rcx
+.Disk_Write_nodrv:
+    mov  r12d, 0xAA
+    clc
+    ret
+.Disk_Write_bios:
+    push r14
+    push r15
+    push rbx
+
+.Disk_Write_next:
+    test rbx, rbx
+    jz   .Disk_Write_ok
+    mov  ecx, 64
+    cmp  rbx, rcx
+    jae  .Disk_Write_chunk
+    mov  ecx, ebx
+
+.Disk_Write_chunk:
+    mov  rsi, r15                       ; first copy the data into the buffer at 0x70000 (below 1 MiB)
+    mov  rdi, 0x70000
+    mov  rdx, rcx
+    shl  rdx, 6
+    push rcx
+    mov  rcx, rdx
+    cld
+    rep  movsq
+    pop  rcx
+    mov  r15, rsi
+    mov  [_bare_dap + 2], cx
+    mov  word [_bare_dap_off], 0
+    mov  word [_bare_dap_seg], 0x7000
+    mov  [_bare_dap_lba], r14
+    push rcx
+    call _bare_bios_write
+    pop  rcx
+    cmp  byte [_bare_bios_cf], 0
+    jne  .Disk_Write_fail
+    add  r14, rcx
+    sub  rbx, rcx
+    jmp  .Disk_Write_next
+
+.Disk_Write_ok:
+    pop  rbx
+    pop  r15
+    pop  r14
+    xor  r12d, r12d
+    stc
+    ret
+
+.Disk_Write_fail:
+    movzx r12d, byte [_bare_bios_status]
+    pop  rbx
+    pop  r15
+    pop  r14
+    clc
+    ret
+}
+
+// Boot: $base = BIOS drive number → starts the boot sector of this drive (like a boot manager: sector 0 to 0x7C00, dl = drive,
+// jump in real mode). On success the method does NOT return: the computer starts from this drive (for example an
+// installed ibytBMS, Linux, Windows). Carry = 0: nothing started, $counter = error code of the BIOS or 0x100 = sector 0 has
+// no signature 0x55AA (no boot sector, for example an empty or pure data disk). Changes: all registers.
+prepare $base@Drive
+public asm methode Boot(keep base, focus counter, item, admin){
+%define DISK_NEEDS_THUNK 1
+    mov  [_bare_drive], r14b
+    mov  word [_bare_dap + 2], 1
+    mov  word [_bare_dap_off], 0
+    mov  word [_bare_dap_seg], 0x7000
+    mov  qword [_bare_dap_lba], 0
+    call _bare_bios_call
+    cmp  byte [_bare_bios_cf], 0
+    jne  .Disk_Boot_fail
+    cmp  word [0x701FE], 0xAA55
+    jne  .Disk_Boot_nosig
+    mov  rsi, 0x70000
+    mov  edi, 0x7C00
+    mov  ecx, 64
+    cld
+    rep  movsq                          ; boot sector to 0x7C00
+    lea  rdi, [_bare_regs]
+    xor  eax, eax
+    mov  ecx, 9
+    rep  stosd                          ; all registers 0
+    mov  [_bare_regs + 12], r14d        ; dl = drive
+    mov  byte [_bare_boot_flag], 1
+    call _bare_bios_int                 ; does not return
+    ret
+.Disk_Boot_fail:
+    movzx r12d, byte [_bare_bios_status]
+    clc
+    ret
+.Disk_Boot_nosig:
+    mov  r12d, 0x100
+    clc
+    ret
+}

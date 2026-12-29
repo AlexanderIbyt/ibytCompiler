@@ -1,0 +1,27 @@
+// Time — BareMetal compiler: no clock calls. The compiler itself only needs Time for its watch mode (not available here).
+
+needs ibyt_bare
+
+// Now: seconds since 1970 — not available (0).
+public asm methode Now(_, item, admin){
+    xor     eax, eax
+    ret
+}
+
+// NowMs: not available (0).
+public asm methode NowMs(_, item, admin){
+    xor     eax, eax
+    ret
+}
+
+// Monotonic: not available (0).
+public asm methode Monotonic(_, item, admin){
+    xor     eax, eax
+    ret
+}
+
+// SleepMs: does nothing.
+prepare $value@Milliseconds
+public asm methode SleepMs(_, keep value, item, admin){
+    ret
+}

@@ -1,0 +1,60 @@
+// NetFlow.ibyt — web access for element chains (Net.ele). Simple variant: no carry flag, errors show in the value:
+// Get and Post give an empty text, Status gives 0. Whoever needs the error number uses Http directly.
+
+private int64 NetFlowPri64{ Status: 0, Len: 0 }
+private byte Empty[2]
+
+// base = URL, temp = buffer for the whole answer, work = size of the buffer.
+// Result: base = the body as text (empty after an error), the status code is kept for Status, the length for Size
+prepare $base@Url, $temp@Buffer, $work@Size
+public methode Get(_, focus base, temp, work, focus counter){
+    prepare $base, $temp, $work
+    call Http.Get(_, keep base, keep temp, keep work, focus counter)
+    goto_flag not_carry Failed
+    NetFlowPri64.Status: $counter
+    NetFlowPri64.Len: Http.httpPub64.BodyLen
+    $base: Http.httpPub64.BodyPtr
+    return
+
+    ->Failed
+    NetFlowPri64.Status: 0
+    NetFlowPri64.Len: 0
+    $pBase: Empty
+}
+
+// like Get, but sends the body that Body has set, with POST
+prepare $base@Url, $temp@Buffer, $work@Size
+public methode Post(_, focus base, temp, work, focus counter){
+    prepare $base, $temp, $work
+    call Http.Post(_, keep base, keep temp, keep work, focus counter)
+    goto_flag not_carry Failed
+    NetFlowPri64.Status: $counter
+    NetFlowPri64.Len: Http.httpPub64.BodyLen
+    $base: Http.httpPub64.BodyPtr
+    return
+
+    ->Failed
+    NetFlowPri64.Status: 0
+    NetFlowPri64.Len: 0
+    $pBase: Empty
+}
+
+// base = text. Sets it as the body for Post. Result: base = the same text
+prepare $base@Text
+public methode Body(_, keep base, focus counter, value, item, admin){
+    prepare $base
+    call String.StrLen(keep base, focus counter, admin)
+    $value: $counter
+    prepare $base, $value
+    call Http.SetBody(_, keep base, keep value, focus counter)
+}
+
+// Result: counter = status code of the last Get or Post (0 = it failed)
+public methode Status(_, focus counter){
+    $counter: NetFlowPri64.Status
+}
+
+// Result: counter = length of the last body in bytes
+public methode Size(_, focus counter){
+    $counter: NetFlowPri64.Len
+}

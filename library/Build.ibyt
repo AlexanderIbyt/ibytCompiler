@@ -1,49 +1,49 @@
 // ══════════════════════════════════════════════════════════════
-// Build.ibyt — startet nasm und ld automatisch
+// Build.ibyt — starts nasm and ld automatically
 // ══════════════════════════════════════════════════════════════
-// Aufruf, nachdem die .asm-Datei fertig geschrieben und GESCHLOSSEN ist
-// (Puffer leeren, Datei schließen — sonst sieht nasm eine halbe Datei):
+// Call after the .asm file is completely written and CLOSED
+// (flush the buffer, close the file — otherwise nasm sees half a file):
 //
-//   prepare $pBase: <Zeiger auf "name.asm">     // nullterminiert
-//   prepare $pTemp: <Zeiger auf "name">         // nullterminiert, Name des Programms
+//   prepare $pBase: <pointer to "name.asm">     // null-terminated
+//   prepare $pTemp: <pointer to "name">         // null-terminated, name of the program
 //   call Build.Run(keep base, keep work, keep temp, keep value, keep unit, keep counter, keep item, keep admin)
-//   if_flag carry{ ... }       // carry = Programm wurde erzeugt
-//   if_flag not_carry{ ... }   // Fehler, ausführliche Meldung steht schon auf stderr
+//   if_flag carry{ ... }       // carry = program was created
+//   if_flag not_carry{ ... }   // error, the detailed message is already on stderr
 //
-// Ablauf:   PATH lesen (/proc/self/environ) -> nasm und ld suchen ->
-//           nasm -f elf64 -o name.o name.asm -> ld -n -s -o name name.o -> name.o löschen
-// Fehlt nasm oder ld, erklärt die Meldung, was fehlt und wie man es installiert.
-// Die .asm-Datei bleibt immer erhalten.
-// Alle ibyt-Register bleiben erhalten (verändert werden nur rax, rcx, rdx, rsi, rdi, r11).
-// Die Texte "asm_only" in den Meldungen an den echten Namen der Direktive anpassen.
+// Flow:     read PATH (/proc/self/environ) -> find nasm and ld ->
+//           nasm -f elf64 -o name.o name.asm -> ld -n -s -o name name.o -> delete name.o
+// If nasm or ld is missing, the message explains what is missing and how to install it.
+// The .asm file is always kept.
+// All ibyt registers are kept (only rax, rcx, rdx, rsi, rdi, r11 are changed).
+// Adapt the texts "asm_only" in the messages to the real name of the directive.
 // ══════════════════════════════════════════════════════════════
-// 1 = ibyt_bare: nasm -f bin statt elf64, kein ld, Ergebnis <name>.img;  2 = ibyt_app: wie 1, Ergebnis <name>.app
+// 1 = ibyt_bare: nasm -f bin instead of elf64, no ld, result <name>.img;  2 = ibyt_app: like 1, result <name>.app
 needs not ibyt_bare
 
 public byte buildPub8{ Bare: 0, LibCount: 0 }
-// extern "lib": Zeiger auf die Namen (je 0-terminiert hintereinander) und ihre Anzahl; Anzahl > 0 = dynamisch binden
+// extern "lib": pointer to the names (0-terminated, one after the other) and their count; count > 0 = link dynamically
 public int64 buildPub64{ LibsAdr: 0 }
 
-// Build.Fail — beendet den Compiler sofort mit Exit-Code 1 (Aufruf, wenn Build.Run einen Fehler meldet)
+// Build.Fail — ends the compiler at once with exit code 1 (call it when Build.Run reports an error)
 public asm methode Fail(_, admin){
     mov eax, 231
     mov edi, 1
     syscall
 }
 
-// Build.Run: startet nasm und ld. $base = Name der .asm-Datei (0-terminiert), $temp = Name des Programms (0-terminiert).
-// Carry = 1: Programm erzeugt. Carry = 0: Fehler (die Meldung steht schon auf stderr). Alle ibyt-Register bleiben erhalten.
+// Build.Run: starts nasm and ld. $base = name of the .asm file (0-terminated), $temp = name of the program (0-terminated).
+// Carry = 1: program created. Carry = 0: error (the message is already on stderr). All ibyt registers are kept.
 prepare $base@AsmName, $temp@Name
 public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, keep counter, keep item, keep admin){
     ; ══════════════════════════════════════════════════════════════
-    ; Build.Run — startet nasm und ld
+    ; Build.Run — starts nasm and ld
     ;
-    ; Eingabe:  r14 ($pBase) = Zeiger auf Dateiname der .asm (nullterminiert), z. B. "hello.asm"
-    ;           r15 ($pTemp) = Zeiger auf Name des Programms (nullterminiert), z. B. "hello"
-    ; Ausgabe:  carry gesetzt     = Programm wurde erzeugt
-    ;           carry nicht gesetzt = Fehler (ausführliche Meldung steht schon auf stderr)
-    ; Alle ibyt-Register bleiben erhalten (rax, rcx, rdx, rsi, rdi, r11 werden verändert).
-    ; Voraussetzung: die .asm-Datei ist vollständig geschrieben und geschlossen.
+    ; Input:  r14 ($pBase) = pointer to the file name of the .asm (null-terminated), e.g. "hello.asm"
+    ;           r15 ($pTemp) = pointer to the name of the program (null-terminated), e.g. "hello"
+    ; Output:  carry set     = program was created
+    ;           carry not set = error (the detailed message is already on stderr)
+    ; All ibyt registers are kept (rax, rcx, rdx, rsi, rdi, r11 are changed).
+    ; Precondition: the .asm file is completely written and closed.
     ; ══════════════════════════════════════════════════════════════
     push rbx
     push r8
@@ -56,9 +56,9 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     push r15
     mov [Build_asmptr], r14
     mov [Build_baseptr], r15
-    xor r12d, r12d                      ; r12 = Anzahl fehlender Werkzeuge
+    xor r12d, r12d                      ; r12 = number of missing tools
 
-    ; ── 1. PATH aus /proc/self/environ lesen (Standard, falls nicht vorhanden)
+    ; ── 1. read PATH from /proc/self/environ (default if not present)
     lea rax, [Build_s_defpath]
     mov [Build_pathptr], rax
     mov eax, 2                          ; open
@@ -74,14 +74,14 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     lea rsi, [Build_environ]
     mov edx, 32768
     syscall
-    mov r8, rax                         ; gelesene Länge
+    mov r8, rax                         ; length read
     mov eax, 3                          ; close
     mov rdi, r13
     syscall
     test r8, r8
     jle .env_done
     lea rbx, [Build_environ]
-    lea r9, [rbx + r8]                  ; Ende der Daten
+    lea r9, [rbx + r8]                  ; end of the data
 .env_scan:
     cmp rbx, r9
     jae .env_done
@@ -102,7 +102,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     jmp .env_scan
 .env_done:
 
-    ; ── 2. nasm und ld suchen
+    ; ── 2. find nasm and ld
     lea rdi, [Build_s_nasm]
     lea rsi, [Build_nasm_exe]
     call .find
@@ -114,7 +114,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     inc r12d
 .nasm_found:
     cmp byte [Build_buildPub8+0], 0
-    jne .ld_found                       ; flaches Image: ld wird nicht gebraucht
+    jne .ld_found                       ; flat image: ld is not needed
     lea rdi, [Build_s_ld]
     lea rsi, [Build_ld_exe]
     call .find
@@ -128,7 +128,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     test r12d, r12d
     jnz .fail
 
-    ; ── 3. Name der Objektdatei bilden: <name>.o
+    ; ── 3. build the name of the object file: <name>.o
     mov rsi, [Build_baseptr]
     lea rdi, [Build_objname]
     lea r8, [Build_objname + 1000]
@@ -159,7 +159,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     mov byte [rdi + 3], 'p'
 .obj_named:
 
-    ; ── 4. nasm -f elf64 -o <name>.o <datei>.asm
+    ; ── 4. nasm -f elf64 -o <name>.o <file>.asm
     lea rax, [Build_nasm_exe]
     mov [Build_argv], rax
     lea rax, [Build_s_f]
@@ -195,13 +195,13 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     jmp .fail
 .nasm_ok:
     cmp byte [Build_buildPub8+0], 0
-    jne .ok                             ; flaches Image ist fertig
+    jne .ok                             ; flat image is done
 
     cmp byte [Build_buildPub8+1], 0
     jne .ld_dynamic
 
     ; ── 5. ld -n -s -o <name> <name>.o
-    ;    -n = keine Seitenausrichtung der Abschnitte, -s = Symbole entfernen (kleine Datei)
+    ;    -n = no page alignment of the sections, -s = strip symbols (small file)
     lea rax, [Build_ld_exe]
     mov [Build_argv], rax
     lea rax, [Build_s_n]
@@ -217,8 +217,8 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     mov qword [Build_argv + 48], 0
     jmp .ld_start
 
-    ; ── 5b. extern: ld -s -o <name> <name>.o -dynamic-linker <Lader> -L<Ordner>... -l:<Bibliothek>...
-    ;    ohne -n (mit -n bindet ld keine gemeinsamen Bibliotheken); die Bibliothek wird mit ihrem genauen Dateinamen gesucht
+    ; ── 5b. extern: ld -s -o <name> <name>.o -dynamic-linker <loader> -L<folder>... -l:<library>...
+    ;    without -n (with -n ld does not link shared libraries); the library is searched by its exact file name
 .ld_dynamic:
     lea rax, [Build_ld_exe]
     mov [Build_argv], rax
@@ -244,7 +244,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     mov [Build_argv + 80], rax
     lea rax, [Build_s_L5]
     mov [Build_argv + 88], rax
-    lea r8, [Build_argv + 96]           ; ab hier ein "-l:<Name>" je Bibliothek
+    lea r8, [Build_argv + 96]           ; from here on one "-l:<name>" per library
     lea r9, [Build_libargs]
     mov rsi, [Build_buildPub64+0]
     movzx ecx, byte [Build_buildPub8+1]
@@ -274,7 +274,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     lea rsi, [Build_argv]
     call .run
     mov r12d, eax
-    mov eax, 87                         ; unlink: Objektdatei aufräumen
+    mov eax, 87                         ; unlink: clean up the object file
     lea rdi, [Build_objname]
     syscall
     test r12d, r12d
@@ -305,11 +305,11 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     pop r9
     pop r8
     pop rbx
-    neg eax                             ; eax=1 -> carry gesetzt, eax=0 -> carry gelöscht
+    neg eax                             ; eax=1 -> carry set, eax=0 -> carry cleared
     ret
 
-    ; ── .find: rdi = Programmname, rsi = Ausgabepuffer (4096 Byte)
-    ;    eax = 1 gefunden (voller Pfad im Puffer), 0 nicht gefunden
+    ; ── .find: rdi = program name, rsi = output buffer (4096 bytes)
+    ;    eax = 1 found (full path in the buffer), 0 not found
 .find:
     mov r13, rdi
     mov r8, rsi
@@ -325,7 +325,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     mov rdx, r9
     sub rdx, r8
     cmp rdx, 3800
-    ja .f_notfound                      ; PATH-Eintrag unsinnig lang
+    ja .f_notfound                      ; PATH entry absurdly long
     mov [r9], al
     inc r9
     inc rbx
@@ -333,7 +333,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
 .f_dir_end:
     cmp r9, r8
     jne .f_slash
-    mov byte [r9], '.'                  ; leerer PATH-Eintrag = aktuelles Verzeichnis
+    mov byte [r9], '.'                  ; empty PATH entry = current directory
     inc r9
 .f_slash:
     mov byte [r9], '/'
@@ -346,7 +346,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     inc r9
     test al, al
     jnz .f_name
-    mov eax, 21                         ; access(pfad, X_OK)
+    mov eax, 21                         ; access(path, X_OK)
     mov rdi, r8
     mov esi, 1
     syscall
@@ -354,7 +354,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     jz .f_found
     cmp byte [rbx], 0
     je .f_notfound
-    inc rbx                             ; ':' überspringen
+    inc rbx                             ; skip ':'
     jmp .f_next
 .f_found:
     mov eax, 1
@@ -363,8 +363,8 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     xor eax, eax
     ret
 
-    ; ── .run: rdi = Pfad der Datei, rsi = argv -> eax = 0 ok, sonst Fehlercode
-    ;    1..255 = Exit-Code des Programms, 256+n = durch Signal n beendet,
+    ; ── .run: rdi = path of the file, rsi = argv -> eax = 0 ok, else error code
+    ;    1..255 = exit code of the program, 256+n = ended by signal n,
     ;    1000 = fork fehlgeschlagen, 1001 = wait fehlgeschlagen
 .run:
     push rdi
@@ -374,12 +374,12 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     test rax, rax
     js .run_forkfail
     jnz .run_parent
-    pop rsi                             ; Kind: execve(pfad, argv, envp)
+    pop rsi                             ; child: execve(path, argv, envp)
     pop rdi
     lea rdx, [Build_envp]
     mov eax, 59
     syscall
-    mov eax, 60                         ; execve gescheitert -> Exit-Code 127
+    mov eax, 60                         ; execve failed -> exit code 127
     mov edi, 127
     syscall
 .run_parent:
@@ -392,7 +392,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     xor r10d, r10d
     mov eax, 61                         ; wait4
     syscall
-    cmp rax, -4                         ; EINTR -> nochmal
+    cmp rax, -4                         ; EINTR -> again
     je .run_wait
     test rax, rax
     js .run_waitfail
@@ -428,7 +428,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     syscall
     ret
 
-.puts_pathinfo:                         ; "Gesucht in: <PATH>"
+.puts_pathinfo:                         ; "Searched in: <PATH>"
     lea rsi, [Build_m_searched]
     call .puts
     mov rsi, [Build_pathptr]
@@ -436,7 +436,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     lea rsi, [Build_m_nl]
     jmp .puts
 
-.puts_status:                           ; r12d = Ergebnis von .run
+.puts_status:                           ; r12d = result of .run
     mov eax, r12d
 .puts_status_eax:
     cmp eax, 1000
@@ -468,7 +468,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     lea rsi, [Build_m_internal]
     jmp .puts
 
-.putnum:                                ; eax = Zahl
+.putnum:                                ; eax = number
     lea rdi, [Build_numbuf + 31]
     mov byte [rdi], 0
     mov ecx, 10
@@ -483,7 +483,7 @@ public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, k
     mov rsi, rdi
     jmp .puts
 
-    ; ── Daten (Texte und Puffer) ──
+    ; ── data (texts and buffers) ──
     section .rodata
 Build_s_nasm:   db "nasm", 0
 Build_s_ld:     db "ld", 0
@@ -504,52 +504,52 @@ Build_s_environ: db "/proc/self/environ", 0
 Build_s_defpath: db "/usr/local/bin:/usr/bin:/bin", 0
 Build_m_nl:     db 10, 0
 Build_m_close:  db ")", 0
-Build_m_searched: db "       Gesucht wurde in: ", 0
-Build_m_exitcode: db " (Exit-Code ", 0
-Build_m_exec:   db " (das Programm konnte nicht gestartet werden - Ausführungsrecht prüfen)", 0
-Build_m_signal: db " (vom System beendet, Signal ", 0
-Build_m_internal: db " (Prozess konnte nicht gestartet oder abgewartet werden)", 0
-Build_m_name_long: db 10, "[ibyt] FEHLER: Der Name des Programms ist zu lang (maximal 1000 Zeichen).", 10, 0
+Build_m_searched: db "       Searched in: ", 0
+Build_m_exitcode: db " (exit code ", 0
+Build_m_exec:   db " (the program could not be started - check the execute permission)", 0
+Build_m_signal: db " (ended by the system, signal ", 0
+Build_m_internal: db " (the process could not be started or waited for)", 0
+Build_m_name_long: db 10, "[ibyt] ERROR: The name of the program is too long (at most 1000 characters).", 10, 0
 Build_m_nasm_missing:
     db 10
-    db "[ibyt] FEHLER: Der Assembler 'nasm' wurde nicht gefunden.", 10
-    db "       ibyt erzeugt Assembler-Code. Damit daraus ein Programm wird, braucht", 10
-    db "       ibyt den Assembler nasm. Installiere ihn so:", 10
+    db "[ibyt] ERROR: The assembler 'nasm' was not found.", 10
+    db "       ibyt writes assembler code. To turn it into a program, ibyt needs", 10
+    db "       the assembler nasm. Install it like this:", 10
     db "         Debian / Ubuntu / Linux Mint :  sudo apt install nasm", 10
     db "         Fedora / RHEL                :  sudo dnf install nasm", 10
     db "         Arch / Manjaro               :  sudo pacman -S nasm", 10
     db "         openSUSE                     :  sudo zypper install nasm", 10
-    db "       Danach den ibyt-Compiler einfach noch einmal starten.", 10
-    db "       Wenn du nur den Assembler-Code haben willst, nutze die Direktive", 10
-    db "       asm_only - dann wird nasm nicht gebraucht.", 10, 0
+    db "       Then simply start the ibyt compiler again.", 10
+    db "       If you only want the assembler code, use the directive", 10
+    db "       asm_only - then nasm is not needed.", 10, 0
 Build_m_ld_missing:
     db 10
-    db "[ibyt] FEHLER: Der Linker 'ld' wurde nicht gefunden.", 10
-    db "       ld gehört zu den GNU binutils und macht aus dem Objekt-Code das", 10
-    db "       fertige Programm. Installiere die binutils so:", 10
+    db "[ibyt] ERROR: The linker 'ld' was not found.", 10
+    db "       ld belongs to the GNU binutils and turns the object code into the", 10
+    db "       finished program. Install the binutils like this:", 10
     db "         Debian / Ubuntu / Linux Mint :  sudo apt install binutils", 10
     db "         Fedora / RHEL                :  sudo dnf install binutils", 10
     db "         Arch / Manjaro               :  sudo pacman -S binutils", 10
     db "         openSUSE                     :  sudo zypper install binutils", 10
-    db "       Danach den ibyt-Compiler einfach noch einmal starten.", 10
-    db "       Wenn du nur den Assembler-Code haben willst, nutze die Direktive", 10
-    db "       asm_only - dann wird ld nicht gebraucht.", 10, 0
+    db "       Then simply start the ibyt compiler again.", 10
+    db "       If you only want the assembler code, use the directive", 10
+    db "       asm_only - then ld is not needed.", 10, 0
 Build_m_nasm_failed:
-    db 10, "[ibyt] FEHLER: nasm konnte den erzeugten Assembler-Code nicht übersetzen", 0
+    db 10, "[ibyt] ERROR: nasm could not translate the generated assembler code", 0
 Build_m_nasm_failed2:
     db ".", 10
-    db "       Die Meldungen von nasm stehen oben. Das deutet auf einen Fehler im", 10
-    db "       eigenen Assembler-Block (asm) oder auf einen Compilerfehler hin.", 10
-    db "       Die erzeugte Datei bleibt zur Prüfung erhalten: ", 0
+    db "       The messages of nasm are above. This points to a mistake in your own", 10
+    db "       assembler block (asm) or to an error of the compiler.", 10
+    db "       The generated file is kept for checking: ", 0
 Build_m_ld_failed:
-    db 10, "[ibyt] FEHLER: ld konnte das Programm nicht binden", 0
+    db 10, "[ibyt] ERROR: ld could not link the program", 0
 Build_m_ld_failed2:
     db ".", 10
-    db "       Die Meldungen von ld stehen oben. Häufige Ursachen: keine Start-Methode", 10
-    db "       (Einstiegspunkt _start fehlt) oder ein Name wird benutzt, der nirgends", 10
-    db "       definiert ist. Mit extern kommt dazu: die Bibliothek muss auf diesem Rechner", 10
-    db "       zum Übersetzen vorhanden sein (zum Beispiel libvulkan.so.1: Paket libvulkan1).", 10
-    db "       Der Assembler-Code ist vorhanden, nur das Binden schlug fehl.", 10, 0
+    db "       The messages of ld are above. Common causes: no start methode", 10
+    db "       (entry point _start is missing) or a name is used that is defined", 10
+    db "       nowhere. With extern also: the library has to be present on this", 10
+    db "       computer for building (for example libvulkan.so.1: package libvulkan1).", 10
+    db "       The assembler code is there, only the linking failed.", 10, 0
 
     section .bss
     alignb 8

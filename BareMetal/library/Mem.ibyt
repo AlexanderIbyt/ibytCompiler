@@ -1,0 +1,44 @@
+// Mem — memory blocks (binary data, 0 bytes belong to it; for strings there is String).
+
+// Compare: compares $work bytes from $base with $work bytes from $temp. SSE2, 16 bytes per step.
+// carry = 1: equal, $counter = $work.  carry = 0: different, $counter = index of the first differing byte.
+// Example:  prepare $pBase: A, $pTemp: B, $work: 4096 call Mem.Compare(keep base, keep temp, keep work, focus counter, item) goto_flag not_carry Different
+prepare $base@First, $temp@Second, $work@Length
+public asm methode Compare(keep base, keep temp, keep work, focus counter, item){
+    xor    ecx, ecx
+.Mem_Compare_loop:
+    lea    rsi, [rcx + 16]
+    cmp    rsi, rbx
+    ja     .Mem_Compare_tail
+    movdqu xmm0, [r14 + rcx]
+    movdqu xmm1, [r15 + rcx]
+    pcmpeqb xmm0, xmm1
+    pmovmskb edx, xmm0
+    cmp    edx, 0xFFFF
+    jne    .Mem_Compare_wide
+    add    rcx, 16
+    jmp    .Mem_Compare_loop
+.Mem_Compare_wide:
+    not    edx
+    bsf    edx, edx
+    add    rcx, rdx
+    mov    r12, rcx
+    clc
+    ret
+.Mem_Compare_tail:
+    cmp    rcx, rbx
+    jae    .Mem_Compare_equal
+    movzx  edx, byte [r14 + rcx]
+    cmp    dl, [r15 + rcx]
+    jne    .Mem_Compare_diff
+    inc    rcx
+    jmp    .Mem_Compare_tail
+.Mem_Compare_diff:
+    mov    r12, rcx
+    clc
+    ret
+.Mem_Compare_equal:
+    mov    r12, rcx
+    stc
+    ret
+}

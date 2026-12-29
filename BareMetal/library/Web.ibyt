@@ -1,0 +1,817 @@
+// Web.ibyt - a tiny web server: keeps pages ready, a phone or a PC fetches them (only Linux, no libc, builds on Sys).
+//
+// Purpose:    Make a computer an HTTP server in a few lines. Listen, wait for a visitor, answer with a page.
+// Procedure:  Listen opens the port on all network cards. Accept waits until one visitor has sent his whole request
+//             (method and path). Reply sends the answer (status, page) and closes the connection ("Connection: close").
+//             Up to 1023 visitors can be connected at the same time (poll): a slow or silent one does not hold up the others.
+//             A visitor that stays silent is dropped after 3 seconds. The answers themselves are sent one after the other.
+// Using:      import <Basic.ibyt>, <Sys.ibyt>, <String.ibyt>, <Web.ibyt> (in this order)
+//
+//             prepare $value@Port: 8080 call Web.Listen(=)             → carry = 0: the port could not be opened
+//             ->Next->
+//                 call Web.Accept(=)                                     → carry = 1: a visitor is there
+//                 goto_flag not_carry Next↑                              → webPub64.Method: 1 GET, 2 POST, 3 HEAD, 0 other
+//                                                                          webPub64.PathPtr: the path, e.g. "/" (0 terminated)
+//                 prepare $base@Page: "<h1>Hello</h1>", $value@Length: 14, $work@Status: 200 call Web.Reply(=)
+//                 goto Next↑
+// Limits:     only HTTP (no HTTPS), only IPv4, the request (header and body) has to fit into 8 KB, the body of a POST is not read yet.
+// Note:       ports below 1024 need root rights (80 is the usual port; 8080 works for everybody).
+
+// Method: 1 GET, 2 POST, 3 HEAD, 0 other     PathPtr: the path of the request     TypePtr: content type for the next Reply (0 = text/html)
+// BodyPtr, BodyLen: the content of a POST (0 terminated)     FieldLen: length of the last FormGet result
+public int64 webPub64{ Method: 0, PathPtr: 0, Fd: 0, ListenFd: 0, TypePtr: 0, BodyPtr: 0, BodyLen: 0, FieldLen: 0, ExtraPtr: 0, ReqPtr: 0, ReqLen: 0, ValuePtr: 0, ValueLen: 0, BindLocal: 0 }
+// ExtraPtr: extra header lines for the next Reply (text, each line ends with CR LF; 0 = none)
+// ReqPtr, ReqLen: the header of the request     ValuePtr, ValueLen: the result of HeaderGet
+// BindLocal: set to 1 before Listen and only this computer (127.0.0.1) can reach the server, for example behind ibyttls (https)
+public byte Field[640]          // the value found by FormGet (0 terminated, decoded)
+
+private define MAXC:   1024     // number of connection places (place 0 is the server socket)
+private define BUFSZ:  8192     // size of the request of one visitor
+private define IDLEMS: 3000     // a visitor that stays silent this long (milliseconds) is dropped
+
+private byte Bufs[8388608]      // MAXC requests of BUFSZ bytes each
+private int64 PollFd[1024]      // one entry per place for the poll call: low 32 bits = socket number (-1 = free), bits 32..47 = 1 (wait for data), bits 48..63 = answer
+private int64 Len[1024]         // how many bytes of the request of this place have arrived
+private int64 Seen[1024]        // time (ms) of the last sign of life of this place
+private byte Head[1024]          // the answer header
+private byte Num[24]            // a number as text
+private byte Addr[16]           // address of the server (sockaddr_in): family, port, 0.0.0.0
+private byte Opt[16]            // value of a socket option: 4 bytes for a flag, 16 bytes for a time
+private int64 webPri64{ BodyPtr: 0, BodyLen: 0, Status: 0, Now: 0, HeadLen: 0, ConLen: 0 }
+
+// Time in milliseconds of a clock that never jumps back. $counter = ms.
+private asm methode Mono(_, focus counter){
+    sub    rsp, 16
+    mov    eax, 228
+    mov    edi, 1                  ; CLOCK_MONOTONIC
+    mov    rsi, rsp
+    syscall
+    mov    rax, [rsp]
+    imul   rax, rax, 1000
+    mov    r11, rax
+    mov    rax, [rsp+8]
+    xor    edx, edx
+    mov    ecx, 1000000
+    div    rcx
+    add    rax, r11
+    add    rsp, 16
+    mov    r12, rax
+    ret
+}
+
+// Marks the place $index as free (socket number -1, so that poll ignores it).
+prepare $index@Slot
+private methode FreeSlot(index, work, value){
+    $work@Free: 1
+    $work <<: 33
+    $work -: 1
+    PollFd[$index@Slot]: $work@Free
+}
+
+// Closes the visitor in place $index and frees the place.
+prepare $index@Slot
+private methode DropSlot(base, index, counter, value, work, item, admin){
+    $value@Entry: PollFd[$index@Slot]
+    $value &: 4294967295
+    $base@Fd: $value
+    prepare $base call Sys.Close(=)
+    prepare $index@Slot call FreeSlot(=)
+}
+
+// Opens the port for visitors. $value = port number. Carry = 1: ok.
+prepare $value@Port
+public methode Listen(base, work, index, counter, slot, value, item){
+    // all places are free
+    $index@Slot: 0
+
+    ->Free->
+        prepare $index@Slot call FreeSlot(=)
+        $index +: 1
+        compare ( $index@Slot < MAXC ) goto_true Free↑
+
+    // the address: family 2 (IPv4), port (high byte first), address 0.0.0.0 (all network cards)
+    $index@Pos: 0
+    $work@Family: 2
+    Addr[$index@Pos]: $work@Family
+
+    $index@Pos: 2
+    $work@High: $value@Port
+    $work /: 256
+    Addr[$index@Pos]: $work
+
+    $index +: 1
+    $work@Low: $value@Port
+    $work %: 256
+    Addr[$index@Pos]: $work
+
+    // BindLocal: the address 127.0.0.1 instead of 0.0.0.0
+    $work@Local: webPub64.BindLocal
+    compare ( $work@Local = 0 ) goto_true Wide
+
+    $index@Pos: 4
+    $work@Loop: 127
+    Addr[$index@Pos]: $work
+
+    $index@Pos: 7
+    $work@One: 1
+    Addr[$index@Pos]: $work
+
+    ->Wide
+        prepare 2, 1, 0 call Sys.Socket(=)
+        goto_flag not_carry Fail
+
+    $slot@Fd: $counter@Fd
+
+    // the port may be used again at once after a restart
+    $index@Pos: 0
+    $work@One: 1
+    Opt[$index@Pos]: $work@One
+    $pBase@Value: Opt
+    prepare $base, 1, 2, $slot@Fd call Sys.SetSockOpt(=)
+
+    $pBase@Addr: Addr
+    prepare 16, $slot@Fd, $base call Sys.Bind(=)
+    goto_flag not_carry Fail
+
+    prepare 128, $slot@Fd call Sys.Listen(=)
+    goto_flag not_carry Fail
+
+    webPub64.ListenFd: $slot@Fd
+
+    // place 0 = the server socket: poll reports that a visitor is waiting
+    $work@Events: 1
+    $work <<: 32
+    $work +: $slot@Fd
+    $index@Slot: 0
+    PollFd[$index@Slot]: $work@Events
+    set_carry
+    goto Done
+
+    ->Fail
+        unset_carry
+
+    ->Done
+}
+
+// A visitor knocks: accept him and give him a free place. No free place: he is sent away.
+private methode Welcome(base, work, index, counter, slot, value, item, admin){
+    $slot@Fd: webPub64.ListenFd
+    prepare $slot@Fd, 0 call Sys.Accept(=)
+    goto_flag not_carry Done
+
+    $slot@Client: $counter@Client
+
+    $index@Slot: 1
+
+    ->Find->
+        compare ( $index@Slot >= MAXC ) goto_true Full
+
+        $value@Entry: PollFd[$index@Slot]
+        $value &: 4294967295
+        compare ( $value@Entry = 4294967295 ) goto_true Take
+
+        $index +: 1
+        goto Find↑
+
+    ->Full
+        prepare $slot@Client call Sys.Close(=)
+        goto Done
+
+    ->Take
+        $work@Events: 1
+        $work <<: 32
+        $work +: $slot@Client
+        PollFd[$index@Slot]: $work@Events
+
+        $value@Zero: 0
+        Len[$index@Slot]: $value@Zero
+
+        call Mono(=)
+        Seen[$index@Slot]: $counter@Time
+
+    ->Done
+}
+
+// Reads what has arrived from the visitor in place $index. Carry = 1: his request is complete
+// (webPub64 is filled and the place is free again; the socket stays open for Reply). Carry = 0: not complete yet or gone.
+prepare $index@Slot
+private methode Receive(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $slot@Fd: PollFd[$index@Slot]
+    $slot &: 4294967295
+
+    $unit@Total: Len[$index@Slot]
+
+    // the request of this place lies in Bufs at index * BUFSZ
+    $temp@Start: $index@Slot
+    $temp *: BUFSZ
+    $pBase@Buffer: Bufs
+    $base +: $temp@Start
+    $base +: $unit@Total
+    $work@Room: BUFSZ
+    $work -: 2
+    $work -: $unit@Total
+    prepare $work, $slot@Fd, $base call Sys.Recv(=)
+    goto_flag not_carry Gone
+
+    compare ( $counter@Got = 0 ) goto_true Gone
+
+    $unit +: $counter@Got
+    Len[$index@Slot]: $unit@Total
+
+    call Mono(=)
+    Seen[$index@Slot]: $counter@Time
+
+    // end of the string for the search
+    $temp@Pos: $index@Slot
+    $temp *: BUFSZ
+    $temp +: $unit@Total
+    $work@Zero: 0
+    Bufs[$temp@Pos]: $work@Zero
+
+    // has the whole request arrived? Scan finds the end of the header and the announced length of the content
+    $temp@Start: $index@Slot
+    $temp *: BUFSZ
+    $pBase@Head: Bufs
+    $base +: $temp@Start
+    prepare $base, $unit@Total call Scan(=)
+
+    $work@HeadLen: webPri64.HeadLen
+    compare ( $work@HeadLen = 0 ) goto_true Wait
+
+    webPub64.ReqLen: $work@HeadLen
+    $temp@Pos: $index@Slot
+    $temp *: BUFSZ
+    $pBase@Req: Bufs
+    $base +: $temp@Pos
+    webPub64.ReqPtr: $base@Req
+
+    $value@Need: webPri64.ConLen
+    $value +: $work@HeadLen
+    compare ( $value@Need > 4094 ) goto_true Gone
+
+    compare ( $unit@Total < $value@Need ) goto_true Wait
+
+    // the content starts behind the header; the byte behind it becomes 0
+    $temp@Pos: $index@Slot
+    $temp *: BUFSZ
+    $temp +: $work@HeadLen
+    $pBase@Body: Bufs
+    $base +: $temp@Pos
+    webPub64.BodyPtr: $base@Body
+    $work@Length: webPri64.ConLen
+    webPub64.BodyLen: $work@Length
+
+    $temp@Pos: $index@Slot
+    $temp *: BUFSZ
+    $temp +: $value@Need
+    $work@Zero: 0
+    Bufs[$temp@Pos]: $work@Zero
+
+    // "GET /path HTTP/1.1": the first letter gives the method, the path stands between the blanks
+    $temp@Pos: $index@Slot
+    $temp *: BUFSZ
+    $value@Char: Bufs[$temp@Pos]
+    $work@Method: 0
+    compare ( $value = 71 ) goto_true Get
+    compare ( $value = 72 ) goto_true Head
+    compare ( $value = 80 ) goto_true Post
+    goto Method
+
+    ->Get
+        $work@Method: 1
+        goto Method
+
+    ->Head
+        $work@Method: 3
+        goto Method
+
+    ->Post
+        $work@Method: 2
+
+    ->Method
+        webPub64.Method: $work@Method
+
+    ->Skip->
+        $value@Char: Bufs[$temp@Pos]
+        compare ( $value = 0 ) goto_true Gone
+        compare ( $value = 32 ) goto_true Path
+
+        $temp +: 1
+        goto Skip↑
+
+    ->Path
+        $temp +: 1
+        $pBase@Path: Bufs
+        $base +: $temp@Pos
+        webPub64.PathPtr: $base@Path
+
+    ->Cut->
+        $value@Char: Bufs[$temp@Pos]
+        compare ( $value = 0 ) goto_true Ready
+        compare ( $value = 32 ) goto_true Ready
+        compare ( $value = 13 ) goto_true Ready
+
+        $temp +: 1
+        goto Cut↑
+
+    ->Ready
+        $work@Zero: 0
+        Bufs[$temp@Pos]: $work@Zero
+
+        // the socket now belongs to Reply: the place becomes free, the socket stays open
+        webPub64.Fd: $slot@Fd
+        prepare $index@Slot call FreeSlot(=)
+        set_carry
+        goto Done
+
+    ->Gone
+        prepare $index@Slot call DropSlot(=)
+
+    ->Wait
+        unset_carry
+
+    ->Done
+}
+
+// rsi = start of the request, rdx = number of bytes that have arrived.
+// Result: webPri64.HeadLen = length of the header including the empty line (0 = not complete yet),
+//         webPri64.ConLen = the number after "Content-Length:" (0 = none; at most 2000000).
+prepare rsi, rdx
+private asm methode Scan(_, item, admin){
+    push   rbx
+    push   r8
+    push   r9
+    mov    qword [Web_webPri64+32], 0
+    mov    qword [Web_webPri64+40], 0
+    xor    ecx, ecx
+.Web_Scan_find:
+    lea    rax, [rcx+4]
+    cmp    rax, rdx
+    ja     .Web_Scan_out
+    cmp    dword [rsi+rcx], 0x0A0D0A0D      ; CR LF CR LF
+    je     .Web_Scan_found
+    inc    rcx
+    jmp    .Web_Scan_find
+.Web_Scan_found:
+    lea    r8, [rcx+4]
+    mov    [Web_webPri64+32], r8
+    xor    ecx, ecx                         ; start of a line
+    lea    r9, [rel .Web_Scan_name]
+.Web_Scan_line:
+    cmp    rcx, r8
+    jae    .Web_Scan_out
+    xor    ebx, ebx
+    lea    rdi, [rsi+rcx]
+.Web_Scan_cmp:
+    cmp    ebx, 15
+    je     .Web_Scan_gotname
+    movzx  eax, byte [rdi+rbx]
+    or     al, 0x20                         ; letters in lower case
+    cmp    al, [r9+rbx]
+    jne    .Web_Scan_nextline
+    inc    ebx
+    jmp    .Web_Scan_cmp
+.Web_Scan_nextline:
+    cmp    rcx, r8
+    jae    .Web_Scan_out
+    movzx  eax, byte [rsi+rcx]
+    inc    rcx
+    cmp    al, 10
+    jne    .Web_Scan_nextline
+    jmp    .Web_Scan_line
+.Web_Scan_gotname:
+    add    rcx, 15
+.Web_Scan_blank:
+    cmp    rcx, r8
+    jae    .Web_Scan_out
+    cmp    byte [rsi+rcx], 32
+    jne    .Web_Scan_digits
+    inc    rcx
+    jmp    .Web_Scan_blank
+.Web_Scan_digits:
+    xor    eax, eax
+.Web_Scan_digit:
+    movzx  ebx, byte [rsi+rcx]
+    sub    ebx, 48
+    cmp    ebx, 9
+    ja     .Web_Scan_store
+    imul   rax, rax, 10
+    add    rax, rbx
+    cmp    rax, 2000000
+    ja     .Web_Scan_big
+    inc    rcx
+    jmp    .Web_Scan_digit
+.Web_Scan_big:
+    mov    eax, 2000000
+.Web_Scan_store:
+    mov    [Web_webPri64+40], rax
+.Web_Scan_out:
+    pop    r9
+    pop    r8
+    pop    rbx
+    ret
+.Web_Scan_name:
+    db     "content-length:"
+}
+
+// Finds a field of a submitted form (the content of a POST: name1=value1&name2=value2) and decodes it (+ = blank, %41 = A).
+// $base = name of the field (0 terminated). Carry = 1: the value stands in Field (0 terminated), webPub64.FieldLen = its length.
+// Control characters in the value become blanks. Values longer than 600 bytes are cut.
+prepare r14
+public asm methode FormGet(_, keep base, focus counter, item, admin){
+    push   rbx
+    push   r8
+    push   r9
+    push   r10
+    mov    rsi, [Web_webPub64+40]
+    mov    rdx, [Web_webPub64+48]
+    add    rdx, rsi                         ; end of the content
+.Web_FormGet_pair:
+    cmp    rsi, rdx
+    jae    .Web_FormGet_no
+    mov    rdi, r14
+    mov    rcx, rsi
+.Web_FormGet_name:
+    mov    al, [rdi]
+    test   al, al
+    jz     .Web_FormGet_named
+    cmp    rcx, rdx
+    jae    .Web_FormGet_skip
+    cmp    al, [rcx]
+    jne    .Web_FormGet_skip
+    inc    rdi
+    inc    rcx
+    jmp    .Web_FormGet_name
+.Web_FormGet_named:
+    cmp    rcx, rdx
+    jae    .Web_FormGet_skip
+    cmp    byte [rcx], '='
+    jne    .Web_FormGet_skip
+    inc    rcx
+    lea    rdi, [Web_Field]
+    xor    r9d, r9d
+.Web_FormGet_dec:
+    cmp    rcx, rdx
+    jae    .Web_FormGet_end
+    movzx  eax, byte [rcx]
+    cmp    al, '&'
+    je     .Web_FormGet_end
+    inc    rcx
+    cmp    al, '+'
+    jne    .Web_FormGet_notplus
+    mov    al, ' '
+    jmp    .Web_FormGet_store
+.Web_FormGet_notplus:
+    cmp    al, '%'
+    jne    .Web_FormGet_store
+    mov    r10, rdx
+    sub    r10, rcx
+    cmp    r10, 2
+    jb     .Web_FormGet_store
+    movzx  eax, byte [rcx]
+    call   .Web_FormGet_hex
+    cmp    al, 0xFF
+    je     .Web_FormGet_percent
+    mov    bl, al
+    shl    bl, 4
+    movzx  eax, byte [rcx+1]
+    call   .Web_FormGet_hex
+    cmp    al, 0xFF
+    je     .Web_FormGet_percent
+    or     al, bl
+    add    rcx, 2
+    jmp    .Web_FormGet_store
+.Web_FormGet_percent:
+    mov    al, '%'
+.Web_FormGet_store:
+    cmp    al, 32
+    jae    .Web_FormGet_put
+    mov    al, ' '
+.Web_FormGet_put:
+    cmp    r9d, 600
+    jae    .Web_FormGet_end
+    mov    [rdi+r9], al
+    inc    r9d
+    jmp    .Web_FormGet_dec
+.Web_FormGet_end:
+    mov    byte [rdi+r9], 0
+    mov    [Web_webPub64+56], r9
+    stc
+    jmp    .Web_FormGet_out
+.Web_FormGet_skip:
+    cmp    rsi, rdx
+    jae    .Web_FormGet_no
+    movzx  eax, byte [rsi]
+    inc    rsi
+    cmp    al, '&'
+    jne    .Web_FormGet_skip
+    jmp    .Web_FormGet_pair
+.Web_FormGet_no:
+    clc
+.Web_FormGet_out:
+    pop    r10
+    pop    r9
+    pop    r8
+    pop    rbx
+    ret
+; al = a character: its hex value 0..15, or 0xFF if it is no hex digit
+.Web_FormGet_hex:
+    cmp    al, '0'
+    jb     .Web_FormGet_nohex
+    cmp    al, '9'
+    jbe    .Web_FormGet_dig
+    or     al, 0x20
+    cmp    al, 'a'
+    jb     .Web_FormGet_nohex
+    cmp    al, 'f'
+    ja     .Web_FormGet_nohex
+    sub    al, 'a' - 10
+    ret
+.Web_FormGet_dig:
+    sub    al, '0'
+    ret
+.Web_FormGet_nohex:
+    mov    al, 0xFF
+    ret
+}
+
+// Finds a line of the request header, for example the cookie. $base = name of the line in lower case with colon ("cookie:"), 0 terminated.
+// Carry = 1: webPub64.ValuePtr = start of the text behind the name (blanks skipped), webPub64.ValueLen = its length (up to the end of the line).
+prepare r14
+public asm methode HeaderGet(_, keep base, item, admin){
+    push   rbx
+    push   r8
+    mov    rsi, [Web_webPub64+72]
+    mov    rdx, [Web_webPub64+80]
+    add    rdx, rsi                         ; end of the header
+.Web_HeaderGet_line:
+    cmp    rsi, rdx
+    jae    .Web_HeaderGet_no
+    xor    ecx, ecx
+.Web_HeaderGet_cmp:
+    movzx  eax, byte [r14+rcx]
+    test   al, al
+    jz     .Web_HeaderGet_named
+    movzx  r8d, byte [rsi+rcx]
+    or     r8b, 0x20
+    cmp    r8b, al
+    jne    .Web_HeaderGet_next
+    inc    ecx
+    jmp    .Web_HeaderGet_cmp
+.Web_HeaderGet_named:
+    add    rsi, rcx
+.Web_HeaderGet_blank:
+    cmp    rsi, rdx
+    jae    .Web_HeaderGet_no
+    cmp    byte [rsi], 32
+    jne    .Web_HeaderGet_value
+    inc    rsi
+    jmp    .Web_HeaderGet_blank
+.Web_HeaderGet_value:
+    mov    [Web_webPub64+88], rsi
+    xor    ecx, ecx
+.Web_HeaderGet_len:
+    lea    rax, [rsi+rcx]
+    cmp    rax, rdx
+    jae    .Web_HeaderGet_done
+    movzx  eax, byte [rsi+rcx]
+    cmp    al, 13
+    je     .Web_HeaderGet_done
+    cmp    al, 10
+    je     .Web_HeaderGet_done
+    inc    rcx
+    jmp    .Web_HeaderGet_len
+.Web_HeaderGet_done:
+    mov    [Web_webPub64+96], rcx
+    pop    r8
+    pop    rbx
+    stc
+    ret
+.Web_HeaderGet_next:
+    cmp    rsi, rdx
+    jae    .Web_HeaderGet_no
+    movzx  eax, byte [rsi]
+    inc    rsi
+    cmp    al, 10
+    jne    .Web_HeaderGet_next
+    jmp    .Web_HeaderGet_line
+.Web_HeaderGet_no:
+    pop    r8
+    pop    rbx
+    clc
+    ret
+}
+
+// Visitors that stayed silent too long are sent away.
+private methode Expire(base, work, index, counter, slot, value, item, admin){
+    call Mono(=)
+    $slot@Now: $counter@Now
+
+    $index@Slot: 1
+
+    ->Next->
+        compare ( $index@Slot >= MAXC ) goto_true Done
+
+        $value@Entry: PollFd[$index@Slot]
+        $value &: 4294967295
+        compare ( $value@Entry = 4294967295 ) goto_true Step
+
+        $work@Age: $slot@Now
+        $work -: Seen[$index@Slot]
+        compare ( $work@Age <= IDLEMS ) goto_true Step
+
+        prepare $index@Slot call DropSlot(=)
+
+    ->Step
+        $index +: 1
+        goto Next↑
+
+    ->Done
+}
+
+// Waits until one visitor has sent his whole request. Carry = 1: webPub64.Method and webPub64.PathPtr are set.
+// Many visitors can be connected at the same time; slow ones do not hold up the others.
+// Carry = 0: nothing usable came yet; simply call Accept again.
+public methode Accept(base, temp, work, index, counter, slot, value, unit, item, admin){
+    prepare 1024, 1000, $pBase@Fields: PollFd call Sys.Poll(=)
+    goto_flag not_carry Quiet
+
+    compare ( $counter@Ready = 0 ) goto_true Quiet
+
+    $index@Slot: 0
+
+    ->Scan->
+        compare ( $index@Slot >= MAXC ) goto_true Quiet
+
+        $value@Entry: PollFd[$index@Slot]
+        $value >>: 48
+        compare ( $value@Answer = 0 ) goto_true Step
+
+        compare ( $index@Slot = 0 ) goto_true Knock
+
+        prepare $index@Slot call Receive(=)
+        goto_flag carry Done
+
+        goto Step
+
+    ->Knock
+        call Welcome(=)
+
+    ->Step
+        $index +: 1
+        goto Scan↑
+
+    ->Quiet
+        call Expire(=)
+        unset_carry
+
+    ->Done
+}
+
+// Sends all $work bytes from $temp to the socket $slot. Carry = 1: all sent.
+prepare $slot@Fd, $temp@Data, $work@Length
+private methode SendAll(base, temp, work, counter, slot){
+    ->Next->
+        compare ( $work@Length = 0 ) goto_true Fine
+
+        $base@Part: $temp@Data
+        prepare $work@Length, $slot@Fd, $base call Sys.Send(=)
+        goto_flag not_carry Failed
+
+        $temp +: $counter@Sent
+        $work -: $counter
+        goto Next↑
+
+    ->Fine
+        set_carry
+        goto Done
+
+    ->Failed
+        unset_carry
+
+    ->Done
+}
+
+// Appends the status text to the header: 200, 303, 400, 401, 404, 405, 429, otherwise 500.
+private methode StatusText(base, temp, work, counter, item, admin){
+    $work@Status: webPri64.Status
+    $pTemp@Text: " 500 Internal Server Error\r\n"
+    compare ( $work@Status != 200 ) goto_true Not200
+    $pTemp@Text: " 200 OK\r\n"
+    goto Append
+
+    ->Not200
+        compare ( $work != 303 ) goto_true Not303
+        $pTemp@Text: " 303 See Other\r\n"
+        goto Append
+
+    ->Not303
+        compare ( $work != 400 ) goto_true Not400
+        $pTemp@Text: " 400 Bad Request\r\n"
+        goto Append
+
+    ->Not400
+        compare ( $work != 401 ) goto_true Not401
+        $pTemp@Text: " 401 Unauthorized\r\n"
+        goto Append
+
+    ->Not401
+        compare ( $work != 404 ) goto_true Not404
+        $pTemp@Text: " 404 Not Found\r\n"
+        goto Append
+
+    ->Not404
+        compare ( $work != 405 ) goto_true Not405
+        $pTemp@Text: " 405 Method Not Allowed\r\n"
+        goto Append
+
+    ->Not405
+        compare ( $work != 429 ) goto_true Append
+        $pTemp@Text: " 429 Too Many Requests\r\n"
+
+    ->Append
+        $pBase@Head: Head
+        prepare $base, $temp call String.StrCat(=)
+}
+
+// Appends the content type to the header: webPub64.TypePtr, or text/html if none was set.
+private methode AddType(base, temp, counter, item, admin){
+    $temp@Type: webPub64.TypePtr
+    compare ( $temp@Type != 0 ) goto_true Append
+
+    $pTemp@Type: "text/html; charset=utf-8"
+
+    ->Append
+        $pBase@Head: Head
+        prepare $base, $temp call String.StrCat(=)
+}
+
+// Answers the visitor and closes the connection. $base = page, $value = its length, $work = status (200, 404, 405).
+prepare $base@Page, $value@Length, $work@Status
+public methode Reply(base, temp, work, counter, slot, value, unit, item, admin){
+    webPri64.BodyPtr: $base@Page
+    webPri64.BodyLen: $value@Length
+    webPri64.Status: $work@Status
+
+    // the header: status line, type, length, "close"
+    $pBase@Head: Head
+    $pTemp@Text: "HTTP/1.1"
+    prepare $base, $temp call String.StrCopy(=)
+    call StatusText(=)
+
+    $pBase@Head: Head
+    $pTemp@Text: "Content-Type: "
+    prepare $base, $temp call String.StrCat(=)
+    call AddType(=)
+
+    $pBase@Head: Head
+    $pTemp@Text: "\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: "
+    prepare $base, $temp call String.StrCat(=)
+
+    $pBase@Number: Num
+    $value@Length: webPri64.BodyLen
+    prepare $base, $value call Basic.ItoA(=)
+
+    $pBase@Head: Head
+    $pTemp@Number: Num
+    prepare $base, $temp call String.StrCat(=)
+
+    $pBase@Head: Head
+    $pTemp@Text: "\r\n"
+    prepare $base, $temp call String.StrCat(=)
+
+    // extra lines (Set-Cookie, Location ...), if the program set some
+    $temp@Extra: webPub64.ExtraPtr
+    compare ( $temp@Extra = 0 ) goto_true NoExtra
+    $pBase@Head: Head
+    prepare $base, $temp call String.StrCat(=)
+
+    ->NoExtra
+        $pBase@Head: Head
+        $pTemp@Text: "\r\n"
+        prepare $base, $temp call String.StrCat(=)
+        $unit@HeadLen: $counter@HeadLen
+
+    $slot@Client: webPub64.Fd
+    $pTemp@Data: Head
+    $work@Length: $unit@HeadLen
+    prepare $slot@Client, $temp, $work call SendAll(=)
+
+    // the page itself (not for HEAD: there only the header is sent)
+    $value@Method: webPub64.Method
+    compare ( $value@Method = 3 ) goto_true Finish
+
+    $slot@Client: webPub64.Fd
+    $temp@Data: webPri64.BodyPtr
+    $work@Length: webPri64.BodyLen
+    prepare $slot@Client, $temp, $work call SendAll(=)
+
+    ->Finish
+        $slot@Client: webPub64.Fd
+        prepare $slot@Client call Sys.Close(=)
+
+        // the next answer starts with the standard type again
+        $value@Zero: 0
+        webPub64.TypePtr: $value@Zero
+        webPub64.ExtraPtr: $value@Zero
+}

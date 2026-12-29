@@ -1,0 +1,140 @@
+// Args — command line for the BareMetal compiler. There is no command line under ibytBMS: the compiler always
+// works like a call without arguments (compile the project in the folder Sys.Root). Same names as the Linux Args.
+
+needs ibyt_bare
+
+public byte Buf[16]
+public int64 Ptr[128]
+public int64 argsPub64{ Count: 0 }
+
+// Load: there is no command line under ibytBMS. The editor (editor.app) and the compiler work as a team through the
+// job block (Ibyt-109): 0x600 "JOB1", 0x606 result of the last program, 0x610 argument = path of the file the editor passes.
+// From the argument the compiler takes the folder (without a partition prefix such as "1.1:") and puts it into Sys.Root,
+// then it works like a call without arguments: it compiles ./Main.ibyt of that folder.
+// Without a job block: folder "/". Always exactly one argument (the program name), carry = 1.
+// The prefix of the argument ("N:" or "N.P:") selects the drive and the partition that Fat mounts (default: boot drive, first FAT
+// partition); the compiler reads and writes its files there (Fat and FatWrite, no Bms: the app brings Disk, so it can return to the editor).
+// 0x606 is set to 0 here; Sys.Exit and Build.Fail write the result there at the end.
+public asm methode Load(_, base, temp, work, index, counter, slot){
+    lea     rdi, [Sys_Root]
+    mov     byte [rdi], 47
+    mov     byte [rdi + 1], 0
+    mov     dword [Args_Buf], 0x74796269          ; "ibyt"
+    mov     byte [Args_Buf + 4], 0
+    lea     rax, [Args_Buf]
+    mov     qword [Args_Ptr], rax
+    mov     qword [Args_argsPub64], 1
+    mov     r14d, 0x80                            ; default: boot drive, first FAT partition
+    xor     ebx, ebx
+    cmp     dword [0x600], 0x31424F4A             ; "JOB1"
+    jne     .Args_Load_done
+    mov     byte [0x606], 0
+    cmp     byte [0x610], 0
+    je      .Args_Load_done
+    ; drive and partition from the prefix "N:" or "N.P:" (N like in ibytBMS: 0..15 BIOS drives, 16..19 USB; P like in parts)
+    mov     esi, 0x610
+    xor     r14d, r14d
+    xor     ecx, ecx
+.Args_Load_dg:
+    movzx   edx, byte [rsi + rcx]
+    sub     edx, 48
+    cmp     edx, 9
+    ja      .Args_Load_dgend
+    imul    r14d, r14d, 10
+    add     r14d, edx
+    inc     ecx
+    cmp     ecx, 3
+    jb      .Args_Load_dg
+.Args_Load_dgend:
+    test    ecx, ecx
+    jz      .Args_Load_nopre
+    cmp     byte [rsi + rcx], 46                  ; "."
+    jne     .Args_Load_pcolon
+    inc     ecx
+    xor     eax, eax
+.Args_Load_pg:
+    movzx   edx, byte [rsi + rcx]
+    sub     edx, 48
+    cmp     edx, 9
+    ja      .Args_Load_pgend
+    imul    ebx, ebx, 10
+    add     ebx, edx
+    inc     ecx
+    inc     eax
+    cmp     eax, 3
+    jb      .Args_Load_pg
+.Args_Load_pgend:
+    test    eax, eax
+    jz      .Args_Load_nopre
+.Args_Load_pcolon:
+    cmp     byte [rsi + rcx], 58                  ; ":"
+    jne     .Args_Load_nopre
+    cmp     r14d, 19
+    ja      .Args_Load_nopre
+    cmp     r14d, 16
+    jae     .Args_Load_usb
+    add     r14d, 0x80
+    jmp     .Args_Load_prescan
+.Args_Load_usb:
+    add     r14d, 0xE0 - 16
+    jmp     .Args_Load_prescan
+.Args_Load_nopre:
+    mov     r14d, 0x80
+    xor     ebx, ebx
+.Args_Load_prescan:
+    mov     esi, 0x610
+    xor     ecx, ecx
+    xor     edx, edx
+    xor     r11d, r11d
+.Args_Load_scan:
+    mov     al, byte [rsi + rcx]
+    test    al, al
+    jz      .Args_Load_end
+    inc     ecx
+    cmp     al, 58                                ; ":" partition prefix: the path starts behind it
+    jne     .Args_Load_nocolon
+    mov     r11d, ecx
+    xor     edx, edx
+    jmp     .Args_Load_scan
+.Args_Load_nocolon:
+    cmp     al, 47
+    jne     .Args_Load_scan
+    mov     edx, ecx                              ; end of the folder = behind the last "/"
+    jmp     .Args_Load_scan
+.Args_Load_end:
+    cmp     edx, r11d
+    jbe     .Args_Load_done                       ; no folder in the path
+    lea     rdi, [Sys_Root]
+    add     rsi, r11
+    cmp     byte [rsi], 47
+    je      .Args_Load_copy
+    mov     byte [rdi], 47
+    inc     rdi
+.Args_Load_copy:
+    mov     ecx, edx
+    sub     ecx, r11d
+    rep     movsb
+    mov     byte [rdi], 0
+.Args_Load_done:
+    push    r8
+    push    r9
+    push    r10
+    call    Fat_Mount                             ; r14 = BIOS drive, rbx = partition (0 = first FAT partition)
+    pop     r10
+    pop     r9
+    pop     r8
+    stc
+    ret
+}
+
+// Get: $base = index → $base = pointer to the argument (0 if there is no such argument).
+prepare $base@Index
+public methode Get(_, focus base){
+    compare($base >= argsPub64.Count) goto_true None
+    _: Ptr[$base]
+    $base: _
+    return
+
+        ->None
+    $base: 0
+}

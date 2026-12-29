@@ -1,0 +1,1107 @@
+// Error.ibyt — error message with location, then the compiler ends
+//
+// Task:      Error.Fatal prints an error message: module, line, the source line (region), the affected
+//             statement, the cause (Faulty) and a hint (Hint), then it ends the compiler.
+// Usage:  $pItem:  text from Message.ibyt
+//             $pPeta:  affected word (saved, because the pointer may point into the source buffer; 0 = none)
+//             $pAdmin: suggestion for a solution (0 = none)
+//             call Error.Fatal(=)
+//             Error.Where is set by the compiler before every call Error.Fatal (line "Where")
+// Notes:   All texts are in Message.ibyt. Region_Load reads the line anew from the file.
+
+public int64 Err{ MsgAdr, StmtAdr, HintAdr, Where }   // MsgAdr: from $item, StmtAdr: from $peta, HintAdr: from $admin, Where: set by the compiler before Error.Fatal
+public byte Region[256]      // Source line of the error location
+public byte ErrFat{ InFatal: 0, Soft: 0 }
+public int32 SoftCtl{ Count: 0 }   // errors written by Soft in this run
+public byte ErrJ[3072]          // one line for Debug/Errors.json (built here, written at once)
+public byte ErrX[1600]          // args and fix of the error that comes next (ready JSON text, see XSuggest, XPrepare, ListFix)
+private int64 ErrXPri64{ From: 0, To: 0, Meth: 0, Sev: 0, Stmt: 0 }
+private int32 ErrJPri32{ Pos: 0, Started: 0, Raw: 0, XPos: 0, ListAdr: 0, Cap: 0, RestAt: 0, Idx: 0 }   // Started: 1 = the file was started in this run (then it is appended); Raw: 1 = no escaping
+public byte StatementBuf[128]   // Copy of the statement (the pointer may point into the source buffer)
+
+
+// The statement sometimes points into the source buffer (IO.Source), which is overwritten when the region is loaded:
+// copy the text into StatementBuf beforehand and redirect the statement there
+public asm methode Statement_Save{
+    mov  rsi, [Error_Err+8]
+    test rsi, rsi
+    jz   .ss_done
+    lea  rdi, [Error_StatementBuf]
+    xor  ecx, ecx
+.ss_loop:
+    movzx eax, byte [rsi + rcx]
+    mov  byte [rdi + rcx], al
+    test eax, eax
+    jz   .ss_set
+    inc  ecx
+    cmp  ecx, 120
+    jb   .ss_loop
+    mov  byte [rdi + rcx], 0
+.ss_set:
+    mov  qword [Error_Err+8], rdi
+.ss_done:
+    ret
+}
+
+
+// Searches the line Lexer.CurrentLine in IO.Source and copies it without indentation and without line end to Region
+public asm methode Region_Extract{
+    lea  rsi, [IO_Source]
+    mov  ecx, dword [Lexer_LexerPub32]
+    lea  rdi, [Error_Region]
+    mov  byte [rdi], 0
+    cmp  ecx, 1
+    jb   .re_done
+    dec  ecx
+.re_skip:
+    test ecx, ecx
+    jz   .re_lead
+.re_find:
+    movzx eax, byte [rsi]
+    test eax, eax
+    jz   .re_done
+    inc  rsi
+    cmp  al, 10
+    jne  .re_find
+    dec  ecx
+    jmp  .re_skip
+.re_lead:
+    movzx eax, byte [rsi]
+    cmp  al, 32
+    je   .re_blank
+    cmp  al, 9
+    jne  .re_start
+.re_blank:
+    inc  rsi
+    jmp  .re_lead
+.re_start:
+    xor  edx, edx
+.re_loop:
+    movzx eax, byte [rsi]
+    test eax, eax
+    jz   .re_end
+    cmp  al, 10
+    je   .re_end
+    cmp  al, 13
+    je   .re_end
+    cmp  al, 9
+    jne  .re_store
+    mov  al, 32
+.re_store:
+    mov  byte [rdi + rdx], al
+    inc  rsi
+    inc  edx
+    cmp  edx, 200
+    jb   .re_loop
+.re_end:
+    mov  byte [rdi + rdx], 0
+.re_done:
+    ret
+}
+
+
+// Reload the source file of the module so that the error line can be shown
+// (direct IO calls, no Error.Fatal: no recursion)
+public methode Region_Load(_, base, temp, item, admin){
+
+    $temp: Lexer.LexerPub8.CurrentModulID
+    $temp <<: 7
+    _: Data.ImportModulPath_Pool[ $temp ]
+    compare (_ = 0) goto_true MainPath
+    $pItem: Data.ImportModulPath_Pool[ $temp ]
+    IO.ioPub64.FilePathAdr: $item
+    goto Open
+
+    ->MainPath
+        $pItem: "./Main.ibyt"
+        IO.ioPub64.FilePathAdr: $item
+
+    ->Open
+        IO.ioPub32.Flag: 0
+        IO.ioPub32.Mode: 0
+        call IO.Open(_, item, admin)
+        goto_flag carry Done
+
+        call IO.Read(_, item, admin)
+        goto_flag carry CloseFile
+        call Region_Extract()
+
+    ->CloseFile
+        call IO.Close(_, admin)
+
+    ->Done
+}
+
+
+prepare $item@MsgAdr, $admin@HintAdr, $peta@StmtAdr
+public methode Fatal(_, base, temp, item, admin, peta){
+    ErrFat.Soft: 0
+    prepare $item, $admin, $peta
+    call PrintBox(=)
+
+    // Register-list errors that were shown before (Soft): say so, this error is another one
+    _: SoftCtl.Count
+    if (_ != 0){
+        prepare $pBase: "=== " call Basic.Print(keep base, item)
+        prepare $base: SoftCtl.Count call Basic.PrintInt(keep base, item)
+        prepare $pBase: " register-list error(s) were shown before this one." call Basic.Print(keep base, item)
+        prepare $base: NEWLINE call Basic.PrintChar(_, _)
+    }
+
+    // Exit code 1: scripts and tests can see that the compilation failed
+    $base: 1
+    prepare $base call Sys.Exit(keep base, admin)
+    exit
+}
+
+
+// PrintBox - the error box (module, line, source line, statement, cause, hint). Fatal and Soft use it.
+prepare $item@MsgAdr, $admin@HintAdr, $peta@StmtAdr
+private methode PrintBox(_, base, temp, item, admin, peta){
+
+    // Save inputs from the pointer registers (rsi/rdi/rbp are changed below by Print and others)
+    Err.MsgAdr: $item
+    Err.HintAdr: $admin
+    Err.StmtAdr: $peta
+
+    // Save the assembler code created so far (helps to find the error; empty buffer: no syscall)
+    // Soft: the compiler goes on, the code is thrown away at the end anyway
+    _: ErrFat.Soft
+    if (_ = 0){
+        call IO.SetBuf(_, item, admin)
+    }
+
+    // No statement set: placeholder, so that nothing is printed through a null pointer
+    _: Err.StmtAdr
+    if (_ = 0){
+        $pBase: " "
+        Err.StmtAdr: $base
+    }
+
+    // Fetch the source line (once; a second Fatal call must not load again)
+    _: ErrFat.InFatal
+    if (_ = 0){
+        ErrFat.InFatal: 1
+        call Statement_Save()
+        call Region_Load(_, base, temp, item, admin)
+    }
+
+    prepare $base: NEWLINE call Basic.PrintChar(_, _)
+
+    prepare $pBase: "=== " call Basic.Print(keep base, item)
+    prepare $pBase: IBYT_VERSION call Basic.Print(keep base, item)
+
+    prepare $pBase: " - Faulty" call Basic.Print(keep base, item)
+    prepare $base: NEWLINE call Basic.PrintChar(_, _)
+    prepare $pBase: "| " call Basic.Print(keep base, item)
+    //Basic.I8a: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    prepare $pBase: Message.Faulty_A call Basic.Print(keep base, item)
+    prepare $base: NEWLINE call Basic.PrintChar(_, _)
+    prepare $pBase: "|  Modul:  " call Basic.Print(keep base, item)
+    
+    _: Lexer.LexerPub8.CurrentModulID
+    _ <<: 5
+    prepare $pBase: Data.ImportModulName_Pool[ _ ] call Basic.Print(keep base, item)
+
+    prepare $pBase: ", Line: " call Basic.Print(keep base, item)
+    prepare $base: Lexer.LexerPub32.CurrentLine call Basic.PrintInt(keep base, item)
+    prepare $base: NEWLINE call Basic.PrintChar(_, _)
+
+    // File path of the module (helps when several versions of the same module are lying around)
+    $temp: Lexer.LexerPub8.CurrentModulID
+    $temp <<: 7
+    _: Data.ImportModulPath_Pool[ $temp ]
+    prepare $pBase: "|  File:   " call Basic.Print(keep base, item)
+    if (_ = 0){
+        prepare $pBase: "./Main.ibyt" call Basic.Print(keep base, item)
+    } else {
+        prepare $pBase: Data.ImportModulPath_Pool[ $temp ] call Basic.Print(keep base, item)
+    }
+    prepare $base: NEWLINE call Basic.PrintChar(_, _)
+
+    _: Region[0]
+    if (_ != 0){
+        prepare $pBase: "|  Region: " call Basic.Print(keep base, item)
+        prepare $pBase: Region[0] call Basic.Print(keep base, item)
+        prepare $base: NEWLINE call Basic.PrintChar(_, _)
+    }
+
+    prepare $pBase: "|  Statement: " call Basic.Print(keep base, item)
+    prepare $base: Err.StmtAdr call Basic.Print(keep base, item)
+    prepare $base: NEWLINE call Basic.PrintChar(_, _)
+    prepare $pBase: "|  Faulty: " call Basic.Print(keep base, item)
+    prepare $base: Err.MsgAdr call Basic.Print(keep base, item)
+    prepare $base: NEWLINE call Basic.PrintChar(_, _)
+
+    // Suggestion for a solution (optional)
+    _: Err.HintAdr
+    if (_ != 0){
+        prepare $pBase: "|  Hint:  " call Basic.Print(keep base, item)
+        prepare $base: Err.HintAdr call Basic.Print(keep base, item)
+        prepare $base: NEWLINE call Basic.PrintChar(_, _)
+    }
+
+    // Location in the compiler: Module.Method.Label (set automatically by the compiler before every call Error.Fatal)
+    $temp: Err.Where
+    if ($temp != 0){
+        prepare $pBase: "|  Where: " call Basic.Print(keep base, item)
+        prepare $base: $temp call Basic.Print(keep base, item)
+        prepare $base: NEWLINE call Basic.PrintChar(_, _)
+    }
+    
+    prepare $pBase: "==========" call Basic.Print(keep base, item)
+    prepare $base: NEWLINE call Basic.PrintChar(_, _)
+
+    // BareMetal: module, line and message for the editor
+    $base: Lexer.LexerPub32.CurrentLine
+    $temp: Lexer.LexerPub8.CurrentModulID
+    $item: Err.MsgAdr
+    prepare $base, $temp, $item
+    call Sys.ErrInfo(keep base, keep temp, keep item)
+
+    // The same error for a program: one line in Debug/Errors.json
+    call JsonCall()
+}
+
+
+// SoftBox - one register-list error of a run: print the box, count it and go on.
+// After SOFT_ERROR_MAX errors the compiler stops (nobody wants hundreds of messages at once).
+prepare $item@MsgAdr, $admin@HintAdr, $peta@StmtAdr
+private methode SoftBox(_, base, temp, item, admin, peta){
+    ErrFat.Soft: 1
+    ErrFat.InFatal: 0                       // load the source line again for every box
+    prepare $item, $admin, $peta
+    call PrintBox(=)
+    ErrFat.Soft: 0
+    SoftCtl.Count++
+    _: SoftCtl.Count
+    compare (_ < SOFT_ERROR_MAX) goto_true SoftMore
+    call SoftEnd(_, base, temp, item, admin)
+    ->SoftMore
+}
+
+
+// SoftEnd - the closing line after the errors of a run; exit code 1. Not called when no Soft error happened.
+public methode SoftEnd(_, base, temp, item, admin){
+    prepare $pBase: "=== " call Basic.Print(keep base, item)
+    prepare $base: SoftCtl.Count call Basic.PrintInt(keep base, item)
+    prepare $pBase: " register-list error(s) shown" call Basic.Print(keep base, item)
+    _: SoftCtl.Count
+    compare (_ < SOFT_ERROR_MAX) goto_true SoftNoMore
+    prepare $pBase: " - there may be more. Fix these first and compile again." call Basic.Print(keep base, item)
+    ->SoftNoMore
+    prepare $base: NEWLINE call Basic.PrintChar(_, _)
+    $base: 1
+    prepare $base call Sys.Exit(keep base, admin)
+    exit
+}
+
+
+// Soft - like Fatal, but the compiler goes on with the next statement (for register-list errors:
+// the compiler then shows more of them in one run). Every register and flag is kept.
+// The caller must make sure the code after Soft is valid (no jump into nothing).
+prepare $item@MsgAdr, $admin@HintAdr, $peta@StmtAdr
+public asm methode Soft(keep base, keep temp, keep work, keep index, keep counter, keep slot, keep value, keep unit, keep item, keep admin, keep peta){
+    pushfq
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    sub  rsp, 256
+    movdqu [rsp], xmm0
+    movdqu [rsp+16], xmm1
+    movdqu [rsp+32], xmm2
+    movdqu [rsp+48], xmm3
+    movdqu [rsp+64], xmm4
+    movdqu [rsp+80], xmm5
+    movdqu [rsp+96], xmm6
+    movdqu [rsp+112], xmm7
+    movdqu [rsp+128], xmm8
+    movdqu [rsp+144], xmm9
+    movdqu [rsp+160], xmm10
+    movdqu [rsp+176], xmm11
+    movdqu [rsp+192], xmm12
+    movdqu [rsp+208], xmm13
+    movdqu [rsp+224], xmm14
+    movdqu [rsp+240], xmm15
+    call SoftBox
+    movdqu xmm0, [rsp]
+    movdqu xmm1, [rsp+16]
+    movdqu xmm2, [rsp+32]
+    movdqu xmm3, [rsp+48]
+    movdqu xmm4, [rsp+64]
+    movdqu xmm5, [rsp+80]
+    movdqu xmm6, [rsp+96]
+    movdqu xmm7, [rsp+112]
+    movdqu xmm8, [rsp+128]
+    movdqu xmm9, [rsp+144]
+    movdqu xmm10, [rsp+160]
+    movdqu xmm11, [rsp+176]
+    movdqu xmm12, [rsp+192]
+    movdqu xmm13, [rsp+208]
+    movdqu xmm14, [rsp+224]
+    movdqu xmm15, [rsp+240]
+    add  rsp, 256
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  r11
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbp
+    pop  rdi
+    pop  rsi
+    pop  rdx
+    pop  rcx
+    pop  rbx
+    pop  rax
+    popfq
+    ret
+}
+
+
+// JsonCall: JsonWrite with every register, flag and xmm kept (so the error methods keep their register lists)
+private asm methode JsonCall{
+    pushfq
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    sub  rsp, 256
+    movdqu [rsp], xmm0
+    movdqu [rsp+16], xmm1
+    movdqu [rsp+32], xmm2
+    movdqu [rsp+48], xmm3
+    movdqu [rsp+64], xmm4
+    movdqu [rsp+80], xmm5
+    movdqu [rsp+96], xmm6
+    movdqu [rsp+112], xmm7
+    movdqu [rsp+128], xmm8
+    movdqu [rsp+144], xmm9
+    movdqu [rsp+160], xmm10
+    movdqu [rsp+176], xmm11
+    movdqu [rsp+192], xmm12
+    movdqu [rsp+208], xmm13
+    movdqu [rsp+224], xmm14
+    movdqu [rsp+240], xmm15
+    call Error_JsonWrite
+    movdqu xmm0, [rsp]
+    movdqu xmm1, [rsp+16]
+    movdqu xmm2, [rsp+32]
+    movdqu xmm3, [rsp+48]
+    movdqu xmm4, [rsp+64]
+    movdqu xmm5, [rsp+80]
+    movdqu xmm6, [rsp+96]
+    movdqu xmm7, [rsp+112]
+    movdqu xmm8, [rsp+128]
+    movdqu xmm9, [rsp+144]
+    movdqu xmm10, [rsp+160]
+    movdqu xmm11, [rsp+176]
+    movdqu xmm12, [rsp+192]
+    movdqu xmm13, [rsp+208]
+    movdqu xmm14, [rsp+224]
+    movdqu xmm15, [rsp+240]
+    add  rsp, 256
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  r11
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbp
+    pop  rdi
+    pop  rsi
+    pop  rdx
+    pop  rcx
+    pop  rbx
+    pop  rax
+    popfq
+    ret
+}
+
+// ══ Debug/Errors.json: every error as one line for a program (a KI system, a script) ════════════════
+// {"v":1,"sev":"error","code":"Name of the text in Message.ibyt","module":..,"file":..,"line":N,"src":"source line","stmt":..,
+//  "msg":"cause","hint":"suggestion","where":"place in the compiler"}   Strings are escaped, at most 400 characters each.
+
+// JsonReset: deletes the file of an earlier run (the start of a run). Nothing is left behind when the run has no error.
+public methode JsonReset(admin, base, counter, index, item, slot, temp, unit, value, work){
+    ErrJPri32.Started: 0
+    ErrJPri32.XPos: 0
+    ErrJPri32.ListAdr: 0
+    $pBase: "Debug/Errors.json"
+    prepare $base call Sys.Unlink(_, focus counter)
+    // warnings and notes of an earlier run must not survive a run that stops with an error
+    $pBase: "Debug/Warnings.txt"
+    prepare $base call Sys.Unlink(_, focus counter)
+    $pBase: "Debug/Inferred.txt"
+    prepare $base call Sys.Unlink(_, focus counter)
+}
+
+
+// JAdd: appends the text at $base (0-terminated). Raw = 0: " and \ get a backslash, controls become blanks.
+// Raw = 1: no escaping, but ' becomes " (the frame of the line)
+prepare $base@Text
+private methode JAdd(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $index: ErrJPri32.Pos
+    $counter: 0
+    $work: ErrJPri32.Raw
+    $value: ErrJPri32.Cap
+    if ($value = 0){
+        $value: 400
+    }
+    ErrJPri32.Cap: 0
+    _: $pBase[$counter]
+    loop (_ != 0 and $counter < $value and $index < 3000){
+        if ($work = 0){
+            if (_ = 34 or _ = 92){
+                ErrJ[$index]: 92
+                $index++
+            }
+            if (_ < 32){
+                _: 32
+            }
+        } else{
+            if (_ = 39){
+                _: 34
+            }
+        }
+        ErrJ[$index]: _
+        $index++
+        $counter++
+        _: $pBase[$counter]
+    }
+    ErrJPri32.Pos: $index
+}
+
+
+// JR: the frame text $base (raw)    JE: a text $base from outside (escaped)
+prepare $base@Text
+private methode JR(admin, base, counter, index, item, slot, temp, unit, value, work){
+    ErrJPri32.Raw: 1
+    prepare $base call JAdd(admin, base, counter, index, item, slot, temp, unit, value, work)
+}
+
+prepare $base@Text
+private methode JE(admin, base, counter, index, item, slot, temp, unit, value, work){
+    ErrJPri32.Raw: 0
+    prepare $base call JAdd(admin, base, counter, index, item, slot, temp, unit, value, work)
+}
+
+
+// JN: the number $work as text
+prepare $work@Number
+private methode JN(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $counter: 1
+    $value: $work
+    loop ($value >= 10){
+        $value: $value / 10
+        $counter++
+    }
+    $index: ErrJPri32.Pos
+    $slot: $index + $counter
+    ErrJPri32.Pos: $slot
+    loop ($counter > 0){
+        $slot--
+        $temp: $work / 10
+        $value: $temp
+        $value *: 10
+        $value: $work - $value
+        $value +: 48
+        ErrJ[$slot]: $value
+        $work: $temp
+        $counter--
+    }
+}
+
+
+// JsonWrite: the error that PrintBox just showed (Err.*, module and line of the lexer, Region) as a line in Debug/Errors.json
+private methode JsonWrite(admin, base, counter, index, item, slot, temp, unit, value, work){
+    ErrJPri32.Pos: 0
+    prepare $pBase: "{'v':1,'sev':'" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $base: ErrXPri64.Sev
+    if ($base = 0){
+        $pBase: "error"
+    }
+    prepare $base call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $pBase: "','code':'"
+    call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $base: ErrJPri32.ListAdr
+    if ($base != 0){
+        prepare $pBase: "RegList_Mismatch" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto CodeDone
+    }
+
+    // the code: the name of the text in Message.ibyt
+    prepare $base: Err.MsgAdr call ErrCode.Find(focus base)
+    if ($base != 0){
+        prepare $base call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+    }
+    ->CodeDone
+
+    prepare $pBase: "','module':'" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $value: Lexer.LexerPub8.CurrentModulID
+    $value <<: 5
+    prepare $pBase: Data.ImportModulName_Pool[ $value ] call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+    prepare $pBase: "','file':'" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $temp: Lexer.LexerPub8.CurrentModulID
+    $temp <<: 7
+    _: Data.ImportModulPath_Pool[ $temp ]
+    if (_ = 0){
+        $pBase: "./Main.ibyt"
+    } else{
+        $pBase: Data.ImportModulPath_Pool[ $temp ]
+    }
+    prepare $base call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+    prepare $pBase: "','line':" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $work: Lexer.LexerPub32.CurrentLine call JN(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+    prepare $pBase: ",'src':'" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $pBase: Region[0] call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+    prepare $pBase: "','stmt':'" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $base: Err.StmtAdr call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+    prepare $pBase: "','msg':'" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $base: Err.MsgAdr call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+    prepare $pBase: "','hint':'" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $base: Err.HintAdr
+    if ($base != 0){
+        prepare $base call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+    }
+
+    prepare $pBase: "','where':'" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $base: Err.Where
+    if ($base != 0){
+        prepare $base call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+    }
+
+    prepare $pBase: "'" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    call JTail(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $pBase: "}" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $index: ErrJPri32.Pos
+    ErrJ[$index]: 10
+    $index++
+    ErrJPri32.Pos: $index
+
+    // the file: the first error of the run starts it, the others are appended
+    $pItem: DEBUG_DIR
+    IO.ioPub64.FilePathAdr: $item
+    call IO.MakeDir(_, item, admin)
+    $pBase: "Debug/Errors.json"
+    $temp: 577
+    _: ErrJPri32.Started
+    if (_ = 1){
+        $temp: 1089
+    }
+    ErrJPri32.Started: 1
+    prepare $temp, 420, $base call Sys.Open(_, focus counter)
+    goto_flag not_carry Done
+    ErrJPri32.Raw: $counter
+    $base: $counter
+    $pTemp: ErrJ
+    $work: ErrJPri32.Pos
+    prepare $base, $temp, $work call Sys.WriteFull(_, base, temp, work, index, counter)
+    $base: ErrJPri32.Raw
+    prepare $base call Sys.Close(_, focus counter)
+    ->Done
+}
+
+
+// ══ args and fix: the code that knows the answer sets them before the error (the next error takes them) ═════════
+
+// XAdd: appends the text at $base to ErrX (0-terminated). Raw = 1: no escaping, ' becomes "
+prepare $base@Text
+private methode XAdd(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $index: ErrJPri32.XPos
+    $counter: 0
+    $work: ErrJPri32.Raw
+    _: $pBase[$counter]
+    loop (_ != 0 and $counter < 300 and $index < 1500){
+        if ($work = 0){
+            if (_ = 34 or _ = 92){
+                ErrX[$index]: 92
+                $index++
+            }
+            if (_ < 32){
+                _: 32
+            }
+        } else{
+            if (_ = 39){
+                _: 34
+            }
+        }
+        ErrX[$index]: _
+        $index++
+        $counter++
+        _: $pBase[$counter]
+    }
+    ErrJPri32.XPos: $index
+}
+
+prepare $base@Text
+private methode XR(admin, base, counter, index, item, slot, temp, unit, value, work){
+    ErrJPri32.Raw: 1
+    prepare $base call XAdd(admin, base, counter, index, item, slot, temp, unit, value, work)
+}
+
+prepare $base@Text
+private methode XE(admin, base, counter, index, item, slot, temp, unit, value, work){
+    ErrJPri32.Raw: 0
+    prepare $base call XAdd(admin, base, counter, index, item, slot, temp, unit, value, work)
+}
+
+
+// the two wrappers keep every register (like JsonCall), so the callers do not get new register lists
+prepare $base@From, $temp@To
+public asm methode XSuggest(keep base, keep temp){
+    pushfq
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    sub  rsp, 256
+    movdqu [rsp], xmm0
+    movdqu [rsp+16], xmm1
+    movdqu [rsp+32], xmm2
+    movdqu [rsp+48], xmm3
+    movdqu [rsp+64], xmm4
+    movdqu [rsp+80], xmm5
+    movdqu [rsp+96], xmm6
+    movdqu [rsp+112], xmm7
+    movdqu [rsp+128], xmm8
+    movdqu [rsp+144], xmm9
+    movdqu [rsp+160], xmm10
+    movdqu [rsp+176], xmm11
+    movdqu [rsp+192], xmm12
+    movdqu [rsp+208], xmm13
+    movdqu [rsp+224], xmm14
+    movdqu [rsp+240], xmm15
+    call Error_XSuggestImpl
+    movdqu xmm0, [rsp]
+    movdqu xmm1, [rsp+16]
+    movdqu xmm2, [rsp+32]
+    movdqu xmm3, [rsp+48]
+    movdqu xmm4, [rsp+64]
+    movdqu xmm5, [rsp+80]
+    movdqu xmm6, [rsp+96]
+    movdqu xmm7, [rsp+112]
+    movdqu xmm8, [rsp+128]
+    movdqu xmm9, [rsp+144]
+    movdqu xmm10, [rsp+160]
+    movdqu xmm11, [rsp+176]
+    movdqu xmm12, [rsp+192]
+    movdqu xmm13, [rsp+208]
+    movdqu xmm14, [rsp+224]
+    movdqu xmm15, [rsp+240]
+    add  rsp, 256
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  r11
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbp
+    pop  rdi
+    pop  rsi
+    pop  rdx
+    pop  rcx
+    pop  rbx
+    pop  rax
+    popfq
+    ret
+}
+
+prepare $slot@Method
+public asm methode XPrepare(keep slot){
+    pushfq
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    sub  rsp, 256
+    movdqu [rsp], xmm0
+    movdqu [rsp+16], xmm1
+    movdqu [rsp+32], xmm2
+    movdqu [rsp+48], xmm3
+    movdqu [rsp+64], xmm4
+    movdqu [rsp+80], xmm5
+    movdqu [rsp+96], xmm6
+    movdqu [rsp+112], xmm7
+    movdqu [rsp+128], xmm8
+    movdqu [rsp+144], xmm9
+    movdqu [rsp+160], xmm10
+    movdqu [rsp+176], xmm11
+    movdqu [rsp+192], xmm12
+    movdqu [rsp+208], xmm13
+    movdqu [rsp+224], xmm14
+    movdqu [rsp+240], xmm15
+    call Error_XPrepareImpl
+    movdqu xmm0, [rsp]
+    movdqu xmm1, [rsp+16]
+    movdqu xmm2, [rsp+32]
+    movdqu xmm3, [rsp+48]
+    movdqu xmm4, [rsp+64]
+    movdqu xmm5, [rsp+80]
+    movdqu xmm6, [rsp+96]
+    movdqu xmm7, [rsp+112]
+    movdqu xmm8, [rsp+128]
+    movdqu xmm9, [rsp+144]
+    movdqu xmm10, [rsp+160]
+    movdqu xmm11, [rsp+176]
+    movdqu xmm12, [rsp+192]
+    movdqu xmm13, [rsp+208]
+    movdqu xmm14, [rsp+224]
+    movdqu xmm15, [rsp+240]
+    add  rsp, 256
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  r11
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbp
+    pop  rdi
+    pop  rsi
+    pop  rdx
+    pop  rcx
+    pop  rbx
+    pop  rax
+    popfq
+    ret
+}
+
+// XSuggest: "Did you mean": the wrong word $pBase and the near word $pTemp. args and fix (conf suggest, replace the word in the line).
+private methode XSuggestImpl(admin, base, counter, index, item, slot, temp, unit, value, work){
+    ErrXPri64.From: $base
+    ErrXPri64.To: $temp
+    ErrJPri32.XPos: 0
+    prepare $pBase: ",'args':{'wanted':'" call XR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $base: ErrXPri64.From call XE(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $pBase: "','suggested':'" call XR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $base: ErrXPri64.To call XE(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $pBase: "'},'fix':{'conf':'suggest','op':'replace_word','from':'" call XR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $base: ErrXPri64.From call XE(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $pBase: "','to':'" call XR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $base: ErrXPri64.To call XE(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $pBase: "'}" call XR(admin, base, counter, index, item, slot, temp, unit, value, work)
+}
+
+
+// XPrepare: a call without prepare: the methode $slot (its table index) declares prepare names. args: callee and the names;
+// fix (conf suggest, op add_prepare): put "prepare <name>: <value>, ... " in front of the call.
+private methode XPrepareImpl(admin, base, counter, index, item, slot, temp, unit, value, work){
+    ErrXPri64.Meth: $slot
+    ErrJPri32.XPos: 0
+    prepare $pBase: ",'args':{'callee':'" call XR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $slot: ErrXPri64.Meth
+    $temp: $slot << 5
+    prepare $pBase: Data.MethodeName_Pool[ $temp ] call XE(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $pBase: "','declared':'" call XR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    ErrJPri32.Cap: 0
+    $unit: 0
+    ->Names->
+        $slot: ErrXPri64.Meth
+        $index: Data.MethodePrepareStartID[ $slot ]
+        $counter: Data.MethodePrepareCount[ $slot ]
+        $index +: $unit
+        compare ($unit >= $counter) goto_true Done
+        if ($unit != 0){
+            prepare $pBase: ", " call XE(admin, base, counter, index, item, slot, temp, unit, value, work)
+            $slot: ErrXPri64.Meth
+            $index: Data.MethodePrepareStartID[ $slot ]
+            $index +: ErrJPri32.Cap
+        }
+        $temp: $index << 4
+        prepare $pBase: Data.MethodePrepareName_Pool[ $temp ] call XE(admin, base, counter, index, item, slot, temp, unit, value, work)
+        $unit: ErrJPri32.Cap
+        $unit++
+        ErrJPri32.Cap: $unit
+        goto Names↑
+    ->Done
+    ErrJPri32.Cap: 0
+    prepare $pBase: "'},'fix':{'conf':'suggest','op':'add_prepare','why':'put prepare with a value for every declared name in front of the call'}" call XR(admin, base, counter, index, item, slot, temp, unit, value, work)
+}
+
+
+// ListFix: the register list of the methode that Error.Soft reports next is replaced: $base = pointer to the new list "(...)"
+// (the text ends at the first closing bracket). Fix (conf exact): the declaration line with the new list.
+prepare $base@List
+public methode ListFix(keep base){
+    ErrJPri32.ListAdr: $base
+}
+
+
+// JNew: appends the declaration line with the new list (Region up to the old list, the new list, the rest of the line)
+private methode JNew(admin, base, counter, index, item, slot, temp, unit, value, work){
+    // start and end of the old list in the line (no bracket: the list goes in front of the {)
+    $index: 0
+    $pBase: Region[0]
+    _: $pBase[$index]
+    loop (_ != 0 and _ != 40 and _ != 123){
+        $index++
+        _: $pBase[$index]
+    }
+    $counter: $index                                    // the list starts here
+    $slot: $index                                       // the rest of the line starts here
+    if (_ = 40){
+        loop (_ != 0 and _ != 41){
+            $index++
+            _: $pBase[$index]
+        }
+        if (_ = 41){
+            $index++
+        }
+        $slot: $index
+    }
+    ErrJPri32.RestAt: $slot
+    if ($counter > 0){
+        ErrJPri32.Cap: $counter
+        $pBase: Region[0]
+        prepare $base call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+    }
+    $base: ErrJPri32.ListAdr
+    $pBase: $base
+    $index: 0
+    _: $pBase[$index]
+    loop (_ != 0 and _ != 41){
+        $index++
+        _: $pBase[$index]
+    }
+    $index++
+    ErrJPri32.Cap: $index
+    prepare $base call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $slot: ErrJPri32.RestAt
+    $pBase: Region[ $slot ]
+    prepare $base call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+}
+
+
+// JTail: ErrX (args and fix) and the register list fix go into the line, then both are used up
+private methode JTail(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $slot: ErrJPri32.XPos
+    $counter: 0
+    $index: ErrJPri32.Pos
+    loop ($counter < $slot and $index < 3000){
+        _: ErrX[$counter]
+        ErrJ[$index]: _
+        $index++
+        $counter++
+    }
+    ErrJPri32.Pos: $index
+    ErrJPri32.XPos: 0
+
+    // errors without args/fix of their own: a fixed fix by code (change_to)
+    if ($slot = 0){
+        _: ErrJPri32.ListAdr
+        if (_ = 0){
+            call StaticFix(admin, base, counter, index, item, slot, temp, unit, value, work)
+        }
+    }
+
+    $base: ErrJPri32.ListAdr
+    if ($base != 0){
+        prepare $pBase: ",'args':{'methode':'" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+        prepare $base: Err.StmtAdr call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+        prepare $pBase: "'},'fix':{'conf':'exact','op':'replace_line','old':'" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+        prepare $pBase: Region[0] call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+        prepare $pBase: "','new':'" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+        call JNew(admin, base, counter, index, item, slot, temp, unit, value, work)
+        prepare $pBase: "','cmd':'--edit replace " call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+        prepare $base: Err.StmtAdr call JE(admin, base, counter, index, item, slot, temp, unit, value, work)
+        prepare $pBase: " 1 " call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+        $work: 34
+        ErrJPri32.Raw: 0
+        $index: ErrJPri32.Pos
+        ErrJ[$index]: 92
+        $index++
+        ErrJ[$index]: 34
+        $index++
+        ErrJPri32.Pos: $index
+        call JNew(admin, base, counter, index, item, slot, temp, unit, value, work)
+        $index: ErrJPri32.Pos
+        ErrJ[$index]: 92
+        $index++
+        ErrJ[$index]: 34
+        $index++
+        ErrJPri32.Pos: $index
+        prepare $pBase: "'}" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+        ErrJPri32.ListAdr: 0
+    }
+}
+
+
+// ══ warnings and notes in Debug/Errors.json ═══════════════════════════════════════════════════════════
+
+// Note: one more line for Debug/Errors.json: $base = severity text ("warning", "note"), $item = text, $admin = hint (0 = none).
+// The place is Lexer.LexerPub8.CurrentModulID and Lexer.LexerPub32.CurrentLine (the caller sets them). No box on the screen.
+prepare $base@Severity, $item@Text, $admin@Hint
+public methode Note(_, base, temp, item, admin){
+    ErrXPri64.Sev: $base
+    Err.MsgAdr: $item
+    Err.HintAdr: $admin
+    $base: ErrXPri64.Stmt
+    if ($base = 0){
+        $pBase: " "
+    }
+    Err.StmtAdr: $base
+    ErrXPri64.Stmt: 0
+    Err.Where: 0
+    call Region_Load(_, base, temp, item, admin)
+    call JsonCall()
+    ErrXPri64.Sev: 0
+}
+
+
+// StaticFix: a fix that only depends on the error text (the change_to errors)
+private methode StaticFix(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $base: Err.MsgAdr
+    $pTemp: Message.ChangeTo_NotIn
+    if ($base = $temp){
+        prepare $pBase: ",'fix':{'conf':'suggest','op':'remove_change_to','why':'delete the change_to of the register that is not in the register list of the methode, or add that register to the list of the methode'}" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+        return
+    }
+    $base: Err.MsgAdr
+    $pTemp: Message.ChangeTo_Asm
+    if ($base = $temp){
+        prepare $pBase: ",'fix':{'conf':'suggest','op':'remove_change_to','why':'the methode uses this register without naming it, so it cannot be moved: delete the change_to for it in this call, or use another methode'}" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+        return
+    }
+    $base: Err.MsgAdr
+    $pTemp: Message.ChangeTo_Inner
+    if ($base = $temp){
+        prepare $pBase: ",'fix':{'conf':'suggest','op':'remove_change_to','why':'the register is also used in a call inside the methode: delete the change_to for it in this call'}" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+        return
+    }
+    $base: Err.MsgAdr
+    $pTemp: Message.ChangeTo_Focus
+    if ($base = $temp){
+        prepare $pBase: ",'fix':{'conf':'suggest','op':'retarget_change_to','why':'map the held register to a free register, or let the methode give its result in another register'}" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+        return
+    }
+    $base: Err.MsgAdr
+    $pTemp: Message.ChangeTo_Collide
+    if ($base = $temp){
+        prepare $pBase: ",'fix':{'conf':'suggest','op':'retarget_change_to','why':'name a target register that the methode does not use, or move both registers (base change_to work, work change_to base)'}" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+        return
+    }
+    $base: Err.MsgAdr
+    $pTemp: Message.ChangeTo_Change
+    if ($base = $temp){
+        prepare $pBase: ",'fix':{'conf':'suggest','op':'fix_syntax','why':'write the form: register change_to register, for example keep base change_to work'}" call JR(admin, base, counter, index, item, slot, temp, unit, value, work)
+        return
+    }
+}
+
+
+// XInputImpl: args and fix for the warning LabelCheck_Input: the register (ErrXPri64.Stmt) is read as an input without a prepare line
+private methode XInputImpl(admin, base, counter, index, item, slot, temp, unit, value, work){
+    ErrJPri32.XPos: 0
+    prepare $pBase: ",'args':{'register':'" call XR(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $base: ErrXPri64.Stmt
+    prepare $base call XE(admin, base, counter, index, item, slot, temp, unit, value, work)
+    prepare $pBase: "'},'fix':{'conf':'suggest','op':'add_prepare_decl','why':'write a prepare line with a label for this register in front of the methode that contains this line (prepare $reg@Name) and let every caller set it with prepare; or set the register in the methode before reading it'}" call XR(admin, base, counter, index, item, slot, temp, unit, value, work)
+}
+
+
+// ListNote: one more line RegList_Mismatch (with fix) for a further methode: $base = new register list "(...)", $item = text, $admin = hint,
+// $peta = statement ("Module.Methode"). The place is Lexer.LexerPub8.CurrentModulID and Lexer.LexerPub32.CurrentLine. No box on the screen.
+prepare $base@List, $item@Text, $admin@Hint, $peta@Stmt
+public methode ListNote(_, base, temp, item, admin, peta){
+    ErrJPri32.ListAdr: $base
+    ErrXPri64.Stmt: $peta
+    prepare $pBase: "error", $item: $item, $admin: $admin call Note(_, base, temp, item, admin)
+}
+
+
+// JsonWarnings: the first WARN_JSON_MAX warnings of Warn.ibyt as lines of Debug/Errors.json (sev warning), then one line with the number of the others
+public methode JsonWarnings(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    $index: 0
+    ->Each->
+        $work: Warn.WarnPub32.Count
+        compare ($index >= $work) goto_true Rest
+        compare ($index >= 100) goto_true Rest
+        $temp: Warn.WarnModul[ $index ]
+        Lexer.LexerPub8.CurrentModulID: $temp
+        $temp: Warn.WarnLine[ $index ]
+        Lexer.LexerPub32.CurrentLine: $temp
+        ErrJPri32.Idx: $index
+        $work: $index
+        $work *: 48
+        $pBase: Warn.WarnStmt[ $work ]
+        ErrXPri64.Stmt: $base
+        $index: ErrJPri32.Idx
+        $slot: Warn.WarnMessage[ $index ]
+        $value: Warn.WarnHint[ $index ]
+        $pTemp: Message.LabelCheck_Input
+        if ($slot = $temp){
+            call XInputImpl(admin, base, counter, index, item, slot, temp, unit, value, work)
+            $slot: Warn.WarnMessage[ ErrJPri32.Idx ]
+            $value: Warn.WarnHint[ ErrJPri32.Idx ]
+        }
+        prepare $pBase: "warning", $item: $slot, $admin: $value call Note(_, base, temp, item, admin)
+        $index: ErrJPri32.Idx
+        $index++
+        goto Each↑
+    ->Rest
+    $work: Warn.WarnPub32.Count
+    if ($work > 100){
+        $temp: Warn.WarnModul[ 0 ]
+        prepare $pBase: "note", $pItem: Message.Warnings_More, $admin: 0 call Note(_, base, temp, item, admin)
+    }
+}

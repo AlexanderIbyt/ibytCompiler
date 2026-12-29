@@ -1,10 +1,10 @@
-// Timer.ibyt — Zeitmessung: CPU-Ticks und Nanosekunden
+// Timer.ibyt — time measurement: CPU ticks and nanoseconds
 //
-// Aufgabe:    Ticks liefert den CPU-Takt-Zähler (kein Systemaufruf). Start und Stop messen die Zeit in CPU-Takt-Ticks (TSC, rdtsc; nicht in Nanosekunden - durch die Takt-Frequenz in GHz geteilt ergibt es Nanosekunden):
-//             Stop schreibt die Dauer seit Start nach Timer.Result.
-// Benutzung:  call Timer.Start(_)   ...   call Timer.Stop(_)   prepare $base: Timer.Result call Basic.PrintInt(keep base, item, admin)
+// Purpose:    Ticks returns the CPU clock counter (no system call). Start and Stop measure time in CPU clock ticks (TSC, rdtsc; not in nanoseconds - divided by the clock frequency in GHz it gives nanoseconds):
+//             Stop writes the duration since Start to Timer.Result.
+// Usage:  call Timer.Start(_)   ...   call Timer.Stop(_)   prepare $base: Timer.Result call Basic.PrintInt(keep base, item, admin)
 
-// Timer.ibyt - CPU-Tick und Nanosekunden Zeitmessung
+// Timer.ibyt - CPU tick and nanosecond time measurement
 
 needs not ibyt_bare
 
@@ -13,7 +13,7 @@ public int64 timerPub64{ Result }
 
 /*
 // ============================================================
-//  Ticks — CPU-Takt-Zähler (kein Syscall, extrem schnell)
+//  Ticks — CPU clock counter (no syscall, extremely fast)
 // ============================================================
 public asm methode Ticks(_, peta){
     rdtsc
@@ -38,7 +38,7 @@ public func NanoSeconds() -> int64 result {
 }
 */
 // ============================================================
-//  Start — Startzeitpunkt merken (Ticks)
+//  Start — remember the start time (ticks)
 // ============================================================
 public asm methode Start(_){
     rdtsc
@@ -49,7 +49,7 @@ public asm methode Start(_){
 }
 /*
 // ============================================================
-//  StartNano — Startzeitpunkt merken (Nanosekunden)
+//  StartNano — remember the start time (nanoseconds)
 // ============================================================
 public func StartNano() {
     asm "mov rax, 228";
@@ -64,7 +64,7 @@ public func StartNano() {
 }
 */
 // ============================================================
-//  Stop — Differenz seit Start() ausgeben (Ticks)
+//  Stop — output the difference since Start() (ticks)
 // ============================================================
 public asm methode Stop(_){
     rdtsc
@@ -76,7 +76,7 @@ public asm methode Stop(_){
 }
 /*
 // ============================================================
-//  StopNano — Differenz seit StartNano() in Nanosekunden
+//  StopNano — difference since StartNano() in nanoseconds
 // ============================================================
 public func StopNano() -> int64 result {
     asm "mov rax, 228";
@@ -93,8 +93,8 @@ public func StopNano() -> int64 result {
 }*/
 
 // ============================================================
-//  Nano — Nanosekunden seit einem festen Zeitpunkt (CLOCK_MONOTONIC, Systemaufruf).
-//  Ergebnis: _ (rax). Für Zeitmessungen: zweimal aufrufen und die Differenz bilden.
+//  Nano — nanoseconds since a fixed point in time (CLOCK_MONOTONIC, system call).
+//  Result: _ (rax). For time measurements: call twice and take the difference.
 // ============================================================
 public asm methode Nano(_, item, admin){
     sub     rsp, 16

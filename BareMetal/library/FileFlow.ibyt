@@ -1,0 +1,98 @@
+// FileFlow.ibyt — file work for element chains (File.ele). Simple variant: no carry flag, errors show in the value:
+// Read gives an empty text, Size gives -1, Exists gives 0. Whoever needs the error number uses Sys / Fs directly.
+
+private int64 FileFlowPri64{ Text: 0, Path: 0, Len: 0, Fd: 0, Flags: 0, Buf: 0 }
+
+// base = path, temp = buffer, work = size of the buffer. Result: base = the buffer (0-terminated, empty after an error), counter = bytes read
+prepare $base@Path, $temp@Buffer, $work@Size
+public methode Read(_, focus base, temp, work, focus counter){
+    FileFlowPri64.Buf: $temp
+    prepare $base, $temp, $work
+    call Sys.ReadFile(_, base, temp, work, focus counter)
+    goto_flag carry Done
+    $counter: 0
+    $base: FileFlowPri64.Buf
+    $pBase[$counter]: 0
+    return
+
+    ->Done
+    $base: FileFlowPri64.Buf
+}
+
+// base = text, temp = path. Creates or replaces the file. Result: base = the same text
+prepare $base@Text, $temp@Path
+public methode Write(_, admin, keep base, counter, index, temp, work){
+    FileFlowPri64.Flags: 577                       // write + create + truncate
+    call Store(_, admin, keep base, counter, index, temp, work)
+}
+
+// base = text, temp = path. Appends to the file (creates it when missing). Result: base = the same text
+prepare $base@Text, $temp@Path
+public methode Append(_, admin, keep base, counter, index, temp, work){
+    FileFlowPri64.Flags: 1089                      // write + create + append
+    call Store(_, admin, keep base, counter, index, temp, work)
+}
+
+private methode Store(_, admin, keep base, counter, index, temp, work){
+    FileFlowPri64.Text: $base
+    FileFlowPri64.Path: $temp
+    prepare $base
+    call String.StrLen(keep base, focus counter, admin)
+    FileFlowPri64.Len: $counter
+
+    prepare FileFlowPri64.Flags, 420, $base: FileFlowPri64.Path
+    call Sys.Open(_, focus counter)
+    goto_flag not_carry Done
+    FileFlowPri64.Fd: $counter
+
+    prepare $base: FileFlowPri64.Fd, $temp: FileFlowPri64.Text, $work: FileFlowPri64.Len
+    call Sys.WriteFull(_, base, temp, work, index, counter)
+
+    prepare $base: FileFlowPri64.Fd
+    call Sys.Close(_, focus counter)
+
+    ->Done
+    $base: FileFlowPri64.Text
+}
+
+// base = path. Result: counter = size in bytes, -1 when the file is not there
+prepare $base@Path
+public methode Size(_, keep base, temp, focus counter){
+    prepare $base
+    call Fs.Size(_, keep base, temp, focus counter)
+    goto_flag carry Done
+    $counter: 0
+    $counter -: 1
+
+    ->Done
+}
+
+// base = path. Result: counter = 1 when the path exists, otherwise 0
+prepare $base@Path
+public methode Exists(_, keep base, focus counter){
+    prepare $base
+    call Fs.Exists(_, keep base, focus counter)
+    goto_flag carry Yes
+    $counter: 0
+    return
+
+    ->Yes
+    $counter: 1
+}
+
+// base = text. Result: counter = number of lines (a last line without line end counts too)
+prepare $base@Text
+public methode Lines(_, keep base, focus counter, temp, item, admin){
+    prepare $base
+    call String.StrLen(keep base, focus counter, admin)
+    compare ($counter = 0) goto_true Done
+    $temp: $counter
+    $temp -: 1
+    prepare $base, 10
+    call String.StrCount(keep base, focus counter, item, admin)
+    _: $pBase[$temp]
+    compare (_ = 10) goto_true Done
+    $counter++
+
+    ->Done
+}

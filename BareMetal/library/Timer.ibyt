@@ -1,0 +1,110 @@
+// Timer.ibyt — time measurement: CPU ticks and nanoseconds
+//
+// Purpose:    Ticks returns the CPU clock counter (no system call). Start and Stop measure time in CPU clock ticks (TSC, rdtsc; not in nanoseconds - divided by the clock frequency in GHz it gives nanoseconds):
+//             Stop writes the duration since Start to Timer.Result.
+// Usage:  call Timer.Start(_)   ...   call Timer.Stop(_)   prepare $base: Timer.Result call Basic.PrintInt(keep base, item, admin)
+
+// Timer.ibyt - CPU tick and nanosecond time measurement
+
+needs not ibyt_bare
+
+private int64 timerPri64{ timer_start_ticks, _timer_start_nano, _timespec_sec, _timespec_nsec }
+public int64 timerPub64{ Result }
+
+/*
+// ============================================================
+//  Ticks — CPU clock counter (no syscall, extremely fast)
+// ============================================================
+public asm methode Ticks(_, peta){
+    rdtsc
+    shl rdx, 32
+    or  rax, rdx
+    mov qword [rbp-8], rax
+}
+
+// ============================================================
+//  NanoSeconds — Wanduhrzeit via sys_clock_gettime
+// ============================================================
+public func NanoSeconds() -> int64 result {
+    asm "mov rax, 228";                    // sys_clock_gettime
+    asm "mov rdi, 1";                      // CLOCK_MONOTONIC
+    asm "lea rsi, [_g__timespec_sec]";     // timespec Buffer
+    asm "syscall";
+    asm "mov rax, qword [_g__timespec_sec]";
+    asm "mov rcx, 1000000000";
+    asm "imul rax, rcx";
+    asm "add  rax, qword [_g__timespec_nsec]";
+    asm "mov qword [rbp-8], rax";          // result
+}
+*/
+// ============================================================
+//  Start — remember the start time (ticks)
+// ============================================================
+public asm methode Start(_){
+    rdtsc
+    shl rdx, 32
+    or  rax, rdx
+    mov qword [Timer_timerPri64+0], rax
+    ret
+}
+/*
+// ============================================================
+//  StartNano — remember the start time (nanoseconds)
+// ============================================================
+public func StartNano() {
+    asm "mov rax, 228";
+    asm "mov rdi, 1";
+    asm "lea rsi, [_g__timespec_sec]";
+    asm "syscall";
+    asm "mov rax, qword [_g__timespec_sec]";
+    asm "mov rcx, 1000000000";
+    asm "imul rax, rcx";
+    asm "add  rax, qword [_g__timespec_nsec]";
+    asm "mov qword [_g__timer_start_nano], rax";
+}
+*/
+// ============================================================
+//  Stop — output the difference since Start() (ticks)
+// ============================================================
+public asm methode Stop(_){
+    rdtsc
+    shl rdx, 32
+    or  rax, rdx
+    sub rax, qword [Timer_timerPri64+0]
+    mov qword [Timer_timerPub64+0], rax
+    ret
+}
+/*
+// ============================================================
+//  StopNano — difference since StartNano() in nanoseconds
+// ============================================================
+public func StopNano() -> int64 result {
+    asm "mov rax, 228";
+    asm "mov rdi, 1";
+    asm "lea rsi, [_g__timespec_sec]";
+    asm "syscall";
+    asm "mov rax, qword [_g__timespec_sec]";
+    asm "mov rcx, 1000000000";
+    asm "imul rax, rcx";
+    asm "add  rax, qword [_g__timespec_nsec]";
+    asm "sub rax, qword [_g__timer_start_nano]";
+    asm "mov qword [_g__timer_result], rax";
+    result = _timer_result;
+}*/
+
+// ============================================================
+//  Nano — nanoseconds since a fixed point in time (CLOCK_MONOTONIC, system call).
+//  Result: _ (rax). For time measurements: call twice and take the difference.
+// ============================================================
+public asm methode Nano(_, item, admin){
+    sub     rsp, 16
+    mov     eax, 228                ; clock_gettime
+    mov     edi, 1                  ; CLOCK_MONOTONIC
+    mov     rsi, rsp
+    syscall
+    mov     rax, [rsp]
+    imul    rax, rax, 1000000000
+    add     rax, [rsp + 8]
+    add     rsp, 16
+    ret
+}

@@ -1,35 +1,37 @@
 # Clock
 
-**Zeit, Lautsprecher und Zufall für BareMetal-Spiele (nur mit ibyt_bare und ibyt_app).**
+**Time, speaker and randomness for BareMetal games, plus the CPU time stamp counter (only with ibyt_bare and ibyt_app).**
 
-## Einbinden
+## Import
 
 ```
 import <Clock.ibyt>
 ```
 
-## Überblick
+## Overview
 
 ```text
-Zeit:     Der PIT-Zaehler (Kanal 0, 1,193182 MHz) laeuft mit 65536 Takten je Umlauf. Ms liest ihn und summiert die Differenz zum
-          letzten Lesen. Ms muss mindestens alle 50 ms aufgerufen werden (in jeder Spielschleife).
-Ton:      PC-Lautsprecher (PIT-Kanal 2, Port 0x61). Tone legt einen Ton in eine Warteschlange (15 Plaetze), Pump spielt sie ab.
-          Ohne Lautsprecher (manche Laptops) bleibt es still, das Spiel laeuft weiter.
-Zufall:   xorshift, Startwert aus dem TSC.
+Time:     The PIT counter (channel 0, 1.193182 MHz) runs 65536 ticks per cycle. Ms reads it and adds up the difference to the
+          last read. Ms must be called at least every 50 ms (in every game loop).
+Sound:    PC speaker (PIT channel 2, port 0x61). Tone puts a tone into a queue (15 places), Pump plays it.
+          Without a speaker (some laptops) it stays silent, the game keeps running.
+Random:   xorshift, start value from the TSC.
 ```
 
-## Methoden
+## Methods
 
 ```text
-call Clock.Init(_)                         Zeit auf 0, Zufall mischen, Lautsprecher aus. Einmal am Anfang.
-call Clock.Ms(_)                          _ = Millisekunden seit Init.
-call Clock.Rand(keep base, focus counter) $base = n  →  $counter = Zahl 0 .. n-1 (n = 0 liefert 0).
-call Clock.Tone(keep base, keep work)   $base = Frequenz in Hz (0 = Pause), $work = Dauer in ms. Voll → Ton wird verworfen.
-call Clock.Pump(keep base)                         Jede Runde aufrufen: beendet abgelaufene Toene, startet den naechsten.
-call Clock.Silence(_)                      Lautsprecher aus, Warteschlange leeren. Vor dem Beenden aufrufen.
+call Clock.Init(_)                         Time to 0, mix the random generator, speaker off. Once at the start.
+call Clock.Ms(_)                          _ = milliseconds since Init.
+call Clock.Rand(keep base, focus counter) $base = n  →  $counter = number 0 .. n-1 (n = 0 returns 0).
+call Clock.Tone(keep base, keep work)   $base = frequency in Hz (0 = pause), $work = duration in ms. Full → the tone is discarded.
+call Clock.Pump(keep base)                         Call every round: ends expired tones, starts the next one.
+call Clock.Silence(_)                      Speaker off, empty the queue. Call before ending.
+call Clock.Tsc(focus counter)             $counter = CPU time stamp counter (rdtsc).
+call Clock.TscMhz(focus counter)          $counter = TSC ticks per microsecond, measured against the PIT (about 50 ms), 0 if not measurable. Needs no Init.
 ```
 
-## Beispiel
+## Example
 
 ```
 ibyt_bare
@@ -42,7 +44,7 @@ Start{
     ->Loop->
         call Clock.Pump(keep base)
         call Clock.Ms(_)
-        // ... Spiel ...
+        // ... game ...
         $base@Limit: 7
         prepare $base@Limit
         call Clock.Rand(keep base, focus counter)   // $counter = 0..6
@@ -50,9 +52,9 @@ Start{
 }
 ```
 
-Beispiel in der Praxis: `apps_bare/tetris`.
+Example in practice: `apps_bare/tetris`.
 
-## Stolperstein
+## Pitfall
 
-Ein Textzeiger (`$pBase: "SCORE "`) ging im Tetris verloren, sobald dazwischen Code mit `$base` lief (Zeichenmethoden ueberschreiben Register).
-Zeiger deshalb erst unmittelbar vor dem Aufruf setzen, der ihn braucht, und nicht ueber andere Aufrufe hinweg halten.
+A text pointer (`$pBase: "SCORE "`) was lost in Tetris as soon as code using `$base` ran in between (character methods overwrite registers).
+So set a pointer only immediately before the call that needs it, and do not hold it across other calls.

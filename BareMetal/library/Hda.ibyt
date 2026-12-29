@@ -1,0 +1,1403 @@
+// Hda — Intel HD Audio sound card (only with ibyt_bare and ibyt_app): tones and sound data through the analog output.
+//
+// Purpose:    Sound driver for ibytBMS. Stage 2: mixer with 5 voices and volume (default 50). Finds an HD Audio controller with an analog output (speaker, headphones,
+//             line out), resets it, looks in the codec for the path from the output pin to the converter (DAC), switches everything on
+//             and plays tones (square wave) and ready-made sound data (16 bit, stereo, 48000 Hz), up to 5 at the same time.
+// Method:     The controller is operated through its register block in memory (MMIO, PCI BAR0). Commands to the codec go through
+//             the command ring CORB, the answers come in the response ring RIRB. The codec is a tree of building blocks (nodes):
+//             converters (DAC), mixers, selectors and connectors (pins). Init goes through all pins that are a speaker,
+//             headphones or line out and can be connected, looks for the path to a converter (at most 5 levels),
+//             switches on every block on this path (power, volume 0 dB, selection, output enabled) and lets all converters
+//             play data stream 1. The sound data runs through a ring buffer (64 KiB, two parts) that the controller itself
+//             reads (DMA). The program refills the ring while the controller reads (polling, no interrupt).
+//             If there are several controllers (for example mainboard and HDMI of the graphics card), Init takes the first one that has an
+//             analog output.
+// Usage:      import <Pci.ibyt>  import <Paging.ibyt>  import <Hda.ibyt>      (libraries do not import each other)
+//             prepare $base: room call Paging.MapAll(keep base, focus counter, item, admin)           once before: the register block is in the upper address space
+//             call Hda.Need(focus counter)                                      → $counter = bytes that the work area must have
+//             prepare $base: room call Hda.Init(keep base, keep work, keep temp, keep index, keep slot, keep value, keep unit, focus counter, item, admin)
+//                                                                               → Carry = 1: ready; Carry = 0: $counter = error code (see below)
+//             prepare $base: Hz, $temp: ms call Hda.Tone(_, keep base, keep temp, item, admin)     → square-wave tone, returns when it has been played (Hz = 0: pause)
+//             prepare $base: pointer, $work: bytes call Hda.Play(_, keep base, keep work, item, admin)   → plays sound data, returns when it has been played
+//             For games (nothing blocks): tones and sound data start as voices, one call per frame keeps everything running:
+//            prepare $base: Hz, $temp: ms call Hda.Beep(_, keep base, keep temp, focus counter, item, admin)   → tone as a voice, $counter = number 0 to 4
+//            prepare $base: pointer, $work: bytes call Hda.Sample(_, keep base, keep work, focus counter, item, admin)  → effect as a voice (the data must stay in place)
+//            prepare $base: pointer, $work: bytes call Hda.Music(_, keep base, keep work, focus counter, item, admin)   → like Sample, starts again from the beginning at the end
+//            prepare $base: number call Hda.StopVoice(keep base)                → ends a voice (255 = all)
+//            prepare $base: number, $work: 0 to 100 call Hda.VoiceVolume(keep base, keep work)   → volume of a voice (100 = default)
+//            prepare $base: 0 to 100 call Hda.Volume(keep base)                → total volume; Init sets 50 (gain grows with the square)
+//            call Hda.Update(_, keep base, keep temp, keep work, keep index, keep slot, keep value, keep unit, item, admin)
+//                → once per frame in the game loop: refills the sound and evaluates the + and - keys on the number pad (5 points per press,
+//                  every 0.1 s while held). Needs import <Keyboard.ibyt> and Keyboard.TryKey in the same loop. Without keys: Hda.Pump.
+//            Five voices: for example music and four effects. If all are taken, a new one replaces the one with the shortest remaining time.
+//            All voices run at 48000 ticks per second; Hda.Tone and Hda.Play (blocking) use the same voices.
+//            prepare $base: number call Hda.Info(keep base, focus counter)                      → $counter = value (numbers see below)
+//             prepare $base: Node, $work: command call Hda.Verb(keep base, keep work, focus counter, item, admin)  → Carry = 1: $counter = answer of the codec (command 20 bits, for example 0xF0009 = capabilities)
+//             Room: 4096-aligned address below 4 GiB in mapped memory, Need() bytes free and reserved for the driver afterwards.
+//             Sound data: 16 bit signed, left, right, left, right ... (one tick = 4 bytes), 48000 ticks per second.
+//             The number of bytes is a multiple of 4 (otherwise it is rounded down).
+// Error codes: 1 no HD Audio controller found
+//             2 register block not mapped (call Paging.MapAll first)
+//             3 controller reset hangs (timeout)
+//             4 no codec reports in after the reset
+//             5 BAR0 unusable (I/O BAR, 0 or controller does not answer)
+//             6 room not 4096-aligned or above 4 GiB
+//             7 controller has no output stream
+//             8 command ring and response ring do not run (timeout)
+//             9 codec does not answer or has no audio function
+//             10 codec has no analog output (speaker, headphones, line out) with a path to a converter
+// Info:       0 vendor and device of the codec (vendor id << 16 | device id)   1 codec address at the controller (0 to 14)
+//             2 number of enabled output pins                      3 number of enabled converters
+//             4 PCI address of the controller (bus<<16 | device<<11 | function<<8) 5 base address of the register block
+//             6 node number of the audio function of the codec                         7 current total volume 0 to 100
+//             8 bytes played in total  9 bytes mixed in total  10 LPIB  11 stream control (byte 0) and state (byte 3)
+//             12 number of dropouts (ring ran empty)  13 largest gap between two Pump calls in ms  14 set counters 12 and 13 to zero
+// Notes:      The amplifiers in the codec are set to 0 dB; the volume is controlled by the mixer in software (total volume 0 to 100). On notebooks with
+//             special wiring (GPIO for the speaker amplifier) silence can result; a special case is missing there.
+//             Runs on real hardware (Lenovo ideapad 110) and in QEMU. No interrupt, everything is polling.
+
+needs ibyt_bare
+
+private int64 hdaPri{ Mmio: 0, Work: 0, Sd: 0, Codec: 0, CorbMask: 0, RirbMask: 0, RirbRp: 0, Afg: 0, Ready: 0, PciAddr: 0, OutPins: 0, Vendor: 0, Total: 0, Step: 0, Pos: 0, Neg: 0, Started: 0, Stall: 0, Dacs: 0, Err: 0, Res: 0, CodMask: 0, Tgt: 0, Wpos: 0, Last: 0, Written: 0, Consumed: 0, Gain: 0, Vol: 0, HeldP: 0, HeldM: 0, Target: 0, Snap: 0, Opened: 0, Under: 0, MaxGap: 0 }
+private byte hdaVoice[320]               // 5 voices of 64 bytes: +0 pointer (0 = tone), +8 rest in bytes (0 = free), +16 loop start, +24 loop length, +32 phase, +36 step, +40 volume (256 = full)
+// Offsets: Mmio 0, Work 8, Sd 16, Codec 24, CorbMask 32, RirbMask 40, RirbRp 48, Afg 56, Ready 64, PciAddr 72, OutPins 80, Vendor 88,
+//          Total 96, Step 104, Pos 112, Neg 120, Started 128, Stall 136, Dacs 144, Err 152, Res 160, CodMask 168, Tgt 176,
+//          Wpos 184, Last 192, Written 200, Consumed 208, Gain 216, Vol 224, HeldP 232, HeldM 240, Target 248, Snap 256, Opened 264, Under 272, MaxGap 280
+
+// Wait (internal): waits until dword [rsi] & ecx == edx. edi = at most that many reads. Carry = 1: reached, 0: time over.
+private asm methode Wait(_, item, admin){
+.Hda_Wait_loop:
+    mov  eax, [rsi]
+    and  eax, ecx
+    cmp  eax, edx
+    je   .Hda_Wait_ok
+    pause
+    dec  edi
+    jnz  .Hda_Wait_loop
+    clc
+    ret
+.Hda_Wait_ok:
+    stc
+    ret
+}
+
+// Delay (internal): waits rdi TSC ticks. Changes: rax, rdx, rdi.
+private asm methode Delay(_, admin){
+    rdtsc
+    shl  rdx, 32
+    or   rax, rdx
+    add  rdi, rax
+.Hda_Delay_loop:
+    rdtsc
+    shl  rdx, 32
+    or   rax, rdx
+    cmp  rax, rdi
+    jb   .Hda_Delay_loop
+    ret
+}
+
+// Cmd (internal): sends a command to the codec. ecx = node, edx = command (20 bits). Carry = 1: eax = answer. Changes: rax, rcx, rsi, rdi.
+private asm methode Cmd(_, item, admin){
+    push r8
+    push r9
+    mov  r8, [Hda_hdaPri+0]
+    mov  r9, [Hda_hdaPri+8]
+    mov  eax, [Hda_hdaPri+24]
+    shl  eax, 28
+    shl  ecx, 20
+    or   eax, ecx
+    or   eax, edx
+    movzx ecx, word [r8 + 0x48]          ; CORBWP
+    inc  ecx
+    and  ecx, [Hda_hdaPri+32]
+    mov  [r9 + rcx*4], eax
+    mov  [r8 + 0x48], cx
+    mov  edi, 4000000
+.Hda_Cmd_w:
+    movzx eax, word [r8 + 0x58]          ; RIRBWP
+    and  eax, 0xFF
+    cmp  eax, [Hda_hdaPri+48]
+    jne  .Hda_Cmd_got
+    pause
+    dec  edi
+    jnz  .Hda_Cmd_w
+    clc
+    jmp  .Hda_Cmd_out
+.Hda_Cmd_got:
+    mov  [Hda_hdaPri+48], rax
+    mov  eax, [r9 + 0x400 + rax*8]
+    mov  byte [r8 + 0x5D], 5             ; RIRBSTS: acknowledge the response message (otherwise the controller stops)
+    stc
+.Hda_Cmd_out:
+    pop  r9
+    pop  r8
+    ret
+}
+
+// Out (internal): switch on block r8d (power D0) and set its output amplifier to 0 dB without mute. ebx = capabilities of the block.
+private asm methode Out(_, item, admin){
+    mov  ecx, r8d
+    mov  edx, 0x70500
+    call Hda_Cmd
+    test ebx, 4                          ; has an output amplifier
+    jz   .Hda_Out_end
+    mov  ecx, r8d
+    test ebx, 8                          ; own amplifier data
+    jnz  .Hda_Out_own
+    mov  ecx, [Hda_hdaPri+56]            ; otherwise those of the audio function
+.Hda_Out_own:
+    mov  edx, 0xF0012
+    call Hda_Cmd
+    and  eax, 0x7F                       ; step for 0 dB
+    lea  edx, [rax + 0x3B000]
+    mov  ecx, r8d
+    call Hda_Cmd
+.Hda_Out_end:
+    ret
+}
+
+// In (internal): input amplifier number r10d of the block r8d to 0 dB without mute. ebx = capabilities.
+private asm methode In(_, item, admin){
+    test ebx, 2                          ; has an input amplifier
+    jz   .Hda_In_end
+    mov  ecx, r8d
+    test ebx, 8
+    jnz  .Hda_In_own
+    mov  ecx, [Hda_hdaPri+56]
+.Hda_In_own:
+    mov  edx, 0xF000D
+    call Hda_Cmd
+    and  eax, 0x7F
+    mov  edx, r10d
+    shl  edx, 8
+    lea  edx, [rdx + rax + 0x37000]
+    mov  ecx, r8d
+    call Hda_Cmd
+.Hda_In_end:
+    ret
+}
+
+// Path (internal): ecx = node, edx = depth. Carry = 1: the node reaches a converter; all blocks on the path are switched on.
+private asm methode Path(_, item, admin){
+    push rbx
+    push r8
+    push r9
+    push r10
+    push r13
+    mov  r8d, ecx
+    mov  r13d, edx
+    mov  edx, 0xF0009                    ; capabilities of the block
+    call Hda_Cmd
+    jnc  .Hda_Path_no
+    mov  ebx, eax
+    shr  eax, 20
+    and  eax, 15
+    jz   .Hda_Path_dac
+    cmp  eax, 2
+    je   .Hda_Path_conn
+    cmp  eax, 3
+    je   .Hda_Path_conn
+    cmp  eax, 4
+    je   .Hda_Path_conn
+.Hda_Path_no:
+    clc
+    jmp  .Hda_Path_out
+.Hda_Path_dac:
+    mov  ecx, r8d
+    mov  edx, 0x70610                    ; data stream 1, channel 0
+    call Hda_Cmd
+    mov  ecx, r8d
+    mov  edx, 0x20011                    ; Format: 16 Bit, Stereo, 48000 Hz
+    call Hda_Cmd
+    call Hda_Out
+    inc  qword [Hda_hdaPri+144]
+    stc
+    jmp  .Hda_Path_out
+.Hda_Path_conn:
+    test r13d, r13d
+    jz   .Hda_Path_no
+    mov  ecx, r8d
+    mov  edx, 0xF000E                    ; length of the connection list
+    call Hda_Cmd
+    jnc  .Hda_Path_no
+    movzx r9d, al                        ; bits 0 to 6 number, bit 7 long form
+    xor  r10d, r10d
+.Hda_Path_i:
+    mov  eax, r9d
+    and  eax, 0x7F
+    cmp  r10d, eax
+    jae  .Hda_Path_no
+    mov  ecx, r8d
+    test r9d, 0x80
+    jnz  .Hda_Path_long
+    mov  edx, r10d
+    and  edx, 0xFC
+    or   edx, 0xF0200
+    call Hda_Cmd
+    jnc  .Hda_Path_no
+    mov  ecx, r10d
+    and  ecx, 3
+    shl  ecx, 3
+    shr  eax, cl
+    and  eax, 0x7F
+    jmp  .Hda_Path_try
+.Hda_Path_long:
+    mov  edx, r10d
+    and  edx, 0xFE
+    or   edx, 0xF0200
+    call Hda_Cmd
+    jnc  .Hda_Path_no
+    mov  ecx, r10d
+    and  ecx, 1
+    shl  ecx, 4
+    shr  eax, cl
+    and  eax, 0x7FFF
+.Hda_Path_try:
+    mov  ecx, eax
+    lea  edx, [r13 - 1]
+    call Hda_Path
+    jc   .Hda_Path_yes
+    inc  r10d
+    jmp  .Hda_Path_i
+.Hda_Path_yes:
+    call Hda_Out
+    mov  ecx, r8d
+    lea  edx, [r10 + 0x70100]            ; select the connection (pin, selector)
+    call Hda_Cmd
+    mov  eax, ebx
+    shr  eax, 20
+    and  eax, 15
+    cmp  eax, 4
+    je   .Hda_Path_pin
+    call Hda_In                          ; mixer, selector: release the input
+    stc
+    jmp  .Hda_Path_out
+.Hda_Path_pin:
+    mov  ecx, r8d
+    mov  edx, 0xF1C00                    ; pin setting (device type)
+    call Hda_Cmd
+    shr  eax, 20
+    and  eax, 15
+    mov  edx, 0x70740                    ; output enabled
+    cmp  eax, 2
+    jne  .Hda_Path_pc
+    mov  edx, 0x707C0                    ; headphones: also release the headphone amplifier
+.Hda_Path_pc:
+    mov  ecx, r8d
+    call Hda_Cmd
+    mov  ecx, r8d
+    mov  edx, 0xF000C                    ; pin capabilities
+    call Hda_Cmd
+    test eax, 0x10000                    ; EAPD (external amplifier)
+    jz   .Hda_Path_done
+    mov  ecx, r8d
+    mov  edx, 0x70C02
+    call Hda_Cmd
+.Hda_Path_done:
+    stc
+.Hda_Path_out:
+    pop  r13
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbx
+    ret
+}
+
+// Codec (internal): find the audio function, power on, switch on all analog output pins with a path to a converter.
+// Carry = 1: done. Carry = 0: $counter = error code (9 or 10).
+private asm methode Codec(_, keep work, keep value, keep unit, keep index, focus counter, item, admin){
+    push rbx
+    push r8
+    push r9
+    push r13
+    xor  ecx, ecx
+    mov  edx, 0xF0000                    ; vendor and device
+    call Hda_Cmd
+    jnc  .Hda_Codec_e9
+    mov  [Hda_hdaPri+88], rax
+    xor  ecx, ecx
+    mov  edx, 0xF0004                    ; Funktionsgruppen
+    call Hda_Cmd
+    jnc  .Hda_Codec_e9
+    movzx r9d, al
+    shr  eax, 16
+    movzx r8d, al
+    test r9d, r9d
+    jz   .Hda_Codec_e9
+.Hda_Codec_fg:
+    mov  ecx, r8d
+    mov  edx, 0xF0005                    ; type of the function group
+    call Hda_Cmd
+    jnc  .Hda_Codec_e9
+    cmp  al, 1                           ; audio function
+    je   .Hda_Codec_afg
+    inc  r8d
+    dec  r9d
+    jnz  .Hda_Codec_fg
+    jmp  .Hda_Codec_e9
+.Hda_Codec_afg:
+    mov  [Hda_hdaPri+56], r8
+    mov  ecx, r8d
+    mov  edx, 0x70500                    ; stream on
+    call Hda_Cmd
+    mov  rdi, 12000000
+    call Hda_Delay
+    mov  ecx, [Hda_hdaPri+56]
+    mov  edx, 0xF0004                    ; blocks of the audio function
+    call Hda_Cmd
+    jnc  .Hda_Codec_e9
+    movzx r9d, al
+    shr  eax, 16
+    movzx r8d, al
+    mov  qword [Hda_hdaPri+80], 0
+    mov  qword [Hda_hdaPri+144], 0
+.Hda_Codec_each:
+    test r9d, r9d
+    jz   .Hda_Codec_done
+    mov  ecx, r8d
+    mov  edx, 0xF0009
+    call Hda_Cmd
+    jnc  .Hda_Codec_e9
+    shr  eax, 20
+    and  eax, 15
+    cmp  eax, 4                          ; port
+    jne  .Hda_Codec_next
+    mov  ecx, r8d
+    mov  edx, 0xF1C00                    ; pin setting
+    call Hda_Cmd
+    jnc  .Hda_Codec_e9
+    mov  ebx, eax
+    shr  ebx, 30
+    cmp  ebx, 1                          ; connection type 1: nothing connected
+    je   .Hda_Codec_next
+    shr  eax, 20
+    and  eax, 15
+    cmp  eax, 2                          ; device type 0 line out, 1 speaker, 2 headphones
+    ja   .Hda_Codec_next
+    mov  ecx, r8d
+    mov  edx, 0xF000C                    ; can the pin output?
+    call Hda_Cmd
+    test eax, 0x10
+    jz   .Hda_Codec_next
+    mov  ecx, r8d
+    mov  edx, 5
+    call Hda_Path
+    jnc  .Hda_Codec_next
+    inc  qword [Hda_hdaPri+80]
+.Hda_Codec_next:
+    inc  r8d
+    dec  r9d
+    jmp  .Hda_Codec_each
+.Hda_Codec_done:
+    cmp  qword [Hda_hdaPri+80], 0
+    je   .Hda_Codec_e10
+    pop  r13
+    pop  r9
+    pop  r8
+    pop  rbx
+    stc
+    ret
+.Hda_Codec_e9:
+    mov  r12d, 9
+    jmp  .Hda_Codec_fail
+.Hda_Codec_e10:
+    mov  r12d, 10
+.Hda_Codec_fail:
+    pop  r13
+    pop  r9
+    pop  r8
+    pop  rbx
+    clc
+    ret
+}
+
+// Setup (internal): ebx = number of the controller. Carry = 1: running. Carry = 0: $counter = error code; error 1: there is no controller with that number.
+private asm methode Setup(_, keep work, keep value, keep unit, keep index, focus counter, item, admin){
+    push rbx
+    push r8
+    push r9
+    push r14
+    mov  r14d, 0x040300                  ; class 04 (multimedia), 03 (HD Audio)
+    call Pci_Find
+    jnc  .Hda_Setup_e1
+    mov  [Hda_hdaPri+72], r12
+    mov  r14d, r12d
+    add  r14d, 4
+    call Pci_Read
+    movzx ebx, r12w
+    or   ebx, 0x406                      ; memory access, bus master, interrupt line off
+    call Pci_Write
+    mov  r14d, [Hda_hdaPri+72]
+    add  r14d, 0x44                      ; TCSEL: traffic class 0 (like Linux)
+    call Pci_Read
+    mov  ebx, r12d
+    and  ebx, 0xFFFFFFF8
+    call Pci_Write
+    mov  r14d, [Hda_hdaPri+72]
+    call Pci_Read
+    cmp  r12w, 0x8086                    ; Intel: clear DEVC bit 11 (no-snoop), so that the controller reads along with the cache of the CPU (like Linux)
+    jne  .Hda_Setup_nosn
+    mov  r14d, [Hda_hdaPri+72]
+    add  r14d, 0x78
+    call Pci_Read
+    mov  ebx, r12d
+    and  ebx, 0xFFFFF7FF
+    call Pci_Write
+.Hda_Setup_nosn:
+    mov  r14d, [Hda_hdaPri+72]
+    add  r14d, 0x10
+    call Pci_Read                        ; BAR0
+    mov  eax, r12d
+    test al, 1
+    jnz  .Hda_Setup_e5
+    mov  r8d, eax
+    and  r8d, 0xFFFFFFF0
+    and  eax, 6
+    cmp  eax, 4
+    jne  .Hda_Setup_bar
+    add  r14d, 4
+    call Pci_Read
+    shl  r12, 32
+    or   r8, r12
+.Hda_Setup_bar:
+    test r8, r8
+    jz   .Hda_Setup_e5
+    lea  rcx, [r8 + 0x1000]
+    cmp  rcx, [0x4C18]
+    jbe  .Hda_Setup_a_okb
+    push rax
+    push rdx
+    mov  edx, 0x4CC0
+.Hda_Setup_a_rng:
+    mov  rax, [rdx + 8]
+    test rax, rax
+    jz   .Hda_Setup_a_nob
+    cmp  r8, [rdx]
+    jb   .Hda_Setup_a_nxt
+    cmp  rcx, rax
+    jbe  .Hda_Setup_a_inb
+.Hda_Setup_a_nxt:
+    add  edx, 16
+    cmp  edx, 0x4D00
+    jb   .Hda_Setup_a_rng
+.Hda_Setup_a_nob:
+    pop  rdx
+    pop  rax
+    jmp  .Hda_Setup_e2
+.Hda_Setup_a_inb:
+    pop  rdx
+    pop  rax
+.Hda_Setup_a_okb:
+    movzx eax, word [r8]                 ; GCAP
+    cmp  eax, 0xFFFF
+    je   .Hda_Setup_e5
+    mov  [Hda_hdaPri+0], r8
+    mov  ecx, eax
+    shr  ecx, 12                         ; number of output streams
+    and  ecx, 15
+    jz   .Hda_Setup_e7
+    shr  eax, 8
+    and  eax, 15                         ; number of input streams
+    shl  eax, 5
+    lea  rax, [r8 + rax + 0x80]          ; first output stream
+    mov  [Hda_hdaPri+16], rax
+    mov  byte [r8 + 0x4C], 0             ; halt the rings
+    mov  byte [r8 + 0x5C], 0
+    mov  dword [r8 + 8], 0               ; reset: controller off
+    lea  rsi, [r8 + 8]
+    mov  edi, 1000000
+    mov  ecx, 1
+    xor  edx, edx
+    call Hda_Wait
+    jnc  .Hda_Setup_e3
+    mov  rdi, 1200000
+    call Hda_Delay
+    mov  dword [r8 + 8], 1               ; controller on
+    lea  rsi, [r8 + 8]
+    mov  edi, 1000000
+    mov  ecx, 1
+    mov  edx, 1
+    call Hda_Wait
+    jnc  .Hda_Setup_e3
+    mov  rdi, 40000000                   ; codecs report in (at least 0.5 ms)
+    call Hda_Delay
+    movzx eax, word [r8 + 0x0E]          ; STATESTS
+    and  eax, 0x7FFF
+    jz   .Hda_Setup_e4
+    mov  [Hda_hdaPri+168], rax           ; mask of the codecs (try one after the other)
+    mov  r9, [Hda_hdaPri+8]              ; work area: command ring at +0, response ring at +0x400
+    movzx eax, byte [r8 + 0x4E]          ; size of the command ring: 256, 16 or 2 entries
+    mov  ecx, 2
+    xor  edx, edx
+    test al, 0x20
+    jz   .Hda_Setup_c1
+    mov  ecx, 16
+    mov  edx, 1
+.Hda_Setup_c1:
+    test al, 0x40
+    jz   .Hda_Setup_c2
+    mov  ecx, 256
+    mov  edx, 2
+.Hda_Setup_c2:
+    mov  [r8 + 0x4E], dl
+    dec  ecx
+    mov  [Hda_hdaPri+32], rcx
+    movzx eax, byte [r8 + 0x5E]          ; size of the response ring
+    mov  ecx, 2
+    xor  edx, edx
+    test al, 0x20
+    jz   .Hda_Setup_r1
+    mov  ecx, 16
+    mov  edx, 1
+.Hda_Setup_r1:
+    test al, 0x40
+    jz   .Hda_Setup_r2
+    mov  ecx, 256
+    mov  edx, 2
+.Hda_Setup_r2:
+    mov  [r8 + 0x5E], dl
+    dec  ecx
+    mov  [Hda_hdaPri+40], rcx
+    mov  [r8 + 0x40], r9d                ; CORB address
+    mov  dword [r8 + 0x44], 0
+    lea  eax, [r9 + 0x400]
+    mov  [r8 + 0x50], eax                ; RIRB address
+    mov  dword [r8 + 0x54], 0
+    mov  word [r8 + 0x4A], 0x8000        ; reset the CORB read position
+    lea  rsi, [r8 + 0x48]
+    mov  edi, 20000
+    mov  ecx, 0x80000000
+    mov  edx, 0x80000000
+    call Hda_Wait                        ; (some controllers clear the bit by themselves at once: a timeout is allowed)
+    mov  word [r8 + 0x4A], 0
+    lea  rsi, [r8 + 0x48]
+    mov  edi, 1000000
+    mov  ecx, 0x80000000
+    xor  edx, edx
+    call Hda_Wait
+    jnc  .Hda_Setup_e8
+    mov  word [r8 + 0x48], 0             ; CORB write position
+    mov  word [r8 + 0x58], 0x8000        ; reset the RIRB write position
+    mov  word [r8 + 0x5A], 1
+    mov  qword [Hda_hdaPri+48], 0
+    mov  byte [r8 + 0x5C], 3             ; RIRB DMA on and response message on (only in the controller: without it some emulations stop after the first answer; there is no interrupt)
+    mov  byte [r8 + 0x4C], 2             ; CORB DMA on
+    mov  r12d, 4
+.Hda_Setup_cod:                          ; the first codec with an analog output wins (often codec 0 Realtek, codec 2 HDMI)
+    mov  eax, [Hda_hdaPri+168]
+    bsf  ecx, eax
+    jz   .Hda_Setup_fail
+    btr  eax, ecx
+    mov  [Hda_hdaPri+168], eax
+    mov  [Hda_hdaPri+24], rcx
+    call Hda_Codec
+    jnc  .Hda_Setup_cod
+    lea  rdi, [Hda_hdaVoice]             ; no voice taken
+    mov  ecx, 40
+    xor  eax, eax
+    rep  stosq
+    mov  qword [Hda_hdaPri+264], 0       ; the sound stream is set up at the first Pump
+    mov  eax, 50                         ; default: medium volume
+    call Hda_SetVol
+    mov  qword [Hda_hdaPri+64], 1
+    pop  r14
+    pop  r9
+    pop  r8
+    pop  rbx
+    stc
+    ret
+.Hda_Setup_e1:
+    mov  r12d, 1
+    jmp  .Hda_Setup_fail
+.Hda_Setup_e2:
+    mov  r12d, 2
+    jmp  .Hda_Setup_fail
+.Hda_Setup_e3:
+    mov  r12d, 3
+    jmp  .Hda_Setup_fail
+.Hda_Setup_e4:
+    mov  r12d, 4
+    jmp  .Hda_Setup_fail
+.Hda_Setup_e5:
+    mov  r12d, 5
+    jmp  .Hda_Setup_fail
+.Hda_Setup_e7:
+    mov  r12d, 7
+    jmp  .Hda_Setup_fail
+.Hda_Setup_e8:
+    mov  r12d, 8
+.Hda_Setup_fail:
+    pop  r14
+    pop  r9
+    pop  r8
+    pop  rbx
+    clc
+    ret
+}
+
+// Need: size of the work area → $counter (r12) = bytes (rings and list 4 KiB, sound ring 64 KiB).
+public asm methode Need(focus counter){
+    mov  r12d, 0x11000
+    ret
+}
+
+// Init: finds an HD Audio controller with an analog output, resets it and switches on the path to the output.
+// $base = room (4096-aligned, below 4 GiB). Carry = 1: ready. Carry = 0: $counter = error code.
+// Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
+prepare $base@Space
+public asm methode Init(keep base, keep work, keep temp, keep index, keep slot, keep value, keep unit, focus counter, item, admin){
+    push rbx
+    push r13
+    push r14
+    mov  rax, r14
+    test eax, 0xFFF
+    jnz  .Hda_Init_e6
+    shr  rax, 32
+    jnz  .Hda_Init_e6
+    mov  [Hda_hdaPri+8], r14
+    mov  qword [Hda_hdaPri+64], 0
+    mov  qword [Hda_hdaPri+128], 0
+    mov  qword [Hda_hdaPri+152], 0       ; best error so far
+    xor  r13d, r13d                      ; number of the controller
+.Hda_Init_next:
+    mov  ebx, r13d
+    call Hda_Setup
+    jc   .Hda_Init_ok
+    cmp  r12d, 1
+    je   .Hda_Init_none
+    cmp  r12d, [Hda_hdaPri+152]          ; remember the largest error code (the one that got furthest)
+    jbe  .Hda_Init_cont
+    mov  [Hda_hdaPri+152], r12
+.Hda_Init_cont:
+    inc  r13d
+    cmp  r13d, 8
+    jb   .Hda_Init_next
+.Hda_Init_none:
+    mov  r12d, [Hda_hdaPri+152]
+    test r12d, r12d
+    jnz  .Hda_Init_fail
+    mov  r12d, 1
+    jmp  .Hda_Init_fail
+.Hda_Init_e6:
+    mov  r12d, 6
+.Hda_Init_fail:
+    pop  r14
+    pop  r13
+    pop  rbx
+    clc
+    ret
+.Hda_Init_ok:
+    pop  r14
+    pop  r13
+    pop  rbx
+    stc
+    ret
+}
+
+// Info: $base = number → $counter (r12) = value (see header). Carry = 0: number unknown or Init did not run.
+prepare $base@Number
+public asm methode Info(keep base, focus counter){
+    cmp  qword [Hda_hdaPri+64], 0
+    je   .Hda_Info_no
+    xor  r12d, r12d
+    cmp  r14d, 0
+    jne  .Hda_Info_1
+    mov  r12d, [Hda_hdaPri+88]
+    jmp  .Hda_Info_ok
+.Hda_Info_1:
+    cmp  r14d, 1
+    jne  .Hda_Info_2
+    mov  r12d, [Hda_hdaPri+24]
+    jmp  .Hda_Info_ok
+.Hda_Info_2:
+    cmp  r14d, 2
+    jne  .Hda_Info_3
+    mov  r12d, [Hda_hdaPri+80]
+    jmp  .Hda_Info_ok
+.Hda_Info_3:
+    cmp  r14d, 3
+    jne  .Hda_Info_4
+    mov  r12d, [Hda_hdaPri+144]
+    jmp  .Hda_Info_ok
+.Hda_Info_4:
+    cmp  r14d, 4
+    jne  .Hda_Info_5
+    mov  r12d, [Hda_hdaPri+72]
+    jmp  .Hda_Info_ok
+.Hda_Info_5:
+    cmp  r14d, 5
+    jne  .Hda_Info_6
+    mov  r12, [Hda_hdaPri+0]
+    jmp  .Hda_Info_ok
+.Hda_Info_6:
+    cmp  r14d, 6
+    jne  .Hda_Info_7
+    mov  r12d, [Hda_hdaPri+56]
+    jmp  .Hda_Info_ok
+.Hda_Info_7:
+    cmp  r14d, 7
+    jne  .Hda_Info_8
+    mov  r12d, [Hda_hdaPri+224]
+    jmp  .Hda_Info_ok
+.Hda_Info_8:
+    cmp  r14d, 8
+    jne  .Hda_Info_9
+    mov  r12, [Hda_hdaPri+208]           ; 8 bytes played in total
+    jmp  .Hda_Info_ok
+.Hda_Info_9:
+    cmp  r14d, 9
+    jne  .Hda_Info_10
+    mov  r12, [Hda_hdaPri+200]           ; 9 bytes mixed in total
+    jmp  .Hda_Info_ok
+.Hda_Info_10:
+    cmp  r14d, 10
+    jne  .Hda_Info_11
+    mov  rax, [Hda_hdaPri+16]
+    mov  r12d, [rax + 4]                 ; 10 LPIB
+    jmp  .Hda_Info_ok
+.Hda_Info_11:
+    cmp  r14d, 11
+    jne  .Hda_Info_12
+    mov  rax, [Hda_hdaPri+16]
+    mov  r12d, [rax]                     ; 11 stream control and state (byte 0 CTL, byte 3 STS)
+    jmp  .Hda_Info_ok
+.Hda_Info_12:
+    cmp  r14d, 12
+    jne  .Hda_Info_13
+    mov  r12, [Hda_hdaPri+272]           ; 12 dropouts (ring ran empty)
+    jmp  .Hda_Info_ok
+.Hda_Info_13:
+    cmp  r14d, 13
+    jne  .Hda_Info_14
+    mov  rax, [Hda_hdaPri+280]           ; 13 largest gap between two Pump calls in ms
+    xor  edx, edx
+    mov  ecx, 192
+    div  rcx
+    mov  r12, rax
+    jmp  .Hda_Info_ok
+.Hda_Info_14:
+    cmp  r14d, 14
+    jne  .Hda_Info_no
+    xor  r12d, r12d                      ; 14 set counters 12 and 13 to zero
+    mov  [Hda_hdaPri+272], r12
+    mov  [Hda_hdaPri+280], r12
+.Hda_Info_ok:
+    stc
+    ret
+.Hda_Info_no:
+    clc
+    ret
+}
+
+// Open (internal): set up and start the sound stream (it then runs all the time, silence at first). Carry = 0: $counter = 7.
+private asm methode Open(_, focus counter, item, admin){
+    push r8
+    push r9
+    push r14
+    push r15
+    mov  r8, [Hda_hdaPri+0]
+    mov  r9, [Hda_hdaPri+16]
+    mov  r15, [Hda_hdaPri+8]
+    lea  r14, [r15 + 0xC00]              ; list of buffers (BDL)
+    add  r15, 0x1000                     ; sound ring
+    mov  byte [r9], 1                    ; reset the stream
+    mov  ecx, 1000000
+.Hda_Open_s1:
+    test byte [r9], 1
+    jnz  .Hda_Open_s2
+    pause
+    dec  ecx
+    jnz  .Hda_Open_s1
+    jmp  .Hda_Open_fail
+.Hda_Open_s2:
+    mov  byte [r9], 0
+    mov  ecx, 1000000
+.Hda_Open_s3:
+    test byte [r9], 1
+    jz   .Hda_Open_s4
+    pause
+    dec  ecx
+    jnz  .Hda_Open_s3
+    jmp  .Hda_Open_fail
+.Hda_Open_s4:
+    mov  byte [r9 + 3], 0x1C             ; clear the state bits
+    mov  byte [r9 + 2], 0x10             ; data stream 1
+    mov  dword [r9 + 8], 0x10000         ; length of the ring
+    mov  word [r9 + 0x0C], 1             ; last entry of the list
+    mov  word [r9 + 0x12], 0x0011        ; Format
+    mov  [r9 + 0x18], r14d
+    mov  dword [r9 + 0x1C], 0
+    mov  [r14], r15
+    mov  dword [r14 + 8], 0x8000
+    mov  dword [r14 + 12], 0
+    lea  rax, [r15 + 0x8000]
+    mov  [r14 + 16], rax
+    mov  dword [r14 + 24], 0x8000
+    mov  dword [r14 + 28], 0
+    mov  rdi, r15                        ; fill the ring with silence
+    mov  ecx, 0x2000
+    xor  eax, eax
+    rep  stosq
+    xor  eax, eax
+    mov  [Hda_hdaPri+184], rax           ; write position
+    mov  [Hda_hdaPri+192], rax           ; last read position
+    mov  [Hda_hdaPri+200], rax           ; written in total
+    mov  [Hda_hdaPri+208], rax           ; read in total
+    mov  [Hda_hdaPri+232], rax
+    mov  [Hda_hdaPri+240], rax
+    mov  qword [Hda_hdaPri+248], 16384   ; this many bytes Pump wants to have mixed in advance (85 ms; a frame may take that long without the sound dropping out)
+    or   byte [r9], 2                    ; start the stream (DMA)
+    mov  qword [Hda_hdaPri+264], 1
+    pop  r15
+    pop  r14
+    pop  r9
+    pop  r8
+    stc
+    ret
+.Hda_Open_fail:
+    mov  r12d, 7
+    pop  r15
+    pop  r14
+    pop  r9
+    pop  r8
+    clc
+    ret
+}
+
+// SetVol (internal): eax = volume 0 to 100 (larger values count as 100). Gain = (volume/100)^2 in 256ths.
+private asm methode SetVol(_, admin){
+    cmp  eax, 100
+    jbe  .Hda_SetVol_ok
+    mov  eax, 100
+.Hda_SetVol_ok:
+    mov  [Hda_hdaPri+224], rax
+    imul eax, eax
+    shl  eax, 8
+    add  eax, 5000
+    xor  edx, edx
+    mov  ecx, 10000
+    div  ecx
+    mov  [Hda_hdaPri+216], rax
+    ret
+}
+
+// Mix (internal): mixes ecx bytes (multiple of 4) of all voices to [rdi]. Changes: rax, rcx, rdx, rsi, rdi, r11.
+private asm methode Mix(_, item, admin){
+    push rbx
+    push r8
+    push r9
+    push r10
+    shr  ecx, 2
+    jz   .Hda_Mix_done
+    mov  r11d, [Hda_hdaPri+216]          ; total volume
+.Hda_Mix_frame:
+    xor  r8d, r8d
+    xor  r9d, r9d
+    lea  rsi, [Hda_hdaVoice]
+    mov  r10d, 5
+.Hda_Mix_voice:
+    cmp  qword [rsi + 8], 0
+    je   .Hda_Mix_next
+    mov  rax, [rsi]
+    test rax, rax
+    jz   .Hda_Mix_tone
+    movsx edx, word [rax]
+    movsx ebx, word [rax + 2]
+    add  rax, 4
+    mov  [rsi], rax
+    jmp  .Hda_Mix_gain
+.Hda_Mix_tone:
+    mov  eax, [rsi + 32]
+    add  eax, [rsi + 36]
+    mov  [rsi + 32], eax
+    mov  edx, 0x3000
+    test eax, eax
+    jns  .Hda_Mix_tp
+    neg  edx
+.Hda_Mix_tp:
+    mov  ebx, edx
+.Hda_Mix_gain:
+    mov  eax, [rsi + 40]                 ; volume of the voice (256 = full)
+    imul edx, eax
+    sar  edx, 8
+    imul ebx, eax
+    sar  ebx, 8
+    add  r8d, edx
+    add  r9d, ebx
+    sub  qword [rsi + 8], 4
+    jnz  .Hda_Mix_next
+    mov  rax, [rsi + 16]                 ; loop (music): from the start
+    test rax, rax
+    jz   .Hda_Mix_next
+    mov  [rsi], rax
+    mov  rax, [rsi + 24]
+    mov  [rsi + 8], rax
+.Hda_Mix_next:
+    add  rsi, 64
+    dec  r10d
+    jnz  .Hda_Mix_voice
+    imul r8d, r11d
+    sar  r8d, 8
+    imul r9d, r11d
+    sar  r9d, 8
+    mov  eax, 32767
+    cmp  r8d, eax
+    cmovg r8d, eax
+    cmp  r9d, eax
+    cmovg r9d, eax
+    mov  eax, -32768
+    cmp  r8d, eax
+    cmovl r8d, eax
+    cmp  r9d, eax
+    cmovl r9d, eax
+    mov  [rdi], r8w
+    mov  [rdi + 2], r9w
+    add  rdi, 4
+    dec  ecx
+    jnz  .Hda_Mix_frame
+.Hda_Mix_done:
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbx
+    ret
+}
+
+// Pump: mixes the voices into the sound ring as far as it has become empty. Non-blocking; call it in every frame of the game loop (or more often).
+// Carry = 0: Init did not run. Changes: rax, rcx, rdx, rsi, rdi, r11.
+public asm methode Pump(_, keep base, keep temp, keep work, keep index, keep slot, keep value, keep unit, item, admin){
+    cmp  qword [Hda_hdaPri+64], 0
+    jne  .Hda_Pump_go
+    clc
+    ret
+.Hda_Pump_go:
+    cmp  qword [Hda_hdaPri+264], 0
+    jne  .Hda_Pump_run
+    push rcx
+    call Hda_Open
+    pop  rcx
+    jnc  .Hda_Pump_bad
+.Hda_Pump_run:
+    push rbx
+    push r8
+    push r9
+    push r10
+    push r12
+    push r13
+    push r14
+    push r15
+    mov  r9, [Hda_hdaPri+16]
+    mov  r15, [Hda_hdaPri+8]
+    add  r15, 0x1000                     ; sound ring
+    mov  eax, [r9 + 4]                   ; LPIB: read position of the controller
+    mov  edx, eax
+    sub  edx, [Hda_hdaPri+192]
+    and  edx, 0xFFFF
+    add  [Hda_hdaPri+208], rdx           ; read in total
+    cmp  rdx, [Hda_hdaPri+280]           ; largest gap between two Pump calls (bytes)
+    jbe  .Hda_Pump_gap
+    mov  [Hda_hdaPri+280], rdx
+.Hda_Pump_gap:
+    mov  r8d, [Hda_hdaPri+192]           ; overwrite what has been played with silence: if the program stops pumping, the ring stays silent
+    mov  ecx, edx
+    and  ecx, 0xFFFC
+    jz   .Hda_Pump_zdn
+.Hda_Pump_zd:
+    mov  dword [r15 + r8], 0
+    add  r8d, 4
+    and  r8d, 0xFFFF
+    sub  ecx, 4
+    jnz  .Hda_Pump_zd
+.Hda_Pump_zdn:
+    mov  [Hda_hdaPri+192], rax
+    mov  r13, [Hda_hdaPri+184]           ; write position
+    mov  rbx, [Hda_hdaPri+200]
+    sub  rbx, [Hda_hdaPri+208]           ; stock (written minus read)
+    jns  .Hda_Pump_ok
+    inc  qword [Hda_hdaPri+272]          ; number of dropouts
+    add  eax, 1024                       ; ran empty: begin again a little behind the read position
+    and  eax, 0xFFFC
+    mov  r13d, eax
+    mov  ebx, 1024
+    mov  rax, [Hda_hdaPri+208]
+    add  rax, 1024
+    mov  [Hda_hdaPri+200], rax
+    mov  eax, [r9 + 4]                   ; set the 1024 bytes behind it to silence
+    mov  ecx, 1024
+.Hda_Pump_zr:
+    mov  dword [r15 + rax], 0
+    add  eax, 4
+    and  eax, 0xFFFF
+    sub  ecx, 4
+    jnz  .Hda_Pump_zr
+.Hda_Pump_ok:
+    mov  rax, [Hda_hdaPri+248]
+    sub  rax, rbx
+    jle  .Hda_Pump_tail
+    and  eax, 0xFFFC
+    mov  r12d, eax                       ; this many bytes are missing
+.Hda_Pump_chunk:
+    test r12d, r12d
+    jz   .Hda_Pump_tail
+    mov  ecx, 0x10000
+    sub  ecx, r13d
+    cmp  ecx, r12d
+    cmova ecx, r12d
+    lea  rdi, [r15 + r13]
+    push rcx
+    call Hda_Mix
+    pop  rcx
+    add  r13d, ecx
+    and  r13d, 0xFFFF
+    add  [Hda_hdaPri+200], rcx
+    sub  r12d, ecx
+    jmp  .Hda_Pump_chunk
+.Hda_Pump_tail:
+    mov  [Hda_hdaPri+184], r13
+    mov  eax, r13d                       ; 2 KiB of silence behind it: a late Pump plays silence instead of old tones
+    mov  ecx, 2048
+.Hda_Pump_zt:
+    mov  dword [r15 + rax], 0
+    add  eax, 4
+    and  eax, 0xFFFF
+    sub  ecx, 4
+    jnz  .Hda_Pump_zt
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbx
+    stc
+    ret
+.Hda_Pump_bad:
+    clc
+    ret
+}
+
+// Alloc (internal): find a free voice (otherwise the one with the least left). rsi = pointer to the voice, r12d = number 0 to 4.
+private asm methode Alloc(_, focus counter, item, admin){
+    lea  rsi, [Hda_hdaVoice]
+    mov  r11, rsi
+    mov  rax, [rsi + 8]
+    xor  r12d, r12d
+    xor  ecx, ecx
+.Hda_Alloc_l:
+    mov  rdx, [rsi + 8]
+    test rdx, rdx
+    jz   .Hda_Alloc_free
+    cmp  rdx, rax
+    jae  .Hda_Alloc_nx
+    mov  rax, rdx
+    mov  r11, rsi
+    mov  r12d, ecx
+.Hda_Alloc_nx:
+    add  rsi, 64
+    inc  ecx
+    cmp  ecx, 5
+    jb   .Hda_Alloc_l
+    mov  rsi, r11
+    ret
+.Hda_Alloc_free:
+    mov  r12d, ecx
+    ret
+}
+
+// Beep: start a square-wave tone as a voice, returns at once. $base = frequency in Hz, $temp = duration in ms.
+// Carry = 1: $counter = number of the voice (0 to 4); Carry = 0: Init did not run or frequency 0.
+// If all five voices are taken, the one with the shortest remaining time is replaced. Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
+prepare $base@Hz, $temp@Ms
+public asm methode Beep(_, keep base, keep temp, focus counter, item, admin){
+    cmp  qword [Hda_hdaPri+64], 0
+    je   .Hda_Beep_no
+    test r14d, r14d
+    jz   .Hda_Beep_no
+    call Hda_Alloc
+    mov  rax, r14
+    shl  rax, 32
+    xor  edx, edx
+    mov  ecx, 48000
+    div  rcx                             ; phase step per tick = Hz * 2^32 / 48000
+    mov  [rsi + 36], eax
+    mov  dword [rsi + 32], 0
+    mov  dword [rsi + 40], 256
+    mov  qword [rsi], 0
+    mov  qword [rsi + 16], 0
+    mov  qword [rsi + 24], 0
+    mov  r11d, r15d
+    imul r11, r11, 192                   ; bytes: 48 ticks per ms at 4 bytes
+    mov  [rsi + 8], r11
+    stc
+    ret
+.Hda_Beep_no:
+    clc
+    ret
+}
+
+// Sample: start sound data as a voice, returns at once. $base = pointer (16 bit, stereo, 48000 Hz), $work = bytes (multiple of 4).
+// Carry = 1: $counter = number of the voice; Carry = 0: Init did not run or no data. The data must stay in place until the end.
+prepare $base@Data, $work@Bytes
+public asm methode Sample(_, keep base, keep work, focus counter, item, admin){
+    cmp  qword [Hda_hdaPri+64], 0
+    je   .Hda_Sample_no
+    mov  rax, rbx
+    and  rax, -4
+    jz   .Hda_Sample_no
+    call Hda_Alloc
+    mov  qword [rsi + 8], 0              ; arm the voice again only at the end
+    mov  [rsi], r14
+    mov  qword [rsi + 16], 0
+    mov  qword [rsi + 24], 0
+    mov  dword [rsi + 40], 256
+    mov  rax, rbx
+    and  rax, -4
+    mov  [rsi + 8], rax
+    stc
+    ret
+.Hda_Sample_no:
+    clc
+    ret
+}
+
+// Music: like Sample, but the voice starts again from the beginning at the end (background music), until StopVoice ends it.
+prepare $base@Data, $work@Bytes
+public asm methode Music(_, keep base, keep work, focus counter, item, admin){
+    cmp  qword [Hda_hdaPri+64], 0
+    je   .Hda_Music_no
+    mov  rax, rbx
+    and  rax, -4
+    jz   .Hda_Music_no
+    call Hda_Alloc
+    mov  qword [rsi + 8], 0
+    mov  [rsi], r14
+    mov  [rsi + 16], r14
+    mov  rax, rbx
+    and  rax, -4
+    mov  [rsi + 24], rax
+    mov  dword [rsi + 40], 256
+    mov  [rsi + 8], rax
+    stc
+    ret
+.Hda_Music_no:
+    clc
+    ret
+}
+
+// StopVoice: ends a voice. $base = number 0 to 4; larger numbers (for example 255) end all.
+prepare $base@Voice
+public asm methode StopVoice(keep base){
+    cmp  r14d, 5
+    jae  .Hda_Stop_all
+    mov  eax, r14d
+    shl  eax, 6
+    lea  rcx, [Hda_hdaVoice]
+    mov  qword [rcx + rax + 8], 0
+    ret
+.Hda_Stop_all:
+    lea  rcx, [Hda_hdaVoice]
+    xor  eax, eax
+.Hda_Stop_next:
+    mov  qword [rcx + rax + 8], 0
+    add  eax, 64
+    cmp  eax, 320
+    jb   .Hda_Stop_next
+    ret
+}
+
+// VoiceVolume: volume of a voice. $base = number 0 to 4, $work = 0 to 100 (100 = default). Acts in addition to the total volume.
+prepare $base@Voice, $work@Level
+public asm methode VoiceVolume(keep base, keep work){
+    cmp  r14d, 5
+    jae  .Hda_VV_end
+    mov  eax, ebx
+    cmp  eax, 100
+    jbe  .Hda_VV_ok
+    mov  eax, 100
+.Hda_VV_ok:
+    shl  eax, 8
+    xor  edx, edx
+    mov  ecx, 100
+    div  ecx
+    mov  edx, r14d
+    shl  edx, 6
+    lea  rcx, [Hda_hdaVoice]
+    mov  [rcx + rdx + 40], eax
+.Hda_VV_end:
+    ret
+}
+
+// Volume: total volume. $base = 0 to 100 (Init sets 50). The gain grows with the square: 50 is medium, 25 quiet.
+prepare $base@Level
+public asm methode Volume(keep base){
+    mov  eax, r14d
+    call Hda_SetVol
+    ret
+}
+
+// KeyStep (internal): check key r14d (scancode): pressed = change the volume by ecx (repeated while held). rsi = counter of the key.
+private asm methode KeyStep(_, item, admin){
+    call Keyboard_IsDown
+    jnc  .Hda_KS_up
+    mov  rax, [rsi]                      ; 0 = key was up, otherwise time (bytes played) of the next repeat
+    test rax, rax
+    jz   .Hda_KS_first
+    cmp  rax, [Hda_hdaPri+208]
+    ja   .Hda_KS_end
+    mov  rax, [Hda_hdaPri+208]
+    add  rax, 19200                      ; then every 0.1 s
+    mov  [rsi], rax
+    jmp  .Hda_KS_do
+.Hda_KS_first:
+    mov  rax, [Hda_hdaPri+208]
+    add  rax, 76800                      ; first repeat after 0.4 s
+    mov  [rsi], rax
+.Hda_KS_do:
+    mov  eax, [Hda_hdaPri+224]
+    add  eax, ecx
+    jns  .Hda_KS_p
+    xor  eax, eax
+.Hda_KS_p:
+    call Hda_SetVol
+.Hda_KS_end:
+    ret
+.Hda_KS_up:
+    mov  qword [rsi], 0
+    ret
+}
+
+// Update: once per frame in the game loop: Pump (refill the sound) and the + and - keys on the number pad (5 points per press, repeated while held).
+// Needs import <Keyboard.ibyt> and a loop that calls Keyboard.TryKey (otherwise IsDown does not know about the keys). Carry = 0: Init did not run.
+// Changes: rax, rcx, rdx, rsi, rdi, r11.
+public asm methode Update(_, keep base, keep temp, keep work, keep index, keep slot, keep value, keep unit, item, admin){
+    call Hda_Pump
+    jnc  .Hda_Update_end
+    push r14
+    mov  r14d, 0x4E                      ; number pad +
+    lea  rsi, [Hda_hdaPri+232]
+    mov  ecx, 5
+    call Hda_KeyStep
+    mov  r14d, 0x4A                      ; number pad -
+    lea  rsi, [Hda_hdaPri+240]
+    mov  ecx, -5
+    call Hda_KeyStep
+    pop  r14
+    stc
+.Hda_Update_end:
+    ret
+}
+
+// Finish (internal): waits until voice r12d is finished and all of it has been played. Carry = 0: the sound stream does not run (timeout).
+private asm methode Finish(_, item, admin){
+    mov  qword [Hda_hdaPri+136], 300000000
+.Hda_Fin_w:
+    call Hda_Pump
+    jnc  .Hda_Fin_no
+    mov  eax, r12d
+    shl  eax, 6
+    lea  rsi, [Hda_hdaVoice]
+    cmp  qword [rsi + rax + 8], 0
+    je   .Hda_Fin_done
+    pause
+    dec  qword [Hda_hdaPri+136]
+    jnz  .Hda_Fin_w
+    jmp  .Hda_Fin_no
+.Hda_Fin_done:
+    mov  rax, [Hda_hdaPri+200]
+    mov  [Hda_hdaPri+256], rax           ; it must have been read up to here
+    mov  qword [Hda_hdaPri+136], 300000000
+.Hda_Fin_p:
+    call Hda_Pump
+    jnc  .Hda_Fin_no
+    mov  rax, [Hda_hdaPri+208]
+    cmp  rax, [Hda_hdaPri+256]
+    jae  .Hda_Fin_ok
+    pause
+    dec  qword [Hda_hdaPri+136]
+    jnz  .Hda_Fin_p
+    jmp  .Hda_Fin_no
+.Hda_Fin_ok:
+    stc
+    ret
+.Hda_Fin_no:
+    clc
+    ret
+}
+
+// Tone: square-wave tone, waits until it has been played. $base = frequency in Hz (0 = pause), $temp = duration in ms.
+// Carry = 1: played, Carry = 0: Init did not run or the controller does not answer. For games Beep is better (does not wait).
+prepare $base@Hz, $temp@Ms
+public asm methode Tone(_, keep base, keep temp, item, admin){
+    push r12
+    test r14d, r14d
+    jnz  .Hda_Tone_t
+    mov  r12d, 0                         ; pause: a voice with silence
+    call Hda_Alloc
+    mov  dword [rsi + 36], 0
+    mov  dword [rsi + 32], 0
+    mov  dword [rsi + 40], 0
+    mov  qword [rsi], 0
+    mov  qword [rsi + 16], 0
+    mov  qword [rsi + 24], 0
+    mov  r11d, r15d
+    imul r11, r11, 192
+    mov  [rsi + 8], r11
+    jmp  .Hda_Tone_w
+.Hda_Tone_t:
+    call Hda_Beep
+    jnc  .Hda_Tone_no
+.Hda_Tone_w:
+    call Hda_Finish
+    pop  r12
+    ret
+.Hda_Tone_no:
+    pop  r12
+    clc
+    ret
+}
+
+// Play: play sound data and wait. $base = pointer (16 bit, stereo, 48000 Hz), $work = bytes (multiple of 4).
+// Carry = 1: played, Carry = 0: Init did not run or the controller does not answer. For games Sample is better (does not wait).
+prepare $base@Data, $work@Bytes
+public asm methode Play(_, keep base, keep work, item, admin){
+    push r12
+    call Hda_Sample
+    jnc  .Hda_Play_no
+    call Hda_Finish
+    pop  r12
+    ret
+.Hda_Play_no:
+    pop  r12
+    clc
+    ret
+}
+
+// Stop: stops the sound stream (Init starts it again).
+public asm methode Stop(_){
+    cmp  qword [Hda_hdaPri+64], 0
+    je   .Hda_Stop_end
+    mov  rax, [Hda_hdaPri+16]
+    and  byte [rax], 0xFD
+    mov  qword [Hda_hdaPri+64], 0
+.Hda_Stop_end:
+    ret
+}
+
+// Verb: sends any command to the codec (for investigation and special cases).
+// $base = node, $work = command (20 bits: command number and data, for example 0xF0009 reads the capabilities). Carry = 1: $counter = answer.
+// Carry = 0: Init did not run or the codec does not answer. Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
+prepare $base@Node, $work@Verb
+public asm methode Verb(keep base, keep work, focus counter, item, admin){
+    cmp  qword [Hda_hdaPri+64], 0
+    je   .Hda_Verb_no
+    mov  ecx, r14d
+    mov  edx, ebx
+    call Hda_Cmd
+    mov  r12d, eax
+    ret
+.Hda_Verb_no:
+    clc
+    ret
+}

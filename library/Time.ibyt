@@ -1,8 +1,8 @@
-// Time — Unix-Zeit, Datum, Uhrzeit, Wochentag und Formatierung. Alles UTC, ohne Zeitzone.
-// Ein Datum liegt in einem int16-Feld mit 8 Eintraegen (z. B.  public int16 Datum[8]):
-//   [0] Jahr   [1] Monat 1..12   [2] Tag 1..31   [3] Stunde   [4] Minute   [5] Sekunde
-//   [6] Wochentag 0 = Montag .. 6 = Sonntag      [7] Tag im Jahr, 0 = 1. Januar
-// Gueltig fuer Jahr 1 bis 9999. Sekunden vor 1970 (negative Werte) sind nicht vorgesehen.
+// Time — Unix time, date, time of day, weekday and formatting. Everything UTC, no time zone.
+// A date lives in an int16 array with 8 entries (e.g.  public int16 Date[8]):
+//   [0] year   [1] month 1..12   [2] day 1..31   [3] hour   [4] minute   [5] second
+//   [6] weekday 0 = Monday .. 6 = Sunday      [7] day of the year, 0 = 1 January
+// Valid for years 1 to 9999. Seconds before 1970 (negative values) are not intended.
 
 needs not ibyt_bare
 
@@ -15,7 +15,7 @@ public enum Fmt{
     DateTimeDE      // 28.10.2026 14:05:09
 }
 
-// Now: Sekunden seit 1970-01-01 UTC. out: _ = Sekunden.
+// Now: seconds since 1970-01-01 UTC. out: _ = seconds.
 public asm methode Now(_, item, admin){
     sub     rsp, 16
     mov     eax, 228                ; clock_gettime
@@ -27,7 +27,7 @@ public asm methode Now(_, item, admin){
     ret
 }
 
-// NowMs: Millisekunden seit 1970-01-01 UTC. out: _ = ms.
+// NowMs: milliseconds since 1970-01-01 UTC. out: _ = ms.
 public asm methode NowMs(_, item, admin){
     sub     rsp, 16
     mov     eax, 228
@@ -46,7 +46,7 @@ public asm methode NowMs(_, item, admin){
     ret
 }
 
-// Monotonic: Millisekunden einer Uhr, die nie zurueckspringt (Zeitmessung, Frames). out: _ = ms seit einem festen Punkt.
+// Monotonic: milliseconds of a clock that never jumps back (time measurement, frames). out: _ = ms since a fixed point.
 public asm methode Monotonic(_, item, admin){
     sub     rsp, 16
     mov     eax, 228
@@ -65,7 +65,7 @@ public asm methode Monotonic(_, item, admin){
     ret
 }
 
-// SleepMs: wartet $value Millisekunden.
+// SleepMs: waits $value milliseconds.
 prepare $value@Milliseconds
 public asm methode SleepMs(_, keep value, item, admin){
     sub     rsp, 16
@@ -73,9 +73,9 @@ public asm methode SleepMs(_, keep value, item, admin){
     xor     edx, edx
     mov     ecx, 1000
     div     rcx
-    mov     [rsp], rax              ; Sekunden
+    mov     [rsp], rax              ; seconds
     imul    rdx, rdx, 1000000
-    mov     [rsp+8], rdx            ; Nanosekunden
+    mov     [rsp+8], rdx            ; nanoseconds
     mov     eax, 35                 ; nanosleep
     mov     rdi, rsp
     xor     esi, esi
@@ -84,7 +84,7 @@ public asm methode SleepMs(_, keep value, item, admin){
     ret
 }
 
-// ToDate: zerlegt Unix-Sekunden. in: $value = Sekunden, $pBase = int16-Feld[8]. Fuellt alle 8 Eintraege.
+// ToDate: splits Unix seconds. in: $value = seconds, $pBase = int16 array[8]. Fills all 8 entries.
 prepare $base@Fields, $value@Seconds
 public asm methode ToDate(_, keep base, keep value){
     push    rbx
@@ -95,30 +95,30 @@ public asm methode ToDate(_, keep base, keep value){
     mov     rax, r8
     xor     edx, edx
     mov     ecx, 86400
-    div     rcx                     ; rax = Tage, rdx = Sekunden des Tages
+    div     rcx                     ; rax = days, rdx = seconds of the day
     mov     r9, rax
     mov     rax, rdx
     xor     edx, edx
     mov     ecx, 3600
     div     rcx
-    mov     [r14+6], ax             ; Stunde
+    mov     [r14+6], ax             ; hour
     mov     rax, rdx
     xor     edx, edx
     mov     ecx, 60
     div     rcx
     mov     [r14+8], ax             ; Minute
-    mov     [r14+10], dx            ; Sekunde
-    lea     rax, [r9+3]             ; 1970-01-01 war ein Donnerstag (3)
+    mov     [r14+10], dx            ; second
+    lea     rax, [r9+3]             ; 1970-01-01 was a Thursday (3)
     xor     edx, edx
     mov     ecx, 7
     div     rcx
-    mov     [r14+12], dx            ; Wochentag
-    lea     rax, [r9+719468]        ; Tage ab 0000-03-01
+    mov     [r14+12], dx            ; weekday
+    lea     rax, [r9+719468]        ; days from 0000-03-01
     xor     edx, edx
     mov     ecx, 146097
     div     rcx
-    mov     r10, rax                ; Zyklus (400 Jahre)
-    mov     rbx, rdx                ; Tag im Zyklus
+    mov     r10, rax                ; cycle (400 years)
+    mov     rbx, rdx                ; day in the cycle
     mov     rax, rbx
     xor     edx, edx
     mov     ecx, 1460
@@ -141,9 +141,9 @@ public asm methode ToDate(_, keep base, keep value){
     xor     edx, edx
     mov     ecx, 365
     div     rcx
-    mov     r12, rax                ; Jahr im Zyklus
+    mov     r12, rax                ; year in the cycle
     imul    r10, r10, 400
-    add     r10, r12                ; Jahr (Maerz-Jahr)
+    add     r10, r12                ; year (March year)
     mov     rax, r12
     xor     edx, edx
     mov     ecx, 100
@@ -155,31 +155,31 @@ public asm methode ToDate(_, keep base, keep value){
     shr     rcx, 2
     add     rax, rcx
     sub     rax, r13
-    sub     rbx, rax                ; Tag im Maerz-Jahr
+    sub     rbx, rax                ; day in the March year
     lea     rax, [rbx+rbx*4+2]
     xor     edx, edx
     mov     ecx, 153
     div     rcx
-    mov     r12, rax                ; Monat ab Maerz 0..11
+    mov     r12, rax                ; month from March 0..11
     imul    rax, r12, 153
     add     rax, 2
     xor     edx, edx
     mov     ecx, 5
     div     rcx
     sub     rbx, rax
-    inc     rbx                     ; Tag
+    inc     rbx                     ; day
     lea     rax, [r12+3]
     lea     rcx, [r12-9]
     cmp     r12, 10
-    cmovae  rax, rcx                ; Monat 1..12
+    cmovae  rax, rcx                ; month 1..12
     cmp     rax, 2
     ja      .Time_ToDate_year
-    inc     r10                     ; Januar/Februar gehoeren zum Folgejahr
+    inc     r10                     ; January/February belong to the following year
 .Time_ToDate_year:
     mov     [r14], r10w
     mov     [r14+2], ax
     mov     [r14+4], bx
-    mov     rax, r10                ; Tag im Jahr = Tage - Tage bis 1. Januar
+    mov     rax, r10                ; day of the year = days - days until 1 January
     dec     rax
     xor     edx, edx
     mov     ecx, 400
@@ -212,7 +212,7 @@ public asm methode ToDate(_, keep base, keep value){
     ret
 }
 
-// FromDate: Gegenstueck zu ToDate. in: $pBase = int16-Feld[8] (Jahr, Monat, Tag, Stunde, Minute, Sekunde). out: _ = Unix-Sekunden.
+// FromDate: counterpart to ToDate. in: $pBase = int16 array[8] (year, month, day, hour, minute, second). out: _ = Unix seconds.
 prepare $base@Fields
 public asm methode FromDate(_, keep base){
     push    rbx
@@ -220,9 +220,9 @@ public asm methode FromDate(_, keep base){
     push    r10
     push    r12
     push    r13
-    movzx   r10d, word [r14]        ; Jahr
-    movzx   ebx, word [r14+2]       ; Monat
-    movzx   r9d, word [r14+4]       ; Tag
+    movzx   r10d, word [r14]        ; year
+    movzx   ebx, word [r14+2]       ; month
+    movzx   r9d, word [r14+4]       ; day
     cmp     ebx, 2
     ja      .Time_FromDate_late
     dec     r10
@@ -237,7 +237,7 @@ public asm methode FromDate(_, keep base){
     div     rcx
     imul    rax, rax, 146097
     mov     r13, rax
-    mov     r10, rdx                ; Jahr im Zyklus
+    mov     r10, rdx                ; year in the cycle
     imul    rax, r12, 153
     add     rax, 2
     xor     edx, edx
@@ -274,7 +274,7 @@ public asm methode FromDate(_, keep base){
     ret
 }
 
-// IsLeap: Carry = $work (Jahr) ist ein Schaltjahr.
+// IsLeap: Carry = $work (year) is a leap year.
 prepare $work@Year
 public asm methode IsLeap(_, keep work){
     test    bl, 3
@@ -299,7 +299,7 @@ public asm methode IsLeap(_, keep work){
     ret
 }
 
-// DaysInMonth: in: $work = Jahr, $index = Monat 1..12. out: _ = Anzahl Tage (0 bei ungueltigem Monat).
+// DaysInMonth: in: $work = year, $index = month 1..12. out: _ = number of days (0 for an invalid month).
 prepare $work@Year, $index@Month
 public asm methode DaysInMonth(_, keep work, keep index){
     lea     rcx, [r13-1]
@@ -335,7 +335,7 @@ public asm methode DaysInMonth(_, keep work, keep index){
     db 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
 }
 
-// DayName: in: $work = Wochentag 0 (Montag) .. 6. out: _ = Zeiger auf den Namen (0-terminiert, "?" bei ungueltig).
+// DayName: in: $work = weekday 0 (Monday) .. 6. out: _ = pointer to the name (0-terminated, "?" if invalid). The names are German (Montag, Dienstag, ...).
 prepare $work@Day
 public asm methode DayName(_, keep work){
     mov     rax, rbx
@@ -359,7 +359,7 @@ public asm methode DayName(_, keep work){
     db "?", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 }
 
-// DayNameShort: wie DayName, zweistellig (Mo, Di, ...).
+// DayNameShort: like DayName, two letters (German: Mo, Di, ...).
 prepare $work@Day
 public asm methode DayNameShort(_, keep work){
     mov     rax, rbx
@@ -383,7 +383,7 @@ public asm methode DayNameShort(_, keep work){
     db "?", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 }
 
-// MonthName: in: $work = Monat 1..12. out: _ = Zeiger auf den Namen ("?" bei ungueltig).
+// MonthName: in: $work = month 1..12. out: _ = pointer to the name ("?" if invalid). The names are German (Januar, Februar, ...).
 prepare $work@Month
 public asm methode MonthName(_, keep work){
     mov     rax, rbx
@@ -412,7 +412,7 @@ public asm methode MonthName(_, keep work){
     db "Dezember", 0, 0, 0, 0, 0, 0, 0, 0
 }
 
-// MonthNameShort: wie MonthName, dreistellig (Jan, Feb, Mär, ...).
+// MonthNameShort: like MonthName, three letters (German: Jan, Feb, Mär, ...).
 prepare $work@Month
 public asm methode MonthNameShort(_, keep work){
     mov     rax, rbx
@@ -441,8 +441,8 @@ public asm methode MonthNameShort(_, keep work){
     db "Dez", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 }
 
-// Format: schreibt ein Datum als Text. in: $pBase = Zielpuffer (mind. 20 Byte), $pTemp = int16-Feld[8], $work = Time.Fmt.xxx.
-// out: _ = Laenge ohne die abschliessende 0. Bei ungueltigem Format: leerer Text.
+// Format: writes a date as text. in: $pBase = target buffer (at least 20 bytes), $pTemp = int16 array[8], $work = Time.Fmt.xxx.
+// out: _ = length without the terminating 0. With an invalid format: empty text.
 prepare $base@Buffer, $temp@Fields, $work@Format
 public asm methode Format(_, keep base, keep temp, keep work, admin){
     mov     rdi, r14
@@ -493,7 +493,7 @@ public asm methode Format(_, keep base, keep temp, keep work, admin){
     sub     rax, r14
     ret
 
-.Time_Format_put2:                      ; eax (0..99) als zwei Ziffern
+.Time_Format_put2:                      ; eax (0..99) as two digits
     xor     edx, edx
     mov     ecx, 10
     div     ecx
@@ -503,7 +503,7 @@ public asm methode Format(_, keep base, keep temp, keep work, admin){
     mov     [rdi+1], dl
     add     rdi, 2
     ret
-.Time_Format_put4:                      ; eax (0..9999) als vier Ziffern
+.Time_Format_put4:                      ; eax (0..9999) as four digits
     xor     edx, edx
     mov     ecx, 100
     div     ecx
@@ -546,8 +546,8 @@ public asm methode Format(_, keep base, keep temp, keep work, admin){
     jmp     .Time_Format_put2
 }
 
-// FormatDuration: Dauer als H:MM:SS (Stunden ohne Obergrenze). in: $pBase = Zielpuffer (mind. 28 Byte), $value = Sekunden.
-// out: _ = Laenge ohne die abschliessende 0.
+// FormatDuration: duration as H:MM:SS (hours without an upper limit). in: $pBase = target buffer (at least 28 bytes), $value = seconds.
+// out: _ = length without the terminating 0.
 prepare $base@Buffer, $value@Seconds
 public asm methode FormatDuration(_, keep base, keep value, item, admin){
     mov     rdi, r14
@@ -555,8 +555,8 @@ public asm methode FormatDuration(_, keep base, keep value, item, admin){
     xor     edx, edx
     mov     ecx, 3600
     div     rcx
-    mov     rsi, rdx                ; Rest in Sekunden
-    mov     r11, rdi                ; Anfang der Stundenziffern
+    mov     rsi, rdx                ; remainder in seconds
+    mov     r11, rdi                ; start of the hour digits
     mov     ecx, 10
 .Time_FormatDuration_digit:
     xor     edx, edx

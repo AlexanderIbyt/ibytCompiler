@@ -1,35 +1,35 @@
 # Math
 
-**Ganzzahl-, Bit- und Float-Mathematik**
+**Integer, bit and float math**
 
-## Einbinden
+## Include
 
 ```
 import <Math.ibyt>
 ```
 
-Aufruf: `call Math.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Math.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Übergabe (Register-Vertrag):
-  Ganzzahl : Eingabe $work (rbx), $value (r8), $unit (r9)   Ergebnis _ (rax)
-  Float64  : Eingabe xmm0, xmm1 (bei Clamp/Lerp auch xmm2)  Ergebnis xmm0
-  Alle Methoden verändern nur ihre Ergebnis- und Hilfsregister (rcx, rdx, rsi, rdi, r11, xmm0, xmm1).
-  $work, $value, $unit, $base, $temp, $counter, $index, $slot bleiben erhalten.
-  Ganzzahlen sind vorzeichenbehaftet (int64), außer wo "unsigned" steht.
+Passing (register contract):
+  Integer  : input $work (rbx), $value (r8), $unit (r9)   result _ (rax)
+  Float64  : input xmm0, xmm1 (also xmm2 for Clamp/Lerp)  result xmm0
+  All methods change only their result and helper registers (rcx, rdx, rsi, rdi, r11, xmm0, xmm1).
+  $work, $value, $unit, $base, $temp, $counter, $index, $slot are preserved.
+  Integers are signed (int64), except where "unsigned" is written.
 Namen:
-  Ganzzahl: Abs Min Max Clamp Sign Pow Gcd SqrtInt Log2Int BitCount HighBit LowBit ShiftL ShiftR ShiftSar RotL RotR
-  Konstanten: Pi Tau Euler (Ergebnis xmm0)
+  Integer: Abs Min Max Clamp Sign Pow Gcd SqrtInt Log2Int BitCount HighBit LowBit ShiftL ShiftR ShiftSar RotL RotR
+  Constants: Pi Tau Euler (result xmm0)
   Float64 : Sqrt Floor Ceil Trunc Round RoundEven AbsFl MinFl MaxFl ClampFl SignFl Lerp ToInt ToFloat
             Sin Cos Tan Atan Atan2 Exp Exp2 Log Log2 Log10 PowFl
-  Float32 folgt später (Endung 32)
+  Float32 follows later (suffix 32)
 ```
 
-## Beispiel
+## Example
 
-Betrag und Maximum (getestet, Ergebnis 7 und 30):
+Absolute value and maximum (tested, result 7 and 30):
 
 ```
 import <Basic.ibyt>
@@ -53,37 +53,37 @@ Start{
 }
 ```
 
-Ganzzahl-Methoden bekommen ihre Werte in `$work`, `$value`, `$unit` und liefern das Ergebnis in `_`. Float64-Methoden nutzen `xmm0`, `xmm1` (bei `Clamp`/`Lerp` auch `xmm2`) und liefern das Ergebnis in `xmm0`.
+Integer methods get their values in `$work`, `$value`, `$unit` and return the result in `_`. Float64 methods use `xmm0`, `xmm1` (with `Clamp`/`Lerp` also `xmm2`) and return the result in `xmm0`.
 
-## Methoden
+## Methods
 
 ### `Math.Pi(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Konstanten als Methoden, Ergebnis in xmm0 (eine Zuweisung Float-Variable: Float-Variable gibt es noch nicht)
+Constants as methods, result in xmm0 (assigning to a float variable: there are no float variables yet)
 ```
 
 ### `Math.Tau(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Tau: 2 * Pi als Float64 in xmm0.
+Tau: 2 * Pi as Float64 in xmm0.
 ```
 
 ### `Math.Euler(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Euler: die Eulersche Zahl e als Float64 in xmm0.
+Euler: Euler's number e as Float64 in xmm0.
 ```
 
 ### `Math.Abs(_, work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
 Abs: |work|
@@ -91,151 +91,151 @@ Abs: |work|
 
 ### `Math.Min(_, work, value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Min: kleinerer von work und value (signed)
+Min: the smaller of work and value (signed)
 ```
 
 ### `Math.Max(_, work, value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Max: größerer von work und value (signed)
+Max: the larger of work and value (signed)
 ```
 
 ### `Math.Clamp(_, work, value, unit)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Clamp: work begrenzt auf value (Minimum) bis unit (Maximum), signed
+Clamp: work limited to value (minimum) up to unit (maximum), signed
 ```
 
 ### `Math.Sign(_, work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Sign: -1, 0 oder 1
+Sign: -1, 0 or 1
 ```
 
 ### `Math.Pow(_, work, value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Pow: work hoch value (value >= 0), Quadrieren und Multiplizieren
+Pow: work to the power of value (value >= 0), square and multiply
 ```
 
 ### `Math.Gcd(_, work, value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Gcd: größter gemeinsamer Teiler von work und value (unsigned)
+Gcd: greatest common divisor of work and value (unsigned)
 ```
 
 ### `Math.SqrtInt(_, work, item)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-SqrtInt: abgerundete Quadratwurzel von work (unsigned)
+SqrtInt: rounded-down square root of work (unsigned)
 ```
 
 ### `Math.Log2Int(_, work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Log2Int: abgerundeter Zweierlogarithmus von work (unsigned), 0 bei work = 0
+Log2Int: rounded-down base-2 logarithm of work (unsigned), 0 for work = 0
 ```
 
 ### `Math.BitCount(_, work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-BitCount: Anzahl gesetzter Bits von work
+BitCount: number of set bits of work
 ```
 
 ### `Math.HighBit(_, work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-HighBit: Nummer des höchsten gesetzten Bits (0..63), 64 wenn work = 0
+HighBit: number of the highest set bit (0..63), 64 if work = 0
 ```
 
 ### `Math.LowBit(_, work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-LowBit: Nummer des niedrigsten gesetzten Bits (0..63), 64 wenn work = 0
+LowBit: number of the lowest set bit (0..63), 64 if work = 0
 ```
 
 ### `Math.ShiftL(_, work, value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Schieben und Drehen um eine variable Anzahl (value), die Sprache selbst kennt nur feste Zahlen
+Shifting and rotating by a variable amount (value); the language itself knows only fixed numbers
 ```
 
 ### `Math.ShiftR(_, work, value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-ShiftR: $work logisch nach rechts um $value Bit geschoben (ohne Vorzeichen, links werden Nullen eingefüllt). Ergebnis _.
+ShiftR: $work shifted logically right by $value bits (unsigned, zeros are filled in on the left). Result _.
 ```
 
 ### `Math.ShiftSar(_, work, value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-ShiftSar: arithmetisch nach rechts (Vorzeichen bleibt)
+ShiftSar: arithmetically right (the sign stays)
 ```
 
 ### `Math.RotL(_, work, value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-RotL: $work um $value Bit nach links rotiert (herausgeschobene Bits kommen rechts wieder hinein). Ergebnis _.
+RotL: $work rotated left by $value bits (bits shifted out come back in on the right). Result _.
 ```
 
 ### `Math.RotR(_, work, value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-RotR: $work um $value Bit nach rechts rotiert. Ergebnis _.
+RotR: $work rotated right by $value bits. Result _.
 ```
 
 ### `Math.Sqrt(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Sqrt: Quadratwurzel von xmm0 (Float64). Ergebnis xmm0.
+Sqrt: square root of xmm0 (Float64). Result xmm0.
 ```
 
 ### `Math.Floor(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Floor: abrunden (Richtung minus unendlich)
+Floor: round down (towards minus infinity)
 ```
 
 ### `Math.Ceil(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
 Ceil: aufrunden
@@ -243,177 +243,177 @@ Ceil: aufrunden
 
 ### `Math.Trunc(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Trunc: Nachkommastellen abschneiden (Richtung 0)
+Trunc: cut off decimal places (towards 0)
 ```
 
 ### `Math.RoundEven(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-RoundEven: zur nächsten geraden Zahl bei .5 (IEEE-Standard)
+RoundEven: to the nearest even number at .5 (IEEE standard)
 ```
 
 ### `Math.Round(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Round: kaufmännisch, .5 wird von 0 weg gerundet
+Round: commercial, .5 is rounded away from 0
 ```
 
 ### `Math.AbsFl(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-AbsFl: Betrag von xmm0 (Float64). Ergebnis xmm0.
+AbsFl: absolute value of xmm0 (Float64). Result xmm0.
 ```
 
 ### `Math.MinFl(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-MinFl: das kleinere von xmm0 und xmm1 (Float64). Ergebnis xmm0.
+MinFl: the smaller of xmm0 and xmm1 (Float64). Result xmm0.
 ```
 
 ### `Math.MaxFl(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-MaxFl: das größere von xmm0 und xmm1 (Float64). Ergebnis xmm0.
+MaxFl: the larger of xmm0 and xmm1 (Float64). Result xmm0.
 ```
 
 ### `Math.ClampFl(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-ClampFl: xmm0 begrenzt auf xmm1 (Minimum) bis xmm2 (Maximum)
+ClampFl: xmm0 limited to xmm1 (minimum) up to xmm2 (maximum)
 ```
 
 ### `Math.SignFl(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-SignFl: -1.0, 0.0 oder 1.0
+SignFl: -1.0, 0.0 or 1.0
 ```
 
 ### `Math.Lerp(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Lerp: a + (b - a) * t   mit a = xmm0, b = xmm1, t = xmm2   (xmm1 wird verändert)
+Lerp: a + (b - a) * t   with a = xmm0, b = xmm1, t = xmm2   (xmm1 is changed)
 ```
 
 ### `Math.ToInt(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-ToInt: xmm0 nach _ (Nachkommastellen abgeschnitten)
+ToInt: xmm0 to _ (decimal places cut off)
 ```
 
 ### `Math.ToFloat(work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-ToFloat: work nach xmm0
+ToFloat: work to xmm0
 ```
 
 ### `Math.Sin(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Sin: Sinus von xmm0 (Bogenmaß, Float64, x87). Ergebnis xmm0.
+Sin: sine of xmm0 (radians, Float64, x87). Result xmm0.
 ```
 
 ### `Math.Cos(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Cos: Kosinus von xmm0 (Bogenmaß, Float64, x87). Ergebnis xmm0.
+Cos: cosine of xmm0 (radians, Float64, x87). Result xmm0.
 ```
 
 ### `Math.Tan(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Tan: Tangens von xmm0 (Bogenmaß, Float64, x87). Ergebnis xmm0.
+Tan: tangent of xmm0 (radians, Float64, x87). Result xmm0.
 ```
 
 ### `Math.Atan(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Atan: Arkustangens von xmm0 (Float64, x87). Ergebnis xmm0 im Bogenmaß.
+Atan: arctangent of xmm0 (Float64, x87). Result xmm0 in radians.
 ```
 
 ### `Math.Atan2(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Atan2: Winkel von (x = xmm1, y = xmm0), Ergebnis -PI .. PI
+Atan2: angle of (x = xmm1, y = xmm0), result -PI .. PI
 ```
 
 ### `Math.Exp2(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Exp2: 2 hoch xmm0
+Exp2: 2 to the power of xmm0
 ```
 
 ### `Math.Exp(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Exp: e hoch xmm0
+Exp: e to the power of xmm0
 ```
 
 ### `Math.Log(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Log: natürlicher Logarithmus
+Log: natural logarithm
 ```
 
 ### `Math.Log2(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Log2: Logarithmus zur Basis 2 von xmm0 (Float64, x87). Ergebnis xmm0.
+Log2: base-2 logarithm of xmm0 (Float64, x87). Result xmm0.
 ```
 
 ### `Math.Log10(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Log10: Logarithmus zur Basis 10 von xmm0 (Float64, x87). Ergebnis xmm0.
+Log10: base-10 logarithm of xmm0 (Float64, x87). Result xmm0.
 ```
 
 ### `Math.PowFl(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-PowFl: xmm0 hoch xmm1 (xmm0 muss > 0 sein)
+PowFl: xmm0 to the power of xmm1 (xmm0 must be > 0)
 ```
 

@@ -1,0 +1,667 @@
+// Efi - text output, keyboard and screen helpers for programs that run as UEFI applications (ibyt_efi).
+// The start stub that the compiler puts in front of the program leaves two numbers for this library:
+//   0x3FFF000 = image handle, 0x3FFF008 = pointer to the UEFI system table.
+// All firmware calls use the Microsoft x64 calling convention. Every method here keeps the registers
+// it does not list (the methods save r8, r9, r10 and rbx themselves and align the stack to 16 bytes).
+// Usage:  import <Efi.ibyt>   and   call Efi.Print(keep base, item, admin)
+
+needs ibyt_bare
+
+private define HANDLE_AT: 0x3FFF000
+private define SYSTAB_AT: 0x3FFF008
+
+// The screen values that Gop finds (the same order as Vbe.Adopt expects them).
+// Boot: state of the handover (see Boot below). MapSize, Key, DescSize, DescVer = answer of GetMemoryMap, Rsdp = ACPI root pointer, RetAddr = return address, ImageEnd = end of the program, Smbios = SMBIOS entry point.
+private int64 EfiBootVar{ MapSize: 0, Key: 0, DescSize: 0, DescVer: 0, Rsdp: 0, RetAddr: 0, ImageEnd: 0, Smbios: 0 }
+private byte EfiMap[65536]
+private byte EfiStack[16384]
+private byte EfiGdtr[16]
+
+public int64 EfiGop{ Fb: 0, Pitch: 0, Width: 0, Height: 0, Bpp: 32, Red: 16, Green: 8, Blue: 0 }
+
+// Init: switches the firmware watchdog off (otherwise the PC restarts after 5 minutes). Call it once at the start.
+public asm methode Init(keep base, item, admin){
+    mov  qword [0x3FFF010], 0       ; flag "boot services gone" (the page is not cleared by the firmware)
+    push rbx
+    push r8
+    push r9
+    push r10
+    mov  rbx, rsp
+    and  rsp, -16
+    sub  rsp, 0x20
+    mov  rax, [0x3FFF008]
+    mov  rax, [rax + 0x60]          ; BootServices
+    mov  rax, [rax + 0x100]         ; SetWatchdogTimer
+    xor  ecx, ecx                   ; timeout 0 = off
+    xor  edx, edx
+    xor  r8d, r8d
+    xor  r9d, r9d
+    call rax
+    mov  rsp, rbx
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbx
+    ret
+}
+
+// Print: r14 = address of a text (ASCII, ends with a zero byte). Writes it to the screen via ConOut.
+// A line break (10) becomes CR + LF. r14 is kept.
+prepare $base@Text
+public asm methode Print(keep base, item, admin){
+    push rbx
+    push r8
+    push r9
+    push r10
+    mov  rbx, rsp
+    and  rsp, -16
+    sub  rsp, 0x120                 ; shadow space (0x20) + 256 bytes for the text in UTF-16
+    mov  rsi, r14
+.Efi_Print_start:
+    lea  rdi, [rsp + 0x20]
+.Efi_Print_next:
+    movzx eax, byte [rsi]
+    test eax, eax
+    jz   .Efi_Print_flush
+    inc  rsi
+    cmp  al, 10
+    jne  .Efi_Print_put
+    mov  word [rdi], 13
+    add  rdi, 2
+.Efi_Print_put:
+    mov  [rdi], ax
+    add  rdi, 2
+    lea  rax, [rsp + 0x20 + 240]
+    cmp  rdi, rax
+    jb   .Efi_Print_next
+.Efi_Print_flush:
+    mov  word [rdi], 0
+    mov  rcx, [0x3FFF008]
+    mov  rcx, [rcx + 0x40]          ; ConOut
+    lea  rdx, [rsp + 0x20]
+    mov  rax, [rcx + 8]             ; OutputString
+    call rax
+    cmp  byte [rsi], 0
+    jne  .Efi_Print_start
+    mov  rsp, rbx
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbx
+    ret
+}
+
+// OutLine: like Print, then a line break.
+prepare $base@Text
+public methode OutLine(base, item, admin){
+    prepare $base call Efi.Print(keep base, item, admin)
+    prepare $pBase: "\n" call Efi.Print(keep base, item, admin)
+}
+
+// ── Screen: graphics output protocol (GOP) ─────────────────────────────────────────────────────────────────────
+// Gop takes over the screen mode that the firmware has switched on (frame buffer, size, pixel format) and hands it to Vbe.Adopt.
+// Afterwards Gfx.Init and everything built on it (ConsoleGfx, games) draw as under BIOS. The mode is the one the firmware chose.
+// Usage:  call Efi.Gop(base, item, admin)   → Carry = 1: ready (then call Gfx.Init), Carry = 0: no 32-bit mode (or no GOP).
+//         Gfx.Init(keep base, keep counter) needs no room for page tables here: the firmware has mapped the frame buffer.
+// The font: UEFI has no BIOS font ROM, so the library brings its own 8x16 font with it (characters 32 to 126, the rest is empty).
+
+// FontTable: → $counter (r12) = address of the font (256 characters * 16 bytes, one byte per row, bit 7 = left pixel).
+public asm methode FontTable(focus counter){
+    lea  r12, [rel .Efi_FontTable_data]
+    ret
+.Efi_FontTable_data:
+    times 512 db 0                      ; characters 0 to 31: empty
+    db 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0   ; character 32
+    db 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 0, 24, 24, 0, 0, 0   ; character 33
+    db 0, 0, 0, 52, 52, 52, 52, 0, 0, 0, 0, 0, 0, 0, 0, 0   ; character 34
+    db 0, 0, 0, 18, 18, 20, 119, 52, 36, 231, 44, 40, 40, 0, 0, 0   ; character 35
+    db 0, 0, 8, 62, 106, 72, 104, 56, 14, 11, 11, 106, 62, 8, 0, 0   ; character 36
+    db 0, 0, 0, 113, 210, 146, 212, 112, 6, 41, 41, 73, 198, 0, 0, 0   ; character 37
+    db 0, 0, 0, 56, 100, 64, 96, 51, 114, 202, 196, 70, 123, 0, 0, 0   ; character 38
+    db 0, 0, 0, 8, 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0   ; character 39
+    db 0, 0, 4, 12, 8, 16, 16, 16, 16, 16, 16, 16, 8, 12, 4, 0   ; character 40
+    db 0, 0, 32, 16, 24, 8, 8, 8, 12, 8, 8, 8, 24, 16, 32, 0   ; character 41
+    db 0, 0, 0, 0, 0, 8, 8, 75, 62, 24, 52, 32, 0, 0, 0, 0   ; character 42
+    db 0, 0, 0, 0, 0, 8, 8, 8, 127, 8, 8, 8, 0, 0, 0, 0   ; character 43
+    db 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 24, 16, 16, 0   ; character 44
+    db 0, 0, 0, 0, 0, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 0   ; character 45
+    db 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 24, 0, 0, 0   ; character 46
+    db 0, 0, 2, 6, 4, 4, 12, 8, 8, 16, 16, 16, 32, 32, 96, 0   ; character 47
+    db 0, 0, 0, 60, 102, 66, 67, 91, 91, 67, 66, 102, 60, 0, 0, 0   ; character 48
+    db 0, 0, 0, 24, 40, 104, 8, 8, 8, 8, 8, 8, 127, 0, 0, 0   ; character 49
+    db 0, 0, 0, 60, 102, 66, 2, 6, 4, 24, 48, 96, 127, 0, 0, 0   ; character 50
+    db 0, 0, 0, 60, 102, 2, 6, 28, 6, 2, 2, 70, 60, 0, 0, 0   ; character 51
+    db 0, 0, 0, 12, 12, 20, 52, 36, 100, 68, 255, 4, 4, 0, 0, 0   ; character 52
+    db 0, 0, 0, 62, 32, 96, 96, 124, 102, 2, 2, 102, 60, 0, 0, 0   ; character 53
+    db 0, 0, 0, 8, 16, 32, 96, 124, 98, 66, 66, 98, 60, 0, 0, 0   ; character 54
+    db 0, 0, 0, 127, 66, 66, 4, 4, 12, 8, 24, 16, 16, 0, 0, 0   ; character 55
+    db 0, 0, 0, 60, 98, 66, 98, 60, 98, 67, 67, 98, 60, 0, 0, 0   ; character 56
+    db 0, 0, 0, 60, 98, 66, 67, 99, 62, 2, 4, 12, 24, 0, 0, 0   ; character 57
+    db 0, 0, 0, 0, 0, 24, 24, 0, 0, 0, 0, 24, 24, 0, 0, 0   ; character 58
+    db 0, 0, 0, 0, 0, 24, 24, 0, 0, 0, 0, 24, 24, 16, 16, 0   ; character 59
+    db 0, 0, 0, 0, 0, 2, 14, 24, 96, 96, 24, 14, 2, 0, 0, 0   ; character 60
+    db 0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 127, 0, 0, 0, 0, 0   ; character 61
+    db 0, 0, 0, 0, 0, 64, 48, 28, 6, 6, 28, 48, 64, 0, 0, 0   ; character 62
+    db 0, 0, 0, 60, 102, 2, 2, 12, 24, 24, 0, 24, 24, 0, 0, 0   ; character 63
+    db 0, 0, 0, 60, 38, 66, 78, 82, 82, 82, 82, 78, 64, 32, 28, 0   ; character 64
+    db 0, 0, 0, 24, 24, 20, 52, 36, 38, 126, 66, 67, 65, 0, 0, 0   ; character 65
+    db 0, 0, 0, 124, 66, 66, 66, 124, 66, 67, 67, 66, 124, 0, 0, 0   ; character 66
+    db 0, 0, 0, 28, 34, 96, 64, 64, 64, 64, 96, 34, 28, 0, 0, 0   ; character 67
+    db 0, 0, 0, 124, 102, 98, 99, 99, 99, 99, 98, 102, 124, 0, 0, 0   ; character 68
+    db 0, 0, 0, 126, 96, 96, 96, 126, 96, 96, 96, 96, 126, 0, 0, 0   ; character 69
+    db 0, 0, 0, 126, 96, 96, 96, 126, 96, 96, 96, 96, 96, 0, 0, 0   ; character 70
+    db 0, 0, 0, 60, 102, 64, 64, 64, 78, 66, 66, 102, 58, 0, 0, 0   ; character 71
+    db 0, 0, 0, 66, 66, 66, 66, 126, 66, 66, 66, 66, 66, 0, 0, 0   ; character 72
+    db 0, 0, 0, 126, 8, 8, 8, 8, 8, 8, 8, 8, 126, 0, 0, 0   ; character 73
+    db 0, 0, 0, 62, 6, 6, 6, 6, 6, 6, 6, 100, 60, 0, 0, 0   ; character 74
+    db 0, 0, 0, 67, 70, 76, 72, 120, 120, 100, 70, 66, 67, 0, 0, 0   ; character 75
+    db 0, 0, 0, 32, 32, 32, 32, 32, 32, 32, 32, 32, 63, 0, 0, 0   ; character 76
+    db 0, 0, 0, 99, 103, 103, 87, 91, 75, 67, 67, 67, 67, 0, 0, 0   ; character 77
+    db 0, 0, 0, 98, 98, 114, 82, 90, 74, 74, 70, 70, 70, 0, 0, 0   ; character 78
+    db 0, 0, 0, 60, 102, 66, 67, 67, 67, 67, 66, 102, 60, 0, 0, 0   ; character 79
+    db 0, 0, 0, 126, 98, 99, 99, 98, 126, 96, 96, 96, 96, 0, 0, 0   ; character 80
+    db 0, 0, 0, 60, 102, 66, 67, 67, 67, 67, 66, 102, 60, 8, 14, 0   ; character 81
+    db 0, 0, 0, 126, 98, 99, 99, 98, 124, 108, 100, 102, 98, 0, 0, 0   ; character 82
+    db 0, 0, 0, 60, 98, 64, 96, 56, 14, 3, 3, 98, 60, 0, 0, 0   ; character 83
+    db 0, 0, 0, 255, 8, 8, 8, 8, 8, 8, 8, 8, 8, 0, 0, 0   ; character 84
+    db 0, 0, 0, 66, 66, 66, 66, 66, 66, 66, 66, 102, 60, 0, 0, 0   ; character 85
+    db 0, 0, 0, 67, 67, 98, 98, 38, 36, 52, 20, 24, 24, 0, 0, 0   ; character 86
+    db 0, 0, 0, 193, 65, 65, 89, 89, 91, 86, 118, 102, 102, 0, 0, 0   ; character 87
+    db 0, 0, 0, 67, 98, 36, 28, 24, 24, 52, 38, 98, 67, 0, 0, 0   ; character 88
+    db 0, 0, 0, 193, 66, 38, 36, 28, 24, 8, 8, 8, 8, 0, 0, 0   ; character 89
+    db 0, 0, 0, 127, 2, 6, 12, 8, 16, 48, 32, 64, 127, 0, 0, 0   ; character 90
+    db 0, 0, 30, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 30, 0   ; character 91
+    db 0, 0, 96, 32, 32, 16, 16, 16, 8, 8, 12, 4, 4, 6, 2, 0   ; character 92
+    db 0, 0, 120, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 120, 0   ; character 93
+    db 0, 0, 0, 24, 28, 36, 34, 66, 64, 0, 0, 0, 0, 0, 0, 0   ; character 94
+    db 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 127, 0   ; character 95
+    db 0, 0, 16, 16, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0   ; character 96
+    db 0, 0, 0, 0, 0, 0, 60, 102, 6, 62, 66, 66, 59, 0, 0, 0   ; character 97
+    db 0, 0, 0, 96, 96, 96, 124, 98, 99, 99, 99, 98, 124, 0, 0, 0   ; character 98
+    db 0, 0, 0, 0, 0, 0, 28, 34, 96, 64, 96, 34, 28, 0, 0, 0   ; character 99
+    db 0, 0, 0, 2, 2, 2, 58, 102, 66, 66, 66, 102, 58, 0, 0, 0   ; character 100
+    db 0, 0, 0, 0, 0, 0, 60, 102, 66, 127, 64, 98, 60, 0, 0, 0   ; character 101
+    db 0, 0, 0, 15, 8, 8, 127, 8, 8, 8, 8, 8, 126, 0, 0, 0   ; character 102
+    db 0, 0, 0, 0, 0, 3, 60, 38, 98, 38, 60, 32, 62, 67, 67, 62   ; character 103
+    db 0, 0, 0, 96, 96, 96, 124, 102, 98, 98, 98, 98, 98, 0, 0, 0   ; character 104
+    db 0, 0, 0, 8, 8, 0, 120, 8, 8, 8, 8, 8, 127, 0, 0, 0   ; character 105
+    db 0, 0, 0, 4, 4, 0, 124, 4, 4, 4, 4, 4, 4, 4, 4, 124   ; character 106
+    db 0, 0, 0, 96, 96, 96, 98, 100, 120, 120, 100, 102, 99, 0, 0, 0   ; character 107
+    db 0, 0, 0, 120, 8, 8, 8, 8, 8, 8, 8, 8, 126, 0, 0, 0   ; character 108
+    db 0, 0, 0, 0, 0, 0, 118, 91, 73, 73, 73, 73, 73, 0, 0, 0   ; character 109
+    db 0, 0, 0, 0, 0, 0, 124, 102, 98, 98, 98, 98, 98, 0, 0, 0   ; character 110
+    db 0, 0, 0, 0, 0, 0, 60, 98, 66, 66, 66, 98, 60, 0, 0, 0   ; character 111
+    db 0, 0, 0, 0, 0, 0, 124, 98, 99, 99, 99, 98, 124, 96, 96, 96   ; character 112
+    db 0, 0, 0, 0, 0, 0, 58, 102, 66, 66, 66, 102, 58, 2, 2, 2   ; character 113
+    db 0, 0, 0, 0, 0, 0, 119, 24, 16, 16, 16, 16, 126, 0, 0, 0   ; character 114
+    db 0, 0, 0, 0, 0, 0, 60, 98, 96, 62, 2, 98, 60, 0, 0, 0   ; character 115
+    db 0, 0, 0, 16, 16, 16, 254, 16, 16, 16, 16, 16, 30, 0, 0, 0   ; character 116
+    db 0, 0, 0, 0, 0, 0, 66, 66, 66, 66, 98, 102, 62, 0, 0, 0   ; character 117
+    db 0, 0, 0, 0, 0, 0, 66, 98, 38, 36, 52, 28, 24, 0, 0, 0   ; character 118
+    db 0, 0, 0, 0, 0, 0, 217, 89, 89, 86, 86, 102, 102, 0, 0, 0   ; character 119
+    db 0, 0, 0, 0, 0, 0, 98, 36, 28, 24, 28, 36, 98, 0, 0, 0   ; character 120
+    db 0, 0, 0, 0, 0, 0, 67, 98, 38, 36, 20, 24, 24, 24, 16, 112   ; character 121
+    db 0, 0, 0, 0, 0, 0, 126, 6, 12, 24, 48, 96, 126, 0, 0, 0   ; character 122
+    db 0, 0, 30, 16, 16, 8, 8, 8, 120, 8, 8, 8, 16, 16, 30, 0   ; character 123
+    db 0, 0, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 0   ; character 124
+    db 0, 0, 120, 8, 8, 8, 16, 16, 14, 16, 16, 8, 8, 8, 120, 0   ; character 125
+    db 0, 0, 0, 0, 0, 0, 0, 49, 90, 78, 0, 0, 0, 0, 0, 0   ; character 126
+    times 2176 db 0                     ; characters 127 to 255: empty
+}
+
+public asm methode Gop(base, item, admin){
+    push rbx
+    push r8
+    push r9
+    push r10
+    push r12
+    mov  rbx, rsp
+    and  rsp, -16
+    sub  rsp, 0x30
+    mov  rax, [0x3FFF008]
+    mov  rax, [rax + 0x60]          ; BootServices
+    mov  rax, [rax + 0x140]         ; LocateProtocol(guid, 0, &interface)
+    lea  rcx, [rel .Efi_Gop_guid]
+    xor  edx, edx
+    lea  r8, [rsp + 0x20]
+    call rax
+    test rax, rax
+    jnz  .Efi_Gop_fail
+    mov  rsi, [rsp + 0x20]          ; the protocol
+    mov  rdi, [rsi + 0x18]          ; Mode
+    mov  rdx, [rdi + 8]             ; Mode->Info
+    mov  eax, [rdx + 12]            ; pixel format: 0 = red first (RGB), 1 = blue first (BGR)
+    cmp  eax, 1
+    ja   .Efi_Gop_fail
+    mov  rcx, [rdi + 0x18]          ; FrameBufferBase
+    mov  [Efi_EfiGop + 0], rcx
+    mov  ecx, [rdx + 0x20]          ; pixels per scan line
+    shl  rcx, 2
+    mov  [Efi_EfiGop + 8], rcx
+    mov  ecx, [rdx + 4]
+    mov  [Efi_EfiGop + 16], rcx
+    mov  ecx, [rdx + 8]
+    mov  [Efi_EfiGop + 24], rcx
+    mov  qword [Efi_EfiGop + 32], 32
+    mov  qword [Efi_EfiGop + 48], 8
+    test eax, eax
+    jnz  .Efi_Gop_bgr
+    mov  qword [Efi_EfiGop + 40], 0
+    mov  qword [Efi_EfiGop + 56], 16
+    jmp  .Efi_Gop_take
+.Efi_Gop_bgr:
+    mov  qword [Efi_EfiGop + 40], 16
+    mov  qword [Efi_EfiGop + 56], 0
+.Efi_Gop_take:
+    mov  r14, Efi_EfiGop
+    call Vbe_Adopt
+    call Efi_FontTable
+    mov  [Vbe_vbePri64 + 72], r12
+    mov  rsp, rbx
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbx
+    stc
+    ret
+.Efi_Gop_fail:
+    mov  rsp, rbx
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbx
+    clc
+    ret
+.Efi_Gop_guid:
+    db 0xDE, 0xA9, 0x42, 0x90, 0xDC, 0x23, 0x38, 0x4A, 0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A
+}
+
+// ── Keyboard: simple text input of the firmware ────────────────────────────────────────────────────────────────
+// Key: asks for a pressed key without waiting. Carry = 1: $counter (r12) = the character (Unicode, ASCII for the usual keys; 13 = Enter,
+// 8 = Backspace), $value (r8) = scan code (0 for normal keys; 1 up, 2 down, 3 right, 4 left, 0x17 = Esc ...). Carry = 0: no key.
+public asm methode Key(focus value, focus counter, item, admin){
+    push rbx
+    push r9
+    push r10
+    mov  rbx, rsp
+    and  rsp, -16
+    sub  rsp, 0x30
+    mov  rcx, [0x3FFF008]
+    mov  rcx, [rcx + 0x30]          ; ConIn
+    lea  rdx, [rsp + 0x20]          ; EFI_INPUT_KEY: scan code (2 bytes), character (2 bytes)
+    mov  rax, [rcx + 8]             ; ReadKeyStroke
+    call rax
+    test rax, rax
+    jnz  .Efi_Key_none
+    movzx r8d, word [rsp + 0x20]
+    movzx r12d, word [rsp + 0x22]
+    mov  rsp, rbx
+    pop  r10
+    pop  r9
+    pop  rbx
+    stc
+    ret
+.Efi_Key_none:
+    mov  rsp, rbx
+    pop  r10
+    pop  r9
+    pop  rbx
+    clc
+    ret
+}
+
+// GetKey: waits for a key. $counter (r12) = the character, $value (r8) = scan code (as Key).
+public asm methode GetKey(focus value, focus counter, item, admin){
+.Efi_GetKey_again:
+    call Efi_Key
+    jc   .Efi_GetKey_got
+    pause
+    jmp  .Efi_GetKey_again
+.Efi_GetKey_got:
+    ret
+}
+
+// ── Handover: leave the firmware, the program owns the computer ───────────────────────────────────────────────────
+// Boot ends the boot services (ExitBootServices). From then on the firmware is gone: Print, Key, GetKey, Gop and every other firmware call
+// must not be used any more, but the program owns the whole machine and the BareMetal drivers (Pci, Usb, Hda, Acpi, Paging, Memmap ...) work as
+// under BIOS. The method prepares what they expect from the boot code of the BIOS version (BootBare.inc):
+//   - the memory map of the firmware as an E820 table at 0x4000 (usable memory, ACPI, reserved; the program itself is reserved),
+//   - own page tables (identity, first GiB; Paging.MapAll extends them) at 0x1000 to 0x3FFF, own GDT and own stack,
+//   - the cells 0x4C10 to 0x4D40 cleared and 0x4C18 = 1 GiB (upper limit of the mapped memory), the BIOS data area 0x400 to 0x4FF cleared,
+//   - the ACPI root pointer from the configuration table of the firmware in the cell 0x4CB8 (Acpi.Find reads it first),
+//   - the SMBIOS entry point from the configuration table in the cell 0x4C30 (Smbios.Find reads it first).
+// Usage:  call Gop (if the program wants graphics, and Gfx.Init after Boot) and everything that needs the firmware BEFORE Boot, then
+//         call Efi.Boot(base, work, temp, value, unit, counter, item, admin)
+//         → Carry = 1: done. Carry = 0: nothing changed (the firmware is still there): the memory map did not fit into 64 KiB, the firmware map
+//         marks the low memory 0x1000 to 0x4FFF as used, or ExitBootServices was refused three times.
+//         All registers are changed. Call Boot from Start (or from a methode of Start): only the first 128 bytes of the caller's stack are kept.
+public asm methode Boot(base, work, temp, value, unit, counter, item, admin){
+    push rbp
+    mov  rbp, rsp
+    and  rsp, -16
+    sub  rsp, 0x40
+    mov  rax, [rbp + 8]
+    mov  [Efi_EfiBootVar + 40], rax                 ; return address
+    mov  rax, _bare_bss_end
+    add  rax, 4095
+    and  rax, -4096
+    mov  [Efi_EfiBootVar + 48], rax                 ; end of the program (page aligned)
+    ; ACPI root pointer from the configuration table (ACPI 2.0 first, then 1.0)
+    xor  r15d, r15d
+    mov  rsi, [0x3FFF008]
+    mov  r13, [rsi + 0x68]                          ; number of entries
+    mov  r14, [rsi + 0x70]                          ; table
+    lea  r12, [rel .Efi_Boot_guid2]
+.Efi_Boot_cfg_pass:
+    mov  rax, [r12]
+    mov  rdx, [r12 + 8]
+    xor  ecx, ecx
+    mov  rdi, r14
+.Efi_Boot_cfg_next:
+    cmp  rcx, r13
+    jae  .Efi_Boot_cfg_end
+    cmp  rax, [rdi]
+    jne  .Efi_Boot_cfg_skip
+    cmp  rdx, [rdi + 8]
+    jne  .Efi_Boot_cfg_skip
+    mov  r15, [rdi + 16]
+    jmp  .Efi_Boot_cfg_found
+.Efi_Boot_cfg_skip:
+    add  rdi, 24
+    inc  rcx
+    jmp  .Efi_Boot_cfg_next
+.Efi_Boot_cfg_end:
+    lea  rax, [rel .Efi_Boot_guid1]
+    cmp  r12, rax
+    je   .Efi_Boot_cfg_found
+    mov  r12, rax
+    jmp  .Efi_Boot_cfg_pass
+.Efi_Boot_cfg_found:
+    mov  [Efi_EfiBootVar + 32], r15
+    ; SMBIOS entry point from the configuration table (SMBIOS 3 first, then 2): into the cell 0x4C30 after the handover
+    xor  r15d, r15d
+    lea  r12, [rel .Efi_Boot_guid_sm3]
+.Efi_Boot_sm_pass:
+    mov  rax, [r12]
+    mov  rdx, [r12 + 8]
+    xor  ecx, ecx
+    mov  rdi, r14
+.Efi_Boot_sm_next:
+    cmp  rcx, r13
+    jae  .Efi_Boot_sm_end
+    cmp  rax, [rdi]
+    jne  .Efi_Boot_sm_skip
+    cmp  rdx, [rdi + 8]
+    jne  .Efi_Boot_sm_skip
+    mov  r15, [rdi + 16]
+    jmp  .Efi_Boot_sm_found
+.Efi_Boot_sm_skip:
+    add  rdi, 24
+    inc  rcx
+    jmp  .Efi_Boot_sm_next
+.Efi_Boot_sm_end:
+    lea  rax, [rel .Efi_Boot_guid_sm]
+    cmp  r12, rax
+    je   .Efi_Boot_sm_found
+    mov  r12, rax
+    jmp  .Efi_Boot_sm_pass
+.Efi_Boot_sm_found:
+    mov  [Efi_EfiBootVar + 56], r15
+    ; GetMemoryMap, check, ExitBootServices (up to 3 tries: the map changes with every call)
+    mov  r13d, 3
+.Efi_Boot_try:
+    mov  qword [Efi_EfiBootVar + 0], 65536
+    mov  rax, [0x3FFF008]
+    mov  rax, [rax + 0x60]                          ; BootServices
+    lea  rcx, [Efi_EfiBootVar + 0]                  ; MapSize
+    lea  rdx, [Efi_EfiMap]
+    lea  r8, [Efi_EfiBootVar + 8]                   ; MapKey
+    lea  r9, [Efi_EfiBootVar + 16]                  ; DescriptorSize
+    lea  r10, [Efi_EfiBootVar + 24]                 ; DescriptorVersion
+    mov  [rsp + 0x20], r10
+    call [rax + 0x38]                               ; GetMemoryMap
+    test rax, rax
+    jnz  .Efi_Boot_fail
+    ; the low memory 0x1000 to 0x4FFF must be free for us: no descriptor that overlaps it may be of a type other than 1, 2, 3, 4, 7
+    lea  r15, [Efi_EfiMap]
+    mov  rbx, r15
+    add  rbx, [Efi_EfiBootVar + 0]
+.Efi_Boot_low:
+    cmp  r15, rbx
+    jae  .Efi_Boot_exit
+    mov  ecx, [r15]
+    cmp  ecx, 7
+    je   .Efi_Boot_low_next
+    cmp  ecx, 1
+    jb   .Efi_Boot_low_chk
+    cmp  ecx, 4
+    jbe  .Efi_Boot_low_next
+.Efi_Boot_low_chk:
+    mov  rax, [r15 + 8]                             ; start
+    mov  rdx, [r15 + 24]
+    shl  rdx, 12
+    add  rdx, rax                                   ; end
+    cmp  rdx, 0x1000
+    jbe  .Efi_Boot_low_next
+    cmp  rax, 0x5000
+    jb   .Efi_Boot_fail
+.Efi_Boot_low_next:
+    add  r15, [Efi_EfiBootVar + 16]
+    jmp  .Efi_Boot_low
+.Efi_Boot_exit:
+    mov  rax, [0x3FFF008]
+    mov  rax, [rax + 0x60]
+    mov  rcx, [0x3FFF000]                           ; image handle
+    mov  rdx, [Efi_EfiBootVar + 8]                  ; map key
+    call [rax + 0xE8]                               ; ExitBootServices
+    test rax, rax
+    jz   .Efi_Boot_gone
+    dec  r13d
+    jnz  .Efi_Boot_try
+.Efi_Boot_fail:
+    mov  rsp, rbp
+    pop  rbp
+    clc
+    ret
+
+    ; ── the firmware is gone ──
+.Efi_Boot_gone:
+    cli
+    mov  qword [0x3FFF010], 1                       ; flag for the EFI drivers: the boot services are gone
+    ; keep the first 128 bytes of the caller's stack (return address and a few frames): copy them onto the own stack
+    lea  rdi, [Efi_EfiStack + 16384 - 128]
+    lea  rsi, [rbp + 8]
+    mov  ecx, 16
+    rep  movsq
+    lea  rsp, [Efi_EfiStack + 16384 - 128]
+    ; own GDT: null, 64-bit code (0x08), data (0x10)
+    lea  rax, [rel .Efi_Boot_gdt]
+    mov  word [Efi_EfiGdtr], 23
+    mov  [Efi_EfiGdtr + 2], rax
+    lgdt [Efi_EfiGdtr]
+    mov  eax, 0x10
+    mov  ds, ax
+    mov  es, ax
+    mov  ss, ax
+    xor  eax, eax
+    mov  fs, ax
+    mov  gs, ax
+    push 0x08
+    lea  rax, [rel .Efi_Boot_cs]
+    push rax
+    retfq
+.Efi_Boot_cs:
+    ; own page tables like BootBare: PML4 0x1000, PDPT 0x2000, PD 0x3000 (identity, 2 MiB pages, first GiB)
+    mov  edi, 0x1000
+    xor  eax, eax
+    mov  ecx, 1536
+    rep  stosq
+    mov  dword [0x1000], 0x2003
+    mov  dword [0x2000], 0x3003
+    mov  edi, 0x3000
+    mov  eax, 0x83
+    mov  ecx, 512
+.Efi_Boot_pd:
+    mov  [rdi], eax
+    mov  dword [rdi + 4], 0
+    add  eax, 0x200000
+    add  edi, 8
+    dec  ecx
+    jnz  .Efi_Boot_pd
+    mov  eax, 0x1000
+    mov  cr3, rax
+    ; clear the cells of the BareMetal world
+    mov  edi, 0x4C10
+    xor  eax, eax
+    mov  ecx, 52                                    ; 0x4C10 to 0x4DB0
+    rep  stosq
+    mov  edi, 0x400                                 ; the BIOS data area does not exist here: cleared (COM/LPT ports, memory size = 0)
+    xor  eax, eax
+    mov  ecx, 32
+    rep  stosq
+    mov  dword [0x4C18], 0x40000000
+    mov  rax, [Efi_EfiBootVar + 32]
+    mov  [0x4CB8], rax                              ; ACPI root pointer
+    mov  rax, [Efi_EfiBootVar + 56]
+    mov  [0x4C30], rax                              ; SMBIOS entry point (Smbios.Find reads it first)
+    ; memory map of the firmware -> E820 table at 0x4000 (entries from 0x4010, 24 bytes each, at most 128)
+    mov  r13d, 0x4010
+    xor  r14d, r14d
+    lea  r15, [Efi_EfiMap]
+    mov  rbx, r15
+    add  rbx, [Efi_EfiBootVar + 0]
+    mov  r12, [Efi_EfiBootVar + 16]
+.Efi_Boot_conv:
+    cmp  r15, rbx
+    jae  .Efi_Boot_conv_end
+    mov  eax, [r15]
+    mov  ecx, 2                                     ; reserved is the default
+    cmp  eax, 7
+    je   .Efi_Boot_t1
+    cmp  eax, 1
+    jb   .Efi_Boot_tdone
+    cmp  eax, 4
+    jbe  .Efi_Boot_t1
+    mov  edx, 3
+    cmp  eax, 9
+    je   .Efi_Boot_tset
+    mov  edx, 4
+    cmp  eax, 10
+    je   .Efi_Boot_tset
+    mov  edx, 5
+    cmp  eax, 8
+    je   .Efi_Boot_tset
+    mov  edx, 7
+    cmp  eax, 14
+    je   .Efi_Boot_tset
+    jmp  .Efi_Boot_tdone
+.Efi_Boot_t1:
+    mov  ecx, 1
+    jmp  .Efi_Boot_tdone
+.Efi_Boot_tset:
+    mov  ecx, edx
+.Efi_Boot_tdone:
+    mov  r11, [r15 + 8]                             ; start
+    mov  r10, [r15 + 24]
+    shl  r10, 12
+    add  r10, r11                                   ; end
+    cmp  ecx, 1
+    jne  .Efi_Boot_plain
+    ; usable memory: the program (0x3FFF000 up to its end) is cut out and becomes reserved
+    mov  rsi, [Efi_EfiBootVar + 48]
+    cmp  r10, 0x3FFF000
+    jbe  .Efi_Boot_plain
+    cmp  r11, rsi
+    jae  .Efi_Boot_plain
+    mov  rax, r11
+    mov  rdx, 0x3FFF000
+    cmp  rax, rdx
+    jae  .Efi_Boot_mid
+    sub  rdx, rax
+    mov  ecx, 1
+    call .Efi_Boot_emit
+.Efi_Boot_mid:
+    mov  rax, r11
+    mov  rdx, 0x3FFF000
+    cmp  rax, rdx
+    jae  .Efi_Boot_mid_a
+    mov  rax, rdx
+.Efi_Boot_mid_a:
+    mov  rdx, r10
+    cmp  rdx, rsi
+    jbe  .Efi_Boot_mid_b
+    mov  rdx, rsi
+.Efi_Boot_mid_b:
+    sub  rdx, rax
+    mov  ecx, 2
+    call .Efi_Boot_emit
+    cmp  r10, rsi
+    jbe  .Efi_Boot_next
+    mov  rax, r11
+    cmp  rax, rsi
+    jae  .Efi_Boot_hi
+    mov  rax, rsi
+.Efi_Boot_hi:
+    mov  rdx, r10
+    sub  rdx, rax
+    mov  ecx, 1
+    call .Efi_Boot_emit
+    jmp  .Efi_Boot_next
+.Efi_Boot_plain:
+    mov  rax, r11
+    mov  rdx, r10
+    sub  rdx, rax
+    call .Efi_Boot_emit
+.Efi_Boot_next:
+    add  r15, r12
+    jmp  .Efi_Boot_conv
+.Efi_Boot_conv_end:
+    mov  dword [0x4000], 0x30323845
+    mov  [0x4004], r14d
+    mov  dword [0x4008], 24
+    mov  dword [0x400C], 1
+    stc
+    ret
+
+; emit: rax = start, rdx = length, ecx = type -> one E820 entry (r13 = next entry, r14 = count); joins the entry before if it has the same type and ends here.
+.Efi_Boot_emit:
+    test rdx, rdx
+    jz   .Efi_Boot_emit_end
+    test r14, r14
+    jz   .Efi_Boot_emit_new
+    lea  r8, [r13 - 24]
+    cmp  ecx, [r8 + 16]
+    jne  .Efi_Boot_emit_new
+    mov  r9, [r8]
+    add  r9, [r8 + 8]
+    cmp  r9, rax
+    jne  .Efi_Boot_emit_new
+    add  [r8 + 8], rdx
+    ret
+.Efi_Boot_emit_new:
+    cmp  r14, 128
+    jae  .Efi_Boot_emit_end
+    mov  [r13], rax
+    mov  [r13 + 8], rdx
+    mov  [r13 + 16], rcx
+    add  r13, 24
+    inc  r14
+.Efi_Boot_emit_end:
+    ret
+
+align 8
+.Efi_Boot_gdt:
+    dq 0
+    dq 0x00AF9A000000FFFF
+    dq 0x00CF92000000FFFF
+.Efi_Boot_guid2:
+    db 0x71, 0xE8, 0x68, 0x88, 0xF1, 0xE4, 0xD3, 0x11, 0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81
+.Efi_Boot_guid1:
+    db 0x30, 0x2D, 0x9D, 0xEB, 0x88, 0x2D, 0xD3, 0x11, 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D
+.Efi_Boot_guid_sm3:
+    db 0x44, 0x15, 0xFD, 0xF2, 0x94, 0x97, 0x2C, 0x4A, 0x99, 0x2E, 0xE5, 0xBB, 0xCF, 0x20, 0xE3, 0x94
+.Efi_Boot_guid_sm:
+    db 0x31, 0x2D, 0x9D, 0xEB, 0x88, 0x2D, 0xD3, 0x11, 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D
+}

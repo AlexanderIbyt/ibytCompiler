@@ -1,0 +1,1317 @@
+// Element.ibyt — element chains (experiment, compiler 1.37 test copy)
+//
+// Idea:       A line "element "Hallo" | Console.Print | String.GetLength | Console.PrintInt" is a chain of library elements.
+//             The compiler wires the registers by itself. Nothing is hidden: the line becomes ordinary prepare/call
+//             statements on the SAME line (line numbers stay), the result is visible in MyProgram.asm.
+// Elements:   Element modules have the extension .ele (library/Console.ele, library/String.ele). An .ele file holds
+//             "needs <Module.ibyt>" lines and one "element" line per element:
+//                 element Name: in-kind > out-kind | Module.Method(list of the callee, {CT} behind "keep base")
+//             Kinds: text (a pointer to a text, carried in $base) and number (carried in $counter).
+//             An element without a result passes the flowing value on unchanged.
+// Source:     the first part of a chain is a text "..." (kind text) or a number (kind number).
+// Wiring:     the value flows from link to link. A link that takes its input from $counter gets "change_to counter"
+//             at the place of {CT}, so no mov is needed (see change_to).
+// Order:      Pre-pass in File.Read_All (called before Short.Run). "import <Name.ele>" is replaced by the "needs"
+//             imports of the .ele file and its elements are entered into the table. Strings are not scanned.
+
+private define ELE_TAB_SIZE: 24000
+private define ELE_OUT_SIZE: 2_100_000
+private define ELE_OUT_LIMIT: 1_950_000
+private define ELE_FILE_SIZE: 30000
+
+private define KIND_TEXT: 116               // 't'
+private define KIND_NUMBER: 110             // 'n'
+private define KIND_NONE: 45                // '-'
+
+// The table: one row per element "Module.Name|in|out|callee\n", closed by a 0 byte
+private byte EleTab[ELE_TAB_SIZE]
+private byte EleImp[512]                    // "import <A.ibyt> import <B.ibyt> " collected from the needs lines of one .ele file
+private byte EleOut[ELE_OUT_SIZE]           // the rewritten source text
+private byte EleFile[ELE_FILE_SIZE]         // the .ele file that is read just now
+private byte EleName[96]                    // name of the element that is looked for
+private byte EleMod[64]                     // module name of the .ele file ("Console")
+private byte ElePath[192]
+private byte EleArg[512]                    // up to two arguments of the element in the chain, 256 bytes each (0-terminated)
+private byte EleArgText[2]                  // 1 = the argument is a text in quotation marks
+private byte EleSeen[2048]                  // library modules that are imported already ("Sys.ibyt", each closed by 0): needs of an .ele are not imported twice
+private byte EleNew[64]                     // the module name that is checked or added just now
+private byte EleKinds[8]                    // the kind letters of the arguments of the element row (t = text, n = number or name)
+
+// TabLen = end of the table, OutPos = write position in EleOut, Line = current source line (for messages)
+// FlowKind / FlowReg = kind of the flowing value and where it is (0 = $base, 1 = $counter, 2 = $index)
+// ArgN = number of arguments behind the element name, RowArgs = number the element expects, IsCode = body is a code template
+// RowIn / RowOut / RowArgs / CalleePos = result of Lookup, ImpLen = length of EleImp, SeenLen = used bytes of EleSeen
+private int64 ElePri64{ TabLen: 0, OutPos: 0, Line: 1, FlowKind: 0, FlowReg: 0, RowIn: 0, RowOut: 0, CalleePos: 0, ImpLen: 0, FilePos: 0, RowArgs: 0, ArgN: 0, IsCode: 0, SeenLen: 0 }
+
+// ============================================================
+//  Run — rewrite IO.Source: element lines become calls, import <X.ele> becomes the imports of the .ele file
+// ============================================================
+public methode Run(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    ElePri64.OutPos: 0
+    ElePri64.Line: 1
+    call ScanImports(_, base, temp, work, index, counter, slot, value)
+    $index@ReadPos: 0
+
+    ->NextLine->
+        _: IO.Source[$index]
+        compare (_ = 0) goto_true Finish
+        _: ElePri64.OutPos
+        compare (_ >= ELE_OUT_LIMIT) goto_true Abort
+
+        prepare $index call CopyBlanks(=)
+        prepare $pBase: "element ", $index call Match(=)
+        goto_flag carry IsElement
+        prepare $pBase: "import <", $index call Match(=)
+        goto_flag carry IsImport
+        goto CopyRest
+
+    ->IsElement
+        prepare $index call ExpandLine(=)
+        goto CopyRest
+
+    ->IsImport
+        prepare $index call DoImport(=)
+
+    ->CopyRest
+        prepare $index call CopyToEol(=)
+        _: IO.Source[$index]
+        compare (_ = 0) goto_true Finish
+        $slot: _                                        // the newline
+        prepare $slot call PutChar(_, unit, keep slot)
+        $index@ReadPos++
+        ElePri64.Line++
+        goto NextLine↑
+
+    ->Finish
+        // Close the result with 0, publish its length and copy it back to IO.Source
+        $counter@OutPos: ElePri64.OutPos
+        EleOut[$counter@OutPos]: 0
+        IO.ioPub32.I32r: $counter@OutPos
+        $index@ReadPos: 0
+
+        ->CopyBack->
+            _: EleOut[$index]
+            IO.Source[$index]: _
+            compare ($index >= $counter) goto_true Done
+            $index@ReadPos++
+            goto CopyBack↑
+
+    ->Abort
+        // result buffer is full: leave the source unchanged
+    ->Done
+}
+
+// ============================================================
+//  Small helpers
+// ============================================================
+
+// Writes the character $slot at the end of EleOut
+prepare $slot@Char
+private methode PutChar(_, unit, keep slot){
+    $unit@Pos: ElePri64.OutPos
+    EleOut[$unit@Pos]: $slot
+    $unit@Pos++
+    ElePri64.OutPos: $unit@Pos
+}
+
+// Writes the 0-terminated text $pBase at the end of EleOut
+prepare $base@Text
+private methode PutText(_, base, value, unit){
+    $value@Idx: 0
+    $unit@Pos: ElePri64.OutPos
+
+    ->Next->
+        _: $pBase[$value]
+        compare (_ = 0) goto_true Done
+        EleOut[$unit@Pos]: _
+        $unit@Pos++
+        $value@Idx++
+        goto Next↑
+
+    ->Done
+        ElePri64.OutPos: $unit@Pos
+}
+
+// Skips blanks and tabs in IO.Source
+prepare $index@Pos
+private methode SkipBlanks(_, focus index){
+    ->Next->
+        _: IO.Source[$index]
+        compare (_ = 32) goto_true Skip
+        compare (_ = 9) goto_true Skip
+        return
+
+    ->Skip
+        $index++
+        goto Next↑
+}
+
+// Copies the blanks and tabs from $index on to EleOut
+prepare $index@Pos
+private methode CopyBlanks(_, focus index, work, slot, unit){
+    $unit@Pos: ElePri64.OutPos
+
+    ->Next->
+        _: IO.Source[$index]
+        compare (_ = 32) goto_true Take
+        compare (_ = 9) goto_true Take
+        ElePri64.OutPos: $unit@Pos
+        return
+
+    ->Take
+        EleOut[$unit@Pos]: _
+        $unit@Pos++
+        $index++
+        goto Next↑
+}
+
+// Copies the rest of the line (up to, not including, the newline) to EleOut
+prepare $index@Pos
+private methode CopyToEol(_, focus index, slot, unit){
+    $unit@Pos: ElePri64.OutPos
+
+    ->Next->
+        _: IO.Source[$index]
+        compare (_ = 0) goto_true Done
+        compare (_ = 10) goto_true Done
+        EleOut[$unit@Pos]: _
+        $unit@Pos++
+        $index++
+        goto Next↑
+
+    ->Done
+        ElePri64.OutPos: $unit@Pos
+}
+
+// Is the module name in EleNew in the list EleSeen? Carry = yes
+private methode SeenHas(_, temp, work, slot, value){
+    $work@Pos: 0
+
+    ->Entry->
+        _: EleSeen[$work@Pos]
+        compare (_ = 0) goto_true NotFound              // the list is over
+        $temp@Idx: 0
+
+        ->Compare->
+            $slot: $work@Pos
+            $slot +: $temp@Idx
+            _: EleSeen[$slot]
+            $value: EleNew[$temp@Idx]
+            compare (_ != $value) goto_true NextEntry
+            compare (_ = 0) goto_true Found             // both names end here
+            $temp@Idx++
+            goto Compare↑
+
+        ->NextEntry->
+            _: EleSeen[$work@Pos]
+            $work@Pos++
+            compare (_ != 0) goto_true NextEntry↑
+            goto Entry↑
+
+    ->Found
+        set_carry
+        return
+
+    ->NotFound
+        unset_carry
+}
+
+// Adds the module name in EleNew to the list EleSeen (when there is room)
+private methode SeenAdd(_, temp, work){
+    $work@Pos: ElePri64.SeenLen
+    compare ($work@Pos >= 1900) goto_true Done
+    $temp@Idx: 0
+
+    ->Copy->
+        _: EleNew[$temp@Idx]
+        EleSeen[$work@Pos]: _
+        $work@Pos++
+        $temp@Idx++
+        compare (_ != 0) goto_true Copy↑
+
+    EleSeen[$work@Pos]: 0                               // the end of the list (not counted)
+    ElePri64.SeenLen: $work@Pos
+
+    ->Done
+}
+
+// Before the rewrite: enters every "import <X.ibyt>" of the program into EleSeen (the .ele modules do not count)
+private methode ScanImports(_, base, temp, work, index, counter, slot, value){
+    ElePri64.SeenLen: 0
+    EleSeen[0]: 0
+    $index@Pos: 0
+
+    ->Line->
+        _: IO.Source[$index]
+        compare (_ = 0) goto_true Done
+        prepare $index call SkipBlanks(=)
+        prepare $pBase: "import <", $index call Match(=)
+        goto_flag not_carry NextLine
+        $work@Len: 0
+
+        ->Name->
+            _: IO.Source[$index]
+            compare (_ = 62) goto_true NameEnd
+            compare (_ = 10) goto_true NextLine
+            compare (_ = 0) goto_true Done
+            compare ($work@Len >= 60) goto_true NextLine
+            EleNew[$work@Len]: _
+            $work@Len++
+            $index++
+            goto Name↑
+
+        ->NameEnd
+            EleNew[$work@Len]: 0
+            compare ($work@Len < 4) goto_true Remember
+            $slot: $work@Len
+            $slot -: 1
+            _: EleNew[$slot]
+            compare (_ != 101) goto_true Remember           // e
+            $slot -: 1
+            _: EleNew[$slot]
+            compare (_ != 108) goto_true Remember           // l
+            $slot -: 1
+            _: EleNew[$slot]
+            compare (_ != 101) goto_true Remember           // e
+            $slot -: 1
+            _: EleNew[$slot]
+            compare (_ = 46) goto_true NextLine             // ".ele": an element module, not a library module
+
+            ->Remember
+            call SeenHas(_, temp, work, slot, value)
+            goto_flag carry NextLine
+            call SeenAdd(_, temp, work)
+
+        ->NextLine->
+            _: IO.Source[$index]
+            compare (_ = 0) goto_true Done
+            $index++
+            compare (_ != 10) goto_true NextLine↑
+            goto Line↑
+
+    ->Done
+}
+
+// Does the 0-terminated text $pBase stand at IO.Source[$index]? Carry = yes, then $index is behind it.
+prepare $base@Word, $index@Pos
+private methode Match(_, base, focus index, work, slot){
+    $work@Start: $index
+    $slot@Idx: 0
+
+    ->Next->
+        _: $pBase[$slot]
+        compare (_ = 0) goto_true Yes
+        $work@Pos: $index
+        $work@Pos +: $slot
+        $work@Pos: IO.Source[$work@Pos]
+        compare (_ != $work@Pos) goto_true No
+        $slot@Idx++
+        goto Next↑
+
+    ->Yes
+        $index +: $slot
+        set_carry
+        return
+
+    ->No
+        unset_carry
+}
+
+// ============================================================
+//  ExpandLine — one element line becomes prepare/call statements on the same line
+// ============================================================
+prepare $index@Pos
+private methode ExpandLine(_, base, work, focus index, counter, slot, value, unit, item, admin, peta){
+    prepare $index call SkipBlanks(=)
+    _: IO.Source[$index]
+    compare (_ = 124) goto_true NoSource                    // "element | A | B": a chain without a start value
+    compare (_ = 34) goto_true TextSource
+    compare (_ = 45) goto_true NumberSource
+    compare (_ >= 65) goto_true NameSource                  // a define or a variable as start value
+    compare (_ < 48) goto_true ErrSource
+    compare (_ > 57) goto_true ErrSource
+    goto NumberSource                                       // a digit
+
+    // ── no value: the chain starts with an element that needs none ──
+    ->NoSource
+        ElePri64.FlowKind: KIND_NONE
+        ElePri64.FlowReg: 0
+        goto NextLink
+
+    // ── a name: "$base: NAME " ─────────────────────────────
+    ->NameSource
+        prepare $pBase: "$base: " call PutText(=)
+        ElePri64.FlowKind: KIND_NUMBER
+        ElePri64.FlowReg: 0
+
+        ->NameCopy->
+            _: IO.Source[$index]
+            compare (_ = 32) goto_true SourceDone
+            compare (_ = 9) goto_true SourceDone
+            compare (_ = 124) goto_true SourceDone
+            compare (_ = 10) goto_true SourceDone
+            compare (_ = 0) goto_true SourceDone
+            $slot: _
+            prepare $slot call PutChar(_, unit, keep slot)
+            $index++
+            goto NameCopy↑
+
+    // ── number: "$base: 42 " ──────────────────────────────
+    ->NumberSource
+        prepare $pBase: "$base: " call PutText(=)
+        ElePri64.FlowKind: KIND_NUMBER
+        ElePri64.FlowReg: 0
+        _: IO.Source[$index]                                // PutText has changed _
+        $slot: 45
+        compare (_ != $slot) goto_true NumberStart
+        prepare $slot call PutChar(_, unit, keep slot)  // the minus sign
+        $index++
+
+        ->NumberStart
+        $counter@Start: $index
+        $value@Hex: 0                                       // 1 behind the prefix 0x: the letters a-f are digits now
+
+        ->NumberDigits->
+            _: IO.Source[$index]
+            compare (_ < 48) goto_true SourceDone
+            compare (_ <= 57) goto_true DigitOk
+            compare ($value@Hex = 0) goto_true SourceDone    // letters belong to a hex number only
+            compare (_ < 65) goto_true SourceDone
+            compare (_ <= 70) goto_true DigitOk              // A-F
+            compare (_ < 97) goto_true SourceDone
+            compare (_ > 102) goto_true SourceDone           // a-f
+
+            ->DigitOk
+            $slot: _
+            prepare $slot call PutChar(_, unit, keep slot)
+            $index++
+            compare ($slot != 48) goto_true NumberDigits↑    // only a 0 at the very start can begin the prefix 0x
+            $work@Back: $index
+            $work@Back -: 1
+            compare ($work@Back != $counter@Start) goto_true NumberDigits↑
+            _: IO.Source[$index]
+            compare (_ = 120) goto_true HexPrefix            // x
+            compare (_ != 88) goto_true NumberDigits↑        // X
+
+            ->HexPrefix
+            $slot: _
+            prepare $slot call PutChar(_, unit, keep slot)
+            $index++
+            $value@Hex: 1
+            goto NumberDigits↑
+
+    // ── text: "$pBase: "..." " ─────────────────────────────
+    ->TextSource
+        prepare $pBase: "$pBase: " call PutText(=)
+        ElePri64.FlowKind: KIND_TEXT
+        ElePri64.FlowReg: 0
+        $slot: 34
+        prepare $slot call PutChar(_, unit, keep slot)  // opening quote
+        $index++
+
+        ->TextNext->
+            _: IO.Source[$index]
+            compare (_ = 0) goto_true ErrSource
+            compare (_ = 10) goto_true ErrSource
+            $slot: _
+            prepare $slot call PutChar(_, unit, keep slot)
+            $index++
+            compare ($slot = 34) goto_true SourceDone       // closing quote
+            compare ($slot != 92) goto_true TextNext↑
+            _: IO.Source[$index]                            // backslash: copy the next character as well
+            compare (_ = 0) goto_true ErrSource
+            $slot: _
+            prepare $slot call PutChar(_, unit, keep slot)
+            $index++
+            goto TextNext↑
+
+    ->SourceDone
+        $slot: 32
+        prepare $slot call PutChar(_, unit, keep slot)
+
+    // ── the links ─────────────────────────────────────────
+    ->NextLink->
+        prepare $index call SkipBlanks(=)
+        _: IO.Source[$index]
+        compare (_ != 47) goto_true LinkCheck
+        $counter@Peek: $index
+        $counter@Peek++
+        _: IO.Source[$counter@Peek]
+        compare (_ = 47) goto_true LineComment              // "//": a comment at the end of the line stays where it is
+        _: IO.Source[$index]
+        goto LinkCheck
+
+        ->LineComment
+            prepare $index call CopyToEol(=)
+            _: IO.Source[$index]
+
+        ->LinkCheck
+            compare (_ = 10) goto_true NextLine             // end of the line: does the chain go on?
+            compare (_ != 124) goto_true Done               // '|'
+            $index++
+        prepare $index call SkipBlanks(=)
+
+        // read the name of the element
+        $counter@NameLen: 0
+        ->NameChar->
+            _: IO.Source[$index]
+            compare (_ = 32) goto_true NameEnd
+            compare (_ = 9) goto_true NameEnd
+            compare (_ = 124) goto_true NameEnd
+            compare (_ = 10) goto_true NameEnd
+            compare (_ = 0) goto_true NameEnd
+            EleName[$counter@NameLen]: _
+            $counter@NameLen++
+            $index++
+            goto NameChar↑
+
+        ->NameEnd
+        compare ($counter@NameLen = 0) goto_true ErrSyntax
+        EleName[$counter@NameLen]: 0
+
+        // the arguments: numbers, names or texts in quotation marks, up to the next | or the end of the line
+        ElePri64.ArgN: 0
+        ->NextArg->
+            prepare $index call SkipBlanks(=)
+            _: IO.Source[$index]
+            compare (_ = 124) goto_true ArgsDone
+            compare (_ = 10) goto_true ArgsDone
+            compare (_ = 0) goto_true ArgsDone
+            compare (_ != 47) goto_true ArgStart                // "//" starts a comment: the chain ends here
+            $counter@Peek: $index
+            $counter@Peek++
+            _: IO.Source[$counter@Peek]
+            compare (_ = 47) goto_true ArgsDone
+
+            ->ArgStart
+            _: IO.Source[$index]
+            $counter@ArgBase: ElePri64.ArgN
+            compare ($counter@ArgBase >= 2) goto_true ErrArgs
+            $counter@ArgBase <<: 8                          // 256 bytes per argument
+            $unit@ArgPos: 0
+            compare (_ = 34) goto_true ArgText
+
+            // a number or a name: up to the next blank, tab, | or the end of the line
+            $value@ArgNo: ElePri64.ArgN
+            EleArgText[$value@ArgNo]: 0
+
+            ->ArgPlain->
+                _: IO.Source[$index]
+                compare (_ = 32) goto_true ArgEnd
+                compare (_ = 9) goto_true ArgEnd
+                compare (_ = 124) goto_true ArgEnd
+                compare (_ = 10) goto_true ArgEnd
+                compare (_ = 0) goto_true ArgEnd
+                $slot: $counter@ArgBase
+                $slot +: $unit@ArgPos
+                EleArg[$slot]: _
+                $unit@ArgPos++
+                $index++
+                goto ArgPlain↑
+
+            // a text: from quotation mark to quotation mark (a backslash protects the next character)
+            ->ArgText
+                $value@ArgNo: ElePri64.ArgN
+                EleArgText[$value@ArgNo]: 1
+                $slot: $counter@ArgBase
+                $slot +: $unit@ArgPos
+                EleArg[$slot]: 34
+                $unit@ArgPos++
+                $index++
+
+                ->ArgTextNext->
+                    _: IO.Source[$index]
+                    compare (_ = 0) goto_true ErrSource
+                    compare (_ = 10) goto_true ErrSource
+                    $slot: $counter@ArgBase
+                    $slot +: $unit@ArgPos
+                    EleArg[$slot]: _
+                    $unit@ArgPos++
+                    $index++
+                    compare (_ = 34) goto_true ArgEnd
+                    compare (_ != 92) goto_true ArgTextNext↑
+                    _: IO.Source[$index]
+                    $slot: $counter@ArgBase
+                    $slot +: $unit@ArgPos
+                    EleArg[$slot]: _
+                    $unit@ArgPos++
+                    $index++
+                    goto ArgTextNext↑
+
+            ->ArgEnd
+                $slot: $counter@ArgBase
+                $slot +: $unit@ArgPos
+                EleArg[$slot]: 0
+                ElePri64.ArgN++
+                goto NextArg↑
+
+        ->ArgsDone
+        call Lookup(_, base, work, slot, value, counter)
+        goto_flag not_carry ErrUnknown
+        _: ElePri64.ArgN
+        $work: ElePri64.RowArgs
+        compare (_ != $work) goto_true ErrArgs
+
+        // an argument that is a name where the element wants a text: the address of the name (a text in quotation marks stays as it is)
+        $counter@ArgNo: 0
+
+        ->ArgKindLoop->
+            compare ($counter@ArgNo >= ElePri64.ArgN) goto_true ArgKindsDone
+            _: EleArgText[$counter@ArgNo]
+            compare (_ != 0) goto_true ArgKindNext
+            _: EleKinds[$counter@ArgNo]
+            compare (_ != KIND_TEXT) goto_true ArgKindNext
+            $slot: $counter@ArgNo
+            $slot <<: 8
+            _: EleArg[$slot]
+            compare (_ <= 57) goto_true ArgKindNext          // a digit or a minus sign: a number
+            EleArgText[$counter@ArgNo]: 2
+
+            ->ArgKindNext
+            $counter@ArgNo++
+            goto ArgKindLoop↑
+
+        ->ArgKindsDone
+        // the kind of the flowing value must be the kind the element takes
+        _: ElePri64.RowIn
+        compare (_ = KIND_NONE) goto_true KindOk
+        $work: ElePri64.FlowKind
+        compare (_ != $work) goto_true ErrKind
+
+        ->KindOk
+            _: ElePri64.IsCode
+            compare (_ = 1) goto_true IsCodeRow
+
+            // a call: "prepare $flow, $temp: arg1, $work: arg2 call Callee(list) "; an element that takes nothing: "call Callee "
+            _: ElePri64.RowIn
+            compare (_ = KIND_NONE) goto_true CallOnly
+            prepare $pBase: "prepare $" call PutText(=)
+            call PutFlowName(_, base, work, value, unit)
+            call PutArgs(_, base, work, slot, value, unit)
+            prepare $pBase: " " call PutText(=)
+
+            ->CallOnly
+            prepare $pBase: "call " call PutText(=)
+            call PutBody(_, base, work, slot, value, unit)
+            goto LinkWired
+
+            // a code template: the body is the statement
+            ->IsCodeRow
+                call PutBody(_, base, work, slot, value, unit)
+
+            ->LinkWired
+                $slot: 32
+                prepare $slot call PutChar(_, unit, keep slot)
+
+        // where is the value now?
+        _: ElePri64.RowOut
+        compare (_ = KIND_TEXT) goto_true OutText
+        compare (_ = KIND_NUMBER) goto_true OutNumber
+        goto NextLink↑
+
+        ->OutText
+            ElePri64.FlowKind: KIND_TEXT
+            ElePri64.FlowReg: 0
+            goto NextLink↑
+
+        // the result lands in $counter, but in $index when the input came from $counter
+        ->OutNumber
+            ElePri64.FlowKind: KIND_NUMBER
+            _: ElePri64.FlowReg
+            compare (_ = 1) goto_true OutIndex
+            ElePri64.FlowReg: 1
+            goto NextLink↑
+
+            ->OutIndex
+                ElePri64.FlowReg: 2
+                goto NextLink↑
+
+    // The chain goes on in the next line when that line starts with | (blanks before it are allowed).
+    // The line break is written to the result, so every source line stays one line.
+    ->NextLine
+        $counter@Peek: $index
+        $counter@Peek++
+
+        ->PeekBlank->
+            _: IO.Source[$counter@Peek]
+            compare (_ = 32) goto_true PeekSkip
+            compare (_ = 9) goto_true PeekSkip
+            compare (_ != 124) goto_true Done               // no | there: the chain is over, $index stays at the line break
+            $slot: 10
+            prepare $slot call PutChar(_, unit, keep slot)
+            ElePri64.Line++
+            $index: $counter@Peek
+            goto NextLink↑
+
+        ->PeekSkip
+            $counter@Peek++
+            goto PeekBlank↑
+
+    ->Done
+        return
+
+    // ── errors ─────────────────────────────────────────────
+    ->ErrSource
+        $pItem: Message.Element_Source
+        $pAdmin: Message.Element_Source_Hint
+        goto ErrGo
+
+    ->ErrSyntax
+        $pItem: Message.Element_Syntax
+        $pAdmin: Message.Element_Syntax_Hint
+        goto ErrGo
+
+    ->ErrUnknown
+        $pItem: Message.Element_Unknown
+        $pAdmin: Message.Element_Unknown_Hint
+        goto ErrGo
+
+    ->ErrKind
+        $pItem: Message.Element_Kind
+        $pAdmin: Message.Element_Kind_Hint
+        goto ErrGo
+
+    ->ErrArgs
+        $pItem: Message.Element_Args
+        $pAdmin: Message.Element_Args_Hint
+
+    ->ErrGo
+        _: ElePri64.Line
+        Lexer.LexerPub32.CurrentLine: _
+        $pPeta: " "
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+}
+
+// Searches EleName in the table. Carry = found: RowIn, RowOut and CalleePos are set.
+private methode Lookup(_, base, work, slot, value, counter){
+    $counter@Row: 0
+
+    ->NextRow->
+        _: EleTab[$counter@Row]
+        compare (_ = 0) goto_true NotFound
+        $work@Pos: $counter@Row
+        $slot@Idx: 0
+
+        ->Cmp->
+            $value: EleName[$slot@Idx]
+            _: EleTab[$work@Pos]
+            compare (_ = 124) goto_true Bar
+            compare (_ != $value) goto_true SkipRow
+            $work@Pos++
+            $slot@Idx++
+            goto Cmp↑
+
+        ->Bar
+            compare ($value != 0) goto_true SkipRow
+
+            // found: "|i|o|callee"
+            $work@Pos +: 1
+            _: EleTab[$work@Pos]
+            ElePri64.RowIn: _
+            $work@Pos +: 2
+            _: EleTab[$work@Pos]
+            ElePri64.RowOut: _
+            $work@Pos +: 2
+            _: EleTab[$work@Pos]                        // number of arguments, '0'..'2'
+            _ -: 48
+            ElePri64.RowArgs: _
+            $work@Pos++
+            $slot: 0
+
+            ->KindGet->
+                _: EleTab[$work@Pos]
+                compare (_ = 124) goto_true KindGetDone // the bar behind the kind letters
+                compare ($slot >= 8) goto_true KindSkip
+                EleKinds[$slot]: _
+                $slot++
+
+                ->KindSkip
+                $work@Pos++
+                goto KindGet↑
+
+            ->KindGetDone
+            $work@Pos++
+            ElePri64.CalleePos: $work@Pos
+            _: EleTab[$work@Pos]                        // '=' in front: the body is a code template
+            $slot: 0
+            compare (_ != 61) goto_true NoCode
+            $slot: 1
+            ElePri64.CalleePos++
+
+            ->NoCode
+                ElePri64.IsCode: $slot
+                set_carry
+                return
+
+        ->SkipRow->
+            _: EleTab[$counter@Row]
+            $counter@Row++
+            compare (_ != 10) goto_true SkipRow↑
+            goto NextRow↑
+
+    ->NotFound
+        unset_carry
+}
+
+// Writes the name of the register the flowing value is in: base, counter or index
+private methode PutFlowName(_, base, work, value, unit){
+    _: ElePri64.FlowReg
+    compare (_ = 1) goto_true InCounter
+    compare (_ = 2) goto_true InIndex
+    prepare $pBase: "base" call PutText(=)
+    return
+
+    ->InCounter
+        prepare $pBase: "counter" call PutText(=)
+        return
+
+    ->InIndex
+        prepare $pBase: "index" call PutText(=)
+}
+
+// Writes the name of the register the result of the element lands in: counter, but index when the input is in counter
+private methode PutOutName(_, base, work, value, unit){
+    _: ElePri64.FlowReg
+    compare (_ = 1) goto_true InIndex
+    prepare $pBase: "counter" call PutText(=)
+    return
+
+    ->InIndex
+        prepare $pBase: "index" call PutText(=)
+}
+
+// Writes the arguments of the element as ", $temp: arg1, $work: arg2" (texts: $pTemp / $pWork)
+private methode PutArgs(_, base, work, slot, value, unit){
+    $work@ArgNo: 0
+
+    ->Next->
+        compare ($work@ArgNo >= ElePri64.ArgN) goto_true Done
+        $value@Text: EleArgText[$work@ArgNo]
+        compare ($work@ArgNo = 1) goto_true Second
+
+        compare ($value@Text != 0) goto_true FirstText
+        prepare $pBase: ", $temp: " call PutText(=)
+        goto Value
+
+        ->FirstText
+            prepare $pBase: ", $pTemp: " call PutText(=)
+            goto Value
+
+        ->Second
+            compare ($value@Text != 0) goto_true SecondText
+            prepare $pBase: ", $work: " call PutText(=)
+            goto Value
+
+        ->SecondText
+            prepare $pBase: ", $pWork: " call PutText(=)
+
+        // the text of the argument
+        ->Value
+            $value@Idx: $work@ArgNo
+            $value@Idx <<: 8
+            ->Copy->
+                $slot: EleArg[$value@Idx]
+                compare ($slot = 0) goto_true Copied
+                prepare $slot call PutChar(_, unit, keep slot)
+                $value@Idx++
+                goto Copy↑
+
+            ->Copied
+                $work@ArgNo++
+                goto Next↑
+
+    ->Done
+}
+
+// Writes the body of the found row. Tags: {IN} register of the flowing value, {OUT} register of the result,
+// {CT} " change_to ..." for the input (when the value is not in $base), {OT} " change_to index" for the result
+// (when the input is in $counter), {1} and {2} the arguments.
+private methode PutBody(_, base, work, slot, value, unit){
+    $work@Pos: ElePri64.CalleePos
+
+    ->Next->
+        $slot: EleTab[$work@Pos]
+        compare ($slot = 10) goto_true Done
+        compare ($slot = 123) goto_true Tag              // '{'
+        prepare $slot call PutChar(_, unit, keep slot)
+        $work@Pos++
+        goto Next↑
+
+    ->Tag
+        $work@Pos++
+        $slot: EleTab[$work@Pos]
+        compare ($slot = 73) goto_true TagIn             // I
+        compare ($slot = 79) goto_true TagOut            // O
+        compare ($slot = 67) goto_true TagCT             // C
+        compare ($slot = 49) goto_true TagArg1           // 1
+        compare ($slot = 50) goto_true TagArg2           // 2
+
+        // unknown tag: write the brace as it is
+        $slot: 123
+        prepare $slot call PutChar(_, unit, keep slot)
+        goto Next↑
+
+    ->TagIn
+        $work@Pos +: 3                                   // "IN}"
+        ElePri64.CalleePos: $work@Pos
+        call PutFlowName(_, base, work, value, unit)
+        $work@Pos: ElePri64.CalleePos
+        goto Next↑
+
+    ->TagOut
+        $work@Pos++
+        $slot: EleTab[$work@Pos]
+        compare ($slot = 85) goto_true TagOutName        // U: "UT}" follows
+        // OT}: the result lands in index when the input is in counter
+        $work@Pos +: 2
+        _: ElePri64.FlowReg
+        compare (_ != 1) goto_true Next↑
+        ElePri64.CalleePos: $work@Pos
+        prepare $pBase: " change_to index" call PutText(=)
+        $work@Pos: ElePri64.CalleePos
+        goto Next↑
+
+        ->TagOutName
+            $work@Pos +: 3                               // "UT}"
+            ElePri64.CalleePos: $work@Pos
+            call PutOutName(_, base, work, value, unit)
+            $work@Pos: ElePri64.CalleePos
+            goto Next↑
+
+    ->TagCT
+        $work@Pos +: 3                                   // "T}"
+        _: ElePri64.FlowReg
+        compare (_ = 0) goto_true Next↑
+        ElePri64.CalleePos: $work@Pos
+        compare (_ = 1) goto_true CTCounter
+        prepare $pBase: " change_to index" call PutText(=)
+        goto CTDone
+
+        ->CTCounter
+            prepare $pBase: " change_to counter" call PutText(=)
+
+        ->CTDone
+            $work@Pos: ElePri64.CalleePos
+            goto Next↑
+
+    ->TagArg1
+        $work@Pos +: 2                                   // "}"
+        ElePri64.CalleePos: $work@Pos
+        $value@Idx: 0
+        goto CopyArg
+
+    ->TagArg2
+        $work@Pos +: 2
+        ElePri64.CalleePos: $work@Pos
+        $value@Idx: 256
+
+        ->CopyArg->
+            $slot: EleArg[$value@Idx]
+            compare ($slot = 0) goto_true ArgDone
+            prepare $slot call PutChar(_, unit, keep slot)
+            $value@Idx++
+            goto CopyArg↑
+
+        ->ArgDone
+            $work@Pos: ElePri64.CalleePos
+            goto Next↑
+
+    ->Done
+}
+
+// ============================================================
+//  DoImport — "import <Name.ele>": load the elements, write the imports of the .ele file
+// ============================================================
+prepare $index@Pos
+private methode DoImport(_, base, temp, work, focus index, counter, slot, value, unit, item, admin, peta){
+    $work@NameStart: $index
+
+    ->Scan->
+        _: IO.Source[$index]
+        compare (_ = 62) goto_true GotEnd                // '>'
+        compare (_ = 10) goto_true Plain
+        compare (_ = 0) goto_true Plain
+        $index++
+        goto Scan↑
+
+    ->GotEnd
+        // the name must end with ".ele"
+        $counter: $index
+        $counter -: $work@NameStart
+        compare ($counter < 5) goto_true Plain
+        $temp: $index
+        $temp -: 4
+        _: IO.Source[$temp]
+        compare (_ != 46) goto_true Plain                // '.'
+        $temp++
+        _: IO.Source[$temp]
+        compare (_ != 101) goto_true Plain               // 'e'
+        $temp++
+        _: IO.Source[$temp]
+        compare (_ != 108) goto_true Plain               // 'l'
+        $temp++
+        _: IO.Source[$temp]
+        compare (_ != 101) goto_true Plain               // 'e'
+
+        // module name = the name without ".ele"
+        $counter -: 4
+        $temp: 0
+        ->ModCopy->
+            compare ($temp >= $counter) goto_true ModDone
+            $slot: $work@NameStart
+            $slot +: $temp
+            _: IO.Source[$slot]
+            EleMod[$temp]: _
+            $temp++
+            goto ModCopy↑
+
+        ->ModDone
+            EleMod[$temp]: 0
+            call LoadEle(_, base, temp, work, counter, slot, value, unit, item, admin, peta)
+            prepare $pBase: EleImp call PutText(=)
+            $index++                                    // skip '>'
+            return
+
+    // not an element module: write the text as it was
+    ->Plain
+        prepare $pBase: "import <" call PutText(=)
+        $unit@Pos: ElePri64.OutPos
+        ->PlainCopy->
+            compare ($work >= $index) goto_true PlainDone
+            _: IO.Source[$work]
+            EleOut[$unit@Pos]: _
+            $unit@Pos++
+            $work++
+            goto PlainCopy↑
+
+        ->PlainDone
+            ElePri64.OutPos: $unit@Pos
+}
+
+// ============================================================
+//  LoadEle — read library/<EleMod>.ele and enter its elements into the table
+// ============================================================
+private methode LoadEle(_, base, temp, work, counter, slot, value, unit, item, admin, peta){
+    // path: "library/" + module + ".ele"
+    $unit@Pos: 0
+    $pBase: Folder.DefaultLib
+    ->PathLib->
+        _: $pBase[$unit@Pos]
+        compare (_ = 0) goto_true PathMod
+        ElePath[$unit@Pos]: _
+        $unit@Pos++
+        goto PathLib↑
+
+    ->PathMod
+        $work: 0
+        ->PathName->
+            _: EleMod[$work]
+            compare (_ = 0) goto_true PathExt
+            ElePath[$unit@Pos]: _
+            $unit@Pos++
+            $work++
+            goto PathName↑
+
+    ->PathExt
+        $pBase: ".ele"
+        $work: 0
+        ->PathExtCopy->
+            _: $pBase[$work]
+            ElePath[$unit@Pos]: _
+            compare (_ = 0) goto_true PathDone
+            $unit@Pos++
+            $work++
+            goto PathExtCopy↑
+
+    ->PathDone
+        $pBase: ElePath
+        $pTemp: EleFile
+        $work: ELE_FILE_SIZE
+        prepare $base, $temp, $work call Sys.ReadFile(=)
+        goto_flag carry FileRead
+
+        // not in library/: next to the program
+        $pBase: ElePath + 8
+        $pTemp: EleFile
+        $work: ELE_FILE_SIZE
+        prepare $base, $temp, $work call Sys.ReadFile(=)
+        goto_flag not_carry ErrFile
+
+    ->FileRead
+        ElePri64.ImpLen: 0
+        ElePri64.FilePos: 0
+
+        ->Lines->
+            $value@FilePos: ElePri64.FilePos
+            _: EleFile[$value@FilePos]
+            compare (_ = 0) goto_true Finish
+            call EleLine(_, base, temp, work, counter, slot, value, unit)
+            goto Lines↑
+
+    ->Finish
+        $value@ImpEnd: ElePri64.ImpLen
+        EleImp[$value@ImpEnd]: 0
+        return
+
+    ->ErrFile
+        $pItem: Message.Element_File
+        $pAdmin: Message.Element_File_Hint
+        _: ElePri64.Line
+        Lexer.LexerPub32.CurrentLine: _
+        $pPeta: ElePath
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+}
+
+// ============================================================
+//  EleLine — one line of an .ele file ("needs <...>" or "element ..."), starts at ElePri64.FilePos
+// ============================================================
+private methode EleLine(_, base, temp, work, counter, slot, value, unit){
+    $counter@Pos: ElePri64.FilePos
+    prepare $counter call FileBlanks(=)
+    prepare $pBase: "needs <", $counter call MatchFile(=)
+    goto_flag carry Needs
+    prepare $pBase: "element ", $counter call MatchFile(=)
+    goto_flag carry Element
+    goto SkipLine
+
+    // needs <A.ibyt>  ->  "import <A.ibyt> " in EleImp
+    ->Needs
+        // a module that is imported already (by the program or by another .ele) is not imported again
+        $work@Len: 0
+        $temp@Src: $counter
+
+        ->NeedCopy->
+            _: EleFile[$temp@Src]
+            compare (_ = 62) goto_true NeedEnd
+            compare (_ = 10) goto_true NeedEnd
+            compare (_ = 0) goto_true NeedEnd
+            compare ($work@Len >= 60) goto_true NeedEnd
+            EleNew[$work@Len]: _
+            $work@Len++
+            $temp@Src++
+            goto NeedCopy↑
+
+        ->NeedEnd
+            EleNew[$work@Len]: 0
+            call SeenHas(_, temp, work, slot, value)
+            goto_flag carry SkipLine
+            call SeenAdd(_, temp, work)
+        $value@ImpPos: ElePri64.ImpLen
+        $pBase: "import <"
+        $work@Idx: 0
+
+        ->ImpHead->
+            _: $pBase[$work@Idx]
+            compare (_ = 0) goto_true ImpName
+            EleImp[$value@ImpPos]: _
+            $value@ImpPos++
+            $work@Idx++
+            goto ImpHead↑
+
+        ->ImpName->
+            _: EleFile[$counter]
+            compare (_ = 62) goto_true ImpClose
+            compare (_ = 10) goto_true ImpClose
+            compare (_ = 0) goto_true ImpClose
+            EleImp[$value@ImpPos]: _
+            $value@ImpPos++
+            $counter++
+            goto ImpName↑
+
+        ->ImpClose
+            EleImp[$value@ImpPos]: 62                   // '>'
+            $value@ImpPos++
+            EleImp[$value@ImpPos]: 32
+            $value@ImpPos++
+            ElePri64.ImpLen: $value@ImpPos
+            goto SkipLine
+
+    // element Name: in > out | callee   ->   "Module.Name|i|o|callee\n"
+    ->Element
+        $work@Idx: 0
+        ->ModPut->
+            $slot: EleMod[$work@Idx]
+            compare ($slot = 0) goto_true ModDot
+            prepare $slot call TabPut(_, unit, keep slot)
+            $work@Idx++
+            goto ModPut↑
+
+        ->ModDot
+            $slot: 46                                   // '.'
+            prepare $slot call TabPut(_, unit, keep slot)
+
+        ->NamePut->
+            $slot: EleFile[$counter]
+            compare ($slot = 58) goto_true NameDone     // ':'
+            compare ($slot = 10) goto_true SkipLine
+            compare ($slot = 0) goto_true SkipLine
+            prepare $slot call TabPut(_, unit, keep slot)
+            $counter++
+            goto NamePut↑
+
+        ->NameDone
+            $counter++
+            $slot: 124
+            prepare $slot call TabPut(_, unit, keep slot)
+            prepare $counter call FileBlanks(=)
+            prepare $counter call ReadKind(=)
+            ElePri64.RowIn: $slot
+
+            // more kinds behind commas are the arguments of the element: "number, name, number"
+            $value@ArgCount: 0
+            ->MoreKinds->
+                prepare $counter call FileBlanks(=)
+                $slot: EleFile[$counter]
+                compare ($slot != 44) goto_true KindsDone     // ','
+                $counter++
+                prepare $counter call FileBlanks(=)
+                _: EleFile[$counter]
+                compare ($value@ArgCount >= 8) goto_true ArgKind
+                EleKinds[$value@ArgCount]: _                  // 't' for text, 'n' for number and name
+
+                ->ArgKind->
+                    _: EleFile[$counter]
+                    compare (_ < 97) goto_true ArgKindDone
+                    compare (_ > 122) goto_true ArgKindDone
+                    $counter++
+                    goto ArgKind↑
+
+                ->ArgKindDone
+                    $value@ArgCount++
+                    goto MoreKinds↑
+
+            ->KindsDone
+                // optional "> out-kind" ($slot holds the character behind the kinds)
+                compare ($slot != 62) goto_true NoOutKind
+                $counter++
+                prepare $counter call FileBlanks(=)
+                prepare $counter call ReadKind(=)
+                goto SaveOut
+
+            ->NoOutKind
+                $slot: KIND_NONE
+
+            ->SaveOut
+                ElePri64.RowOut: $slot
+                $slot: ElePri64.RowIn
+                prepare $slot call TabPut(_, unit, keep slot)
+                $slot: 124
+                prepare $slot call TabPut(_, unit, keep slot)
+                $slot: ElePri64.RowOut
+                prepare $slot call TabPut(_, unit, keep slot)
+                $slot: 124
+                prepare $slot call TabPut(_, unit, keep slot)
+                $slot: $value@ArgCount
+                $slot +: 48                                  // '0'..'2'
+                prepare $slot call TabPut(_, unit, keep slot)
+                $temp@Kind: 0
+
+                ->KindPut->
+                    compare ($temp@Kind >= $value@ArgCount) goto_true KindPutDone
+                    compare ($temp@Kind >= 8) goto_true KindPutDone
+                    $slot: EleKinds[$temp@Kind]
+                    prepare $slot call TabPut(_, unit, keep slot)
+                    $temp@Kind++
+                    goto KindPut↑
+
+                ->KindPutDone
+                $slot: 124
+                prepare $slot call TabPut(_, unit, keep slot)
+                prepare $counter call FileBlanks(=)
+                $slot: EleFile[$counter]
+                compare ($slot != 124) goto_true SkipLine    // no body: the row stays unfinished, the next one overwrites it
+                $counter++
+                prepare $counter call FileBlanks(=)
+
+        ->CalleePut->
+            $slot: EleFile[$counter]
+            compare ($slot = 10) goto_true RowDone
+            compare ($slot = 0) goto_true RowDone
+            prepare $slot call TabPut(_, unit, keep slot)
+            $counter++
+            goto CalleePut↑
+
+        ->RowDone
+            $slot: 10
+            prepare $slot call TabPut(_, unit, keep slot)
+            $unit@Pos: ElePri64.TabLen
+            EleTab[$unit@Pos]: 0
+
+    ->SkipLine->
+        _: EleFile[$counter]
+        compare (_ = 0) goto_true LineEnd
+        $counter++
+        compare (_ != 10) goto_true SkipLine↑
+
+    ->LineEnd
+        ElePri64.FilePos: $counter
+}
+
+// Writes the character $slot at the end of EleTab
+prepare $slot@Char
+private methode TabPut(_, unit, keep slot){
+    $unit@Pos: ElePri64.TabLen
+    EleTab[$unit@Pos]: $slot
+    $unit@Pos++
+    ElePri64.TabLen: $unit@Pos
+}
+
+// Skips blanks and tabs in EleFile
+prepare $counter@Pos
+private methode FileBlanks(_, focus counter){
+    ->Next->
+        _: EleFile[$counter]
+        compare (_ = 32) goto_true Skip
+        compare (_ = 9) goto_true Skip
+        return
+
+    ->Skip
+        $counter++
+        goto Next↑
+}
+
+// Reads a kind word at EleFile[$counter]: "text" = 't', "number" = 'n', anything else = '-'. The result is in $slot.
+prepare $counter@Pos
+private methode ReadKind(_, focus counter, focus slot){
+    $slot: EleFile[$counter]
+    compare ($slot = KIND_TEXT) goto_true Word
+    compare ($slot = KIND_NUMBER) goto_true Word
+    $slot: KIND_NONE
+    return
+
+    ->Word
+        ->Letters->
+            _: EleFile[$counter]
+            compare (_ < 97) goto_true Done
+            compare (_ > 122) goto_true Done
+            $counter++
+            goto Letters↑
+
+    ->Done
+}
+
+// Does the text $pBase stand at EleFile[$counter]? Carry = yes, then $counter is behind it.
+prepare $base@Word, $counter@Pos
+private methode MatchFile(_, base, focus counter, work, slot){
+    $slot@Idx: 0
+
+    ->Next->
+        _: $pBase[$slot]
+        compare (_ = 0) goto_true Yes
+        $work@Pos: $counter
+        $work@Pos +: $slot
+        $work@Pos: EleFile[$work@Pos]
+        compare (_ != $work@Pos) goto_true No
+        $slot@Idx++
+        goto Next↑
+
+    ->Yes
+        $counter +: $slot
+        set_carry
+        return
+
+    ->No
+        unset_carry
+}

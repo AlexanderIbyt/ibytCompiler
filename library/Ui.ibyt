@@ -1,0 +1,894 @@
+// Ui - small user interface with mouse for BareMetal: layers, rows, buttons, a bottom panel, question boxes (with ibyt_bare, ibyt_app and ibyt_efi;
+//      graphics mode, 32 bits per pixel).
+//
+// Purpose:    A program places text and buttons on the screen and asks "was it clicked?". No tables, no callbacks, no objects: every round the
+//             program draws everything again ("immediate mode"), and every Ui.Button call draws one button and reports the click.
+//             Like an HTML button, but the program decides what happens: a click is a Carry = 1 in the program.
+//             On top of that: layers (each fills the whole screen, up to 8, number 0 is the main layer), a panel at the bottom edge with
+//             one button per open layer (and a Quit button), a title bar with a close button X on every layer except 0, and small
+//             question boxes (Message, Ask). Content is placed by rows (TextRow, ButtonRow, NumberRow) or by pixel (Label, Button, ButtonBox).
+// Method:     Ui.Begin reads the mouse once per round, clears the screen and draws the title bar. The program asks Ui.Layer which layer is
+//             shown and draws the content of that layer. Ui.End draws the panel, the question box and the mouse arrow into the back buffer and
+//             shows only the rows of the picture that changed (the screen memory is slow). A click counts when the left button is released
+//             over the button and was also pressed over it (like in a web page). A click on the X closes the layer, a click on a panel
+//             button shows that layer, a click on Quit is reported by Ui.Quit; the program itself is never closed by Ui.
+//             While a question box is open, nothing else reacts to the mouse.
+// Usage:      import <Gfx.ibyt>  import <Keyboard.ibyt>  import <Mouse.ibyt>  import <Ui.ibyt>   (the same in ibyt_app, ibyt_img and ibyt_efi)
+//             1. Open the graphics mode as always (Gfx.OpenBest, Gfx.Open, Gfx.Init, or after Efi.Boot Gfx.Init).
+//             2. prepare $base: buffer call Ui.Init(base, work, counter, item, admin)
+//                buffer = free, mapped memory with twice Gfx.BackSize bytes (2 * width * height * 4): the picture and a copy of the screen.
+//                → Carry = 1: ready.  Carry = 0: $counter = 1 no back buffer (graphics mode not open), 2 no PS/2 mouse.
+//             3. Optional: prepare $base: 0, $pTemp: "Main window" call Ui.Open(keep base, keep temp)   names the main layer (default "Main").
+//             4. In the program loop:
+//                prepare $base: 0x203040 call Ui.Begin(base, work, temp, value, unit, counter, index, item, admin)    mouse read, screen cleared to the color
+//                call Ui.Layer(focus counter)                                                                         → $counter = layer to draw (0 to 7)
+//                prepare $base: 0, $pTemp: "Hello" call Ui.TextRow(keep base, keep work, keep temp, value, unit, item, admin)
+//                prepare $base: 1, $pTemp: "Start" call Ui.ButtonRow(keep base, keep work, keep temp, value, unit, focus counter, item, admin)
+//                   → Carry = 1: this button was clicked in this round.  $counter = 0 rest, 1 mouse over it, 2 held down, 3 clicked.
+//                call Ui.Quit(_)                       → Carry = 1 once after the Quit button in the panel was clicked
+//                call Ui.Answer(focus counter)         → answer of a question box (0 none yet, 1 first button, 2 second, 3 third)
+//                call Ui.End(base, work, temp, value, unit, counter, index, item, admin)                               panel, box and arrow drawn, picture shown
+//             Layers: Ui.Open(number, title) opens and shows a layer, Ui.Close, Ui.IsOpen, Ui.Show. Questions: Ui.Message, Ui.Ask.
+//             Pixel placement: Ui.Label, Ui.Button, Ui.ButtonBox (own size) with $base = x, $work = y. The size of a button follows the
+//             text size (Gfx.TextScale): width = text + 24, height = row + 16. A row is 16 * text scale + 24 pixels high.
+// Errors:     Ui.Init: see above. Ui.Open: Carry = 0 for a number above 7.
+// Notes:      Ui changes the drawing color of Gfx. Keys: the program reads them with Keyboard.TryKey as always (that call also passes mouse
+//             bytes on to Mouse). Only the left button counts for Ui. Texts given to Open, Message and Ask must stay in memory.
+//             Tested in QEMU and (mouse, buttons, layers, panel) on one real computer by the author.
+
+needs ibyt_bare
+
+private int64 uiPri64{ MX: 0, MY: 0, Down: 0, Pressed: 0, Released: 0, PX: 0, PY: 0, Shadow: 0, First: 0, Open: 1, Active: 0, Modal: 0, AskT: 0, AskA: 0, AskB: 0, Ans: 0, Sw: 0, Sh: 0, SMain: 1852399949, SYes: 7562585, SNo: 28494, SOk: 19279, SX: 88, T0: 0, T1: 0, T2: 0, T3: 0, T4: 0, T5: 0, T6: 0, T7: 0, QuitF: 0, SQuit: 1953068369, CK: 1, AskC: 0 }
+// Offsets: Open 72, Active 80, Modal 88, AskT 96, AskA 104, AskB 112, Ans 120, Sw 128, Sh 136, SMain 144 ("Main"), SYes 152, SNo 160, SOk 168, SX 176 ("X"), T0..T7 184..240 (layer titles), QuitF 248, SQuit 256 ("Quit"), CK 264 (size of the arrow: 1 or 2), AskC 272 (third button of Ask3).
+
+// The mouse arrow: 19 rows, per row bits 0 to 15 = black pixels, bits 16 to 31 = white pixels.
+private int64 arrowPri64{ A0: 1, A1: 3, A2: 131077, A3: 393225, A4: 917521, A5: 1966113, A6: 4063297, A7: 8257665, A8: 16646401, A9: 33423873, A10: 66978817, A11: 134088705, A12: 8261505, A13: 7209105, A14: 12976425, A15: 12714277, A16: 25166403, A17: 25166401, A18: 448 }
+
+// Colors (in Core): frame 0xD0D8E0, rest 0x3C5A82, mouse over 0x5079AC, held 0x28405F, text white.
+
+// Init: $base = back buffer. See above.
+prepare $base@Buffer
+public asm methode Init(base, work, counter, item, admin){
+    call Gfx_BackOn
+    jnc  .Ui_Init_e1
+    call Gfx_BackSize
+    lea  rax, [r14 + r12]
+    mov  [Ui_uiPri64 + 56], rax         ; second buffer behind the first: a copy of what is on the screen
+    mov  qword [Ui_uiPri64 + 64], 1     ; first picture: show everything
+    call Gfx_Width
+    mov  r14, r12
+    call Gfx_Height
+    mov  rbx, r12
+    call Mouse_Limit
+    call Mouse_Init
+    jnc  .Ui_Init_e2
+    stc
+    ret
+.Ui_Init_e1:
+    mov  r12d, 1
+    clc
+    ret
+.Ui_Init_e2:
+    mov  r12d, 2
+    clc
+    ret
+}
+
+// Begin: $base = background color (0xRRGGBB). Reads the mouse, clears the screen (the back buffer).
+prepare $base@Color
+public asm methode Begin(base, work, temp, value, unit, counter, index, item, admin){
+    push r14
+    call Mouse_Poll
+    call Mouse_X
+    mov  [Ui_uiPri64 + 0], r12
+    call Mouse_Y
+    mov  [Ui_uiPri64 + 8], r12
+    call Mouse_Buttons
+    mov  [Ui_uiPri64 + 16], r12
+    call Mouse_Edges
+    mov  rax, r12
+    and  eax, 7
+    mov  [Ui_uiPri64 + 24], rax
+    shr  r12, 8
+    and  r12d, 7
+    mov  [Ui_uiPri64 + 32], r12
+    call Mouse_PressPos
+    mov  [Ui_uiPri64 + 40], r14
+    mov  [Ui_uiPri64 + 48], rbx
+    pop  r14
+    call Gfx_Color
+    call Gfx_Clear
+    call Ui_TitleBar
+    ret
+}
+
+// TitlePtr (internal): rax = layer number → r15 = its title (0-terminated).
+private asm methode TitlePtr(_){
+    lea  rdx, [Ui_uiPri64 + 184]
+    mov  r15, [rdx + rax * 8]
+    test r15, r15
+    jnz  .Ui_TitlePtr_end
+    lea  r15, [Ui_uiPri64 + 144]
+.Ui_TitlePtr_end:
+    ret
+}
+
+// RowH (internal): rax = height of one row = 16 * text scale + 24.
+private asm methode RowH(_){
+    mov  rax, [Gfx_gfxPri64 + 96]
+    shl  rax, 4
+    add  rax, 24
+    ret
+}
+
+// TitleBar (internal): top bar with the title of the active layer; on every layer except 0 a close button X on the right.
+private asm methode TitleBar(_){
+    push r14
+    push rbx
+    push r15
+    push r12
+    call Gfx_Width
+    mov  [Ui_uiPri64 + 128], r12
+    call Gfx_Height
+    mov  [Ui_uiPri64 + 136], r12
+    mov  eax, 1                         ; arrow 2 times as big on big screens
+    cmp  r12, 900
+    jb   .Ui_TitleBar_k
+    mov  eax, 2
+.Ui_TitleBar_k:
+    mov  [Ui_uiPri64 + 264], rax
+    mov  rax, [Ui_uiPri64 + 80]         ; the active layer must be open
+    mov  rcx, rax
+    mov  rdx, [Ui_uiPri64 + 72]
+    shr  rdx, cl
+    test dl, 1
+    jnz  .Ui_TitleBar_ok
+    mov  qword [Ui_uiPri64 + 80], 0
+.Ui_TitleBar_ok:
+    mov  r14d, 0x16202E
+    call Gfx_Color
+    xor  r14d, r14d
+    xor  ebx, ebx
+    mov  r15, [Ui_uiPri64 + 128]
+    call Ui_RowH
+    mov  r8, rax
+    call Gfx_Fill
+    mov  r14d, 0xFFFFFF
+    call Gfx_Color
+    mov  rax, [Ui_uiPri64 + 80]
+    call Ui_TitlePtr
+    mov  r14d, 16
+    mov  ebx, 12
+    call Gfx_Text
+    cmp  qword [Ui_uiPri64 + 80], 0
+    je   .Ui_TitleBar_end
+    call Ui_RowH
+    sub  rax, 8
+    mov  r8, rax                        ; square button
+    mov  r9, rax
+    mov  r14, [Ui_uiPri64 + 128]
+    sub  r14, rax
+    sub  r14, 8
+    mov  ebx, 4
+    lea  r15, [Ui_uiPri64 + 176]
+    call Ui_Core
+    jnc  .Ui_TitleBar_end
+    mov  rcx, [Ui_uiPri64 + 80]         ; clicked: close this layer
+    mov  edx, 1
+    shl  rdx, cl
+    not  rdx
+    and  [Ui_uiPri64 + 72], rdx
+    mov  qword [Ui_uiPri64 + 80], 0
+.Ui_TitleBar_end:
+    pop  r12
+    pop  r15
+    pop  rbx
+    pop  r14
+    ret
+}
+
+// Core (internal): r14 = x, rbx = y, r15 = text, r8 = width, r9 = height → draws the button. r12 = 0..3, Carry = 1 if clicked.
+private asm methode Core(_){
+    push r14
+    push rbx
+    push r15
+    sub  rsp, 48
+    mov  [rsp], r14
+    mov  [rsp + 8], rbx
+    mov  [rsp + 16], r15
+    mov  [rsp + 24], r8
+    mov  [rsp + 32], r9
+    xor  ecx, ecx                       ; state
+    cmp  qword [Ui_uiPri64 + 88], 0     ; a question is open: the rest of the screen does not react
+    jne  .Ui_Core_state
+    mov  rax, [Ui_uiPri64 + 0]          ; mouse over the button?
+    cmp  rax, r14
+    jl   .Ui_Core_state
+    lea  rdx, [r14 + r8]
+    cmp  rax, rdx
+    jge  .Ui_Core_state
+    mov  rax, [Ui_uiPri64 + 8]
+    cmp  rax, rbx
+    jl   .Ui_Core_state
+    lea  rdx, [rbx + r9]
+    cmp  rax, rdx
+    jge  .Ui_Core_state
+    mov  ecx, 1
+    mov  rax, [Ui_uiPri64 + 40]         ; was the left button pressed over it, too?
+    cmp  rax, r14
+    jl   .Ui_Core_state
+    lea  rdx, [r14 + r8]
+    cmp  rax, rdx
+    jge  .Ui_Core_state
+    mov  rax, [Ui_uiPri64 + 48]
+    cmp  rax, rbx
+    jl   .Ui_Core_state
+    lea  rdx, [rbx + r9]
+    cmp  rax, rdx
+    jge  .Ui_Core_state
+    test qword [Ui_uiPri64 + 16], 1     ; still held down
+    jz   .Ui_Core_rel
+    mov  ecx, 2
+.Ui_Core_rel:
+    test qword [Ui_uiPri64 + 32], 1     ; released in this round
+    jz   .Ui_Core_state
+    mov  ecx, 3
+.Ui_Core_state:
+    mov  [rsp + 40], rcx
+    mov  r14d, 0xD0D8E0                  ; frame (border)
+    call Gfx_Color
+    mov  r14, [rsp]
+    mov  rbx, [rsp + 8]
+    mov  r15, [rsp + 24]
+    mov  r8, [rsp + 32]
+    call Gfx_Fill
+    mov  r14d, 0x3C5A82                 ; face, color after the state: rest
+    mov  rax, [rsp + 40]
+    cmp  eax, 1
+    jne  .Ui_Core_c2
+    mov  r14d, 0x5079AC                 ; mouse over
+.Ui_Core_c2:
+    cmp  eax, 2
+    jb   .Ui_Core_c3
+    mov  r14d, 0x28405F                 ; held down
+.Ui_Core_c3:
+    call Gfx_Color
+    mov  r14, [rsp]
+    add  r14, 2
+    mov  rbx, [rsp + 8]
+    add  rbx, 2
+    mov  r15, [rsp + 24]
+    sub  r15, 4
+    mov  r8, [rsp + 32]
+    sub  r8, 4
+    call Gfx_Fill
+    mov  r14d, 0xFFFFFF                 ; text in the middle
+    call Gfx_Color
+    mov  r15, [rsp + 16]
+    call Gfx_TextWidth
+    mov  rax, [rsp + 24]
+    sub  rax, r12
+    shr  rax, 1
+    add  rax, [rsp]
+    mov  r14, rax
+    mov  rax, [rsp + 32]
+    mov  rcx, [Gfx_gfxPri64 + 96]
+    shl  rcx, 4
+    sub  rax, rcx
+    shr  rax, 1
+    add  rax, [rsp + 8]
+    mov  rbx, rax
+    cmp  qword [rsp + 40], 2            ; held: the text moves 1 pixel
+    jne  .Ui_Core_t
+    inc  r14
+    inc  rbx
+.Ui_Core_t:
+    mov  r15, [rsp + 16]
+    call Gfx_Text
+    mov  r12, [rsp + 40]
+    add  rsp, 48
+    pop  r15
+    pop  rbx
+    pop  r14
+    cmp  r12, 3
+    je   .Ui_Core_click
+    clc
+    ret
+.Ui_Core_click:
+    stc
+    ret
+}
+
+// Button: $base = x, $work = y, $pTemp = text → draws a button of the size of the text. Carry = 1: clicked. $counter = 0 rest, 1 over, 2 held, 3 clicked.
+prepare $base@X, $work@Y, $temp@Text
+public asm methode Button(keep base, keep work, keep temp, value, unit, focus counter, item, admin){
+    call Gfx_TextWidth
+    lea  r8, [r12 + 24]
+    mov  r9, [Gfx_gfxPri64 + 96]
+    shl  r9, 4
+    add  r9, 16
+    jmp  Ui_Core
+}
+
+// ButtonBox: $base = x, $work = y, $pTemp = text, $value = width, $unit = height. Otherwise like Button.
+prepare $base@X, $work@Y, $temp@Text, $value@Width, $unit@Height
+public asm methode ButtonBox(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin){
+    jmp  Ui_Core
+}
+
+// Label: $base = x, $work = y, $pTemp = text → text in white.
+prepare $base@X, $work@Y, $temp@Text
+public asm methode Label(keep base, keep work, keep temp, value, unit, item, admin){
+    push r14
+    push r12
+    mov  r14d, 0xFFFFFF
+    call Gfx_Color
+    pop  r12
+    pop  r14
+    call Gfx_Text
+    ret
+}
+
+// TextRow: $base = row (0 = first row below the title bar), $pTemp = text → white text at the left of the row.
+prepare $base@Row, $temp@Text
+public asm methode TextRow(keep base, keep work, keep temp, value, unit, item, admin){
+    push r14
+    push rbx
+    call Ui_RowH
+    lea  rdx, [r14 + 1]
+    imul rdx, rax
+    lea  rbx, [rdx + 12]
+    mov  r14d, 16
+    call Ui_Label
+    pop  rbx
+    pop  r14
+    ret
+}
+
+// NumberRow: $base = row, $work = x in pixels, $value = number → the number in white (decimal) in that row. Like TextRow, so both can share a row.
+prepare $base@Row, $work@X, $value@Number
+public asm methode NumberRow(keep base, keep work, keep value, unit, item, admin){
+    push r14
+    push rbx
+    mov  rcx, rbx
+    call Ui_RowH
+    lea  rdx, [r14 + 1]
+    imul rdx, rax
+    lea  rbx, [rdx + 12]
+    mov  r14, rcx
+    push r14
+    mov  r14d, 0xFFFFFF
+    call Gfx_Color
+    pop  r14
+    call Gfx_Number
+    pop  rbx
+    pop  r14
+    ret
+}
+
+// ButtonRow: $base = row, $pTemp = text → button at the left of the row. Carry = 1: clicked. $counter = 0 rest, 1 over, 2 held, 3 clicked.
+prepare $base@Row, $temp@Text
+public asm methode ButtonRow(keep base, keep work, keep temp, value, unit, focus counter, item, admin){
+    push r14
+    push rbx
+    call Ui_RowH
+    lea  rdx, [r14 + 1]
+    imul rdx, rax
+    lea  rbx, [rdx + 8]
+    mov  r14d, 16
+    call Ui_Button
+    pop  rbx
+    pop  r14
+    ret
+}
+
+// Rows: → $counter = number of rows that fit between the title bar and the panel.
+public asm methode Rows(focus counter){
+    call Ui_RowH
+    mov  rcx, rax
+    mov  rdx, [Ui_uiPri64 + 136]
+    lea  rax, [rcx * 2 + 8]
+    sub  rdx, rax
+    jns  .Ui_Rows_p
+    xor  edx, edx
+.Ui_Rows_p:
+    mov  rax, rdx
+    xor  edx, edx
+    div  rcx
+    mov  r12, rax
+    ret
+}
+
+// Layer: → $counter = number of the layer that is shown now (0 to 7). The program draws the content of this layer.
+public asm methode Layer(focus counter){
+    mov  r12, [Ui_uiPri64 + 80]
+    ret
+}
+
+// Open: $base = layer number 1 to 7 (0 = rename the main layer), $pTemp = title (must stay in memory) → the layer opens and is shown on top.
+// Carry = 0: number out of range.
+prepare $base@Number, $temp@Title
+public asm methode Open(keep base, keep temp){
+    cmp  r14, 7
+    ja   .Ui_Open_bad
+    lea  rdx, [Ui_uiPri64 + 184]
+    mov  [rdx + r14 * 8], r15
+    mov  eax, 1
+    mov  rcx, r14
+    shl  rax, cl
+    or   [Ui_uiPri64 + 72], rax
+    mov  [Ui_uiPri64 + 80], r14
+    stc
+    ret
+.Ui_Open_bad:
+    clc
+    ret
+}
+
+// Close: $base = layer number 1 to 7 → the layer is closed (layer 0 stays). The main layer is shown if the closed one was active.
+prepare $base@Number
+public asm methode Close(keep base){
+    test r14, r14
+    jz   .Ui_Close_end
+    cmp  r14, 7
+    ja   .Ui_Close_end
+    mov  eax, 1
+    mov  rcx, r14
+    shl  rax, cl
+    not  rax
+    and  [Ui_uiPri64 + 72], rax
+    cmp  [Ui_uiPri64 + 80], r14
+    jne  .Ui_Close_end
+    mov  qword [Ui_uiPri64 + 80], 0
+.Ui_Close_end:
+    ret
+}
+
+// IsOpen: $base = layer number → Carry = 1: the layer is open.
+prepare $base@Number
+public asm methode IsOpen(keep base){
+    cmp  r14, 7
+    ja   .Ui_IsOpen_no
+    mov  rdx, [Ui_uiPri64 + 72]
+    mov  rcx, r14
+    shr  rdx, cl
+    test dl, 1
+    jz   .Ui_IsOpen_no
+    stc
+    ret
+.Ui_IsOpen_no:
+    clc
+    ret
+}
+
+// Show: $base = layer number → an open layer is shown (like a click on its panel button).
+prepare $base@Number
+public asm methode Show(keep base){
+    cmp  r14, 7
+    ja   .Ui_Show_end
+    mov  rdx, [Ui_uiPri64 + 72]
+    mov  rcx, r14
+    shr  rdx, cl
+    test dl, 1
+    jz   .Ui_Show_end
+    mov  [Ui_uiPri64 + 80], r14
+.Ui_Show_end:
+    ret
+}
+
+// Message: $pTemp = text (must stay in memory until answered) → a small box in the middle with an OK button. The rest of the screen does not react until OK.
+// Read the end with Ui.Answer (1 = OK).
+prepare $temp@Text
+public asm methode Message(keep temp){
+    mov  [Ui_uiPri64 + 96], r15
+    lea  rax, [Ui_uiPri64 + 168]
+    mov  [Ui_uiPri64 + 104], rax
+    mov  qword [Ui_uiPri64 + 112], 0
+    mov  qword [Ui_uiPri64 + 272], 0
+    mov  qword [Ui_uiPri64 + 120], 0
+    mov  qword [Ui_uiPri64 + 88], 1
+    ret
+}
+
+// Ask: $pTemp = question, $pBase = text of the first button, $pWork = text of the second button (0 = "Yes" and "No") → small box in the middle.
+// The rest of the screen does not react until a button is clicked. Read the answer with Ui.Answer.
+prepare $base@First, $work@Second, $temp@Question
+public asm methode Ask(keep base, keep work, keep temp){
+    mov  [Ui_uiPri64 + 96], r15
+    mov  [Ui_uiPri64 + 104], r14
+    mov  [Ui_uiPri64 + 112], rbx
+    test r14, r14
+    jnz  .Ui_Ask_a
+    lea  rax, [Ui_uiPri64 + 152]
+    mov  [Ui_uiPri64 + 104], rax
+.Ui_Ask_a:
+    test rbx, rbx
+    jnz  .Ui_Ask_b
+    lea  rax, [Ui_uiPri64 + 160]
+    mov  [Ui_uiPri64 + 112], rax
+.Ui_Ask_b:
+    mov  qword [Ui_uiPri64 + 272], 0
+    mov  qword [Ui_uiPri64 + 120], 0
+    mov  qword [Ui_uiPri64 + 88], 1
+    ret
+}
+
+// Ask3: $pTemp = question, $pBase, $pWork, $pIndex = texts of the three buttons → small box with three buttons. Answer: 1, 2 or 3.
+prepare $base@First, $work@Second, $index@Third, $temp@Question
+public asm methode Ask3(keep base, keep work, keep index, keep temp){
+    mov  [Ui_uiPri64 + 96], r15
+    mov  [Ui_uiPri64 + 104], r14
+    mov  [Ui_uiPri64 + 112], rbx
+    mov  [Ui_uiPri64 + 272], r13
+    mov  qword [Ui_uiPri64 + 120], 0
+    mov  qword [Ui_uiPri64 + 88], 1
+    ret
+}
+
+// Answer: → $counter = 0 nothing answered yet, 1 first button (Yes / OK), 2 second button (No). An answer is given once, then it is 0 again.
+public asm methode Answer(focus counter){
+    mov  r12, [Ui_uiPri64 + 120]
+    mov  qword [Ui_uiPri64 + 120], 0
+    ret
+}
+
+// Quit: → Carry = 1 once after the Quit button in the panel was clicked. The program decides what happens (end at once, or ask first with Ui.Ask).
+public asm methode Quit(_){
+    cmp  qword [Ui_uiPri64 + 248], 0
+    je   .Ui_Quit_no
+    mov  qword [Ui_uiPri64 + 248], 0
+    stc
+    ret
+.Ui_Quit_no:
+    clc
+    ret
+}
+
+// Panel (internal): bottom bar: Quit button at the left, then one button per open layer; a click shows that layer.
+private asm methode Panel(_){
+    push r14
+    push rbx
+    push r15
+    push r12
+    sub  rsp, 48
+    call Ui_RowH
+    mov  [rsp + 16], rax
+    mov  rdx, [Ui_uiPri64 + 136]
+    sub  rdx, rax
+    mov  [rsp + 24], rdx
+    mov  r14d, 0x16202E
+    call Gfx_Color
+    xor  r14d, r14d
+    mov  rbx, [rsp + 24]
+    mov  r15, [Ui_uiPri64 + 128]
+    mov  r8, [rsp + 16]
+    call Gfx_Fill
+    lea  r15, [Ui_uiPri64 + 256]        ; Quit button in the left corner
+    call Gfx_TextWidth
+    lea  r8, [r12 + 24]
+    mov  [rsp + 32], r8
+    mov  r9, [rsp + 16]
+    sub  r9, 8
+    mov  r14d, 8
+    mov  rbx, [rsp + 24]
+    add  rbx, 4
+    call Ui_Core
+    jnc  .Ui_Panel_q
+    mov  qword [Ui_uiPri64 + 248], 1
+.Ui_Panel_q:
+    mov  rax, [rsp + 32]
+    add  rax, 24                        ; gap before the layer buttons
+    mov  [rsp], rax
+    mov  qword [rsp + 8], 0
+.Ui_Panel_loop:
+    mov  rcx, [rsp + 8]
+    mov  rdx, [Ui_uiPri64 + 72]
+    shr  rdx, cl
+    test dl, 1
+    jz   .Ui_Panel_next
+    mov  rax, rcx
+    call Ui_TitlePtr
+    call Gfx_TextWidth
+    lea  r8, [r12 + 24]
+    mov  [rsp + 32], r8
+    mov  r9, [rsp + 16]
+    sub  r9, 8
+    mov  r14, [rsp]
+    mov  rbx, [rsp + 24]
+    add  rbx, 4
+    call Ui_Core
+    jnc  .Ui_Panel_mark
+    mov  rax, [rsp + 8]
+    mov  [Ui_uiPri64 + 80], rax
+.Ui_Panel_mark:
+    mov  rax, [rsp + 8]
+    cmp  rax, [Ui_uiPri64 + 80]
+    jne  .Ui_Panel_adv
+    mov  r14d, 0xF0B040                 ; the shown layer: colored line above its button
+    call Gfx_Color
+    mov  r14, [rsp]
+    mov  rbx, [rsp + 24]
+    mov  r15, [rsp + 32]
+    mov  r8d, 3
+    call Gfx_Fill
+.Ui_Panel_adv:
+    mov  rax, [rsp + 32]
+    add  rax, 8
+    add  [rsp], rax
+.Ui_Panel_next:
+    inc  qword [rsp + 8]
+    cmp  qword [rsp + 8], 8
+    jb   .Ui_Panel_loop
+    add  rsp, 48
+    pop  r12
+    pop  r15
+    pop  rbx
+    pop  r14
+    ret
+}
+
+// ModalBox (internal): the box of Message / Ask in the middle of the screen.
+private asm methode ModalBox(_){
+    cmp  qword [Ui_uiPri64 + 88], 0
+    jne  .Ui_ModalBox_go
+    ret
+.Ui_ModalBox_go:
+    push r14
+    push rbx
+    push r15
+    push r12
+    sub  rsp, 80
+    call Ui_RowH
+    mov  [rsp], rax
+    mov  qword [Ui_uiPri64 + 88], 0     ; the buttons of the box itself must react
+    mov  r15, [Ui_uiPri64 + 104]
+    call Gfx_TextWidth
+    lea  rax, [r12 + 24]
+    mov  [rsp + 32], rax
+    mov  qword [rsp + 40], 0
+    mov  qword [rsp + 64], 0
+    cmp  qword [Ui_uiPri64 + 112], 0
+    je   .Ui_ModalBox_nb
+    mov  r15, [Ui_uiPri64 + 112]
+    call Gfx_TextWidth
+    lea  rax, [r12 + 24]
+    mov  [rsp + 40], rax
+.Ui_ModalBox_nb:
+    cmp  qword [Ui_uiPri64 + 272], 0
+    je   .Ui_ModalBox_n3
+    mov  r15, [Ui_uiPri64 + 272]
+    call Gfx_TextWidth
+    lea  rax, [r12 + 24]
+    mov  [rsp + 64], rax
+.Ui_ModalBox_n3:
+    mov  r15, [Ui_uiPri64 + 96]
+    call Gfx_TextWidth
+    mov  [rsp + 48], r12
+    mov  rax, [rsp + 32]
+    mov  rdx, [rsp + 40]
+    test rdx, rdx
+    jz   .Ui_ModalBox_w
+    lea  rax, [rax + rdx + 16]
+.Ui_ModalBox_w:
+    mov  rdx, [rsp + 64]
+    test rdx, rdx
+    jz   .Ui_ModalBox_w1
+    lea  rax, [rax + rdx + 16]
+.Ui_ModalBox_w1:
+    cmp  rax, [rsp + 48]
+    jae  .Ui_ModalBox_w2
+    mov  rax, [rsp + 48]
+.Ui_ModalBox_w2:
+    add  rax, 48
+    mov  [rsp + 24], rax                ; box width
+    mov  rdx, [Ui_uiPri64 + 128]
+    sub  rdx, rax
+    shr  rdx, 1
+    mov  [rsp + 8], rdx                 ; box x
+    mov  rax, [rsp]
+    lea  rax, [rax + rax * 2]
+    add  rax, 8
+    mov  [rsp + 56], rax                ; box height
+    mov  rdx, [Ui_uiPri64 + 136]
+    sub  rdx, rax
+    shr  rdx, 1
+    mov  [rsp + 16], rdx                ; box y
+    mov  r14d, 0xD0D8E0
+    call Gfx_Color
+    mov  r14, [rsp + 8]
+    mov  rbx, [rsp + 16]
+    mov  r15, [rsp + 24]
+    mov  r8, [rsp + 56]
+    call Gfx_Fill
+    mov  r14d, 0x1B2A3F
+    call Gfx_Color
+    mov  r14, [rsp + 8]
+    add  r14, 2
+    mov  rbx, [rsp + 16]
+    add  rbx, 2
+    mov  r15, [rsp + 24]
+    sub  r15, 4
+    mov  r8, [rsp + 56]
+    sub  r8, 4
+    call Gfx_Fill
+    mov  r14d, 0xFFFFFF
+    call Gfx_Color
+    mov  r14, [rsp + 8]
+    add  r14, 24
+    mov  rbx, [rsp + 16]
+    add  rbx, 12
+    mov  r15, [Ui_uiPri64 + 96]
+    call Gfx_Text
+    mov  r14, [rsp + 8]
+    add  r14, 24
+    mov  rbx, [rsp]
+    add  rbx, rbx
+    add  rbx, [rsp + 16]
+    mov  r15, [Ui_uiPri64 + 104]
+    mov  r8, [rsp + 32]
+    mov  r9, [rsp]
+    sub  r9, 8
+    call Ui_Core
+    jnc  .Ui_ModalBox_b
+    mov  qword [Ui_uiPri64 + 120], 1
+    jmp  .Ui_ModalBox_out
+.Ui_ModalBox_b:
+    cmp  qword [Ui_uiPri64 + 112], 0
+    je   .Ui_ModalBox_stay
+    mov  r14, [rsp + 8]
+    add  r14, 40
+    add  r14, [rsp + 32]
+    mov  rbx, [rsp]
+    add  rbx, rbx
+    add  rbx, [rsp + 16]
+    mov  r15, [Ui_uiPri64 + 112]
+    mov  r8, [rsp + 40]
+    mov  r9, [rsp]
+    sub  r9, 8
+    call Ui_Core
+    jnc  .Ui_ModalBox_b3
+    mov  qword [Ui_uiPri64 + 120], 2
+    jmp  .Ui_ModalBox_out
+.Ui_ModalBox_b3:
+    cmp  qword [Ui_uiPri64 + 272], 0
+    je   .Ui_ModalBox_stay
+    mov  r14, [rsp + 8]
+    add  r14, 56
+    add  r14, [rsp + 32]
+    add  r14, [rsp + 40]
+    mov  rbx, [rsp]
+    add  rbx, rbx
+    add  rbx, [rsp + 16]
+    mov  r15, [Ui_uiPri64 + 272]
+    mov  r8, [rsp + 64]
+    mov  r9, [rsp]
+    sub  r9, 8
+    call Ui_Core
+    jnc  .Ui_ModalBox_stay
+    mov  qword [Ui_uiPri64 + 120], 3
+    jmp  .Ui_ModalBox_out
+.Ui_ModalBox_stay:
+    mov  qword [Ui_uiPri64 + 88], 1
+.Ui_ModalBox_out:
+    add  rsp, 80
+    pop  r12
+    pop  r15
+    pop  rbx
+    pop  r14
+    ret
+}
+
+// End: draws the mouse cursor (arrow) into the back buffer and shows the picture.
+public asm methode End(base, work, temp, value, unit, counter, index, item, admin){
+    call Ui_Panel
+    call Ui_ModalBox
+    xor  r12d, r12d                     ; pass 0 = black pixels, pass 16 = white pixels
+.Ui_End_pass:
+    xor  r14d, r14d
+    test r12d, r12d
+    jz   .Ui_End_pc
+    mov  r14d, 0xFFFFFF
+.Ui_End_pc:
+    call Gfx_Color
+    xor  r13d, r13d
+.Ui_End_arow:
+    lea  rdx, [Ui_arrowPri64]
+    mov  r9, [rdx + r13 * 8]
+    mov  ecx, r12d
+    shr  r9, cl
+    xor  r10d, r10d
+.Ui_End_acol:
+    mov  rax, r9
+    mov  ecx, r10d
+    shr  rax, cl
+    test al, 1
+    jz   .Ui_End_askip
+    mov  rcx, [Ui_uiPri64 + 264]
+    mov  r14, r10
+    imul r14, rcx
+    add  r14, [Ui_uiPri64 + 0]
+    mov  rbx, r13
+    imul rbx, rcx
+    add  rbx, [Ui_uiPri64 + 8]
+    mov  r15, rcx
+    mov  r8, rcx
+    call Gfx_Fill
+.Ui_End_askip:
+    inc  r10d
+    cmp  r10d, 16
+    jb   .Ui_End_acol
+    inc  r13d
+    cmp  r13d, 19
+    jb   .Ui_End_arow
+    add  r12d, 16
+    cmp  r12d, 32
+    jb   .Ui_End_pass
+    ; ---- show only the rows that changed since the last picture (the screen memory is slow, the back buffer is fast) ----
+    mov  rsi, [Gfx_gfxPri64 + 88]       ; back buffer
+    mov  rdi, [Ui_uiPri64 + 56]         ; copy of the screen
+    mov  r8, [Gfx_gfxPri64 + 72]        ; screen memory
+    mov  r9, [Gfx_gfxPri64 + 80]        ; screen row length in bytes
+    mov  r14, [Gfx_gfxPri64 + 16]       ; width in pixels
+    lea  r15, [r14 * 4]                 ; row length of both buffers in bytes
+    mov  rbx, [Gfx_gfxPri64 + 24]       ; rows
+.Ui_End_row:
+    cmp  qword [Ui_uiPri64 + 64], 0
+    jne  .Ui_End_copy
+    mov  rax, rsi                       ; same as the copy of the screen? (compare dword by dword)
+    mov  rdx, rdi
+    mov  rcx, r14
+    shr  rcx, 2                         ; 4 pixels (16 bytes) per step
+    jz   .Ui_End_cmpt
+.Ui_End_cmp:
+    movdqu xmm0, [rsi]
+    movdqu xmm1, [rdi]
+    pcmpeqb xmm0, xmm1
+    pmovmskb r12d, xmm0
+    cmp  r12d, 0xFFFF
+    jne  .Ui_End_diff
+    add  rsi, 16
+    add  rdi, 16
+    dec  rcx
+    jnz  .Ui_End_cmp
+.Ui_End_cmpt:
+    mov  rcx, r14
+    and  rcx, 3                         ; remaining pixels one by one
+    jz   .Ui_End_eq
+.Ui_End_cmp1:
+    mov  r12d, [rsi]
+    cmp  r12d, [rdi]
+    jne  .Ui_End_diff
+    add  rsi, 4
+    add  rdi, 4
+    dec  rcx
+    jnz  .Ui_End_cmp1
+.Ui_End_eq:
+    mov  rsi, rax
+    mov  rdi, rdx
+    jmp  .Ui_End_same
+.Ui_End_diff:
+    mov  rsi, rax
+    mov  rdi, rdx
+.Ui_End_copy:
+    mov  rcx, r14
+    cld
+    rep  movsd                          ; back buffer row to the copy
+    mov  rdx, rdi                       ; next row of the copy
+    mov  rax, rsi                       ; next row of the back buffer
+    sub  rsi, r15
+    mov  rdi, r8
+    mov  rcx, r14
+    rep  movsd                          ; back buffer row to the screen
+    mov  rsi, rax
+    mov  rdi, rdx
+    jmp  .Ui_End_next
+.Ui_End_same:
+    add  rsi, r15
+    add  rdi, r15
+.Ui_End_next:
+    add  r8, r9
+    dec  rbx
+    jnz  .Ui_End_row
+    mov  qword [Ui_uiPri64 + 64], 0
+    ret
+}

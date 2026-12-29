@@ -1,141 +1,141 @@
 # Time
 
-**Unix-Zeit, Datum, Uhrzeit, Wochentag und Formatierung.**
+**Unix time, date, time of day, weekday and formatting.**
 
-## Einbinden
+## Include
 
 ```
 import <Time.ibyt>
 ```
 
-Aufruf: `call Time.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Time.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Ein Datum liegt in einem int16-Feld mit 8 Eintraegen (z. B.  public int16 Datum[8]):
-  [0] Jahr   [1] Monat 1..12   [2] Tag 1..31   [3] Stunde   [4] Minute   [5] Sekunde
-  [6] Wochentag 0 = Montag .. 6 = Sonntag      [7] Tag im Jahr, 0 = 1. Januar
-Gueltig fuer Jahr 1 bis 9999. Sekunden vor 1970 (negative Werte) sind nicht vorgesehen.
+A date lives in an int16 array with 8 entries (e.g.  public int16 Date[8]):
+  [0] year   [1] month 1..12   [2] day 1..31   [3] hour   [4] minute   [5] second
+  [6] weekday 0 = Monday .. 6 = Sunday      [7] day of the year, 0 = 1 January
+Valid for years 1 to 9999. Seconds before 1970 (negative values) are not intended.
 ```
 
-## Methoden
+## Methods
 
 ### `Time.Now(_, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Now: Sekunden seit 1970-01-01 UTC. out: _ = Sekunden.
+Now: seconds since 1970-01-01 UTC. out: _ = seconds.
 ```
 
 ### `Time.NowMs(_, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-NowMs: Millisekunden seit 1970-01-01 UTC. out: _ = ms.
+NowMs: milliseconds since 1970-01-01 UTC. out: _ = ms.
 ```
 
 ### `Time.Monotonic(_, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Monotonic: Millisekunden einer Uhr, die nie zurueckspringt (Zeitmessung, Frames). out: _ = ms seit einem festen Punkt.
+Monotonic: milliseconds of a clock that never jumps back (time measurement, frames). out: _ = ms since a fixed point.
 ```
 
 ### `Time.SleepMs(_, keep value, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-SleepMs: wartet $value Millisekunden.
+SleepMs: waits $value milliseconds.
 ```
 
 ### `Time.ToDate(_, keep base, keep value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-ToDate: zerlegt Unix-Sekunden. in: $value = Sekunden, $pBase = int16-Feld[8]. Fuellt alle 8 Eintraege.
+ToDate: splits Unix seconds. in: $value = seconds, $pBase = int16 array[8]. Fills all 8 entries.
 ```
 
 ### `Time.FromDate(_, keep base)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-FromDate: Gegenstueck zu ToDate. in: $pBase = int16-Feld[8] (Jahr, Monat, Tag, Stunde, Minute, Sekunde). out: _ = Unix-Sekunden.
+FromDate: counterpart to ToDate. in: $pBase = int16 array[8] (year, month, day, hour, minute, second). out: _ = Unix seconds.
 ```
 
 ### `Time.IsLeap(_, keep work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-IsLeap: Carry = $work (Jahr) ist ein Schaltjahr.
+IsLeap: Carry = $work (year) is a leap year.
 ```
 
 ### `Time.DaysInMonth(_, keep work, keep index)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-DaysInMonth: in: $work = Jahr, $index = Monat 1..12. out: _ = Anzahl Tage (0 bei ungueltigem Monat).
+DaysInMonth: in: $work = year, $index = month 1..12. out: _ = number of days (0 for an invalid month).
 ```
 
 ### `Time.DayName(_, keep work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-DayName: in: $work = Wochentag 0 (Montag) .. 6. out: _ = Zeiger auf den Namen (0-terminiert, "?" bei ungueltig).
+DayName: in: $work = weekday 0 (Monday) .. 6. out: _ = pointer to the name (0-terminated, "?" if invalid). The names are German (Montag, Dienstag, ...).
 ```
 
 ### `Time.DayNameShort(_, keep work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-DayNameShort: wie DayName, zweistellig (Mo, Di, ...).
+DayNameShort: like DayName, two letters (German: Mo, Di, ...).
 ```
 
 ### `Time.MonthName(_, keep work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-MonthName: in: $work = Monat 1..12. out: _ = Zeiger auf den Namen ("?" bei ungueltig).
+MonthName: in: $work = month 1..12. out: _ = pointer to the name ("?" if invalid). The names are German (Januar, Februar, ...).
 ```
 
 ### `Time.MonthNameShort(_, keep work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-MonthNameShort: wie MonthName, dreistellig (Jan, Feb, Mär, ...).
+MonthNameShort: like MonthName, three letters (German: Jan, Feb, Mär, ...).
 ```
 
 ### `Time.Format(_, keep base, keep temp, keep work, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Format: schreibt ein Datum als Text. in: $pBase = Zielpuffer (mind. 20 Byte), $pTemp = int16-Feld[8], $work = Time.Fmt.xxx.
-out: _ = Laenge ohne die abschliessende 0. Bei ungueltigem Format: leerer Text.
+Format: writes a date as text. in: $pBase = target buffer (at least 20 bytes), $pTemp = int16 array[8], $work = Time.Fmt.xxx.
+out: _ = length without the terminating 0. With an invalid format: empty text.
 ```
 
 ### `Time.FormatDuration(_, keep base, keep value, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-FormatDuration: Dauer als H:MM:SS (Stunden ohne Obergrenze). in: $pBase = Zielpuffer (mind. 28 Byte), $value = Sekunden.
-out: _ = Laenge ohne die abschliessende 0.
+FormatDuration: duration as H:MM:SS (hours without an upper limit). in: $pBase = target buffer (at least 28 bytes), $value = seconds.
+out: _ = length without the terminating 0.
 ```
 
-## Beispiel
+## Example
 
 ```
 import <Basic.ibyt>
@@ -144,13 +144,13 @@ import <Time.ibyt>
 public int16 Date[8]
 
 Start{
-    // 2000-03-01 00:00:00 UTC = 951868800 Sekunden
+    // 2000-03-01 00:00:00 UTC = 951868800 seconds
     $pBase@Fields: Date
     $value@Seconds: 951868800
     prepare $base@Fields, $value@Seconds
     call Time.ToDate(_, keep base, keep value)
 
-    $base@Number: Date[0]              // Jahr
+    $base@Number: Date[0]              // year
     prepare $base@Number
     call Basic.PrintInt(keep base, item, admin)         // 2000
 
@@ -158,7 +158,7 @@ Start{
     prepare $work@Year
     call Time.IsLeap(_, keep work)
     goto_flag not_carry KeinSchaltjahr
-    $pBase@Text: " Schaltjahr\n"
+    $pBase@Text: " leap year\n"
     prepare $base@Text
     call Basic.Print(keep base, item, admin)
 

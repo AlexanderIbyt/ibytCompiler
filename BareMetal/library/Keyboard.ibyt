@@ -1,0 +1,481 @@
+// Keyboard — PS/2 and USB keyboard without an operating system (only with ibyt_bare, use together with BasicBare).
+// Reads the keyboard controller directly (ports 0x60 data, 0x64 status), without interrupts (polling).
+// Converts scancodes (set 1, as BIOS and QEMU deliver them) to characters: Shift, Caps Lock, AltGr, number pad.
+// Layouts: 0 = US (default), 1 = German. Character set like the VGA text mode (CP437): ä ö ü ß are at 0x84, 0x94, 0x81, 0xE1.
+// Characters are 1..255. Special keys (arrows, Home, End, Del, Page, F1..F12) return codes from 256, so that no printable character
+// is lost (for example § on code 21). Enter, backspace, Tab and Esc are the normal control characters 10, 8, 9, 27.
+// USB keyboard: Usb.KeyStart (library Usb) converts the key reports to scancodes and puts them in a ring at 0x4C60;
+// TryKey reads them before the PS/2 port and calls the USB poll on the way (pointer at 0x4CA0). Layouts, Shift and AltGr apply the same way.
+// Usage:  import <BasicBare.ibyt>  import <Keyboard.ibyt>   call Keyboard.Init(_, admin)   call Keyboard.GetKey(_, focus base)
+
+needs ibyt_bare
+
+public define KB_BACKSPACE: 8
+public define KB_TAB:       9
+public define KB_ENTER:     10
+public define KB_ESC:       27
+public define KB_UP:        256
+public define KB_DOWN:      257
+public define KB_LEFT:      258
+public define KB_RIGHT:     259
+public define KB_HOME:      260
+public define KB_END:       261
+public define KB_PGUP:      262
+public define KB_PGDOWN:    263
+public define KB_DELETE:    264
+public define KB_F1:        265      // F1..F10 = 265..274, F11 = 275, F12 = 276
+public define KB_F2:        266
+public define KB_F3:        267
+public define KB_F4:        268
+public define KB_F5:        269
+public define KB_F6:        270
+public define KB_F7:        271
+public define KB_F8:        272
+public define KB_F9:        273
+public define KB_F10:       274
+public define KB_F11:       275
+public define KB_F12:       276
+
+private byte keyboardPri8{ Layout: 0, Shift: 0, Ctrl: 0, AltGr: 0, Caps: 0, Ext: 0, Skip: 0, RawPos: 0 }
+private byte RawBuf[8]             // the last eight raw bytes of the keyboard (for debugging only, Raw reads them)
+private int64 keyboardStat{ Aux: 0, MouseHook: 0 }   // Aux: mouse bytes that TryKey discarded; MouseHook: address of the mouse byte handler (Mouse.Init sets it)
+private byte Down[256]          // key state per scancode: 1 = pressed (extended keys from 128), maintained by TryKey
+
+// Empties the keyboard buffer, switches the keyboard on and takes over the layout that ibytBMS (layout us|de) left at 0x4C11
+// (default US). Call once at the start of the program.
+public asm methode Init(_, admin){
+    mov  al, 0xAE
+    out  0x64, al                   ; release the keyboard interface
+    mov  ecx, 64                    ; discard at most 64 bytes (without a PS/2 controller you read 0xFF all the time)
+.Keyboard_Init_flush:
+    in   al, 0x64
+    cmp  al, 0xFF
+    je   .Keyboard_Init_done        ; no controller
+    test al, 1
+    jz   .Keyboard_Init_done
+    in   al, 0x60                   ; discard the rest
+    dec  ecx
+    jnz  .Keyboard_Init_flush
+.Keyboard_Init_done:
+    movzx eax, byte [0x4C11]        ; keyboardPri8.Layout that ibytBMS (command layout) left behind
+    cmp  al, 1
+    ja   .Keyboard_Init_end
+    mov  [Keyboard_keyboardPri8+0], al
+.Keyboard_Init_end:
+    lea  rdi, [Keyboard_Down]
+    mov  ecx, 32
+    xor  eax, eax
+    rep  stosq                      ; all keys as released
+
+    ret
+}
+
+// $base = 0 (US) or 1 (German): switches the keyboard layout. Other values are ignored.
+prepare $base@Layout
+public asm methode SetLayout(keep base){
+    cmp  r14, 1
+    ja   .Keyboard_SetLayout_done
+    mov  [Keyboard_keyboardPri8+0], r14b
+    mov  [0x4C11], r14b             ; remember: a program started afterwards (ibyt_app) takes it over in Init
+.Keyboard_SetLayout_done:
+    ret
+}
+
+// Restart of the computer. Does not return. Three ways are tried one after the other, because not every computer responds to all of them:
+// 1. reset line through the keyboard controller (port 0x64, command 0xFE; wait beforehand until the controller is ready),
+// 2. reset register of the chipset (port 0xCF9: 0x02, then 0x06; modern notebooks and mainboards),
+// 3. triple fault of the CPU (load an empty IDT and trigger an interrupt): this forces a reset.
+public asm methode Reboot(_){
+    cli
+    mov  ecx, 100000
+.Keyboard_Reboot_ready:
+    in   al, 0x64
+    test al, 2
+    jz   .Keyboard_Reboot_kbc
+    dec  ecx
+    jnz  .Keyboard_Reboot_ready
+.Keyboard_Reboot_kbc:
+    mov  al, 0xFE
+    out  0x64, al
+    mov  ecx, 2000000                   ; give the controller time
+.Keyboard_Reboot_w1:
+    pause
+    dec  ecx
+    jnz  .Keyboard_Reboot_w1
+    mov  dx, 0xCF9
+    mov  al, 0x02
+    out  dx, al
+    mov  al, 0x06
+    out  dx, al
+    mov  ecx, 2000000
+.Keyboard_Reboot_w2:
+    pause
+    dec  ecx
+    jnz  .Keyboard_Reboot_w2
+    push qword 0                        ; IDT with length 0: the next interrupt ends in a triple fault
+    push qword 0
+    lidt [rsp]
+    int3
+.Keyboard_Reboot_wait:
+    hlt
+    jmp  .Keyboard_Reboot_wait
+}
+
+// Gets a key without waiting.
+// Carry = 1: $base = character (1..255, CP437) or special key (from 256, KB_...). Carry = 0: nothing pressed.
+// Release, Shift, Ctrl, Alt and unknown keys return no character (the method keeps reading then).
+// Changes: rax, rcx, rdx, rsi, rdi, r11.
+public asm methode TryKey(_, focus base, item, admin){
+.Keyboard_TryKey_next:
+    mov  eax, [0x4C58]              ; USB keyboard (Usb.KeyStart): scancodes in the ring at 0x4C60 (head 0x4C58, end 0x4C5C)
+    cmp  eax, [0x4C5C]
+    jne  .Keyboard_TryKey_usbbyte
+    mov  rax, [0x4CA0]              ; pointer to the USB poll (0 = no USB keyboard)
+    test rax, rax
+    jz   .Keyboard_TryKey_ps2
+    call rax                        ; polls the USB controller and fills the ring; saves all registers except rax
+    mov  eax, [0x4C58]
+    cmp  eax, [0x4C5C]
+    jne  .Keyboard_TryKey_usbbyte
+.Keyboard_TryKey_ps2:
+    in   al, 0x64
+    cmp  al, 0xFF                   ; no PS/2 controller (computer with USB only)
+    je   .Keyboard_TryKey_none
+    test al, 1
+    jz   .Keyboard_TryKey_none
+    test al, 0x20                   ; bit 5: byte comes from the mouse
+    jz   .Keyboard_TryKey_keyboard
+    inc  qword [Keyboard_keyboardStat+0]
+    in   al, 0x60
+    mov  rcx, [Keyboard_keyboardStat+8]
+    test rcx, rcx
+    jz   .Keyboard_TryKey_next          ; no mouse module: the byte is dropped
+    call rcx                            ; Mouse.Feed: al = byte of the mouse; changes rax, rcx, rdx
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_keyboard:
+    in   al, 0x60
+.Keyboard_TryKey_gotbyte:
+    movzx eax, al
+    movzx ecx, byte [Keyboard_keyboardPri8+7]
+    mov  [Keyboard_RawBuf + rcx], al
+    inc  ecx
+    and  ecx, 7
+    mov  [Keyboard_keyboardPri8+7], cl
+    cmp  byte [Keyboard_keyboardPri8+6], 0
+    je   .Keyboard_TryKey_noskip
+    dec  byte [Keyboard_keyboardPri8+6]
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_noskip:
+    cmp  eax, 0xE0
+    je   .Keyboard_TryKey_prefix
+    cmp  eax, 0xE1                  ; Pause key: skip 5 more bytes
+    je   .Keyboard_TryKey_pause
+    mov  ecx, eax
+    and  ecx, 0x7F                  ; ecx = key
+    mov  edx, eax
+    shr  edx, 7                     ; edx = 1 on release
+    movzx esi, byte [Keyboard_keyboardPri8+5]
+    mov  byte [Keyboard_keyboardPri8+5], 0
+    mov  edi, ecx                   ; remember key state (edx = 1 on release)
+    test esi, esi
+    jz   .Keyboard_TryKey_dn
+    or   edi, 128
+.Keyboard_TryKey_dn:
+    mov  r11d, 1
+    sub  r11d, edx
+    mov  [Keyboard_Down + rdi], r11b
+    test esi, esi
+    jnz  .Keyboard_TryKey_extended
+    cmp  ecx, 0x2A
+    je   .Keyboard_TryKey_shift
+    cmp  ecx, 0x36
+    je   .Keyboard_TryKey_shift
+    cmp  ecx, 0x1D
+    je   .Keyboard_TryKey_ctrl
+    cmp  ecx, 0x38
+    je   .Keyboard_TryKey_next      ; left Alt: no character
+    cmp  ecx, 0x3A
+    je   .Keyboard_TryKey_caps
+    test edx, edx
+    jnz  .Keyboard_TryKey_next      ; release of other keys
+    cmp  ecx, 0x58
+    ja   .Keyboard_TryKey_next
+    lea  eax, [rcx - 0x3B]          ; Funktionstasten F1..F10 (Scancode 0x3B..0x44) -> 265..274, F11 -> 275, F12 -> 276
+    cmp  eax, 9
+    ja   .Keyboard_TryKey_nofn
+    add  eax, 265
+    mov  r14d, eax
+    stc
+    ret
+.Keyboard_TryKey_nofn:
+    cmp  ecx, 0x57
+    jb   .Keyboard_TryKey_table
+    lea  eax, [rcx + 275 - 0x57]
+    mov  r14d, eax
+    stc
+    ret
+.Keyboard_TryKey_table:
+
+    ; ── character from the table: keyboardPri8.Layout * 384 + (0 normal | 128 keyboardPri8.Shift | 256 keyboardPri8.AltGr) ──
+    movzx eax, byte [Keyboard_keyboardPri8+0]
+    imul eax, eax, 384
+    mov  esi, .Keyboard_TryKey_tables
+    add  esi, eax
+    movzx eax, byte [rsi + rcx]     ; character without a modifier
+    movzx r11d, byte [Keyboard_keyboardPri8+1]
+    cmp  byte [Keyboard_keyboardPri8+4], 0
+    je   .Keyboard_TryKey_nocaps
+    lea  edi, [rax - 'a']
+    cmp  edi, 25
+    ja   .Keyboard_TryKey_nocaps    ; keyboardPri8.Caps Lock affects a..z only
+    xor  r11d, 1
+.Keyboard_TryKey_nocaps:
+    cmp  byte [Keyboard_keyboardPri8+3], 0
+    jne  .Keyboard_TryKey_altgr
+    test r11d, r11d
+    jz   .Keyboard_TryKey_have
+    movzx eax, byte [rsi + rcx + 128]
+    jmp  .Keyboard_TryKey_have
+.Keyboard_TryKey_altgr:
+    movzx eax, byte [rsi + rcx + 256]
+.Keyboard_TryKey_have:
+    test eax, eax
+    jz   .Keyboard_TryKey_next      ; key without a character
+    mov  r14d, eax
+    stc
+    ret
+
+.Keyboard_TryKey_usbbyte:
+    mov  eax, [0x4C58]
+    movzx ecx, byte [rax + 0x4C60]
+    inc  eax
+    and  eax, 63
+    mov  [0x4C58], eax
+    mov  eax, ecx
+    jmp  .Keyboard_TryKey_gotbyte
+.Keyboard_TryKey_shift:
+    mov  [Keyboard_keyboardPri8+1], dl       ; edx = 1 on release: keyboardPri8.Shift off = 1 -> flip
+    xor  byte [Keyboard_keyboardPri8+1], 1
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_ctrl:
+    mov  [Keyboard_keyboardPri8+2], dl
+    xor  byte [Keyboard_keyboardPri8+2], 1
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_caps:
+    test edx, edx
+    jnz  .Keyboard_TryKey_next
+    xor  byte [Keyboard_keyboardPri8+4], 1    ; toggle on press
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_prefix:
+    mov  byte [Keyboard_keyboardPri8+5], 1
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_pause:
+    mov  byte [Keyboard_keyboardPri8+6], 5
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_none:
+    clc
+    ret
+
+    ; ── extended keys (byte 0xE0 before): arrows, Home, End, Del, Page, right Ctrl, keyboardPri8.AltGr ──
+.Keyboard_TryKey_extended:
+    cmp  ecx, 0x2A                  ; false keyboardPri8.Shift codes that some keyboards send before Ins/Home...
+    je   .Keyboard_TryKey_next
+    cmp  ecx, 0x36
+    je   .Keyboard_TryKey_next
+    cmp  ecx, 0x1D
+    je   .Keyboard_TryKey_ctrl      ; right Ctrl
+    cmp  ecx, 0x38
+    je   .Keyboard_TryKey_altgrkey
+    test edx, edx
+    jnz  .Keyboard_TryKey_next
+    mov  eax, 256                   ; KB_UP
+    cmp  ecx, 0x48
+    je   .Keyboard_TryKey_have
+    mov  eax, 257                   ; KB_DOWN
+    cmp  ecx, 0x50
+    je   .Keyboard_TryKey_have
+    mov  eax, 259                   ; KB_RIGHT
+    cmp  ecx, 0x4D
+    je   .Keyboard_TryKey_have
+    mov  eax, 258                   ; KB_LEFT
+    cmp  ecx, 0x4B
+    je   .Keyboard_TryKey_have
+    mov  eax, 264                   ; KB_DELETE
+    cmp  ecx, 0x53
+    je   .Keyboard_TryKey_have
+    mov  eax, 260                   ; KB_HOME
+    cmp  ecx, 0x47
+    je   .Keyboard_TryKey_have
+    mov  eax, 261                   ; KB_END
+    cmp  ecx, 0x4F
+    je   .Keyboard_TryKey_have
+    mov  eax, 262                   ; KB_PGUP
+    cmp  ecx, 0x49
+    je   .Keyboard_TryKey_have
+    mov  eax, 263                   ; KB_PGDOWN
+    cmp  ecx, 0x51
+    je   .Keyboard_TryKey_have
+    mov  eax, 10                    ; Enter on the number pad
+    cmp  ecx, 0x1C
+    je   .Keyboard_TryKey_have
+    mov  eax, '/'                   ; Divide on the number pad
+    cmp  ecx, 0x35
+    je   .Keyboard_TryKey_have
+    jmp  .Keyboard_TryKey_next
+.Keyboard_TryKey_altgrkey:
+    mov  [Keyboard_keyboardPri8+3], dl
+    xor  byte [Keyboard_keyboardPri8+3], 1
+    jmp  .Keyboard_TryKey_next
+
+    ; ── tables: per keyboardPri8.Layout 3 x 128 bytes (without modifier, keyboardPri8.Shift, keyboardPri8.AltGr); generated with tools/gen_keytab.py ──
+.Keyboard_TryKey_tables:
+    ; US, without modifier
+    db   0,  27,  49,  50,  51,  52,  53,  54,  55,  56,  57,  48,  45,  61,   8,   9    ; 00
+    db 113, 119, 101, 114, 116, 121, 117, 105, 111, 112,  91,  93,  10,   0,  97, 115    ; 10
+    db 100, 102, 103, 104, 106, 107, 108,  59,  39,  96,   0,  92, 122, 120,  99, 118    ; 20
+    db  98, 110, 109,  44,  46,  47,   0,  42,   0,  32,   0,   0,   0,   0,   0,   0    ; 30
+    db   0,   0,   0,   0,   0,   0,   0,  55,  56,  57,  45,  52,  53,  54,  43,  49    ; 40
+    db  50,  51,  48,  46,   0,   0,  92,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
+    ; US, with keyboardPri8.Shift
+    db   0,  27,  33,  64,  35,  36,  37,  94,  38,  42,  40,  41,  95,  43,   8,   9    ; 00
+    db  81,  87,  69,  82,  84,  89,  85,  73,  79,  80, 123, 125,  10,   0,  65,  83    ; 10
+    db  68,  70,  71,  72,  74,  75,  76,  58,  34, 126,   0, 124,  90,  88,  67,  86    ; 20
+    db  66,  78,  77,  60,  62,  63,   0,  42,   0,  32,   0,   0,   0,   0,   0,   0    ; 30
+    db   0,   0,   0,   0,   0,   0,   0,  55,  56,  57,  45,  52,  53,  54,  43,  49    ; 40
+    db  50,  51,  48,  46,   0,   0, 124,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
+    ; US, with keyboardPri8.AltGr
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 00
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 10
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 20
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 30
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 40
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
+    ; DE, without modifier
+    db   0,  27,  49,  50,  51,  52,  53,  54,  55,  56,  57,  48, 225,  39,   8,   9    ; 00
+    db 113, 119, 101, 114, 116, 122, 117, 105, 111, 112, 129,  43,  10,   0,  97, 115    ; 10
+    db 100, 102, 103, 104, 106, 107, 108, 148, 132,  94,   0,  35, 121, 120,  99, 118    ; 20
+    db  98, 110, 109,  44,  46,  45,   0,  42,   0,  32,   0,   0,   0,   0,   0,   0    ; 30
+    db   0,   0,   0,   0,   0,   0,   0,  55,  56,  57,  45,  52,  53,  54,  43,  49    ; 40
+    db  50,  51,  48,  46,   0,   0,  60,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
+    ; DE, with keyboardPri8.Shift
+    db   0,  27,  33,  34,  21,  36,  37,  38,  47,  40,  41,  61,  63,  96,   8,   9    ; 00
+    db  81,  87,  69,  82,  84,  90,  85,  73,  79,  80, 154,  42,  10,   0,  65,  83    ; 10
+    db  68,  70,  71,  72,  74,  75,  76, 153, 142, 248,   0,  39,  89,  88,  67,  86    ; 20
+    db  66,  78,  77,  59,  58,  95,   0,  42,   0,  32,   0,   0,   0,   0,   0,   0    ; 30
+    db   0,   0,   0,   0,   0,   0,   0,  55,  56,  57,  45,  52,  53,  54,  43,  49    ; 40
+    db  50,  51,  48,  46,   0,   0,  62,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
+    ; DE, with keyboardPri8.AltGr
+    db   0,   0,   0, 253,   0,   0,   0,   0, 123,  91,  93, 125,  92,   0,   0,   0    ; 00
+    db  64,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 126,   0,   0,   0,   0    ; 10
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 20
+    db   0,   0, 230,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 30
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 40
+    db   0,   0,   0,   0,   0,   0, 124,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 50
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 60
+    db   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0    ; 70
+}
+
+// IsDown: $base = scancode of the key (extended keys + 128: arrow left 203, right 205, up 200, down 208; space bar 57, Esc 1, Enter 28)
+// -> Carry = 1: the key is pressed. The state is only maintained while TryKey (or GetKey) runs: the loop calls TryKey.
+// Changes: rax.
+prepare $base@Scancode
+public asm methode IsDown(keep base){
+    cmp  r14, 255
+    ja   .Keyboard_IsDown_no
+    lea  rax, [Keyboard_Down]
+    cmp  byte [rax + r14], 0
+    je   .Keyboard_IsDown_no
+    stc
+    ret
+.Keyboard_IsDown_no:
+    clc
+    ret
+}
+
+// Waits for a key. $base = character (1..255) or special key (from 256, KB_...), Carry always 1.
+// Changes: rax, rcx, rdx, rsi, rdi, r11.
+public asm methode GetKey(_, focus base){
+.Keyboard_GetKey_again:
+    call Keyboard_TryKey
+    jc   .Keyboard_GetKey_done
+    pause
+    jmp  .Keyboard_GetKey_again
+.Keyboard_GetKey_done:
+    ret
+}
+
+// Raw: debugging. $base = 0..7: the n-th last raw keyboard byte (0 = newest); $base = 8: number of discarded mouse bytes.
+prepare $base@Back
+public asm methode Raw(_, focus base){
+    cmp  r14, 8
+    jb   .Keyboard_Raw_byte
+    mov  r14, [Keyboard_keyboardStat+0]
+    ret
+.Keyboard_Raw_byte:
+    movzx ecx, byte [Keyboard_keyboardPri8+7]
+    dec  ecx
+    sub  ecx, r14d
+    and  ecx, 7
+    movzx r14d, byte [Keyboard_RawBuf + rcx]
+    ret
+}
+
+// RawNext: debugging, gets the next raw byte of the keyboard without any processing (no Shift, no character, no prefix handling).
+// Source like TryKey: first the USB ring, then the PS/2 controller. Carry = 1: $base = byte, $counter = 1 if it came from the mouse channel (touchpad), otherwise 0.
+// Carry = 0: nothing there. Do not use together with TryKey (both empty the same buffer).
+public asm methode RawNext(_, focus base, focus counter){
+    xor  r12d, r12d
+    mov  eax, [0x4C58]
+    cmp  eax, [0x4C5C]
+    jne  .Keyboard_RawNext_usb
+    mov  rax, [0x4CA0]
+    test rax, rax
+    jz   .Keyboard_RawNext_ps2
+    call rax
+    mov  eax, [0x4C58]
+    cmp  eax, [0x4C5C]
+    jne  .Keyboard_RawNext_usb
+.Keyboard_RawNext_ps2:
+    in   al, 0x64
+    cmp  al, 0xFF
+    je   .Keyboard_RawNext_none
+    test al, 1
+    jz   .Keyboard_RawNext_none
+    test al, 0x20
+    jz   .Keyboard_RawNext_kbd
+    mov  r12d, 1
+.Keyboard_RawNext_kbd:
+    in   al, 0x60
+    movzx r14d, al
+    stc
+    ret
+.Keyboard_RawNext_usb:
+    mov  eax, [0x4C58]
+    movzx r14d, byte [rax + 0x4C60]
+    inc  eax
+    and  eax, 63
+    mov  [0x4C58], eax
+    stc
+    ret
+.Keyboard_RawNext_none:
+    clc
+    ret
+}
+
+// SetMouseHook: $base = address of a routine that takes a mouse byte in al (changes at most rax, rcx, rdx). TryKey calls it for every
+// byte that comes from the mouse instead of dropping it. 0 = no routine. Mouse.Init sets it. Changes: nothing.
+prepare $base@Address
+public asm methode SetMouseHook(keep base){
+    mov  [Keyboard_keyboardStat+8], r14
+    ret
+}

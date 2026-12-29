@@ -1,0 +1,1070 @@
+// BasicBare — like Basic, but for ibyt_bare (no operating system, no syscalls).
+// All output goes to the screen (VGA text 80x25 at 0xB8000) and to the serial
+// port COM1 (port 0x3F8, 115200 8N1). Same method names as Basic:
+// Out, OutLine, Print, PrintChar, PrintInt, PrintFl, PrintFlSigned. New: PutChar, WriteBuf, SetColor, Clear.
+// The rest (CopyByteMini, CompareByteMini, AtoI, ItoA, ...) is taken over unchanged.
+// Usage:  import <BasicBare.ibyt>   and   call BasicBare.Print(keep base, item)
+
+needs ibyt_bare
+
+// VGA text colours (4 bit) for SetColor. The attribute is foreground (low nibble) + 16 * background (high nibble).
+// Example: yellow on black =  prepare $work: BasicBare.Vga.Yellow call BasicBare.SetColor(keep work)
+// For other combinations add the background: white on blue = 0x1F = White + 16 * Blue.
+public enum Vga{
+    Black, Blue, Green, Cyan, Red, Magenta, Brown, LightGray,
+    DarkGray, LightBlue, LightGreen, LightCyan, LightRed, LightMagenta, Yellow, White
+}
+
+public int32 basicBarePub32{ Cursor: 0, TextBase: 0xB8000 }   // TextBase = address of the 80x25 text memory (UEFI: EfiBare puts its own buffer there, the VGA window is not RAM on a PC)
+public byte basicBarePub8{ Color: 7, Inited: 0 }
+public int64 basicBarePub64{ Hook: 0 }   // 0 = text only into the VGA text memory. UEFI (EfiBare): address of the routine that copies the text memory to the screen (SetHook)
+
+// r14 = character (lowest byte). Writes to the screen and COM1. r14 is kept,
+// changes: rax, rcx, rdx, rsi, rdi, r11. Control characters: 10 (line break), 13, 9 (tab), 8 (backspace: cursor one cell back and delete the character), 7 and 27 are not shown.
+prepare $base@Char
+public asm methode PutChar(keep base, item, admin){
+    mov  r11d, r14d
+    and  r11d, 0xFF
+
+    ; ── set up COM1 once: 115200 baud, 8N1, FIFO on ──
+    cmp  byte [BasicBare_basicBarePub8+1], 0
+    jne  .BasicBare_PutChar_serial
+    mov  byte [BasicBare_basicBarePub8+1], 1
+    mov  dx, 0x3F9
+    xor  eax, eax
+    out  dx, al                     ; interrupts off
+    mov  dx, 0x3FB
+    mov  al, 0x80
+    out  dx, al                     ; set the divisor
+    mov  dx, 0x3F8
+    mov  al, 1
+    out  dx, al                     ; divisor = 1 -> 115200
+    mov  dx, 0x3F9
+    xor  eax, eax
+    out  dx, al
+    mov  dx, 0x3FB
+    mov  al, 3
+    out  dx, al                     ; 8 bits, no parity, 1 stop bit
+    mov  dx, 0x3FA
+    mov  al, 0xC7
+    out  dx, al                     ; FIFO on and clear it
+    mov  dx, 0x3FC
+    mov  al, 0x0B
+    out  dx, al
+
+.BasicBare_PutChar_serial:
+    mov  dx, 0x3FD
+    mov  ecx, 100000                ; time limit: do not hang without a UART
+.BasicBare_PutChar_wait:
+    in   al, dx
+    test al, 0x20                   ; send buffer empty?
+    jnz  .BasicBare_PutChar_send
+    dec  ecx
+    jnz  .BasicBare_PutChar_wait
+    jmp  .BasicBare_PutChar_screen
+.BasicBare_PutChar_send:
+    cmp  r11b, 8
+    je   .BasicBare_PutChar_serbs
+    cmp  r11b, 10
+    jne  .BasicBare_PutChar_out
+    mov  dx, 0x3F8
+    mov  al, 13                     ; line break for terminals: CR before LF
+    out  dx, al
+    mov  dx, 0x3FD
+.BasicBare_PutChar_wait2:
+    in   al, dx
+    test al, 0x20
+    jz   .BasicBare_PutChar_wait2
+.BasicBare_PutChar_out:
+    mov  dx, 0x3F8
+    mov  al, r11b
+    out  dx, al
+
+    ; ── screen ──
+.BasicBare_PutChar_screen:
+    mov  edi, [BasicBare_basicBarePub32+0]
+    mov  edx, [BasicBare_basicBarePub32+4]   ; text memory
+    cmp  r11b, 8
+    je   .BasicBare_PutChar_back
+    cmp  r11b, 10
+    je   .BasicBare_PutChar_newline
+    cmp  r11b, 13
+    je   .BasicBare_PutChar_cr
+    cmp  r11b, 9
+    je   .BasicBare_PutChar_tab
+    cmp  r11b, 7
+    je   .BasicBare_PutChar_done
+    cmp  r11b, 27
+    je   .BasicBare_PutChar_done
+    movzx eax, byte [BasicBare_basicBarePub8+0]
+    shl  eax, 8
+    or   eax, r11d
+    mov  [rdx + rdi * 2], ax
+    inc  edi
+    jmp  .BasicBare_PutChar_store
+
+.BasicBare_PutChar_back:
+    test edi, edi
+    jz   .BasicBare_PutChar_done    ; at the very top left: nothing to delete
+    dec  edi
+    movzx eax, byte [BasicBare_basicBarePub8+0]
+    shl  eax, 8
+    or   eax, 32
+    mov  [rdx + rdi * 2], ax    ; delete the character before the basicBarePub32.Cursor
+    jmp  .BasicBare_PutChar_save
+
+.BasicBare_PutChar_serbs:           ; terminal: backspace, space, backspace
+    mov  dx, 0x3F8
+    mov  al, 8
+    out  dx, al
+    mov  dx, 0x3FD
+.BasicBare_PutChar_bs1:
+    in   al, dx
+    test al, 0x20
+    jz   .BasicBare_PutChar_bs1
+    mov  dx, 0x3F8
+    mov  al, 32
+    out  dx, al
+    mov  dx, 0x3FD
+.BasicBare_PutChar_bs2:
+    in   al, dx
+    test al, 0x20
+    jz   .BasicBare_PutChar_bs2
+    mov  dx, 0x3F8
+    mov  al, 8
+    out  dx, al
+    jmp  .BasicBare_PutChar_screen
+
+.BasicBare_PutChar_tab:
+    movzx eax, byte [BasicBare_basicBarePub8+0]
+    shl  eax, 8
+    or   eax, 32
+.BasicBare_PutChar_tabloop:
+    mov  [rdx + rdi * 2], ax
+    inc  edi
+    mov  ecx, edi
+    and  ecx, 7                     ; 80 is divisible by 8: column mod 8
+    jnz  .BasicBare_PutChar_tabloop
+    jmp  .BasicBare_PutChar_store
+
+.BasicBare_PutChar_cr:
+    imul eax, edi, 52429
+    shr  eax, 22                    ; eax = edi / 80 (multiplication instead of div, exact for edi < 70000)
+    imul edi, eax, 80               ; Zeilenanfang
+    jmp  .BasicBare_PutChar_store
+
+.BasicBare_PutChar_newline:
+    imul eax, edi, 52429
+    shr  eax, 22                    ; eax = edi / 80
+    inc  eax
+    imul edi, eax, 80               ; start of the next line
+
+.BasicBare_PutChar_store:
+    cmp  edi, 2000
+    jb   .BasicBare_PutChar_save
+    ; scroll: lines 1..24 to 0..23, clear the last line
+    lea  esi, [rdx + 160]
+    mov  edi, edx
+    mov  ecx, 1920
+    cld
+    rep  movsw
+    movzx eax, byte [BasicBare_basicBarePub8+0]
+    shl  eax, 8
+    or   eax, 32
+    mov  ecx, 80
+    rep  stosw
+    mov  edi, 1920
+.BasicBare_PutChar_save:
+    mov  [BasicBare_basicBarePub32+0], edi
+.BasicBare_PutChar_done:
+    mov  rax, [BasicBare_basicBarePub64+0]
+    test rax, rax
+    jnz  .BasicBare_PutChar_hook
+    ret
+.BasicBare_PutChar_hook:
+    jmp  rax                        ; UEFI: draws the changed characters, returns to the caller
+}
+
+// SetHook: $base = address of a routine that is called after every change of the text memory (it must keep all registers except rax, rcx, rdx, rsi, rdi, r11), 0 = none.
+// ibyt_efi sets it (EfiBare), because the VGA text memory is not on the screen there.
+public asm methode SetHook(keep base){
+    mov  [BasicBare_basicBarePub64+0], r14
+    ret
+}
+
+// rsi = pointer, rdx = length: writes the bytes (replaces write(1, rsi, rdx)). r14 is kept.
+public asm methode WriteBuf(keep base, keep item){
+    push r14
+.BasicBare_WriteBuf_loop:
+    test rdx, rdx
+    jz   .BasicBare_WriteBuf_done
+    movzx r14d, byte [rsi]
+    push rsi
+    push rdx
+    call BasicBare_PutChar
+    pop  rdx
+    pop  rsi
+    inc  rsi
+    dec  rdx
+    jmp  .BasicBare_WriteBuf_loop
+.BasicBare_WriteBuf_done:
+    pop  r14
+    ret
+}
+
+// $work (rbx) = attribute: foreground in the lower, background in the upper nibble (e.g. 0x1F = white on blue)
+prepare $work@Attribute
+public asm methode SetColor(keep work){
+    mov  [BasicBare_basicBarePub8+0], bl
+    ret
+}
+
+// clear the screen, write position top left
+public asm methode Clear(_, admin){
+    movzx eax, byte [BasicBare_basicBarePub8+0]
+    shl  eax, 8
+    or   eax, 32
+    mov  edi, [BasicBare_basicBarePub32+4]
+    mov  ecx, 2000
+    cld
+    rep  stosw
+    mov  dword [BasicBare_basicBarePub32+0], 0
+    mov  rax, [BasicBare_basicBarePub64+0]
+    test rax, rax
+    jnz  .BasicBare_Clear_hook
+    ret
+.BasicBare_Clear_hook:
+    jmp  rax
+}
+
+// Moves the blinking hardware cursor of the screen to the write position. PutChar does not call this itself
+// (4 port accesses per character would be a waste): call it before waiting for input.
+// Changes: rax, rcx, rdx.
+public asm methode ShowCursor(_){
+    mov  ecx, [BasicBare_basicBarePub32+0]
+    mov  dx, 0x3D4
+    mov  al, 0x0F
+    out  dx, al
+    mov  dx, 0x3D5
+    mov  al, cl
+    out  dx, al                     ; basicBarePub32.Cursor position, lower byte
+    mov  dx, 0x3D4
+    mov  al, 0x0E
+    out  dx, al
+    mov  dx, 0x3D5
+    mov  al, ch
+    out  dx, al                     ; upper byte
+    ret
+}
+
+// r11 = pointer to the 0-terminated string, without control-character translation (Print does that)
+prepare r11
+public asm methode Out(_, item){
+    xor     rcx, rcx
+.OutRax_len:
+    cmp     byte [r11 + rcx], 0
+    je      .OutRax_write
+    inc     rcx
+    jmp     .OutRax_len
+.OutRax_write:
+    test    rcx, rcx
+    jz      .OutRax_done
+    mov     rsi, r11
+    mov     rdx, rcx
+    call    BasicBare_WriteBuf
+
+.OutRax_done:
+    ret
+}
+
+
+// r11 = pointer to the 0-terminated string (like Out), then a line break is written
+// No control-character translation (Print does that)
+prepare r11
+public asm methode OutLine(keep base, item){
+    xor  ecx, ecx
+.BasicBare_OutLine_len:
+    cmp  byte [r11 + rcx], 0
+    je   .BasicBare_OutLine_write
+    inc  rcx
+    jmp  .BasicBare_OutLine_len
+.BasicBare_OutLine_write:
+    mov  rsi, r11
+    mov  rdx, rcx
+    call BasicBare_WriteBuf
+    push r14
+    mov  r14d, 10                   ; line break
+    call BasicBare_PutChar
+    pop  r14
+    ret
+}
+
+
+// $pBase must point to a 0-terminated string
+// Escapes (\n \t \r \e \a \\ \xHH) are converted by the compiler when it translates the string; Print writes the bytes unchanged.
+prepare $base@Text
+public asm methode Print(keep base, item){
+    sub  rsp, 256                   ; output buffer on the stack
+    xor  ecx, ecx                   ; rcx = read position in the string
+    xor  edx, edx                   ; rdx = fill level of the buffer
+.BasicBare_Print_loop:
+    movzx eax, byte [r14 + rcx]
+    test al, al
+    jz   .BasicBare_Print_final
+    inc  rcx
+.BasicBare_Print_store:
+    mov  [rsp + rdx], al
+    inc  edx
+    cmp  edx, 256
+    jb   .BasicBare_Print_loop
+    push rcx                        ; buffer full: write (WriteBuf destroys rcx, r11, rax)
+    lea  rsi, [rsp + 8]
+    call BasicBare_WriteBuf
+    pop  rcx
+    xor  edx, edx
+    jmp  .BasicBare_Print_loop
+.BasicBare_Print_final:
+    test edx, edx
+    jz   .BasicBare_Print_done
+    mov  rsi, rsp
+    call BasicBare_WriteBuf
+.BasicBare_Print_done:
+    add  rsp, 256
+    ret
+}
+
+// $base (r14) = character (lowest byte). r14 is kept, changes: rax, rcx, rdx, rsi, rdi, r11
+prepare $base@Char
+public asm methode PrintChar(_){
+    jmp  BasicBare_PutChar
+}
+
+
+// PrintInt: writes $base as a signed decimal number to standard output, without line break. $base is kept.
+// Example:  $base@Number: -45  prepare $base@Number  call BasicBare.PrintInt(keep base, item, admin)
+prepare $base@Number
+public asm methode PrintInt(keep base, item)
+{
+    sub  rsp, 40
+    mov  qword [rsp], 0
+    lea  r11, [rsp+39]
+    test r14, r14
+    jnz  .BasicBare_PrintInt_nonzero
+    mov  byte [r11], '0'
+    dec  r11
+    jmp  .BasicBare_PrintInt_print
+.BasicBare_PrintInt_nonzero:
+    mov  rax, r14
+    test rax, rax
+    jns  .BasicBare_PrintInt_positive
+    mov  qword [rsp], 1
+    neg  rax
+.BasicBare_PrintInt_positive:
+    mov  rcx, 0xCCCCCCCCCCCCCCCD            ; division by 10 as a multiplication
+.BasicBare_PrintInt_loop:
+    mov  rsi, rax
+    mul  rcx
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  rsi, rax
+    add  sil, '0'
+    mov  [r11], sil
+    dec  r11
+    mov  rax, rdx
+    test rax, rax
+    jnz  .BasicBare_PrintInt_loop
+    cmp  qword [rsp], 0
+    jz   .BasicBare_PrintInt_print
+    mov  byte [r11], '-'
+    dec  r11
+.BasicBare_PrintInt_print:
+    inc  r11
+    mov  rsi, r11
+    lea  rdx, [rsp+40]
+    sub  rdx, r11
+    call BasicBare_WriteBuf
+    add  rsp, 40
+    ret
+}
+
+// PrintHex: writes $base as a hex number with prefix 0x, capital letters, without leading zeros (0 gives 0x0).
+// Example:  prepare $base: 31500 call BasicBare.PrintHex(keep base, item)   gives   0x7B0C
+prepare $base@Number
+public asm methode PrintHex(keep base, item)
+{
+    sub  rsp, 24
+    lea  r11, [rsp+23]
+    mov  rax, r14
+.BasicBare_PrintHex_loop:
+    mov  edx, eax
+    and  edx, 15
+    add  dl, '0'
+    cmp  dl, '9'
+    jbe  .BasicBare_PrintHex_put
+    add  dl, 7
+.BasicBare_PrintHex_put:
+    mov  [r11], dl
+    dec  r11
+    shr  rax, 4
+    jnz  .BasicBare_PrintHex_loop
+    mov  byte [r11], 'x'
+    dec  r11
+    mov  byte [r11], '0'
+    mov  rsi, r11
+    lea  rdx, [rsp+24]
+    sub  rdx, r11
+    call BasicBare_WriteBuf
+    add  rsp, 24
+    ret
+}
+
+// PrintHexFix: like PrintHex, but with a fixed number of digits $work (1 to 16), padded with zeros at the front.
+// Values that are too large are cut off at the front. Example:  prepare $base: 31500, $work: 8 call BasicBare.PrintHexFix(keep base, keep work, item)   gives   0x00007B0C
+prepare $base@Number, $work@Digits
+public asm methode PrintHexFix(keep base, keep work, item)
+{
+    sub  rsp, 24
+    lea  r11, [rsp+23]
+    mov  rax, r14
+    mov  rcx, rbx
+    cmp  rcx, 16
+    jbe  .BasicBare_PrintHexFix_min
+    mov  ecx, 16
+.BasicBare_PrintHexFix_min:
+    test rcx, rcx
+    jnz  .BasicBare_PrintHexFix_loop
+    mov  ecx, 1
+.BasicBare_PrintHexFix_loop:
+    mov  edx, eax
+    and  edx, 15
+    add  dl, '0'
+    cmp  dl, '9'
+    jbe  .BasicBare_PrintHexFix_put
+    add  dl, 7
+.BasicBare_PrintHexFix_put:
+    mov  [r11], dl
+    dec  r11
+    shr  rax, 4
+    dec  rcx
+    jnz  .BasicBare_PrintHexFix_loop
+    mov  byte [r11], 'x'
+    dec  r11
+    mov  byte [r11], '0'
+    mov  rsi, r11
+    lea  rdx, [rsp+24]
+    sub  rdx, r11
+    call BasicBare_WriteBuf
+    add  rsp, 24
+    ret
+}
+
+
+// PrintFl: writes a fixed-point number. $base = value (read as unsigned), r11 = decimal places (0..60): the value is divided by 10^r11.
+// Carry = 1: r11 was greater than 60, nothing was written. Changes: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@Value, r11
+public asm methode PrintFl(_, base, item, admin){
+    ; in:  r14 = value (read as unsigned), r11 = decimal places (0..60)
+    ; out: screen; Carry = 0 ok, Carry = 1 if r11 > 60 (nothing written)
+    ; changes: rax, rcx, rdx, rsi, rdi, r11
+    cmp  r11, 60
+    ja   .BasicBare_PrintFl_error
+    sub  rsp, 64
+    lea  rsi, [rsp + 64]        ; write position, grows to the left
+    mov  rax, r14
+    mov  rdi, r11               ; decimal places
+    xor  ecx, ecx               ; digit counter
+    mov  r11d, 10
+.BasicBare_PrintFl_loop:
+    xor  edx, edx
+    div  r11
+    add  dl, '0'
+    dec  rsi
+    mov  [rsi], dl
+    inc  rcx
+    cmp  rcx, rdi
+    jne  .BasicBare_PrintFl_next
+    dec  rsi
+    mov  byte [rsi], ','        ; decimal point after the last decimal place
+.BasicBare_PrintFl_next:
+    cmp  rcx, rdi
+    jbe  .BasicBare_PrintFl_loop    ; at least one digit before the point
+    test rax, rax
+    jnz  .BasicBare_PrintFl_loop
+    lea  rdx, [rsp + 64]
+    sub  rdx, rsi
+    call BasicBare_WriteBuf
+    add  rsp, 64
+    stc
+    ret
+.BasicBare_PrintFl_error:
+    clc
+    ret
+}
+
+// PrintFlSigned: like PrintFl, but $base is read as a signed number (negative values get a '-' in front).
+prepare $base@Value, r11
+public asm methode PrintFlSigned(_, base, item){
+    ; like PrintFl, but r14 is read as signed
+    test r14, r14
+    jns  BasicBare_PrintFl          ; positive: continue directly (tail call)
+    push r11                    ; WriteBuf destroys r11
+    push 45                     ; '-'
+    mov  rsi, rsp
+    mov  edx, 1
+    call BasicBare_WriteBuf
+    pop  rax
+    pop  r11
+    neg  r14                    ; absolute value
+    jmp  BasicBare_PrintFl
+}
+
+
+// r14 = destination, r15 = source, rbx = length
+prepare $base@Target, $temp@Source, $work@Length
+public asm methode CopyByteMini(keep base, keep temp, keep work, item, admin){  
+    mov rdi, r14
+    mov rsi, r15
+    mov rcx, rbx
+    cld
+    rep movsb
+    ret
+}
+
+
+
+
+
+
+// Base target, Temp source, Counter counts, work = character
+prepare $base@Target, $temp@Source, $work@Stop, r11  // Maximal Lesezeichen
+public asm methode GetByteRegion(_, keep base, keep temp, focus work, focus counter, item, admin){
+    mov  rsi, r14
+    mov  rcx, r11
+    mov  rdi, rbx
+    xor  rdx, rdx
+.GetByteRegion_loop:
+    cmp  rdx, rcx
+    jae  .GetByteRegion_done
+
+    movzx rax, byte [r15 + rdx]
+    test  rax, rax
+    je    .GetByteRegion_done
+
+    cmp   al, dil
+    je    .GetByteRegion_done
+
+    mov   byte [rsi + rdx], al
+    inc   rdx
+    jmp   .GetByteRegion_loop
+
+.GetByteRegion_done:
+    mov   r12, rdx
+    clc
+    ret
+}
+
+
+
+// GetByteRegionMulti: copies bytes from $temp (source) to $base (target) until one of the characters in $value (stop characters, 0-terminated text) occurs, the source ends (0) or $work bytes are copied.
+// Result: $counter = number of copied bytes.
+prepare $base@Target, $temp@Source, $work@MaxLen, $value@StopChars, rcx
+public asm methode GetByteRegionMulti(_, keep base, keep temp, keep work, keep value, focus counter, item){
+    mov  rsi, r14
+    xor  r12, r12
+
+.Multi_outer:
+    cmp  r12, rbx
+    jae  .Multi_done
+
+    movzx rax, byte [r15 + r12]
+    test  rax, rax
+    je    .Multi_done
+
+    xor  rdx, rdx
+
+.Multi_inner:
+    cmp  rdx, rcx
+    je   .Multi_copy
+
+    movzx r11, byte [r8 + rdx]
+    cmp   al, r11b
+    je    .Multi_done
+
+    inc   rdx
+    jmp   .Multi_inner
+
+.Multi_copy:
+    mov   byte [rsi + r12], al
+    inc   r12
+    jmp   .Multi_outer
+
+.Multi_done:
+    ret
+}
+
+
+
+
+
+
+// r14 - $þBase , out $result
+prepare $base@Text
+public asm methode HashStringMini(keep base, focus work, focus value)
+{
+    mov     rbx, 0xcbf29ce484222325
+    mov     r8,  r14
+
+.HashLoop:
+    movzx   rax, byte [r8]
+    test    rax, rax
+    jz      .HashDone
+
+    xor     rbx, rax
+
+    mov     r11, 0x100000001b3
+    imul    rbx, r11
+
+    inc     r8
+    jmp     .HashLoop
+
+.HashDone:
+    ret
+}
+
+
+// ══════════════════════════════════════════════════════
+// HashString — fast hash (h = h*31 + byte) for names, simple and without loading a constant
+// in:  r14 ($pBase) = pointer to the text (0-terminated), r8 ($value) = start value (seed)
+// out: r8 ($value)  = Hash (64 Bit)
+// changes: rax, r11, r8
+// There are two variants: HashString (call) and HashString_Inline (inline, without call/ret)
+// ══════════════════════════════════════════════════════
+prepare $base@Text, $value@Seed
+public asm methode HashString(keep base, focus value)
+{
+    mov     r11, r14
+.HashLoop:
+    movzx   rax, byte [r11]
+    test    rax, rax
+    jz      .HashDone
+    imul    r8, r8, 31
+    add     r8, rax
+    inc     r11
+    jmp     .HashLoop
+.HashDone:
+    ret
+}
+
+// Inline variant of HashString:  inline Basic.HashString_Inline()
+public asm codeblock HashString_Inline
+{
+    mov     r11, r14
+.HashLoop:
+    movzx   rax, byte [r11]
+    test    rax, rax
+    jz      .HashDone
+    imul    r8, r8, 31
+    add     r8, rax
+    inc     r11
+    jmp     .HashLoop
+.HashDone:
+    ret
+}
+
+
+// Inline variant of HashStringMini (without call/ret):  inline Basic.HashStringMini_Inline()
+// r14 = pointer to the name (0-terminated), result in rbx. Changes: rax, rbx, r8, r11
+public asm codeblock HashStringMini_Inline
+{
+    mov     rbx, 0xcbf29ce484222325
+    mov     r8,  r14
+
+.HashLoop:
+    movzx   rax, byte [r8]
+    test    rax, rax
+    jz      .HashDone
+
+    xor     rbx, rax
+
+    mov     r11, 0x100000001b3
+    imul    rbx, r11
+
+    inc     r8
+    jmp     .HashLoop
+
+.HashDone:
+    ret
+}
+
+
+// ══════════════════════════════════════════════════════
+// $HashStringHW — Hardware-beschleunigter Hash via CRC32
+// $base (r14) = pointer to the string, $work (rbx) = length
+// Result: rax
+// ══════════════════════════════════════════════════════
+prepare $base@Text, $work@Length
+public asm methode HashStringHW(keep base, keep work){
+    xor rax, rax          ; CRC start value
+    xor rcx, rcx          ; byte counter
+
+.HashStringHW_loop8:
+    mov rdx, rbx
+    sub rdx, rcx
+    cmp rdx, 8
+    jb .HashStringHW_loop1
+
+    crc32 rax, qword [r14 + rcx]
+    add rcx, 8
+    jmp .HashStringHW_loop8
+
+.HashStringHW_loop1:
+    cmp rcx, rbx
+    jae .HashStringHW_done
+    crc32 rax, byte [r14 + rcx]
+    inc rcx
+    jmp .HashStringHW_loop1
+
+.HashStringHW_done:
+    ret
+}
+
+
+
+
+// r14, $þBase
+prepare $base@Char
+public asm methode IsDigit(keep base){
+    movzx rax, byte [r14]
+    cmp  al, '0'
+    jne  .CheckDigit
+    movzx rcx, byte [r14 + 1]
+    cmp  cl, 'x'
+    je   .IsDigit_found
+    cmp  cl, 'X'
+    je   .IsDigit_found
+
+.CheckDigit:
+    cmp  al, '0'
+    jb   .IsDigit_notfound
+    cmp  al, '9'
+    ja   .IsDigit_notfound
+
+.IsDigit_found:
+    stc
+    ret
+
+.IsDigit_notfound:
+    clc
+    ret
+}
+
+
+// Text -> number without sign. Formats: 123, 3_000_000, 0xDEAD_BEEF, 0b1010_0101
+// The underscore is a separator and is skipped. Stops at the first invalid character.
+// $þBase = text, result in $work
+prepare $base@Text
+public asm methode AtoI(_, keep base, focus work){
+    mov r11, r14
+    xor  rbx, rbx
+    movzx rax, byte [r11]
+    cmp  al, '0'
+    jne  .atoi_loop
+    movzx rax, byte [r11 + 1]
+    or   al, 0x20
+    cmp  al, 'x'
+    je   .atoi_hex
+    cmp  al, 'b'
+    je   .atoi_bin
+.atoi_loop:
+    movzx rax, byte [r11]
+    cmp  al, '_'
+    je   .atoi_skip
+    cmp  rax, '0'
+    jb   .atoi_done
+    cmp  rax, '9'
+    ja   .atoi_done
+    sub  rax, '0'
+    imul rbx, 10
+    add  rbx, rax
+.atoi_skip:
+    inc  r11
+    jmp  .atoi_loop
+.atoi_hex:
+    add  r11, 2
+.atoi_hloop:
+    movzx rax, byte [r11]
+    cmp  al, '_'
+    je   .atoi_hnext
+    cmp  al, '0'
+    jb   .atoi_done
+    cmp  al, '9'
+    jbe  .atoi_hdig
+    or   al, 0x20
+    cmp  al, 'a'
+    jb   .atoi_done
+    cmp  al, 'f'
+    ja   .atoi_done
+    sub  al, 'a' - 10
+    jmp  .atoi_hacc
+.atoi_hdig:
+    sub  al, '0'
+.atoi_hacc:
+    shl  rbx, 4
+    add  rbx, rax
+.atoi_hnext:
+    inc  r11
+    jmp  .atoi_hloop
+.atoi_bin:
+    add  r11, 2
+.atoi_bloop:
+    movzx rax, byte [r11]
+    cmp  al, '_'
+    je   .atoi_bnext
+    cmp  al, '0'
+    jb   .atoi_done
+    cmp  al, '1'
+    ja   .atoi_done
+    sub  al, '0'
+    shl  rbx, 1
+    add  rbx, rax
+.atoi_bnext:
+    inc  r11
+    jmp  .atoi_bloop
+.atoi_done:
+    ret
+}
+
+
+
+// $þBase 1 keep, $þTemp 2 keep, rbx = number of characters to compare keep
+prepare $base@Text1, $temp@Text2, $work@Length
+public asm methode CompareByteMini(keep base, keep temp, keep work, admin){
+    xor  rdx, rdx                   
+    .BasicBare_CompareByteMini_loop:
+    cmp  rdx, rbx                  
+    je   .BasicBare_CompareByteMini_equal
+    movzx r11, byte [r15 + rdx]        
+    movzx rdi, byte [r14 + rdx]        
+    cmp  r11, rdi
+    jne  .BasicBare_CompareByteMini_notequal
+    test r11, r11
+    jz   .BasicBare_CompareByteMini_equal
+    inc  rdx
+    jmp  .BasicBare_CompareByteMini_loop
+    .BasicBare_CompareByteMini_equal:
+    stc  
+    ret
+    .BasicBare_CompareByteMini_notequal:
+    clc
+    ret
+}
+
+
+
+
+
+
+
+// Copies a byte block into another one until the stop character. Counts a given character that occurs in it
+// base = target, Temp = source, value = character to be counted, work = maximum total length
+// Counter = total bytes written, _ = number of characters found
+prepare $base@Target, $temp@Source, $value@Char, $work@MaxLen
+public asm methode CopyByteRegionCount(keep base, keep temp, keep value, keep work, focus counter, focus _){
+    xor   eax, eax                  ; hit counter
+    xor   r12d, r12d                ; $counter = characters written
+    .CBRCR_loop:
+    cmp   r12, rbx                  ; maximum length reached?
+    je    .CBRCR_done
+    movzx ecx, byte [r15+r12]       ; next source character
+    test  cl, cl                    ; a null byte ends the source
+    je    .CBRCR_done
+    cmp   cl, r11b                  ; stop character (preloaded)
+    je    .CBRCR_done
+    cmp   cl, r8b                   ; character to count in $value
+    jne   .CBRCR_skip
+    inc   rax
+    .CBRCR_skip:
+    mov   [r14+r12], cl
+    inc   r12
+    jmp   .CBRCR_loop
+    .CBRCR_done:
+    mov   byte [r14+r12], 0
+    ret
+}
+
+
+// Random: real hardware randomness (rdrand), not predictable. For keys, tokens, salt.
+// MIN = $base, MAX = $temp  ->  $counter = number from MIN to MAX (both included).
+// Range by mul instead of div: (x * range) >> 64. MIN = 0 and MAX = 2^64-1 (full range) works too.
+// Changes: rax, rdx, r11.
+prepare $base@Min, $temp@Max
+public asm methode Random(keep base, keep temp, focus counter)
+{
+    mov     r11, r15
+    sub     r11, r14
+    inc     r11
+.Random_retry:
+    rdrand  rax
+    jnc     .Random_retry
+    mov     rdx, rax
+    test    r11, r11
+    jz      .Random_done
+    mul     r11
+.Random_done:
+    add     rdx, r14
+    mov     r12, rdx
+    ret
+}
+
+// RandomFast: fast randomness (xorshift64, about 5x faster than Random), NOT cryptographic.
+// MIN = $base, MAX = $temp, $value (r8) = state, kept between the calls.
+//   $value: 0 at the first call -> start value from the time stamp counter (rdtsc). A fixed number always gives the same sequence.
+//   $counter = number from MIN to MAX (both included).
+// The state is in the register of the caller, not in memory: every thread and every power unit has its own.
+// Changes: rax, rdx, r11, $value.
+prepare $base@Min, $temp@Max
+public asm methode RandomFast(keep base, keep temp, focus value, focus counter)
+{
+    test    r8, r8
+    jnz     .RandomFast_go
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     r11, 0x9E3779B97F4A7C15
+    imul    r8, rax, 1
+    imul    r8, r11
+    or      r8, 1
+.RandomFast_go:
+    mov     rax, r8
+    shl     rax, 13
+    xor     r8, rax
+    mov     rax, r8
+    shr     rax, 7
+    xor     r8, rax
+    mov     rax, r8
+    shl     rax, 17
+    xor     r8, rax
+    mov     r11, r15
+    sub     r11, r14
+    inc     r11
+    mov     rdx, r8
+    test    r11, r11
+    jz      .RandomFast_done
+    mov     rax, r8
+    mul     r11
+.RandomFast_done:
+    add     rdx, r14
+    mov     r12, rdx
+    ret
+}
+
+// Inline variant of RandomFast:  inline Basic.RandomFast_Inline()
+public asm codeblock RandomFast_Inline(_, keep base, keep temp, value, focus counter)
+{
+    test    r8, r8
+    jnz     .RandomFast_go
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     r11, 0x9E3779B97F4A7C15
+    imul    r8, rax, 1
+    imul    r8, r11
+    or      r8, 1
+.RandomFast_go:
+    mov     rax, r8
+    shl     rax, 13
+    xor     r8, rax
+    mov     rax, r8
+    shr     rax, 7
+    xor     r8, rax
+    mov     rax, r8
+    shl     rax, 17
+    xor     r8, rax
+    mov     r11, r15
+    sub     r11, r14
+    inc     r11
+    mov     rdx, r8
+    test    r11, r11
+    jz      .RandomFast_done
+    mov     rax, r8
+    mul     r11
+.RandomFast_done:
+    add     rdx, r14
+    mov     r12, rdx
+    ret
+}
+
+// Gives the CPU core the program is running on
+// Return $base
+public asm methode GetCoreID(focus base){
+    rdtscp
+    mov r14, rcx
+    ret
+}
+
+
+
+// FillByte: fills a memory area with one byte (rep stosb).
+// $pBase = target address, $work = number of bytes, $value = fill value (lowest byte)
+// All registers are kept (rax is saved via r11, rcx/rdi are scratch). Direction flag = forward.
+// Example:  prepare $pBase: buffer, $work: 256, $value: 0 call Basic.FillByte(keep base, keep work, keep value, keep _, admin)
+prepare $base@Target, $work@Length, $value@Fill
+public asm methode FillByte(keep base, keep work, keep value, keep _, admin){
+    mov  r11, rax                   ; save rax
+    mov  rdi, r14                   ; target
+    mov  rcx, rbx                   ; count
+    mov  rax, r8                    ; fill value into al
+    rep stosb
+    mov  rax, r11                   ; restore rax
+    ret
+}
+
+
+// ItoA: writes a signed 64-bit number as decimal text with a terminating 0.
+// $value = number, $pBase = target buffer (at least 21 bytes: '-' + 19 digits + 0), return _ = length without the 0.
+// base and value are kept. The value -9223372036854775808 works.
+// Example:  prepare $pBase: buffer, $value: -45 call Basic.ItoA(_, keep base, keep value, item, admin)
+prepare $base@Buffer, $value@Number
+public asm methode ItoA(_, keep base, keep value, item, admin){
+    mov  rsi, r14                   ; rsi = write pointer
+    mov  rax, r8
+    test rax, rax
+    jns  .BasicBare_ItoA_digits_start
+    mov  byte [rsi], '-'
+    inc  rsi
+    neg  rax                        ; INT64_MIN stays 0x8000..., div calculates unsigned
+.BasicBare_ItoA_digits_start:
+    mov  rdi, rsi                   ; rdi = start of the digits
+    mov  rcx, 0xCCCCCCCCCCCCCCCD
+.BasicBare_ItoA_digits:
+    mov  r11, rax
+    mul  rcx
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  r11, rax
+    add  r11b, '0'
+    mov  [rsi], r11b                ; digits backwards
+    inc  rsi
+    mov  rax, rdx
+    test rax, rax
+    jnz  .BasicBare_ItoA_digits
+    mov  byte [rsi], 0
+    mov  rax, rsi
+    sub  rax, r14                   ; length
+    dec  rsi                        ; last digit
+.BasicBare_ItoA_reverse:
+    cmp  rdi, rsi
+    jae  .BasicBare_ItoA_done
+    mov  cl, [rdi]
+    mov  dl, [rsi]
+    mov  [rdi], dl
+    mov  [rsi], cl
+    inc  rdi
+    dec  rsi
+    jmp  .BasicBare_ItoA_reverse
+.BasicBare_ItoA_done:
+    ret
+}
+

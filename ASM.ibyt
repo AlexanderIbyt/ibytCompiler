@@ -25,18 +25,23 @@ private enum Resolve{
 }
 
 //   ASMPri32.LaneNum  constant lane index
-private int32 ASMPri32{ LoopIdx: 0, CmpDcWidth: 0, CmpDcIdx: 0, DcFix_I: 0, AO_VarIdx: 0, TestHelperIdx: 0, LaneShift: 0, DE_Entry: 0, FB_Bit: 0, FB_Mask: 0, AsmEmitPos: 0, AsmEmitEnd: 0, AsmInlineNo: 0, ArrInitCount: 0, RC_Start: 0, LaneNum: 0, RlJump: 0, RlMeth: 0, BD_Start: 0, PipeK: 0, PipeN: 0, PipeIdx: 0 }
+private int32 EnsPri32{ Site: 0, Reg: 0, Kind: 0 }
+private int64 EnsPri64{ Val: 0 }
+private int32 ASMPri32{ LoopIdx: 0, CmpDcWidth: 0, CmpDcIdx: 0, DcFix_I: 0, AO_VarIdx: 0, TestHelperIdx: 0, LaneShift: 0, DE_Entry: 0, FB_Bit: 0, FB_Mask: 0, AsmEmitPos: 0, AsmBodyLine: 0, AsmEmitEnd: 0, AsmInlineNo: 0, ArrInitCount: 0, RC_Start: 0, LaneNum: 0, RlJump: 0, RlMeth: 0, BD_Start: 0, PipeK: 0, PipeN: 0, PipeIdx: 0 }
 //   ASMPri64.MatrixBitVar  index into the variable table (set by the caller)
-private int64 ASMPri64{ AmLName: 0, PrepDestName: 0, CmovAName: 0, HzN: 0, HzCall: 99999999, IdxTextAdr: 0, ScratchA: 0, ScratchR: 0, ScratchD: 0, DebugNameAdr, DimStride: 0, XmmConstVal: 0, ArrayDispBytes: 0, DE_Scale: 1, LeaTailValue: 0, DE_Elems: 0, DT_Elems: 0, FlagNameAdr: 0, FlagFieldAdr: 0, PW_Kind: 0, PS_Val: 0, PS_Mode: 0, RAP_Width: 0, WP_Width: 0, WP_Op: 0, RS_Sign: 0, WP_Scale: 1, RAP_Scale: 1, AsmSubSaveBase: 0, AsmSubSaveTemp: 0, AsmSubSaveWork: 0, AsmSubSaveCounter: 0, AsmSubSaveValue: 0, AsmSubSaveUnit: 0, AsmSubLen: 0, RC_Total: 0, MatrixBitIndex, MatrixBitBits, MatrixBitMask, MatrixBitShiftQ, MatrixBitShiftB, BW_Value, ScratchB: 0, ArrayStartTarget: 0, ElemSizeTarget: 0, MatrixBitVar: 0, BD_Size: 0, BD_Name: 0, BD_Line: 0, SplitN0: 0, SplitN1: 0, SplitLoop: 0, SplitRt: 0, SplitK: 0, SplitK1: 0, SplitOrd: 0, SplitSlot: 0, SplitOff: 0 }
+private int64 ASMPri64{ AmLName: 0, PrepDestName: 0, CmovAName: 0, HzN: 0, HzCall: 99999999, IdxTextAdr: 0, ScratchA: 0, ScratchR: 0, ScratchD: 0, DebugNameAdr, DimStride: 0, XmmConstVal: 0, ArrayDispBytes: 0, DE_Scale: 1, LeaTailValue: 0, DE_Elems: 0, DT_Elems: 0, FlagNameAdr: 0, FlagFieldAdr: 0, PW_Kind: 0, PS_Val: 0, PS_Mode: 0, RAP_Width: 0, WP_Width: 0, WP_Op: 0, RS_Sign: 0, WP_Scale: 1, RAP_Scale: 1, AsmSubSaveBase: 0, AsmSubSaveTemp: 0, AsmSubSaveWork: 0, AsmSubSaveCounter: 0, AsmSubSaveValue: 0, AsmSubSaveUnit: 0, AsmSubLen: 0, RC_Total: 0, MatrixBitIndex, MatrixBitBits, MatrixBitMask, MatrixBitShiftQ, MatrixBitShiftB, BW_Value, ScratchB: 0, ArrayStartTarget: 0, ElemSizeTarget: 0, MatrixBitVar: 0, BD_Size: 0, BD_Name: 0, BD_Line: 0, SplitN0: 0, SplitN1: 0, SplitLoop: 0, SplitRt: 0, SplitK: 0, SplitK1: 0, SplitOrd: 0, SplitSlot: 0, SplitOff: 0, HeapConstA: 0 }
 private byte HzName[128]            // 8 target names of 16 bytes each
 private byte HzMoved[8]
-private byte ASMPri8{ AmLMod: 0, AmLKind: 0, AmLSig: 0, MemOpNum: 0, RvSel: 0, CoConst: 0, CompSigned: 0, CmpRightLiteral: 0, ArithRightInRcx: 0, ArithLeftSigned: 0, VarLoadSigned: 0, PrepSigned: 0, CmpNeg: 0, CmpSigned: 0, LoadSize: 0, IdxRegTok: 0, CmovZero: 0, CompoundOpID, LaneBits: 0, LaneWidth: 0, LaneCount: 0, LaneSide: 0, LaneIdxKind: 0, LaneIdxReg: 0, LaneOp: 0, LaneTgt: 0, LaneVal: 0, LaneRestore: 0, LaneSavedToken: 0, LaneSavedIsArray: 0, XmmLoad: 0, XmmSfx: 0, XmmDestScratch: 0, XmmLaneT: 0, XmmOpnd: 0, XmmRightTok: 0, XmmPtrTarget: 0, XmmWantMask: 0, XmmOneUsed: 0, XmmBcReg: 0, XmmLtSrc: 0, XmmLeSz: 0, XmmPoolWant: 0, XmmFltRep: 0, XmmSrcT: 0, XmmLaneBytes: 0, XmmCmpKind: 0, XmmCmpInv: 0, XmmOpId: 0, ArrayIndexRegisterTyp: 0, DE_Target: 0, DE_Kind: 0, DE_AppKind: 0, LeaTailKind: 0, DT_Kind: 0, TargetRegTyp: 0, IfBlockCounter: 0, CC_Mode: 0, CC_Invert: 0, CC_Op: 0, CC_T: 0, IfMethodenCounter: 0, RuntimeVarCount: 0, IdxTokenID: 0, AsmInText: 0, AsmSkipName: 0, RC_IsRead: 0, HeapElemToken: 0, IfStackIndex: 0, BigStore: 0, ShiftSaveTyp: 0, BD_Target: 0, BD_IsPtr: 0, BD_IdxTok: 0, BD_IsVar: 0, RcxScale: 0, BitSkipRcx: 0, BitIdxReg: 0 }
+private byte HzChanged[8]          // the target register holds a value other than its own (something else was copied or assigned into it)
+private byte HzSelf[1]            // assignment form: the register that is read is the target register itself
+private byte PtrWatchKind[256]            // WarnPtrSource: what a pointer register points to, by register token (0 unknown, 2 wide array)
+private byte ASMPri8{ AmLMod: 0, AmLKind: 0, AmLSig: 0, MemOpNum: 0, RvSel: 0, CoConst: 0, CompSigned: 0, CmpRightLiteral: 0, ArithRightInRcx: 0, ArithLeftSigned: 0, VarLoadSigned: 0, PrepSigned: 0, CmpNeg: 0, CmpSigned: 0, LoadSize: 0, IdxRegTok: 0, CmovZero: 0, CompoundOpID, LaneBits: 0, LaneWidth: 0, LaneCount: 0, LaneSide: 0, LaneIdxKind: 0, LaneIdxReg: 0, LaneOp: 0, LaneTgt: 0, LaneVal: 0, LaneRestore: 0, LaneSavedToken: 0, LaneSavedIsArray: 0, XmmLoad: 0, XmmSfx: 0, XmmDestScratch: 0, XmmLaneT: 0, XmmOpnd: 0, XmmRightTok: 0, XmmPtrTarget: 0, XmmWantMask: 0, XmmOneUsed: 0, XmmBcReg: 0, XmmLtSrc: 0, XmmLeSz: 0, XmmPoolWant: 0, XmmFltRep: 0, XmmSrcT: 0, XmmLaneBytes: 0, XmmCmpKind: 0, XmmCmpInv: 0, XmmOpId: 0, ArrayIndexRegisterTyp: 0, DE_Target: 0, DE_Kind: 0, DE_AppKind: 0, LeaTailKind: 0, DT_Kind: 0, TargetRegTyp: 0, IfBlockCounter: 0, CC_Mode: 0, CC_Invert: 0, CC_Op: 0, CC_T: 0, IfMethodenCounter: 0, RuntimeVarCount: 0, IdxTokenID: 0, AsmInText: 0, AsmSkipName: 0, RC_IsRead: 0, HeapElemToken: 0, IfStackIndex: 0, BigStore: 0, ShiftSaveTyp: 0, BD_Target: 0, BD_IsPtr: 0, BD_IdxTok: 0, BD_IsVar: 0, RcxScale: 0, BitSkipRcx: 0, BitIdxReg: 0, PrepPtrDirect: 0, PtrAny: 0 }
 //   ASMPri16.XmmPoolCur  entry of the constant searched last
 //   ASMPri16.CL_IdxPoolStart  pool start for array index
 //   ASMPri16.HeapSizeIdx  index into the heap or free tables
 //   ASMPri16.HeapFreeIdx  index of the heap array found (free only)
 private byte RvNameBuf[128]   // Name + byte offset for container fields in calculations (two buffers used alternately)
-private int16 ASMPri16{ PrepValueID: 0, CmovEntry: 0, CmovChainId: 0, XmmPoolCount: 0, XmmCIdx: 0, XmmSlot: 0, CurrentMethID: 0, ErrWhereCounter: 0, ErrWhereMeth: 0, CmpChainCounter: 0, CC_LoopId: 0, CC_Cur: 0, CC_Target: 0, CC_TrueT: 0, CC_FalseT: 0, CC_NextT: 0, IfGlobalCounter: 0, FB_HasField: 0, FB_Modul: 0, EnumIdx_Entry: 0, EnumIdx_Count: 0, RC_Entry: 0, EnumIdx_Var: 0, CmovCond: 0, index: 0, XmmPoolCur: 0, LoopStackIndex: 0, CC_First: 0, VariableIndex_Target: 0, VariableIndex_Value: 0, WriteVarIndex: 0, IndexVarIndex: 0, SaveTargetVarIdx: 0, RuntimeArrIdx: 0, CL_IdxPoolStart: 0, ArithSecondIdx: 0, HeapSizeIdx: 0, HeapFreeIdx: 0, CB_Var: 0, BD_Entry: 0, BD_IdxVar: 0 }
+private int16 ASMPri16{ PrepValueID: 0, CmovEntry: 0, CmovChainId: 0, XmmPoolCount: 0, XmmCIdx: 0, XmmSlot: 0, CurrentMethID: 0, ErrWhereCounter: 0, ErrWhereMeth: 0, CmpChainCounter: 0, CC_LoopId: 0, CC_Cur: 0, CC_Target: 0, CC_TrueT: 0, CC_FalseT: 0, CC_NextT: 0, IfGlobalCounter: 0, FB_HasField: 0, FB_Modul: 0, EnumIdx_Entry: 0, EnumIdx_Count: 0, RC_Entry: 0, EnumIdx_Var: 0, CmovCond: 0, index: 0, XmmPoolCur: 0, LoopStackIndex: 0, CC_First: 0, VariableIndex_Target: 0, VariableIndex_Value: 0, WriteVarIndex: 0, IndexVarIndex: 0, SaveTargetVarIdx: 0, RuntimeArrIdx: 0, CL_IdxPoolStart: 0, ArithSecondIdx: 0, HeapSizeIdx: 0, HeapFreeIdx: 0, CB_Var: 0, BD_Entry: 0, BD_IdxVar: 0, PrepSaveIdx: 0 }
 private flag AsmGen{
     PrepAddress,   // true = load variable as address (lea), otherwise its content
     isValueReadyRax,
@@ -46,6 +51,8 @@ private flag AsmGen{
     isFloat64,
     AsmInlineMode   // true: asm codeblock is placed inline (adjust ret/labels)
 }
+// Line marks of the monitoring mode (LineMark): the source line that was marked last
+private int32 ASMMark{ Line: 0, Modul: 0 }
 private byte PrepBuf[24]
 private byte EnumNumBuf[24]          // Enum field value as text, for places that write the value as text (lea, imul)
 
@@ -182,6 +189,9 @@ public methode WriteDataSection(_, base, temp, work, index, counter, slot, value
         compare (_ = false) goto_true SkipVar
 
         // never used: do not write into the program (Warn.UnusedScan)
+        // A heap array stays: the heap and free statements write its pointer themselves
+        _: Data.VariableIsHeap[ $counter ]
+        compare (_ = true) goto_true WriteVar
         _: Warn.WarnPub32.SkipUnused
         if (_ = 1){
             _: Data.VariableIsUsing[ $counter ]
@@ -396,21 +406,32 @@ public methode WriteTextSection(base, item, admin){
 
 }
 
-// ibyt_app: head of the asm file for a program that ibytBMS loads from disk (load address 0x2000000 = 32 MiB: the start of memory stays free for BIOS and USB).
-// Offset 0: jump to the entry; offset 8: marker "IBYTAP2" and 0 (ibytBMS checks it before start);
-// Offset 16: end of the program including .bss as an 8-byte address (ibytBMS checks whether this area is usable RAM).
+// ibyt_app: head of the asm file for a program that ibytBMS loads from disk (load address 0x800000 = 8 MiB from ibytBMS 0.40 on: below it lie BIOS, the tables of ibytBMS and the USB driver; the free memory behind the program is handed out by Memmap.Claim).
+// Offset 0: jump to the entry; offset 8: marker "IBYTAP4" and 0 (ibytBMS checks it before start; "IBYTAP3" was the marker of programs with a fixed load address 0x800000, "IBYTAP2" of ibytBMS 0.32 to 0.39);
+// Offset 24: marker "IBYTG2" and 0, offset 40: offset of one byte (1 = the program uses a network card), offset 32: number of bytes from the load address to the end of the code (a page boundary lies between this place and the data).
+// Offset 16: number of bytes the program needs from its load address on, including .bss and the relocation list (8 bytes; ibytBMS checks whether this area is usable RAM).
+// The program can be loaded anywhere: ibytBMS writes the load address into the cell 0x4C30, the entry code relocates the program (see below).
 // The entry sets the stack, clears .bss and jumps to _start. There is no boot code: ibytBMS has already left the CPU in
 // 64-bit mode, with identity paging, interrupts off and SSE on.
 public methode AppHeader(base, item, admin){
-    prepare $pBase: "; ── ibyt_app: Programm fuer ibytBMS (flaches Image ohne Bootcode, nasm -f bin) ──" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "; ── ibyt_app: program for ibytBMS (flat image without boot code, nasm -f bin) ──" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "bits 64" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-    prepare $pBase: "org 0x2000000" call IO.AddBuf(keep base, item, admin)
+    if (Data.Modus.isEfi){
+        // UEFI: the start stub of the .efi file copies the image to this fixed address, no relocation
+        prepare $pBase: "org 0x4000000" call IO.AddBuf(keep base, item, admin)
+    }
+    else{
+        prepare $pBase: "org 0x800000" call IO.AddBuf(keep base, item, admin)
+    }
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "section .text" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "section .rodata follows=.text" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    // 4 KB of zeros behind the code: ibytBMS can lock the code pages, code and data never share a page
+    prepare $pBase: "    times 4096 db 0" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "section .data follows=.rodata" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
@@ -422,13 +443,20 @@ public methode AppHeader(base, item, admin){
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "section .text" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-    prepare $pBase: "    jmp _app_entry" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "_app_base:\n    jmp _app_entry" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "    times 8 - ($ - $$) db 0x90" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-    prepare $pBase: "    db 73, 66, 89, 84, 65, 80, 50, 0" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    db 73, 66, 89, 84, 65, 80, 52, 0" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-    prepare $pBase: "    dq _bare_bss_end" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    dq _bare_bss_end - _app_base" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    // Offset 24: marker "IBYTG2" and 0, offset 40: place of the network byte, offset 32: where the code ends (ibytBMS protects such a program; older ibytBMS versions skip both)
+    prepare $pBase: "    db 73, 66, 89, 84, 71, 50, 0, 0" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "    dq section..rodata.start - _app_base" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "    dq _app_netflag - _app_base" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "_app_entry:" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
@@ -436,10 +464,21 @@ public methode AppHeader(base, item, admin){
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "    cld" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-    prepare $pBase: "    mov rsp, 0x90000" call IO.AddBuf(keep base, item, admin)
-    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-    prepare $pBase: "    call _appbios_init" call IO.AddBuf(keep base, item, admin)
-    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    if (Data.Modus.isEfi){
+        // UEFI: the image runs at its own address (no relocation) and the stack of the firmware stays in use
+        prepare $pBase: "; UEFI: no relocation, stack of the firmware" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    }
+    else{
+        // Relocation: ibytBMS leaves the load address in the cell 0x4C30. The compiler has assembled the program for 0x800000 and appends a list of all places that hold an address (count, then the image offsets, each 4 bytes; bit 31 = relative jump to a fixed address) behind the image: here every such place is moved by (load address - 0x800000).
+        prepare $pBase: "    mov eax, [0x4C30]\n    mov edx, eax\n    sub edx, 0x800000\n    jz _app_rel_end\n    lea rsi, [rel _bare_image_end]\n    mov ecx, [rsi]\n    add rsi, 4\n_app_rel_loop:\n    test ecx, ecx\n" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "    jz _app_rel_end\n    mov edi, [rsi]\n    add rsi, 4\n    dec ecx\n    test edi, edi\n    js _app_rel_neg\n    add edi, eax\n    add [rdi], edx\n    jmp _app_rel_loop\n" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "_app_rel_neg:\n    and edi, 0x7FFFFFFF\n    add edi, eax\n    sub [rdi], edx\n    jmp _app_rel_loop\n_app_rel_end:\n" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "    mov rsp, 0x90000" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        prepare $pBase: "    call _appbios_init" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    }
     prepare $pBase: "    mov edi, section..bss.start" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "    mov ecx, _bare_bss_end" call IO.AddBuf(keep base, item, admin)
@@ -450,16 +489,30 @@ public methode AppHeader(base, item, admin){
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "    rep stosb" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    if (Data.Modus.isEfi){
+        // ibyt_efi like BareMetal: the firmware leaves first (EfiBare.Run), then the program starts
+        _: Data.DataPub8.EfiFw
+        compare (_ != 0) goto_true NoEfiStart
+        prepare $pBase: "    call EfiBare_Run\n    jc _efi_started\n    jmp _app_exit\n_efi_started:" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        ->NoEfiStart
+    }
     prepare $pBase: "    jmp _start" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-    // Program end: message (the program's output stays, only on a full screen it scrolls by 3 lines), then key = restart
-    prepare $pBase: "_app_exit:\n    call _app_job\n    cli\n    cld\n    mov esi, 0xB8000+22*160\n    mov ecx, 240\n_app_exit_s:\n    lodsw\n    cmp al, 0x20\n    ja _app_exit_sc\n    dec ecx\n    jnz _app_exit_s\n    jmp _app_exit_d\n_app_exit_sc:\n    mov edi, 0xB8000\n" call IO.AddBuf(keep base, item, admin)
-    prepare $pBase: "    mov esi, 0xB81E0\n    mov ecx, 440\n    rep movsq\n_app_exit_d:\n    mov edi, 0xB8000+22*160\n    mov ax, 0x0720\n    mov ecx, 240\n    rep stosw\n    mov edi, 0xB8000+23*160\n    mov esi, _app_exit_m1\n    mov ah, 0x0A\n" call IO.AddBuf(keep base, item, admin)
-    prepare $pBase: "    call _app_exit_put\n    mov edi, 0xB8000+24*160\n    mov esi, _app_exit_m2\n    mov ah, 0x07\n    call _app_exit_put\n_app_exit_f:\n    in al, 0x64\n    test al, 1\n    jz _app_exit_w\n    in al, 0x60\n    jmp _app_exit_f\n" call IO.AddBuf(keep base, item, admin)
-    prepare $pBase: "_app_exit_w:\n    in al, 0x64\n    test al, 1\n    jz _app_exit_w\n    in al, 0x60\n    test al, 0x80\n    jnz _app_exit_w\n    mov ecx, 100000\n_app_exit_r1:\n    in al, 0x64\n    test al, 2\n    jz _app_exit_r2\n    dec ecx\n" call IO.AddBuf(keep base, item, admin)
-    prepare $pBase: "    jnz _app_exit_r1\n_app_exit_r2:\n    mov al, 0xFE\n    out 0x64, al\n    mov ecx, 2000000\n_app_exit_d1:\n    pause\n    dec ecx\n    jnz _app_exit_d1\n    mov dx, 0xCF9\n    mov al, 2\n    out dx, al\n    mov al, 6\n    out dx, al\n" call IO.AddBuf(keep base, item, admin)
-    prepare $pBase: "    mov ecx, 2000000\n_app_exit_d2:\n    pause\n    dec ecx\n    jnz _app_exit_d2\n    push qword 0\n    push qword 0\n    lidt [rsp]\n    int3\n_app_exit_h:\n    hlt\n    jmp _app_exit_h\n_app_exit_put:\n    lodsb\n    test al, al\n" call IO.AddBuf(keep base, item, admin)
-    prepare $pBase: "    jz _app_exit_pe\n    stosw\n    jmp _app_exit_put\n_app_exit_pe:\n    ret\n_app_exit_m1: db 'Program finished.', 0\n_app_exit_m2: db 'You can now switch off the computer or press any key to restart.', 0\n" call IO.AddBuf(keep base, item, admin)
+    if (Data.Modus.isEfi){
+        // UEFI: nothing to return to yet: stop the processor
+        prepare $pBase: "_app_exit:\n    cli\n_app_exit_h:\n    hlt\n    jmp _app_exit_h\n" call IO.AddBuf(keep base, item, admin)
+    }
+    else{
+        // Program end: message (the program's output stays, only on a full screen it scrolls by 3 lines), then key = restart
+        prepare $pBase: "_app_exit:\n    call _app_job\n    cli\n    cld\n    mov esi, 0xB8000+22*160\n    mov ecx, 240\n_app_exit_s:\n    lodsw\n    cmp al, 0x20\n    ja _app_exit_sc\n    dec ecx\n    jnz _app_exit_s\n    jmp _app_exit_d\n_app_exit_sc:\n    mov edi, 0xB8000\n" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "    mov esi, 0xB81E0\n    mov ecx, 440\n    rep movsq\n_app_exit_d:\n    mov edi, 0xB8000+22*160\n    mov ax, 0x0720\n    mov ecx, 240\n    rep stosw\n    mov edi, 0xB8000+23*160\n    mov esi, _app_exit_m1\n    mov ah, 0x0A\n" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "    call _app_exit_put\n    mov edi, 0xB8000+24*160\n    mov esi, _app_exit_m2\n    mov ah, 0x07\n    call _app_exit_put\n_app_exit_f:\n    in al, 0x64\n    test al, 1\n    jz _app_exit_w\n    in al, 0x60\n    jmp _app_exit_f\n" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "_app_exit_w:\n    in al, 0x64\n    test al, 1\n    jz _app_exit_w\n    in al, 0x60\n    test al, 0x80\n    jnz _app_exit_w\n    mov ecx, 100000\n_app_exit_r1:\n    in al, 0x64\n    test al, 2\n    jz _app_exit_r2\n    dec ecx\n" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "    jnz _app_exit_r1\n_app_exit_r2:\n    mov al, 0xFE\n    out 0x64, al\n    mov ecx, 2000000\n_app_exit_d1:\n    pause\n    dec ecx\n    jnz _app_exit_d1\n    mov dx, 0xCF9\n    mov al, 2\n    out dx, al\n    mov al, 6\n    out dx, al\n" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "    mov ecx, 2000000\n_app_exit_d2:\n    pause\n    dec ecx\n    jnz _app_exit_d2\n    push qword 0\n    push qword 0\n    lidt [rsp]\n    int3\n_app_exit_h:\n    hlt\n    jmp _app_exit_h\n_app_exit_put:\n    lodsb\n    test al, al\n" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "    jz _app_exit_pe\n    stosw\n    jmp _app_exit_put\n_app_exit_pe:\n    ret\n_app_exit_m1: db 'Program finished.', 0\n_app_exit_m2: db 'You can now switch off the computer or press any key to restart.', 0\n" call IO.AddBuf(keep base, item, admin)
+    }
 }
 
 // ibyt_bare: head of the asm file. Layout of the image (nasm -f bin): boot sector and stage 1 (library/BootBare.inc),
@@ -469,7 +522,7 @@ public methode BareHeader(base, item, admin){
         call ASM.AppHeader(base, item, admin)
         return
     }
-    prepare $pBase: "; ── ibyt_bare: flaches Image fuer BIOS-Start (nasm -f bin) ──" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "; ── ibyt_bare: flat image for BIOS start (nasm -f bin) ──" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "bits 16" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
@@ -493,6 +546,10 @@ public methode BareHeader(base, item, admin){
     call LibraryRootWrite(base, item, admin)
     prepare $base: QUAOTATION_MARKS call IO.AddBufChar(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    // ibyt_trap: BootBare.inc installs the exception report only with this define
+    if (Data.Modus2.isTrap){
+        prepare $pBase: "%define IBYT_TRAP\n" call IO.AddBuf(keep base, item, admin)
+    }
     prepare $pBase: "%include " call IO.AddBuf(keep base, item, admin)
     prepare $base: QUAOTATION_MARKS call IO.AddBufChar(keep base, item, admin)
     call LibraryRootWrite(base, item, admin)
@@ -511,7 +568,7 @@ private methode LibraryRootWrite(base, item, admin){
     return
 
     ->StandardRoot
-        prepare $pBase: "library/" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: Folder.DefaultLib call IO.AddBuf(keep base, item, admin)
 }
 
 // ibyt_bare: end of the asm file. .pad fills the image up to a full sector,
@@ -520,12 +577,21 @@ public methode BareFooter(base, item, admin){
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     if (Data.Modus.isApp){
         // Disk.Read sets DISK_NEEDS_THUNK: then the program brings the BIOS call along (library/AppBios.inc), otherwise only an empty _appbios_init
-        prepare $pBase: "%ifdef DISK_NEEDS_THUNK\n%include " call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "%ifdef DISK_NEEDS_THUNK\n%define IBYT_LIBDIR " call IO.AddBuf(keep base, item, admin)
+        // AppBios.inc takes its neighbor BiosThunk.inc from IBYT_LIBDIR, so the library folder is named here too
+        prepare $base: QUAOTATION_MARKS call IO.AddBufChar(keep base, item, admin)
+        call LibraryRootWrite(base, item, admin)
+        prepare $base: QUAOTATION_MARKS call IO.AddBufChar(keep base, item, admin)
+        prepare $pBase: "\n%include " call IO.AddBuf(keep base, item, admin)
         prepare $base: QUAOTATION_MARKS call IO.AddBufChar(keep base, item, admin)
         call LibraryRootWrite(base, item, admin)
         prepare $pBase: "AppBios.inc" call IO.AddBuf(keep base, item, admin)
         prepare $base: QUAOTATION_MARKS call IO.AddBufChar(keep base, item, admin)
-        prepare $pBase: "\n%else\nsection .text\n_appbios_init:\n    ret\n_app_job:\n    ret\n%endif\n" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "\n%else\nsection .text\n_appbios_init:\n    ret\n_app_job:\n    cmp dword [0x5E0], 0x54495845\n    jne .app_job_no\n    mov dword [0x5E0], 0\n    mov rsp, [0x5E8]\n    mov rax, [0x5F0]\n    clc\n    jmp rax\n.app_job_no:\n    ret\n%endif\n" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        // ibytBMS reads this byte: a program with a network card (the drivers set IBYT_NET) is always protected
+        prepare $pBase: "section .data\n_app_netflag:\n%ifdef IBYT_NET\n    db 1\n%else\n    db 0\n%endif\nsection .text" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     }
     prepare $pBase: "section .pad" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
@@ -588,6 +654,9 @@ public methode WriteBssSection(base, temp, work, index, value, unit, item, admin
         compare (_ = true) goto_true SkipVar
 
         // never used: do not write into the program (Warn.UnusedScan)
+        // A heap array stays: the heap and free statements write its pointer themselves
+        _: Data.VariableIsHeap[ $index ]
+        compare (_ = true) goto_true WriteVar
         _: Warn.WarnPub32.SkipUnused
         if (_ = 1){
             _: Data.VariableIsUsing[ $index ]
@@ -1009,6 +1078,47 @@ public methode WriteRoDataSection(_, base, temp, work, index, counter, slot, uni
         
 }
 
+// LineMark: the monitoring mode shows the assembler of the lines you changed. Before the first token of a new source line the
+// comment ";@L module line" goes into the asm text (the assembler ignores it). $index = position in the stream, it is kept.
+// Only the check run of the monitoring mode writes marks (Data.Modus2.isAsmLines); the normal MyProgram.asm has none.
+public methode LineMark(keep index, base, temp, unit, work, item, admin){
+    $work: Data.StreamSourceLine[$index]
+    $temp: Data.StreamSourceModulID[$index]
+
+    $base: 0
+    if ($work != ASMMark.Line){
+        $base: 1
+    }
+    if ($temp != ASMMark.Modul){
+        $base: 1
+    }
+    if ($base = 0){
+        return
+    }
+
+    ASMMark.Line: $work
+    ASMMark.Modul: $temp
+
+    prepare $pBase: ";@L " call IO.AddBuf(keep base, item, admin)
+    prepare $base: ASMMark.Modul call IO.AddBufInt(keep base, focus unit, admin)
+    prepare $pBase: " " call IO.AddBuf(keep base, item, admin)
+    prepare $base: ASMMark.Line call IO.AddBufInt(keep base, focus unit, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+}
+
+// BodyMark: like LineMark, but for a line inside an asm methode body (line = ASMPri32.AsmBodyLine, module = module of the body)
+private methode BodyMark(base, temp, unit, counter, item, admin){
+    $counter: Compiler.CompilerPub16.Index
+    $temp: Data.AsmMethodeModul[ $counter ]
+    ASMMark.Line: ASMPri32.AsmBodyLine
+    ASMMark.Modul: $temp
+    prepare $pBase: ";@L " call IO.AddBuf(keep base, item, admin)
+    prepare $base: ASMMark.Modul call IO.AddBufInt(keep base, focus unit, admin)
+    prepare $pBase: " " call IO.AddBuf(keep base, item, admin)
+    prepare $base: ASMMark.Line call IO.AddBufInt(keep base, focus unit, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+}
+
 public methode CarrySet(base, item, admin){
     prepare $pBase: "    stc" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin) 
@@ -1098,6 +1208,10 @@ public methode MethodeHeader(_, base, temp, work, index, item, admin){
     // Start method in Main - required!!!
     prepare $pBase: "Main_Start:" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    if ( Data.Modus2.isPerf ){
+        prepare $pBase: "    call Perf_FullSpeed" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    }
 
     // Power region: read topology, start sibling thread (without a sibling everything runs solo)
     if (Data.Modus.isPower){
@@ -1106,7 +1220,25 @@ public methode MethodeHeader(_, base, temp, work, index, item, admin){
     }
 
     if ( Data.Modus.isMultiCore ){
-        prepare $pBase: "    ; -- MultiCore: erlaubte Kerne lesen --" call IO.AddBuf(keep base, item, admin)
+        // Without an operating system: Smp.Start wakes the second core, it runs WorkerCore
+        if ( Data.Modus.isBare ){
+            prepare $pBase: "    ; -- MultiCore: second core (Smp) --" call IO.AddBuf(keep base, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+            prepare $pBase: "    lea r14, [rel WorkerBoot]" call IO.AddBuf(keep base, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+            prepare $pBase: "    call Smp_CoreStart" call IO.AddBuf(keep base, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+            prepare $pBase: "    test r12, r12" call IO.AddBuf(keep base, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+            prepare $pBase: "    jz _W_Started" call IO.AddBuf(keep base, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+            prepare $pBase: "    call Smp_CoreFail" call IO.AddBuf(keep base, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+            prepare $pBase: "_W_Started:" call IO.AddBuf(keep base, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        }
+        else{
+        prepare $pBase: "    ; -- MultiCore: read the allowed cores --" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
         prepare $pBase: "    mov rax, 204" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
@@ -1145,7 +1277,7 @@ public methode MethodeHeader(_, base, temp, work, index, item, admin){
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
 
 
-        prepare $pBase: "    ; -- Eigener Stack fuer den Worker --" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "    ; -- own stack for the worker --" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
         prepare $pBase: "    mov rax, 9" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
@@ -1170,7 +1302,7 @@ public methode MethodeHeader(_, base, temp, work, index, item, admin){
         prepare $pBase: "    lea rsi, [rax + 262144]" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-        prepare $pBase: "    ; -- Worker erzeugen --" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "    ; -- create the worker --" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
         prepare $pBase: "    mov rdi, 0x10F00" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
@@ -1249,7 +1381,7 @@ public methode MethodeHeader(_, base, temp, work, index, item, admin){
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
         prepare $pBase: "worker:" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-        prepare $pBase: "    ; Worker auf zweiten Core" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "    ; worker on the second core" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
         prepare $pBase: "    mov [rsp - 8], r13" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
@@ -1275,7 +1407,7 @@ public methode MethodeHeader(_, base, temp, work, index, item, admin){
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
         prepare $pBase: "main:" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-        prepare $pBase: "    ; Main auf erstem Core" call IO.AddBuf(keep base, item, admin)
+        prepare $pBase: "    ; main on the first core" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
         prepare $pBase: "    mov [rsp - 8], r12" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
@@ -1297,6 +1429,7 @@ public methode MethodeHeader(_, base, temp, work, index, item, admin){
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
         prepare $pBase: "    jl  _W_AffinityFailed" call IO.AddBuf(keep base, item, admin)
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        }
     }
 
 }
@@ -1398,6 +1531,18 @@ private asm methode DbText{
     push rdx
     push r11
     mov  rbx, r14
+    cmp  byte [rbx], 1              ; Marker 1 = langer Text liegt im Textpool, Start in 3 Bytes
+    jne  .short
+    movzx eax, byte [rbx + 1]
+    movzx ecx, byte [rbx + 2]
+    shl  ecx, 8
+    or   eax, ecx
+    movzx ecx, byte [rbx + 3]
+    shl  ecx, 16
+    or   eax, ecx
+    lea  rbx, [rel Data_TextPool]
+    add  rbx, rax
+.short:
     xor  r12d, r12d                 ; Bit 0 = Anführungszeichen offen, Bit 1 = schon etwas ausgegeben
 .next:
     movzx r13d, byte [rbx]
@@ -1573,6 +1718,12 @@ public methode MethodeAsm(_, base, temp, work, counter, slot, value, unit, item,
     Data.DataPub64.AsmScanBodyAdr: $pBase
     Data.DataPub32.AsmScanPos: 0
     ASMPri32.AsmEmitPos: 0
+    if (Data.Modus2.isAsmLines = true){
+        $work: Compiler.CompilerPub16.Index
+        _: Data.AsmMethodeLine[ $work ]
+        ASMPri32.AsmBodyLine: _
+        call BodyMark(base, temp, unit, counter, item, admin)
+    }
     ASMPri8.AsmInText: 0
     ASMPri8.AsmSkipName: 0
 
@@ -1822,6 +1973,11 @@ private methode AsmEmitRange(base, temp, keep work, counter, keep value, unit, i
         _: $pBase[ $counter ]
         prepare $base: _ call IO.AddBufChar(keep base, item, admin)
         ASMPri32.AsmEmitPos++
+        compare (_ != 10) goto_true EmitLoop↑
+        if (Data.Modus2.isAsmLines = true){
+            ASMPri32.AsmBodyLine++
+            call BodyMark(base, temp, unit, counter, item, admin)
+        }
         goto EmitLoop↑
 
     // ── Inline mode ─────────────────────────────────────────────
@@ -2055,7 +2211,7 @@ public methode VariableArrayTotalSize_Resolve(_, base, temp, work, index, counte
     ->ErrorUnresolvedDim
         $pItem: Message.ArrayIndex_Not_Found
         $pPeta: " "
-        $admin: 0
+        $pAdmin: Message.ArrayIndex_Not_Found_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -2636,6 +2792,7 @@ private methode EnumIdx_Side(_, base, temp, work, index, counter, slot, value, u
         goto EI_Loop
 
     ->EI_Resolve
+        Suggest.sugg.TypeID: SUGG_NONE
         // Data container of another array as index (Arr[Cont.Field]): runtime value, no constant
         call EnumIdx_Foreign(_, base, temp, work, index, counter, slot, value, unit, xmm4, item, admin, peta)
         goto_flag carry EI_Next
@@ -2674,13 +2831,26 @@ private methode EnumIdx_Side(_, base, temp, work, index, counter, slot, value, u
             $temp: Data.XuserTargetArrayIdxModulID[ $index ]
         }
         _: Data.EnumTypeIsPublic[ $counter ]
-        if (_ = false){
-            _: Data.EnumTypeModulID[ $counter ]
-            compare (_ != $temp) goto_true EI_ErrorPublic
+        compare (_ = true) goto_true EI_Visible
+
+        // An entry built by DataContainer_Fixup has no source line: the private variable is reported
+        // later by Data.FindVariable, at the line where it is used
+        if ( AsmIdx.EnumIdx_IsRead ){
+            _: Data.XuserValueArrayIdxLine[ $index ]
         }
+        else{
+            _: Data.XuserTargetArrayIdxLine[ $index ]
+        }
+        compare (_ = 0) goto_true EI_Visible
+
+        _: Data.EnumTypeModulID[ $counter ]
+        compare (_ != $temp) goto_true EI_ErrorPublic
+
+        ->EI_Visible
 
         // Find field
         $temp: $counter
+        Suggest.sugg.TypeID: $temp                   // for "Did you mean" if the field is not found
         _: $index << BS_LENGTH_32
         if ( AsmIdx.EnumIdx_IsRead ){
             $pBase: Data.XuserValueArrayIdxName_Pool[ _ ]
@@ -2740,6 +2910,7 @@ private methode EnumIdx_Side(_, base, temp, work, index, counter, slot, value, u
         $pItem: Message.Enum_NotFound
         $pAdmin: Message.Enum_NotFound_Hint
         $index: ASMPri16.EnumIdx_Entry
+        Suggest.sugg.Hint: $admin
         $index++
         prepare $index
         call EnumIdx_SetPosition(keep index)
@@ -2750,6 +2921,11 @@ private methode EnumIdx_Side(_, base, temp, work, index, counter, slot, value, u
         else{
             $pPeta: Data.XuserTargetArrayIdxName_Pool[ _ ]
         }
+        Suggest.sugg.Wanted: $peta
+        call Suggest.EnumField(_, base, temp, work, counter, slot, value, unit, item, admin, peta)
+        $pItem: Message.Enum_NotFound
+        $admin: Suggest.sugg.Result
+        $peta: Suggest.sugg.Wanted
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -3138,6 +3314,7 @@ private methode FlagBit_Resolve(_, base, temp, work, counter, slot, value, unit,
     }
 
     $base: ASMPri64.FlagFieldAdr
+    Suggest.sugg.TypeID: $temp                      // for "Did you mean" if the flag is not found
     prepare $base, $temp, $unit
     call Data.FindEnumField(keep base, temp, work, focus counter, slot, keep unit, xmm4, admin)
     goto_flag not_carry FB_ErrField
@@ -3149,7 +3326,7 @@ private methode FlagBit_Resolve(_, base, temp, work, counter, slot, value, unit,
     ->FB_ErrUnknown
         $pItem: Message.Flag_Field_Unknown
         $peta: ASMPri64.FlagNameAdr
-        $admin: 0
+        $pAdmin: Message.Flag_Field_Unknown_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -3168,9 +3345,14 @@ private methode FlagBit_Resolve(_, base, temp, work, counter, slot, value, unit,
         call Error.Fatal(=)
 
     ->FB_ErrField
-        $pItem: Message.Flag_Field_Unknown
+        $pAdmin: Message.Flag_Field_Unknown_Hint
+        Suggest.sugg.Hint: $admin
         $peta: ASMPri64.FlagFieldAdr
-        $admin: 0
+        Suggest.sugg.Wanted: $peta
+        call Suggest.EnumField(_, base, temp, work, counter, slot, value, unit, item, admin, peta)
+        $pItem: Message.Flag_Field_Unknown
+        $admin: Suggest.sugg.Result
+        $peta: Suggest.sugg.Wanted
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 }
@@ -3292,7 +3474,7 @@ private methode CompareBitArray(_, base, temp, work, index, counter, value, unit
         $temp: ASMPri16.index
         $temp <<: BS_LENGTH_32
         $pPeta: Data.ConditionLeftName_Pool[ $temp ]
-        $admin: 0
+        $pAdmin: Message.Variable_Not_Found_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -3385,6 +3567,18 @@ public methode CompareRightOperand(_, base, temp, work, index, counter, slot, va
     ->CR_ZeroOk
     _: Data.ConditionRightIsPtr[ $index ]
     compare(_ = true) goto_true RightPtrElem
+
+    // "_" (rax) on the right side is a register, not the name of a variable
+    $temp: $index << BS_LENGTH_32
+    $pBase: Data.ConditionRightName_Pool[ $temp ]
+    _: $pBase[0]
+    compare(_ != 95) goto_true CR_NotRax
+    _: $pBase[1]
+    compare(_ != 0) goto_true CR_NotRax
+    Data.ConditionRightTokenID[ $index ]: Token.ID.Rax
+    goto Register
+
+    ->CR_NotRax
 
     // Number
     _: Data.ConditionRightTokenID[ $index ]
@@ -3836,7 +4030,7 @@ public methode CompareRightOperand(_, base, temp, work, index, counter, slot, va
         $pItem: Message.RegisterNotFound
         $temp: $index << BS_LENGTH_32
         $pPeta: Data.ConditionRightName_Pool[ $temp ]
-        $admin: 0
+        $pAdmin: Message.RegisterNotFound_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 }
@@ -4007,7 +4201,7 @@ private methode CompareLine_Prefix(_, base, temp, work, focus index, counter, va
         $pItem: Message.RegisterNotFound
         $temp: $index << BS_LENGTH_32
         $pPeta: Data.ConditionLeftName_Pool[ $temp ]
-        $admin: 0
+        $pAdmin: Message.RegisterNotFound_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 }
@@ -4396,6 +4590,192 @@ private methode DebugRestore(base, item, admin){
     prepare $pBase: "    movq rax, xmm0" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
 }
+
+// ══ ibyt_ensure: runtime check of an ensure line ═══════════════════════════════════════
+
+// EnsRegOut: the 64-bit name of the register EnsPri32.Reg (0..10 = base ... peta) into the assembler text
+private methode EnsRegOut(base, item, admin, work){
+    $work: EnsPri32.Reg
+    $pBase: "r14"
+    compare ($work = 0) goto_true Emit
+    $pBase: "r15"
+    compare ($work = 1) goto_true Emit
+    $pBase: "rbx"
+    compare ($work = 2) goto_true Emit
+    $pBase: "r13"
+    compare ($work = 3) goto_true Emit
+    $pBase: "r12"
+    compare ($work = 4) goto_true Emit
+    $pBase: "r10"
+    compare ($work = 5) goto_true Emit
+    $pBase: "r8"
+    compare ($work = 6) goto_true Emit
+    $pBase: "r9"
+    compare ($work = 7) goto_true Emit
+    $pBase: "rsi"
+    compare ($work = 8) goto_true Emit
+    $pBase: "rdi"
+    compare ($work = 9) goto_true Emit
+    $pBase: "rbp"
+    ->Emit
+    prepare $base call IO.AddBuf(keep base, item, admin)
+}
+
+
+// EnsLab: "ensure_<letter>_<site>", the letter in $work (f = failure, o = ok, m = message), no line break
+prepare $work@Letter
+private methode EnsLab(base, item, admin, work, unit){
+    prepare $pBase: "ensure_" call IO.AddBuf(keep base, item, admin)
+    prepare $base: $work call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "_" call IO.AddBuf(keep base, item, admin)
+    $base: EnsPri32.Site
+    prepare $base call IO.AddBufInt(keep base, focus unit, admin)
+}
+
+
+// EnsCmp: "cmp <register>, <EnsPri64.Val>" and a jump (EnsPri32.Kind: 1 jl, 2 jg, 3 je to the failure; 4 jne to the end).
+// Nothing if the number does not fit into 32 bits (or is the "infinite" end)
+private methode EnsCmp(base, item, admin, work, unit){
+    $work: EnsPri64.Val
+    $unit: 2147483647
+    compare (signed $work > $unit) goto_true Done
+    $unit: 0
+    $unit -: 2147483647
+    compare (signed $work < $unit) goto_true Done
+
+    prepare $pBase: "    cmp " call IO.AddBuf(keep base, item, admin)
+    call EnsRegOut(base, item, admin, work)
+    prepare $pBase: ", " call IO.AddBuf(keep base, item, admin)
+    $work: EnsPri64.Val
+    if (signed $work < 0){
+        $unit: 0
+        $unit -: $work
+        $work: $unit
+        prepare $pBase: "-" call IO.AddBuf(keep base, item, admin)
+    }
+    $base: $work
+    prepare $base call IO.AddBufInt(keep base, focus unit, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+    $work: EnsPri32.Kind
+    $pBase: "    jl "
+    compare ($work = 1) goto_true Jump
+    $pBase: "    jg "
+    compare ($work = 2) goto_true Jump
+    $pBase: "    je "
+    compare ($work = 3) goto_true Jump
+    $pBase: "    jne "
+    ->Jump
+    prepare $base call IO.AddBuf(keep base, item, admin)
+    $work: 102
+    $unit: EnsPri32.Kind
+    if ($unit = 4){
+        $work: 111
+    }
+    prepare $work call EnsLab(base, item, admin, work, unit)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    ->Done
+}
+
+
+// EnsureSign: the check of the ensure site $index (number from the stream). Nothing if the compiler proved the contract.
+// The check does not change a register or a flag. On failure: the message (module, line, condition) and exit code 99
+// (without an operating system: a stop with hlt).
+public methode EnsureSign(admin, base, counter, keep index, item, slot, temp, unit, value, work){
+    $index: Compiler.CompilerPub16.Index
+    EnsPri32.Site: $index
+    prepare $index call Ensure.SiteState(admin, base, counter, index, item, slot, temp, unit, value, work)
+    _: Ensure.EnsurePub32.SiteState
+    compare (_ = 1) goto_true Done
+    $index: EnsPri32.Site
+    prepare $index call Ensure.SiteParse(admin, base, counter, index, item, slot, temp, unit, value, work)
+    goto_flag not_carry Done
+    $index: EnsPri32.Site
+    prepare $index call Ensure.BuildMsg(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+    $work: Ensure.EnsurePub32.SiteReg
+    EnsPri32.Reg: $work
+
+    // the tests
+    prepare $pBase: "    pushfq" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    $work: Ensure.EnsurePub64.SiteNe
+    if ($work = 1){
+        $work: Ensure.EnsurePub64.SiteNeVal
+        EnsPri64.Val: $work
+        EnsPri32.Kind: 4
+        call EnsCmp(base, item, admin, work, unit)
+    } else{
+        $work: Ensure.EnsurePub64.SiteLo
+        EnsPri64.Val: $work
+        EnsPri32.Kind: 1
+        call EnsCmp(base, item, admin, work, unit)
+        $work: Ensure.EnsurePub64.SiteHi
+        EnsPri64.Val: $work
+        EnsPri32.Kind: 2
+        call EnsCmp(base, item, admin, work, unit)
+    }
+    prepare $pBase: "    jmp " call IO.AddBuf(keep base, item, admin)
+    $work: 111
+    prepare $work call EnsLab(base, item, admin, work, unit)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+    // the failure
+    $work: 102
+    prepare $work call EnsLab(base, item, admin, work, unit)
+    prepare $pBase: ":" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    if (Data.Modus.isBare){
+        prepare $pBase: "    cli" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        prepare $pBase: "    hlt" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        goto Fin
+    }
+    prepare $pBase: "    mov eax, 1" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "    mov edi, 2" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "    lea rsi, [" call IO.AddBuf(keep base, item, admin)
+    $work: 109
+    prepare $work call EnsLab(base, item, admin, work, unit)
+    prepare $pBase: "]" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "    mov edx, " call IO.AddBuf(keep base, item, admin)
+    $base: Ensure.EnsurePub32.MsgLen
+    $base++
+    prepare $base call IO.AddBufInt(keep base, focus unit, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "    syscall" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "    mov eax, 60" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "    mov edi, 99" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "    syscall" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+    // the message (code section, never executed)
+    $work: 109
+    prepare $work call EnsLab(base, item, admin, work, unit)
+    prepare $pBase: ": db " call IO.AddBuf(keep base, item, admin)
+    prepare $base: 34 call IO.AddBufChar(keep base, item, admin)
+    $pBase: Ensure.EnsureMsg
+    prepare $base call IO.AddBuf(keep base, item, admin)
+    prepare $base: 34 call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: ", 10" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+
+    ->Fin
+    $work: 111
+    prepare $work call EnsLab(base, item, admin, work, unit)
+    prepare $pBase: ":" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "    popfq" call IO.AddBuf(keep base, item, admin)
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    ->Done
+}
+
 
 public methode DebugSign(_, base, temp, work, index, counter, value, unit, item, admin, peta){
     // VERY FIRST: save the value set by the programmer,
@@ -4987,17 +5367,17 @@ public methode PowerJoin(_, base, temp, work, unit, item, admin, peta){
 
 // NASM macros, must be in the header before first use
 public methode PowerMacros(base, item, admin){
-prepare $pBase: "; ===== ibyt power region: macros (einmal im Header ausgeben) =====" call IO.AddBuf(keep base, item, admin)
+prepare $pBase: "; ===== ibyt power region: macros (written once in the header) =====" call IO.AddBuf(keep base, item, admin)
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-prepare $pBase: "; Region = immer zwei Einheiten ($unit 0 und 1). Mit Hyperthread-Geschwister laufen beide gleichzeitig," call IO.AddBuf(keep base, item, admin)
+prepare $pBase: "; region = always two units ($unit 0 and 1). With a hyperthread sibling both run at the same time," call IO.AddBuf(keep base, item, admin)
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-prepare $pBase: "; ohne laeuft zuerst Einheit 1, dann Einheit 0 (danach stehen die Register von Einheit 0, wie bei Main)." call IO.AddBuf(keep base, item, admin)
+prepare $pBase: "; without one, unit 1 runs first, then unit 0 (afterwards the registers hold the values of unit 0, as for Main)." call IO.AddBuf(keep base, item, admin)
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-prepare $pBase: "; power_start MASKE, GIFT: MASKE = Register, die ans Geschwister gehen (der Compiler bestimmt sie)," call IO.AddBuf(keep base, item, admin)
+prepare $pBase: "; power_start MASK, POISON: MASK = registers handed to the sibling (set by the compiler)," call IO.AddBuf(keep base, item, admin)
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
 prepare $pBase: ";   Bit 0..7 = _ base temp work index counter slot value, 9..22 = xmm2..xmm15, 23..28 = rcx rdx rsi rdi r11 rbp, 29/30 = xmm0/xmm1" call IO.AddBuf(keep base, item, admin)
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-prepare $pBase: ";   GIFT = Register, die die Region zuerst schreibt: im Solo-Zweig mit einem Giftwert belegt (deckt Analysefehler auf)" call IO.AddBuf(keep base, item, admin)
+prepare $pBase: ";   POISON = registers the region writes first: filled with a poison value in the solo branch (shows analysis errors)" call IO.AddBuf(keep base, item, admin)
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
 prepare $pBase: "%define _P_U r9" call IO.AddBuf(keep base, item, admin)
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
@@ -5289,7 +5669,7 @@ prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
 
 // Core: PowerInit (topology, start sibling thread), PowerWait, data
 public methode PowerCore(base, item, admin){
-prepare $pBase: "; ===== ibyt power region: Kern (einmal ausgeben) =====" call IO.AddBuf(keep base, item, admin)
+prepare $pBase: "; ===== ibyt power region: core (written once) =====" call IO.AddBuf(keep base, item, admin)
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
 prepare $pBase: "section .bss" call IO.AddBuf(keep base, item, admin)
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
@@ -5403,7 +5783,7 @@ prepare $pBase: "    shl rax, cl" call IO.AddBuf(keep base, item, admin)
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
 prepare $pBase: "    mov [rel _P_Mask1], rax" call IO.AddBuf(keep base, item, admin)
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-prepare $pBase: "    mov eax, 203                    ; Main auf seine CPU festnageln" call IO.AddBuf(keep base, item, admin)
+prepare $pBase: "    mov eax, 203                    ; pin Main to its CPU" call IO.AddBuf(keep base, item, admin)
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
 prepare $pBase: "    xor edi, edi" call IO.AddBuf(keep base, item, admin)
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
@@ -5559,7 +5939,7 @@ compare (Data.Modus.isPowerTwin) goto_flag carry TwinJne
 prepare $pBase: "    jne PI_nosib                    ; no twin: look for another core" call IO.AddBuf(keep base, item, admin)
 goto JneDone
 ->TwinJne
-prepare $pBase: "    jne PI_exit                     ; nur ein Thread pro Kern" call IO.AddBuf(keep base, item, admin)
+prepare $pBase: "    jne PI_exit                     ; only one thread per core" call IO.AddBuf(keep base, item, admin)
 ->JneDone
 prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
 prepare $pBase: "PI_sep:" call IO.AddBuf(keep base, item, admin)
@@ -5965,6 +6345,15 @@ public methode WorkerCore(base, temp, index, counter, slot, unit, item, admin){
 
 if (Data.Modus.isMultiCore){
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    if (Data.Modus.isBare){
+        // the entry of the second core (Smp): full clock for this core as well, then it waits for work
+        prepare $pBase: "WorkerBoot:" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        if ( Data.Modus2.isPerf ){
+            prepare $pBase: "    call Perf_FullSpeed" call IO.AddBuf(keep base, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        }
+    }
     prepare $pBase: "WorkerCore:" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "    pause" call IO.AddBuf(keep base, item, admin)
@@ -6003,12 +6392,23 @@ if (Data.Modus.isMultiCore){
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "worker_exit:" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    if (Data.Modus.isBare){
+        // no operating system: the worker core stops
+        prepare $pBase: "    cli" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        prepare $pBase: "    hlt" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        prepare $pBase: "    jmp worker_exit" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    }
+    else{
     prepare $pBase: "    mov rax, 60" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "    xor rdi, rdi" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "    syscall" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    }
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
 
         // One WorkerPost routine per worker method
@@ -7644,7 +8044,7 @@ public methode Matrix_ReadArrayVariable(_, slot, base, temp, work, counter, unit
     ->RAV_ErrorArrayNotFound
         $pItem: Message.Variable_Not_Found
         $peta: ASMPub64.MatrixInputNameAdr
-        $admin: 0
+        $pAdmin: Message.Variable_Not_Found_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -8144,7 +8544,7 @@ private methode Matrix_AddressOf(_, base, temp, work, counter, slot, value, unit
     ->ErrorNameUnknown
         $pItem: Message.Variable_Not_Found
         $peta: ASMPub64.MatrixInputNameAdr
-        $admin: 0
+        $pAdmin: Message.Variable_Not_Found_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 }
@@ -9087,7 +9487,7 @@ public methode XUser_BitpackWrite(_, base, temp, work, focus index, counter, slo
         $pItem: Message.Bitpack_Value_Range
         $temp: $index << BS_LENGTH_256
         $pPeta: Data.XuserValueName_Pool[ $temp ]
-        $admin: 0
+        $pAdmin: Message.Bitpack_Value_Range_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -9322,10 +9722,12 @@ public methode Matrix_ResolveValue(_, focus base, temp, work, counter, focus slo
             }
         
             $temp: $counter
+            Suggest.sugg.TypeID: $temp                       // for "Did you mean" if the field is not found
             $base: ASMPub64.MatrixInputValue2Adr
             prepare $base, $temp, $unit
             call Data.FindEnumField(keep base, temp, work, focus counter, slot, keep unit, xmm4, admin)
             if_flag carry{
+                Suggest.sugg.TypeID: SUGG_NONE
                 ASMPub64.MatrixIntValue: Data.EnumFieldValue[ $counter ]
 
                 // Data container: the field is a value in memory, not a number
@@ -9385,7 +9787,22 @@ public methode Matrix_ResolveValue(_, focus base, temp, work, counter, focus slo
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
+    ->RV_ErrorEnumField
+        $pAdmin: Message.Enum_NotFound_Hint
+        Suggest.sugg.Hint: $admin
+        $peta: ASMPub64.MatrixInputValue2Adr
+        Suggest.sugg.Wanted: $peta
+        call Suggest.EnumField(_, base, temp, work, counter, slot, value, unit, item, admin, peta)
+        $pItem: Message.Enum_NotFound
+        $admin: Suggest.sugg.Result
+        $peta: Suggest.sugg.Wanted
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+
     ->RV_ErrorNotFound
+        // Type found but the field is not in it: name the field and suggest a similar one
+        _: Suggest.sugg.TypeID
+        compare (_ != SUGG_NONE) goto_true RV_ErrorEnumField
         $pItem: Message.Value_NotResolved
         $pAdmin: Message.Value_NotResolved_Hint
         $peta: ASMPub64.MatrixInputNameAdr
@@ -11339,7 +11756,7 @@ private methode ArrayIndex_Value_Prepare(_, base, temp, work, keep index, counte
         else{
             $pPeta: Data.XuserTargetArrayIdxName_Pool[ $temp ]
         }
-        $admin: 0
+        $pAdmin: Message.ArrayIndex_Not_Found_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 }
@@ -11949,7 +12366,7 @@ public methode ArrayPointer(_, base, temp, work, keep index, counter, slot, valu
         $temp: ASMPri64.ArrayStartTarget
         $temp <<: BS_LENGTH_32
 		$pPeta: Data.XuserValueArrayIdxName_Pool[ $temp ]
-		$admin: 0
+		$pAdmin: Message.ArrayIndex_Not_Found_Hint
 		prepare $item, $admin, $peta
 		call Error.Fatal(=)
 
@@ -15651,8 +16068,13 @@ public methode XUser_XmmLane(_, base, temp, work, index, counter, slot, value, u
 
     // ── $work: $xmm10[i]  — read one lane (target: general-purpose register, zero-extended) ──
     ->XL_LaneRead
+        // "_" (rax) is not marked as a register target, but takes a lane like one
+        _: Data.XuserTargetTokenID[ $index ]
+        compare(_ = Token.ID.Rax) goto_true XL_LrTargetOk
         _: Data.XuserTargetIsRegister[ $index ]
         compare(_ = false) goto_true XL_None
+
+    ->XL_LrTargetOk
         _: Data.XuserTargetIsArray[ $index ]
         compare(_ = true) goto_true XL_ErrUnsupported
         _: Data.XuserValueTokenID[ $index ]
@@ -15669,7 +16091,10 @@ public methode XUser_XmmLane(_, base, temp, work, index, counter, slot, value, u
         _: Data.OperatorTokenID[ $temp ]
         compare(_ != Token.ID.Assign) goto_true XL_ErrUnsupported
         _: Data.XuserTargetTokenID[ $index ]
+        compare(_ = Token.ID.Rax) goto_true XL_LrTargetKnown
         compare(_ >= Token.ID.ScratchRegister) goto_true XL_ErrUnsupported
+
+    ->XL_LrTargetKnown
         call Xmm_LaneGeometry(_, base, temp)
         ASMPri8.LaneSide: 1
         call Lane_ResolveIndex(_, base, temp, work, counter, slot, value, unit, admin, item, peta)
@@ -15691,9 +16116,9 @@ public methode XUser_XmmLane(_, base, temp, work, index, counter, slot, value, u
         compare(_ = Token.ID.Int32) goto_true XL_LrD
         compare(_ = Token.ID.Float32) goto_true XL_LrD
         prepare $pBase: "    mov " call IO.AddBuf(keep base, item, admin)
-        AsmGen.isRegisterTokenOnly: true
+        $temp: Token.ID.Int64
         _: Data.XuserTargetTokenID[ $index ]
-        call WriteRegister2(_, focus base, temp, item, admin, peta)
+        call WriteRegisterForceSize(keep _, base, keep temp, item, admin, peta)
         prepare $pBase: ", qword " call IO.AddBuf(keep base, item, admin)
         goto XL_LrAddr
 
@@ -15785,6 +16210,138 @@ private asm methode NameSameReg(keep base, keep temp){
 
 
 // Warning: pointer form and value form of the same register in one statement ($pBase +: $base, $base: $pBase[$index])
+// ══════════════════════════════════════════════════════════════════════
+// WarnPtrSource - what does a pointer register point to? Remembered from one statement to the next
+// (every other token of the program clears it, see PtrWatchReset):
+//   kind 2: an array with elements wider than a byte -> an access without width word reads or writes one byte only
+//   kind 3: a const array or const text -> a write through the pointer is an error (like a write to the const itself)
+// (a text literal is NOT watched: a text may be written, the compiler itself does it; there is no read-only memory in a tiny ELF or a bare program)
+// Warnings only.
+// ══════════════════════════════════════════════════════════════════════
+public methode PtrWatchReset(_, work){
+    _: ASMPri8.PtrAny
+    compare (_ = 0) goto_true Done
+    ASMPri8.PtrAny: 0
+    $work: 0
+    loop ($work < 256){
+        PtrWatchKind[ $work ]: 0
+        $work++
+    }
+
+    ->Done
+}
+
+private methode WarnPtrSource(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $index: Compiler.CompilerPub16.Index
+    _: Data.XuserTargetIsRegister[ $index ]
+    compare (_ = false) goto_true ReadSide
+
+    $slot: Data.XuserTargetTokenID[ $index ]
+    _: Data.XuserTargetIsPointer[ $index ]
+    if (_ = false){
+        // the register gets a new value in value form: what it pointed to is forgotten
+        PtrWatchKind[ $slot ]: 0
+        goto ReadSide
+    }
+
+    // pointer form with an index: an access through the pointer
+    _: Data.XuserTargetIsArray[ $index ]
+    if (_ = true){
+        $counter: PtrWatchKind[ $slot ]
+        compare ($counter = 3) goto_true ErrorConstPtr
+        compare ($counter != 2) goto_true ReadSide
+        _: Data.XuserPtrWidth[ $index ]
+        compare (_ != 0) goto_true ReadSide
+        $work: $index << BS_LENGTH_32
+        $pValue: Data.XuserTargetName_Pool[ $work ]
+        prepare $pBase: Message.Warn_PtrNarrow, $pTemp: Message.Warn_PtrNarrow_Hint, $value
+        call Warn.Add(=)
+        goto Done
+    }
+
+    // pointer form without index: only a plain assignment says what the pointer points to
+    $index: Compiler.CompilerPub16.Index
+    $slot: Data.XuserTargetTokenID[ $index ]
+    $temp: Data.XuserOperatorID[ $index ]
+    _: Data.OperatorTokenID[ $temp ]
+    compare (_ != Token.ID.Assign) goto_true Done
+    PtrWatchKind[ $slot ]: 0
+    _: Data.XuserValueIsRegister[ $index ]
+    compare (_ = true) goto_true Done
+    _: Data.XuserValueTokenID[ $index ]
+    compare (_ = Token.ID.String) goto_true Done
+    compare (_ = Token.ID.Number) goto_true Done
+
+    // a named array with elements wider than a byte?
+    $temp: $index << BS_LENGTH_256
+    $pBase: Data.XuserValueName_Pool[ $temp ]
+    $unit: Data.XuserValueHomeModulID[ $index ]
+    if ($unit = NO_MODULE_PREFIX){
+        $unit: Data.XuserValueCurrentModulID[ $index ]
+    }
+    prepare $base, $unit
+    call Data.FindVariable(_, keep base, temp, work, value, keep unit, focus counter, admin, item, peta)
+    goto_flag not_carry Done
+    $index: Compiler.CompilerPub16.Index
+    $slot: Data.XuserTargetTokenID[ $index ]
+    _: Data.VariableIsHeap[ $counter ]
+    compare (_ = true) goto_true Done
+    _: Data.VariableIsArray[ $counter ]
+    compare (_ = true) goto_true IsArr
+    _: Data.VariableIsString[ $counter ]
+    compare (_ = false) goto_true Done
+
+    ->IsArr
+    _: Data.VariableIsConst[ $counter ]
+    compare (_ = true) goto_true IsConst
+    _: Data.VariableTokenID[ $counter ]
+    compare (_ = Token.ID.Int16) goto_true IsWide
+    compare (_ = Token.ID.Int32) goto_true IsWide
+    compare (_ = Token.ID.Int64) goto_true IsWide
+    goto Done
+
+    ->IsWide
+        PtrWatchKind[ $slot ]: 2
+        ASMPri8.PtrAny: 1
+        goto Done
+
+    ->IsConst
+        PtrWatchKind[ $slot ]: 3
+        ASMPri8.PtrAny: 1
+        goto Done
+
+    // a write through a pointer that points to a const (the const itself cannot be written, see ErrorConstWrite)
+    ->ErrorConstPtr
+        $pItem: Message.Const_PtrWrite
+        $pAdmin: Message.Const_PtrWrite_Hint
+        $index: Compiler.CompilerPub16.Index
+        $temp: $index << BS_LENGTH_32
+        $pPeta: Data.XuserTargetName_Pool[ $temp ]
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+
+    ->ReadSide
+        // a read through a pointer register with an index, without width word
+        $index: Compiler.CompilerPub16.Index
+        _: Data.XuserValueIsRegister[ $index ]
+        compare (_ = false) goto_true Done
+        _: Data.XuserValueIsPointer[ $index ]
+        compare (_ = false) goto_true Done
+        _: Data.XuserValueIsArray[ $index ]
+        compare (_ = false) goto_true Done
+        $slot: Data.XuserValueTokenID[ $index ]
+        _: PtrWatchKind[ $slot ]
+        compare (_ != 2) goto_true Done
+        _: Data.XuserPtrWidth[ $index ]
+        compare (_ != 0) goto_true Done
+        $work: $index << BS_LENGTH_256
+        $pValue: Data.XuserValueName_Pool[ $work ]
+        prepare $pBase: Message.Warn_PtrNarrow, $pTemp: Message.Warn_PtrNarrow_Hint, $value
+        call Warn.Add(=)
+
+    ->Done
+}
+
 private methode WarnPointerMix(_, base, temp, work, index, counter, slot, value, unit, item){
     $index: Compiler.CompilerPub16.Index
     _: Data.XuserTargetIsRegister[ $index ]
@@ -16294,6 +16851,7 @@ public methode XUser(_, base, temp, work, index, counter, slot, value, unit, xmm
 
     call Bound_Pin(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)   // ibyt_bounds: pin before the index access
     call WarnPointerMix(_, base, temp, work, index, counter, slot, value, unit, item)
+    call WarnPtrSource(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
 
     // Division or modulo by the fixed number 0: the processor would end the program with an error
     $index: Compiler.CompilerPub16.Index
@@ -16563,7 +17121,7 @@ public methode XUser_Core(_, base, temp, work, index, counter, slot, value, unit
         $pItem: Message.Variable_Not_Found
         $temp: $index << 5
         $pPeta: Data.XuserTargetName_Pool[ $temp ]
-        $admin: 0
+        $pAdmin: Message.Variable_Not_Found_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
     
@@ -17629,14 +18187,14 @@ public methode XUser_Variable(_, base, temp, work, index, counter, slot, value, 
 		$temp: Compiler.CompilerPub16.Index
 		$temp <<: BS_LENGTH_256
 		$pPeta: Data.XuserValueName_Pool[ $temp ]
-		$admin: 0
+		$pAdmin: Message.Variable_Not_Found_Hint
 		prepare $item, $admin, $peta
 		call Error.Fatal(=)
 
     ->ErrorFlag
         $pItem: Message.Variable_Not_Found
 		$pPeta: " " //Data.XUserValueName[ Compiler.Index, … ]
-		$admin: 0
+		$pAdmin: Message.Variable_Not_Found_Hint
 		prepare $item, $admin, $peta
 		call Error.Fatal(=)
 
@@ -17795,7 +18353,7 @@ public methode XUser_Variable(_, base, temp, work, index, counter, slot, value, 
         $pItem: Message.Variable_Not_Found
         $temp: $index << BS_LENGTH_256
         $pPeta: Data.XuserValueName_Pool[ $temp ]
-        $admin: 0
+        $pAdmin: Message.Variable_Not_Found_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -18099,6 +18657,17 @@ public methode XUser_RegisterPointer(_, base, temp, work, focus index, counter, 
     goto Error
 
     ->IsMemory
+        // A heap variable holds the address of its block: $pReg: Name gives that address (mov), like an array name gives its address
+        $base: ASMPub64.MatrixMemNameAdr
+        $unit: ASMPub8.MatrixMemModulID
+        prepare $base, $unit
+        call Data.FindVariable(_, keep base, temp, work, value, keep unit, focus counter, admin, item, peta)
+        if_flag carry{
+            _: Data.VariableIsHeap[ $counter ]
+            if (_ = true){
+                ASMPub8.MatrixInputIsPointer: true
+            }
+        }
         // Normal variable → its ADDRESS (lea), unless it is itself a pointer (then mov, take over value)
         _: ASMPub8.MatrixInputIsPointer
         if (_ = true){
@@ -18236,7 +18805,7 @@ public methode XUser_RegisterPointer(_, base, temp, work, focus index, counter, 
 
     $pItem: Message.Xmm_Source_NotSupported
     $pPeta: " "
-    $admin: 0
+    $pAdmin: Message.Xmm_Source_NotSupported_Hint
     prepare $item, $admin, $peta
     call Error.Fatal(=)
 }
@@ -18325,14 +18894,14 @@ public methode XUser_XmmRegister(_, base, temp, work, focus index, counter, slot
     ->XR_ErrorArith
         $pItem: Message.Xmm_Arithmetic_NotSupported
         $pPeta: " "
-        $admin: 0
+        $pAdmin: Message.Xmm_Arithmetic_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
     ->XR_ErrorSource
         $pItem: Message.Xmm_Source_NotSupported
         $pPeta: " "
-        $admin: 0
+        $pAdmin: Message.Xmm_Source_NotSupported_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 }
@@ -19403,7 +19972,7 @@ public methode XUser_Heap(_, base, temp, work, focus index, focus counter, slot,
         $temp: ASMPri16.CL_IdxPoolStart
         $temp <<: BS_LENGTH_32
         $pPeta: Data.XuserTargetArrayIdxName_Pool[ $temp ]
-        $admin: 0
+        $pAdmin: Message.Pointer_Operator_Invalid_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -19438,13 +20007,21 @@ public methode XUser_Heap(_, base, temp, work, focus index, focus counter, slot,
         $pItem: Message.Variable_Not_Found
         $work: $index << BS_LENGTH_256
         $pPeta: Data.XuserValueName_Pool[ $work ]
-        $admin: 0
+        $pAdmin: Message.Variable_Not_Found_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
   
 }
 
 public methode Exit(base, item, admin){
+
+    // If multi-core, end the cores first (under Linux and without an operating system alike)
+    if (Data.Modus.isMultiCore ){
+        prepare $pBase: "    call WorkerJoin" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+        prepare $pBase: "    lock bts word [_W_Exit], 0" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    }
 
     // Without an operating system there is no exit: interrupts off, halt
     if (Data.Modus.isApp){
@@ -19462,13 +20039,6 @@ public methode Exit(base, item, admin){
         return
     }
 
-    // If multi-core, end the cores first
-    if (Data.Modus.isMultiCore ){
-        prepare $pBase: "    call WorkerJoin" call IO.AddBuf(keep base, item, admin)
-        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-        prepare $pBase: "    lock bts word [_W_Exit], 0" call IO.AddBuf(keep base, item, admin)
-        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-    }
     prepare $pBase: "    mov rax, 231" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: "    mov rdi, 0" call IO.AddBuf(keep base, item, admin)
@@ -19743,6 +20313,61 @@ private methode PrepDestMap(_, base, temp, work, admin){
 }
 
 
+// PrepDestToken: the register token of the hardware name in PrepDestName (r14 -> BaseRegister, r15 -> TempRegister ...).
+// Returns 0 in _ for names that are no ibyt register (rdx, rcx ...).
+private methode PrepDestToken(_, base, temp, work, admin){
+    $base: ASMPri64.PrepDestName
+    $work: 3
+    prepare $base, $pTemp: "r8", $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry T_Value
+    prepare $base, $pTemp: "r9", $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry T_Unit
+    $work: 4
+    prepare $base, $pTemp: "r14", $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry T_Base
+    prepare $base, $pTemp: "r15", $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry T_Temp
+    prepare $base, $pTemp: "rbx", $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry T_Work
+    prepare $base, $pTemp: "r13", $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry T_Index
+    prepare $base, $pTemp: "r10", $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry T_Slot
+    prepare $base, $pTemp: "r12", $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry T_Counter
+    prepare $base, $pTemp: "rsi", $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry T_Item
+    prepare $base, $pTemp: "rdi", $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry T_Admin
+    prepare $base, $pTemp: "rbp", $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry T_Peta
+    _: 0
+    return
+
+    ->T_Base
+        _: Token.ID.BaseRegister
+        return
+    ->T_Temp
+        _: Token.ID.TempRegister
+        return
+    ->T_Work
+        _: Token.ID.WorkRegister
+        return
+    ->T_Index
+        _: Token.ID.IndexRegister
+        return
+    ->T_Slot
+        _: Token.ID.SlotRegister
+        return
+    ->T_Counter
+        _: Token.ID.CounterRegister
+        return
+    ->T_Value
+        _: Token.ID.ValueRegister
+        return
+    ->T_Unit
+        _: Token.ID.UnitRegister
+        return
+    ->T_Item
+        _: Token.ID.ItemRegister
+        return
+    ->T_Admin
+        _: Token.ID.AdminRegister
+        return
+    ->T_Peta
+        _: Token.ID.PetaRegister
+}
+
+
 // PrepSameReg: is the source (register token in _) the same register as the target in PrepDestName? carry = 1: yes,
 // then the value needs no load (prepare $base for a target $pBase).
 private methode PrepSameReg(keep _, base, temp, work, admin){
@@ -19812,6 +20437,30 @@ private methode PrepareLoadValue(_, base, temp, work, index, counter, slot, valu
     goto PL_Variable
 
         ->PL_Register
+            // Pointer register with a place ($pBase[0]): the VALUE at that place, loaded through rax (width as in an assignment)
+            _: Data.XuserValueIsPointer[ $value ]
+            compare (_ = false) goto_true PL_RegPlain
+            _: Data.XuserValueIsArray[ $value ]
+            compare (_ = false) goto_true PL_RegPlain
+            ASMPri16.PrepSaveIdx: Compiler.CompilerPub16.Index
+            Compiler.CompilerPub16.Index: $value
+            ASMPub8.MatrixKind: 0
+            $temp: $value
+            prepare $temp
+            call Matrix_LoadFromXUser(base, keep temp, item)
+            // straight into the target register of the prepare (movzx r14, byte [r15+0]); rax only for rdx, rcx ...
+            call PrepDestToken(_, base, temp, work, admin)
+            ASMPri8.PrepPtrDirect: _
+            if (_ = 0){ ASMPri8.TargetRegTyp: Token.ID.Rax }
+            else{ ASMPri8.TargetRegTyp: _ }
+            call Matrix_LoadOperand(_, base, temp, work, index, counter, slot, value, unit, xmm2, xmm4, xmm5, item, admin, peta)
+            $temp: ASMPri16.PrepSaveIdx
+            Compiler.CompilerPub16.Index: $temp
+            _: ASMPri8.PrepPtrDirect
+            compare (_ != 0) goto_true Done
+            goto PL_Loaded
+
+            ->PL_RegPlain
             // Source = target (prepare $base for a target $pBase): nothing to load
             _: Data.XuserValueTokenID[ $value ]
             call PrepSameReg(keep _, base, temp, work, admin)
@@ -19851,6 +20500,27 @@ private methode PrepareLoadValue(_, base, temp, work, index, counter, slot, valu
         
         // Rest: variable, define, enum field -> the matrix resolves the value
         ->PL_Variable
+            // Plain name that is a text define? -> address of its string (like a string literal)
+            _: Data.XuserValueIsArray[ $value ]
+            compare (_ = true) goto_true PL_NoDefine
+            $slot: $value
+            $temp: $value
+            $temp <<: BS_LENGTH_256
+            $pBase: Data.XuserValueName_Pool[ $temp ]
+            prepare $base
+            call Data.FindDefineVis(_, keep base, temp, work, focus counter, value, keep unit, admin, item, peta)
+            $value: $slot
+            goto_flag not_carry PL_NoDefine
+            _: Data.DefineIsString[ $counter ]
+            compare (_ = false) goto_true PL_NoDefine
+            prepare $pBase: "    lea " call IO.AddBuf(keep base, item, admin)
+            prepare $base: ASMPri64.PrepDestName call IO.AddBuf(keep base, item, admin)
+            prepare $pBase: ", [str" call IO.AddBuf(keep base, item, admin)
+            prepare $base: Data.DefineRoDataID[ $counter ] call IO.AddBufInt(keep base, focus unit, admin)
+            prepare $pBase: "]" call IO.AddBuf(keep base, item, admin)
+            goto Done
+
+            ->PL_NoDefine
             // Array only with a fixed number as index (container field): a place in memory; otherwise error
             _: Data.XuserValueIsArray[ $value ]
             compare (_ = false) goto_true PL_NoArray
@@ -20061,6 +20731,37 @@ private methode PrepHazard(_, base, temp, work, index, counter, slot, value, uni
     ASMPri64.HzCall: $work
     ASMPri64.HzN: 0
     ->HzSame
+    HzSelf[ 0 ]: 0
+
+    // Assignment form (prepare $r: $x): the register $x that is read must not be an earlier target register,
+    // otherwise it already holds an earlier value of this call and not its own
+    $counter: Data.PrepareIsAssign[ $index ]
+    compare ($counter = 0) goto_true HzNoRhs
+    $value: Data.PrepareAssignXID[ $index ]
+    _: Data.XuserValueTokenID[ $value ]
+    compare (_ <= Token.ID.RegisterVariable) goto_true HzNoRhs
+    call PrepRegText(_, base, focus temp)
+    goto_flag not_carry HzNoRhs
+    $unit: $pTemp
+    $base: ASMPri64.PrepDestName
+    $pTemp: $unit
+    prepare $base, $temp, $work: 3 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{ HzSelf[ 0 ]: 1 }                   // reads its own target register: nothing to protect
+    $slot: 0
+    ->HzRhsLoop->
+        $work: ASMPri64.HzN
+        compare ($slot >= $work) goto_true HzNoRhs
+        _: $slot << 4
+        $pBase: HzName[ _ ]
+        $pTemp: $unit
+        prepare $base, $temp, $work: 3 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        goto_flag not_carry HzRhsNext
+        _: HzChanged[ $slot ]
+        compare (_ != 0) goto_true HzError               // the register read already holds a value of an earlier entry
+        ->HzRhsNext
+        $slot++
+        goto HzRhsLoop↑
+    ->HzNoRhs
 
     // Source: register of the value (assignment form: the assigned register); otherwise none
     $value: Data.PrepareXuserID[ $index ]
@@ -20090,7 +20791,7 @@ private methode PrepHazard(_, base, temp, work, index, counter, slot, value, uni
 
     ->HzSrcDone
     // was something else copied into the target register?
-    $pBase: ASMPri64.PrepDestName
+    $base: ASMPri64.PrepDestName
     $pTemp: $unit
     prepare $base, $temp, $work: 8 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
     $counter: 1
@@ -20122,6 +20823,19 @@ private methode PrepHazard(_, base, temp, work, index, counter, slot, value, uni
         $pTemp[ $work ]: 0
     ->HzCopyDone
     HzMoved[ $slot ]: $counter
+    _: $counter
+    compare (_ != 0) goto_true HzChPut
+    $value: Compiler.CompilerPub16.Index
+    _: Data.PrepareIsAssign[ $value ]
+    compare (_ = 0) goto_true HzChPut                 // register source that is its own target: unchanged
+    _: HzSelf[ 0 ]
+    compare (_ != 0) goto_true HzChZero
+    _: 1                                              // assignment of another value: the register has changed
+    goto HzChPut
+    ->HzChZero
+    _: 0
+    ->HzChPut
+    HzChanged[ $slot ]: _
     $slot++
     ASMPri64.HzN: $slot
     ->HzDone
@@ -20223,7 +20937,8 @@ public methode PrepareArg(_, base, temp, work, index, counter, slot, value, unit
         $pAdmin: Message.Prepare_NoneDeclared_Hint
         $pPeta: Data.JumpTargetName_Pool[ $temp ]
         prepare $item, $admin, $peta
-        call Error.Fatal(=)
+        call Error.Soft(=)
+        return
 
     ->ErrorNoCall
         $pItem: Message.Prepare_NoCall
@@ -20234,10 +20949,20 @@ public methode PrepareArg(_, base, temp, work, index, counter, slot, value, unit
 
     ->ErrorMethode
         // $index = prepare ID (is kept); get the name of the called method from the call entry
+        // "Did you mean ...?": the nearest method name of the module is put in front of the usual hint
+        $work: Data.PrepareCallID[ $index ]
+        $temp: $work << 5
+        $pBase: Data.JumpTargetName_Pool[ $temp ]
+        Suggest.sugg.Wanted: $base
+        $pBase: Message.Methode_NotFound_Hint
+        Suggest.sugg.Hint: $base
+        $value: Data.JumpModulID[ $work ]
+        Suggest.sugg.Modul: $value
+        call Suggest.Methode(_, base, temp, work, keep index, counter, slot, value, unit)
         $work: Data.PrepareCallID[ $index ]
         $temp: $work << 5
         $pItem: Message.Methode_NotFound
-        $pAdmin: Message.Methode_NotFound_Hint
+        $admin: Suggest.sugg.Result
         $pPeta: Data.JumpTargetName_Pool[ $temp ]
         prepare $item, $admin, $peta
         call Error.Fatal(=)
@@ -20249,14 +20974,16 @@ public methode PrepareArg(_, base, temp, work, index, counter, slot, value, unit
         $pAdmin: Message.Prepare_TooManyValues_Hint
         $pPeta: " "
         prepare $item, $admin, $peta
-        call Error.Fatal(=)
+        call Error.Soft(=)
+        return
 
     ->ErrorArgCount
         $pItem: Message.Prepare_CountMismatch
         $pAdmin: Message.Prepare_CountMismatch_Hint
         $pPeta: " "
         prepare $item, $admin, $peta
-        call Error.Fatal(=)
+        call Error.Soft(=)
+        return
 }
 
 
@@ -20761,6 +21488,62 @@ public methode Cmov(_, base, temp, work, keep index, counter, slot, value, unit,
         Compiler.CompilerPub16.Index: $index
 }
 
+// ibyt_bare: stops the build when a method of Basic that uses the operating system is called from another module.
+// $index = call, $slot = module of the called method
+prepare $index, $slot
+private methode BareBasicCheck(_, base, temp, work, keep index, focus counter, keep slot, value, unit, item, admin, peta){
+
+    // Calls inside Basic itself are allowed (Print calls Out)
+    _: Data.JumpCurrentModulID[ $index ]
+    compare (_ = $slot) goto_true Allowed
+
+    $unit: $slot << 5
+    $pBase: Data.ImportModulName_Pool[ $unit ]
+    $pTemp: "Basic", $work: 6
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag not_carry Allowed
+
+    $unit: $index << 5
+    $pBase: Data.JumpTargetName_Pool[ $unit ]
+
+    $pTemp: "Out", $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry NeedsOs
+    $pTemp: "Put", $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry NeedsOs
+    $pTemp: "OutLine", $work: 8
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry NeedsOs
+    $pTemp: "Print", $work: 6
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry NeedsOs
+    $pTemp: "PrintChar", $work: 10
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry NeedsOs
+    $pTemp: "PrintInt", $work: 9
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry NeedsOs
+    $pTemp: "PrintHex", $work: 9
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry NeedsOs
+    $pTemp: "PrintHexFix", $work: 12
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry NeedsOs
+    $pTemp: "PrintFl", $work: 8
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry NeedsOs
+    $pTemp: "PrintFlSigned", $work: 14
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry NeedsOs
+
+    ->Allowed
+        return
+
+    // The library of the BareMetal compiler names its bare-metal module Basic too: it has PutChar and needs no OS
+    ->NeedsOs
+        $pBase: "PutChar"
+        prepare $slot
+        call Data.FindMethode(_, keep base, temp, work, focus counter, keep slot, value, keep unit, admin)
+        goto_flag carry Allowed
+
+        $pItem: Message.Basic_NeedsOs
+        $pAdmin: Message.Basic_NeedsOs_Hint
+        $unit: $index << 5
+        $pPeta: Data.JumpTargetName_Pool[ $unit ]
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+}
+
 public methode Call(_, base, temp, work, keep index, keep counter, keep slot, value, unit, xmm2, xmm3, xmm4, item, admin, peta){
     
     $index: Compiler.CompilerPub16.Index
@@ -20775,16 +21558,9 @@ public methode Call(_, base, temp, work, keep index, keep counter, keep slot, va
     goto_flag not_carry ErrorMethode
     
     // <- found
-    // An asm codeblock has no label and no ret: it may only be placed via  inline
-    _: Data.MethodeIsASM[ $counter ]
-    compare (_ = true) goto_true CheckAsmBlock
-    goto CallKindOk
-
-    ->CheckAsmBlock
-        _: Data.MethodeIsCodeblock[ $counter ]
-        compare (_ = true) goto_true ErrorAsmBlockCall
-
-    ->CallKindOk
+    // A codeblock (asm or ibyt) has no label and no ret: it may only be placed via  inline
+    _: Data.MethodeIsCodeblock[ $counter ]
+    compare (_ = true) goto_true ErrorAsmBlockCall
         // Check for public/private
         _: Data.MethodeIsPublic[ $counter ]
         compare (_ = true) goto_true IsPublic
@@ -20805,23 +21581,32 @@ public methode Call(_, base, temp, work, keep index, keep counter, keep slot, va
         // <- success
         prepare $index, $counter
         call ErrorWhere_Emit(base, temp, work, keep index, keep counter, unit, item, admin)   // before Error.Fatal set the location in the compiler
+
+        // Without an operating system the output methods of Basic would do nothing: refuse them
+        $xmm2: $counter
+        if (Data.Modus.isBare){
+            prepare $index, $slot
+            call BareBasicCheck(_, base, temp, work, keep index, focus counter, keep slot, value, unit, item, admin, peta)
+            $counter: $xmm2
+        }
+
         // Compare register list, the declaration is the boss
 
         $xmm3: $index
         $xmm4: $slot
-        $xmm2: $counter
 
         // Error: the method declares prepare, but the call has no prepare value
         _: Data.MethodePrepareCount[ $counter ]
         compare (_ = 0) goto_true PrepSeenOk
         $work: ASMPub32.PrepSeenCall
         compare ($work = $index) goto_true PrepSeenOk
+        prepare $slot: $counter call Error.XPrepare(keep slot)
         $pItem: Message.Prepare_Missing
         $pAdmin: Message.Prepare_Missing_Hint
         $temp: $index << 5
         $pPeta: Data.JumpTargetName_Pool[ $temp ]
         prepare $item, $admin, $peta
-        call Error.Fatal(=)
+        call Error.Soft(=)
 
         ->PrepSeenOk
     
@@ -20893,8 +21678,17 @@ public methode Call(_, base, temp, work, keep index, keep counter, keep slot, va
         call Error.Fatal(=)
 
     ->ErrorMethode
+        // "Did you mean ...?": the nearest method name of the module is put in front of the usual hint
+        $temp: $index << 5
+        $pBase: Data.JumpTargetName_Pool[ $temp ]
+        Suggest.sugg.Wanted: $base
+        $pBase: Message.Methode_NotFound_Hint
+        Suggest.sugg.Hint: $base
+        $value: Data.JumpModulID[ $index ]
+        Suggest.sugg.Modul: $value
+        call Suggest.Methode(_, base, temp, work, keep index, counter, slot, value, unit)
         $pItem: Message.Methode_NotFound
-        $pAdmin: Message.Methode_NotFound_Hint
+        $admin: Suggest.sugg.Result
         $temp: $index << 5
         $pPeta: Data.JumpTargetName_Pool[ $temp ]
         prepare $item, $admin, $peta
@@ -21551,9 +22345,17 @@ public methode ErrorWhere_Emit(base, temp, work, keep index, keep counter, unit,
 
     ASMPri16.ErrWhereCounter++
 
-    // The text goes into .rodata, then the code continues
-    prepare $pBase: "    section .rodata" call IO.AddBuf(keep base, item, admin)
-    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    // The text goes into .rodata, then the code continues.
+    // BareMetal / ibyt_app (flat image): the pieces of .rodata are moved behind the code, a local label would lose its method.
+    // There the text stays in the code and is jumped over.
+    if (Data.Modus.isBare = false){
+        prepare $pBase: "    section .rodata" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    } else{
+        prepare $pBase: "    jmp .errw_s" call IO.AddBuf(keep base, item, admin)
+        prepare $base: ASMPri16.ErrWhereCounter call IO.AddBufInt(keep base, focus unit, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    }
     prepare $pBase: ".errw_" call IO.AddBuf(keep base, item, admin)
     prepare $base: ASMPri16.ErrWhereCounter call IO.AddBufInt(keep base, focus unit, admin)
     prepare $pBase: ": db " call IO.AddBuf(keep base, item, admin)
@@ -21578,8 +22380,15 @@ public methode ErrorWhere_Emit(base, temp, work, keep index, keep counter, unit,
     prepare $base: QUAOTATION_MARKS call IO.AddBufChar(keep base, item, admin)
     prepare $pBase: ", 0" call IO.AddBuf(keep base, item, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-    prepare $pBase: "    section .text" call IO.AddBuf(keep base, item, admin)
-    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    if (Data.Modus.isBare = false){
+        prepare $pBase: "    section .text" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    } else{
+        prepare $pBase: ".errw_s" call IO.AddBuf(keep base, item, admin)
+        prepare $base: ASMPri16.ErrWhereCounter call IO.AddBufInt(keep base, focus unit, admin)
+        prepare $pBase: ":" call IO.AddBuf(keep base, item, admin)
+        prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    }
     prepare $pBase: "    mov  qword [Error_Err+24], .errw_" call IO.AddBuf(keep base, item, admin)
     prepare $base: ASMPri16.ErrWhereCounter call IO.AddBufInt(keep base, focus unit, admin)
     prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
@@ -21995,7 +22804,7 @@ public methode WriteRegister2(_, focus base, temp, item, admin, peta){
     ->ErrorUnknowRegister
         $pItem: Message.RegisterNotFound
         $pPeta: " "
-        $admin: 0
+        $pAdmin: Message.RegisterNotFound_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 }
@@ -22137,7 +22946,7 @@ public methode WriteRegisterForceSize(keep _, base, keep temp, item, admin, peta
     ->ErrorUnknowRegister
         $pItem: Message.RegisterNotFound
         $pPeta: " "
-        $admin: 0
+        $pAdmin: Message.RegisterNotFound_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 }
@@ -22963,6 +23772,23 @@ public methode Free(_, base, temp, work, index, counter, value, unit, item, admi
     _: Data.HeapTokenID[ $counter ]
     ASMPri8.HeapElemToken: _                // Element size comes from the heap declaration
 
+    // When both sizes are known at compile time (number or define), they must be equal:
+    // free with another size unmaps foreign memory or leaves memory behind.
+    HeapMode.isFree: false
+    $temp: ASMPri16.HeapFreeIdx
+    ASMPri16.HeapSizeIdx: $temp
+    call HeapConst(_, base, temp, focus work, counter, value, unit, item, admin, peta)
+    goto_flag not_carry SizeCheckDone
+    ASMPri64.HeapConstA: $work
+    HeapMode.isFree: true
+    $index: Compiler.CompilerPub16.Index
+    ASMPri16.HeapSizeIdx: $index
+    call HeapConst(_, base, temp, focus work, counter, value, unit, item, admin, peta)
+    goto_flag not_carry SizeCheckDone
+    $value: ASMPri64.HeapConstA
+    compare ($work != $value) goto_true ErrorFreeSize
+
+    ->SizeCheckDone
     HeapMode.isFree: true
     $index: Compiler.CompilerPub16.Index
     ASMPri16.HeapSizeIdx: $index
@@ -22986,6 +23812,15 @@ public methode Free(_, base, temp, work, index, counter, value, unit, item, admi
 
     HeapMode.isFree: false
     return
+
+    ->ErrorFreeSize
+        $pItem: Message.Free_Size
+        $pAdmin: Message.Free_Size_Hint
+        $index: Compiler.CompilerPub16.Index
+        $temp: $index << BS_LENGTH_32
+        $pPeta: Data.FreeName_Pool[ $temp ]
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
 
     ->ErrorNotHeap
         $pItem: Message.Free_NotHeap
@@ -23037,6 +23872,40 @@ private methode HeapSize_Pool(focus base, temp){
         return
     }
     $pBase: Data.HeapArrayIndex_Pool[ $temp ]
+}
+
+
+// ══════════════════════════════════════════════════════════════════════
+// Size known at compile time? carry = yes, $work = number of elements (number or number define);
+// no carry = register, variable or text define (nothing is generated here)
+// Expects: HeapSizeIdx, HeapMode.isFree
+// ══════════════════════════════════════════════════════════════════════
+private methode HeapConst(_, base, temp, focus work, counter, value, unit, item, admin, peta){
+    call HeapSize_TokenID(_)
+    if (_ != Token.ID.Unresolved){
+        unset_carry
+        return
+    }
+    call HeapSize_Pool(focus base, temp)
+    prepare $base call Basic.IsDigit(keep base)
+    goto_flag carry ConstNumber
+
+    call Data.FindDefine2(_, keep base, temp, work, focus counter, value, keep unit, admin)
+    goto_flag not_carry ConstNone
+
+    _: Data.DefineIsString[ $counter ]
+    compare(_ = true) goto_true ConstNone
+
+    $temp: $counter << BS_LENGTH_256
+    $pBase: Data.DefineValue_Pool[ $temp ]
+
+    ->ConstNumber
+        prepare $base call Basic.AtoI(_, keep base, focus work)
+        set_carry
+        return
+
+    ->ConstNone
+        unset_carry
 }
 
 
@@ -23130,6 +23999,7 @@ private methode HeapSize_Load(_, base, temp, work, counter, value, unit, item, a
 
     ->SizeNumber
         prepare $base call Basic.AtoI(_, keep base, focus work)      // $work = number of elements
+        compare ($work = 0) goto_true ErrorZero
 
         // Multiply by the element size at compile time
         _: ASMPri8.HeapElemToken
@@ -23190,6 +24060,20 @@ private methode HeapSize_Load(_, base, temp, work, counter, value, unit, item, a
         return
 
     // ── Error ────────────────────────────────────────────────────────
+    ->ErrorZero
+        $pItem: Message.Heap_Size_Zero
+        $pAdmin: Message.Heap_Size_Zero_Hint
+        $temp: ASMPri16.HeapSizeIdx
+        $temp <<: BS_LENGTH_32
+        if (HeapMode.isFree){
+            $pPeta: Data.FreeArrayIndex_Pool[ $temp ]
+        }
+        else{
+            $pPeta: Data.HeapArrayIndex_Pool[ $temp ]
+        }
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+
     ->ErrorSize
         $pItem: Message.ArrayIndex_Not_Found
         $temp: ASMPri16.HeapSizeIdx
@@ -23200,7 +24084,7 @@ private methode HeapSize_Load(_, base, temp, work, counter, value, unit, item, a
         else{
             $pPeta: Data.HeapArrayIndex_Pool[ $temp ]
         }
-        $admin: 0
+        $pAdmin: Message.ArrayIndex_Not_Found_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -23233,6 +24117,12 @@ public methode HeapRuntime(_, base, item, admin){
 
     _: Data.DataPub16.HeapIndex
     if (_ > 0){
+
+        if (Data.Modus.isBare){
+            // ibyt_bare and ibyt_app: own allocator over the free-memory cells (no kernel)
+            call HeapRuntimeBare(base, item, admin)
+            return
+        }
 
         prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
         prepare $pBase: "IbytHeapAlloc:" call IO.AddBuf(keep base, item, admin)
@@ -23320,6 +24210,34 @@ public methode HeapRuntime(_, base, item, admin){
     }
 }
 
+// ibyt_bare and ibyt_app: allocator over the free memory cells 0x4C20 (start) and 0x4C28 (end)
+// (filled by the boot code of ibyt_bare or by ibytBMS 0.40). First fit, free list sorted by address
+// with merging, 4096-byte granularity, memory is zeroed on allocation. Free needs pointer and size.
+// A program uses either heap/free or its own partitioning with Memmap.Claim, not both.
+public methode HeapRuntimeBare(base, item, admin){
+    prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+    prepare $pBase: "section .bss\n_heap_ready: resq 1\n_heap_n: resq 1\n_heap_ext: resq 128\nsection .text\nIbytHeapAlloc:\n    push rbx\n    push rcx\n    push rdx\n    push rdi\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    add rsi, 4095\n    jc .HeapAlloc_fail\n    and rsi, -4096\n    jz .HeapAlloc_fail\n    cmp qword [_heap_ready], 0\n    jne .HeapAlloc_have\n    call _heap_setup\n    jnc .HeapAlloc_fail\n.HeapAlloc_have:\n    lea rbx, [_heap_ext]\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    mov rcx, [_heap_n]\n    test rcx, rcx\n    jz .HeapAlloc_fail\n.HeapAlloc_scan:\n    cmp [rbx+8], rsi\n    jae .HeapAlloc_found\n    add rbx, 16\n    dec rcx\n    jnz .HeapAlloc_scan\n    jmp .HeapAlloc_fail\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: ".HeapAlloc_found:\n    mov rax, [rbx]\n    add [rbx], rsi\n    sub [rbx+8], rsi\n    jnz .HeapAlloc_zero\n    dec rcx\n    dec qword [_heap_n]\n.HeapAlloc_shift:\n    test rcx, rcx\n    jz .HeapAlloc_zero\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    mov rdx, [rbx+16]\n    mov [rbx], rdx\n    mov rdx, [rbx+24]\n    mov [rbx+8], rdx\n    add rbx, 16\n    dec rcx\n    jmp .HeapAlloc_shift\n.HeapAlloc_zero:\n    mov rbx, rax\n    mov rdi, rax\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    mov rcx, rsi\n    shr rcx, 3\n    xor eax, eax\n    cld\n    rep stosq\n    mov rax, rbx\n    pop rdi\n    pop rdx\n    pop rcx\n    pop rbx\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    stc\n    ret\n.HeapAlloc_fail:\n    xor eax, eax\n    pop rdi\n    pop rdx\n    pop rcx\n    pop rbx\n    clc\n    ret\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "IbytHeapFree:\n    push rax\n    push rbx\n    push rcx\n    push rdx\n    add rsi, 4095\n    jc .HeapFree_fail\n    and rsi, -4096\n    jz .HeapFree_fail\n    test edi, 4095\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    jnz .HeapFree_fail\n    cmp qword [_heap_ready], 0\n    je .HeapFree_fail\n    cmp rdi, [0x4C20]\n    jb .HeapFree_fail\n    mov rax, rdi\n    add rax, rsi\n    jc .HeapFree_fail\n    cmp rax, [0x4C28]\n    ja .HeapFree_fail\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    lea rbx, [_heap_ext]\n    mov rcx, [_heap_n]\n.HeapFree_find:\n    test rcx, rcx\n    jz .HeapFree_here\n    cmp [rbx], rdi\n    jae .HeapFree_here\n    add rbx, 16\n    dec rcx\n    jmp .HeapFree_find\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: ".HeapFree_here:\n    test rcx, rcx\n    jz .HeapFree_chkprev\n    lea rax, [rdi+rsi]\n    cmp rax, [rbx]\n    ja .HeapFree_fail\n.HeapFree_chkprev:\n    lea rdx, [_heap_ext]\n    cmp rbx, rdx\n    je .HeapFree_nop\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    mov rdx, [rbx-16]\n    add rdx, [rbx-8]\n    cmp rdx, rdi\n    ja .HeapFree_fail\n    jb .HeapFree_nop\n    add [rbx-8], rsi\n    test rcx, rcx\n    jz .HeapFree_ok\n    lea rax, [rdi+rsi]\n    cmp rax, [rbx]\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    jne .HeapFree_ok\n    mov rdx, [rbx+8]\n    add [rbx-8], rdx\n    dec qword [_heap_n]\n    dec rcx\n.HeapFree_down:\n    test rcx, rcx\n    jz .HeapFree_ok\n    mov rax, [rbx+16]\n    mov [rbx], rax\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    mov rax, [rbx+24]\n    mov [rbx+8], rax\n    add rbx, 16\n    dec rcx\n    jmp .HeapFree_down\n.HeapFree_nop:\n    test rcx, rcx\n    jz .HeapFree_insert\n    lea rax, [rdi+rsi]\n    cmp rax, [rbx]\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    jne .HeapFree_insert\n    mov [rbx], rdi\n    add [rbx+8], rsi\n    jmp .HeapFree_ok\n.HeapFree_insert:\n    cmp qword [_heap_n], 64\n    jae .HeapFree_fail\n    mov rdx, rcx\n.HeapFree_up:\n    test rdx, rdx\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    jz .HeapFree_place\n    mov r11, rdx\n    shl r11, 4\n    add r11, rbx\n    mov rax, [r11-16]\n    mov [r11], rax\n    mov rax, [r11-8]\n    mov [r11+8], rax\n    dec rdx\n    jmp .HeapFree_up\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: ".HeapFree_place:\n    mov [rbx], rdi\n    mov [rbx+8], rsi\n    inc qword [_heap_n]\n.HeapFree_ok:\n    pop rdx\n    pop rcx\n    pop rbx\n    pop rax\n    stc\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    ret\n.HeapFree_fail:\n    pop rdx\n    pop rcx\n    pop rbx\n    pop rax\n    clc\n    ret\n_heap_setup:\n    mov rax, [0x4C20]\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: "    mov rdx, [0x4C28]\n    cmp rdx, rax\n    jbe .HeapSetup_none\n    sub rdx, rax\n    mov [_heap_ext], rax\n    mov [_heap_ext+8], rdx\n    mov qword [_heap_n], 1\n    mov qword [_heap_ready], 1\n    stc\n    ret\n" call IO.AddBuf(keep base, item, admin)
+    prepare $pBase: ".HeapSetup_none:\n    clc\n    ret\n" call IO.AddBuf(keep base, item, admin)
+}
+
 //already index, counter
 prepare $index@InIndex, $counter@InCounter
 public methode RegisterList_Check(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
@@ -23375,35 +24293,10 @@ public methode RegisterList_Check(_, base, temp, work, index, counter, slot, val
     ->PropDiffers
         _: RegCheck.RegCheckPub8.Free
         compare (_ != 0) goto_true AllFound
-        $index: ASMPri32.RlJump
-        _: Data.JumpCurrentModulID[ $index ]
-        Lexer.LexerPub8.CurrentModulID: _
-        _: Data.JumpSourceLine[ $index ]
-        Lexer.LexerPub32.CurrentLine: _
-        RegCheck.RegCheckPubCM.Meth: ASMPri32.RlMeth
-        RegCheck.RegCheckPubCM.Jump: $index
-        call RegCheck.CallMsg(=)
-        $pItem: RegCheck.RC_MsgF
-        $pAdmin: RegCheck.RC_MsgH
-        $pPeta: RegCheck.RC_MsgS
-        prepare $item, $admin, $peta
-        call Error.Fatal(=)
 
+    // The call list differs from the declaration: the declaration counts (it is the boss). The compiler notes it
+    // and tells the programmer at the end of the run, it is no error.
     ->NotFound
-        $index: ASMPri32.RlJump
-        _: Data.JumpCurrentModulID[ $index ]
-        Lexer.LexerPub8.CurrentModulID: _
-        _: Data.JumpSourceLine[ $index ]
-        Lexer.LexerPub32.CurrentLine: _
-        RegCheck.RegCheckPubCM.Meth: ASMPri32.RlMeth
-        RegCheck.RegCheckPubCM.Jump: $index
-        call RegCheck.CallMsg(=)
-        $pItem: RegCheck.RC_MsgF
-        $pAdmin: RegCheck.RC_MsgH
-        $pPeta: RegCheck.RC_MsgS
-        prepare $item, $admin, $peta
-        call Error.Fatal(=)
-
     ->ErrorCountMismatch
         $index: ASMPri32.RlJump
         _: Data.JumpCurrentModulID[ $index ]
@@ -23413,11 +24306,7 @@ public methode RegisterList_Check(_, base, temp, work, index, counter, slot, val
         RegCheck.RegCheckPubCM.Meth: ASMPri32.RlMeth
         RegCheck.RegCheckPubCM.Jump: $index
         call RegCheck.CallMsg(=)
-        $pItem: RegCheck.RC_MsgF
-        $pAdmin: RegCheck.RC_MsgH
-        $pPeta: RegCheck.RC_MsgS
-        prepare $item, $admin, $peta
-        call Error.Fatal(=)
+        call RegCheck.NoteAdd(_, base, temp, work, index, counter, slot, value, unit, item, admin)
 }
 
 // FloatConst_Write: loads the number XuserValue[ NameIdx ] into xmm<FloatXmmDigit>

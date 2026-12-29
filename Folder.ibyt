@@ -1,0 +1,94 @@
+// Folder.ibyt — translate a program that lives in another folder: ./ibytCompiler <folder>
+//
+// Purpose:    Setup handles a first argument that does not begin with "-". It is the folder of the program:
+//             the compiler changes into it, so Main.ibyt is read there and MyProgram, MyProgram.asm and Debug/
+//             are written there. The argument is then removed, the other options work as before.
+// Library:    DefaultLib is the folder used for import <Name.ibyt> when the program has no ibyt_library.
+//             Without a folder argument it is "library/" (in the current folder, as always).
+//             With a folder argument it is library/ next to the compiler itself (found via /proc/self/exe).
+// Notes:      Linux only; the BareMetal compiler does not need this module.
+
+public byte DefaultLib[128]                     // 0-terminated, ends with "/"
+public int64 folderPub64{ LibLen: 0, Active: 0 }
+
+private define LIB_PATH_MAX: 80                 // longer library paths do not fit into the import path entries (128 bytes)
+
+public methode Setup(admin, base, counter, index, item, slot, temp, work){
+    $pBase: DefaultLib
+    $pTemp: "library/"
+    $work: 9
+    prepare $base, $temp, $work call Basic.CopyByteMini(admin, keep base, item, keep temp, keep work)
+    folderPub64.LibLen: 8
+    folderPub64.Active: 0
+
+    _: Args.argsPub64.Count
+    compare (_ < 2) goto_true Done
+    $base: 1
+    prepare $base call Args.Get(_, focus base)
+    _: $pBase[0]
+    compare (_ = 45) goto_true Done             // "-": an option, not a folder
+
+    // the folder of the compiler: the path of the running program up to the last "/"
+    $pBase: "/proc/self/exe"
+    $pTemp: DefaultLib
+    $work: 127
+    prepare $base, $temp, $work call Sys.ReadLink(_, focus counter)
+    goto_flag not_carry TooLong
+    $index: $counter
+
+    ->FindSlash->
+        $index--
+        _: DefaultLib[$index]
+        compare (_ != 47) goto_true FindSlash↑
+
+    $index++
+    $counter: $index + 8
+    compare ($counter > LIB_PATH_MAX) goto_true TooLong
+    folderPub64.LibLen: $counter
+
+    $pBase: DefaultLib
+    $pBase +: $index
+    $pTemp: "library/"
+    $work: 9
+    prepare $base, $temp, $work call Basic.CopyByteMini(admin, keep base, item, keep temp, keep work)
+
+    // change into the folder of the program
+    $base: 1
+    prepare $base call Args.Get(_, focus base)
+    prepare $base call Sys.Chdir(_, focus counter)
+    goto_flag not_carry NoFolder
+    folderPub64.Active: 1
+
+    // remove the folder from the argument list
+    $slot: 1
+    ->Shift->
+        $index: $slot + 1
+        compare ($index >= Args.argsPub64.Count) goto_true Shifted
+        _: Args.Ptr[$index]
+        Args.Ptr[$slot]: _
+        $slot++
+        goto Shift↑
+
+    ->Shifted
+    Args.argsPub64.Count: $slot
+
+    ->Done
+    return
+
+    ->NoFolder
+        $pBase: "ibyt: this is not a folder I can open: "
+        prepare $base call Basic.Print(admin, keep base, item)
+        $base: 1
+        prepare $base call Args.Get(_, focus base)
+        prepare $base call Basic.Print(admin, keep base, item)
+        $pBase: "\nUsage: ibytCompiler <folder with Main.ibyt>\n"
+        prepare $base call Basic.Print(admin, keep base, item)
+        $base: 1
+        prepare $base call Sys.Exit(admin, keep base)
+
+    ->TooLong
+        $pBase: "ibyt: the path to the compiler folder is too long (library/ would not fit). Move the compiler to a shorter path.\n"
+        prepare $base call Basic.Print(admin, keep base, item)
+        $base: 1
+        prepare $base call Sys.Exit(admin, keep base)
+}

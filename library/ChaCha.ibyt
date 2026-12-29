@@ -1,0 +1,486 @@
+// ChaCha.ibyt - ChaCha20 and Poly1305 as one sealed box (AEAD, RFC 8439) (version 0.2).
+//
+// Purpose:    Encrypt data so that nobody can read it and nobody can change it unnoticed. TLS 1.3 uses this for every record.
+// Procedure:  ChaCha20 turns key + nonce + counter into 64 bytes of noise per block; data XOR noise = encrypted data (and back).
+//             Poly1305 computes a 16 byte tag over the associated data and the encrypted data; the key for it is the noise of
+//             block 0. Seal appends the tag, Open checks it (in constant time) before it hands out anything.
+// Using:      import <ChaCha.ibyt>
+//
+//             prepare $base@Key, $temp@Nonce, $work@Length, $item@Plain, $admin@Out call ChaCha.Seal(=)
+//                 key = 32 bytes, nonce = 12 bytes. Out gets Length encrypted bytes and then the 16 byte tag (Length + 16 bytes).
+//                 The associated data (sent in clear, but protected by the tag) is set before: chaPub64.AadPtr, chaPub64.AadLen
+//                 (AadLen 0 = none). Plain and Out may be the same place.
+//             prepare $base@Key, $temp@Nonce, $work@Length, $item@Sealed, $admin@Plain call ChaCha.Open(=)
+//                 Length = the length WITHOUT the tag, the tag stands behind the encrypted bytes. Carry = 1: the tag is right and
+//                 Plain holds the decrypted bytes. Carry = 0: forged or damaged, Plain is not written. Sealed and Plain may be the same.
+//             prepare $base@Key, $temp@Nonce, $work@Length, $value@Counter, $item@In, $admin@Out call ChaCha.Crypt(=)
+//                 the bare cipher (encrypts and decrypts alike), In and Out may be the same place.
+//             call ChaCha.Wipe()
+//                 clears what the last call left in the module (one-time Poly1305 key, computed tag).
+// Limits:     One call at a time (Poly1305 keeps its state in the module). Length up to 2^32 blocks.
+//             Copies of the key can stay on the stack below the caller.
+
+public int64 chaPub64{ AadPtr: 0, AadLen: 0 }
+private byte PolySt[64]                 // h0 h1 h2 (0..23), r0 r1 (24..39), s0 s1 (40..55)
+private byte TagTmp[16]                 // tag computed by Open
+
+// One block of noise. rsi = state (16 dwords: 4 constants, 8 key, counter, 3 nonce), rdi = 64 bytes of output.
+// The four rows of the state stand in xmm0 to xmm3 (SSE2), so four quarter rounds run at once. The caller's xmm0 to xmm4
+// are restored, which also removes the key from these registers.
+private asm methode Block(_, item, admin){
+    sub    rsp, 88
+    movdqu [rsp+0], xmm0
+    movdqu [rsp+16], xmm1
+    movdqu [rsp+32], xmm2
+    movdqu [rsp+48], xmm3
+    movdqu [rsp+64], xmm4
+    movdqu xmm0, [rsi+0]
+    movdqu xmm1, [rsi+16]
+    movdqu xmm2, [rsi+32]
+    movdqu xmm3, [rsi+48]
+    mov    ecx, 10
+.ChaCha_Block_round:
+    paddd  xmm0, xmm1
+    pxor   xmm3, xmm0
+    movdqa xmm4, xmm3
+    pslld  xmm3, 16
+    psrld  xmm4, 16
+    por    xmm3, xmm4
+    paddd  xmm2, xmm3
+    pxor   xmm1, xmm2
+    movdqa xmm4, xmm1
+    pslld  xmm1, 12
+    psrld  xmm4, 20
+    por    xmm1, xmm4
+    paddd  xmm0, xmm1
+    pxor   xmm3, xmm0
+    movdqa xmm4, xmm3
+    pslld  xmm3, 8
+    psrld  xmm4, 24
+    por    xmm3, xmm4
+    paddd  xmm2, xmm3
+    pxor   xmm1, xmm2
+    movdqa xmm4, xmm1
+    pslld  xmm1, 7
+    psrld  xmm4, 25
+    por    xmm1, xmm4
+    pshufd xmm1, xmm1, 0x39             ; turn the rows so that the diagonals stand in columns
+    pshufd xmm2, xmm2, 0x4E
+    pshufd xmm3, xmm3, 0x93
+    paddd  xmm0, xmm1
+    pxor   xmm3, xmm0
+    movdqa xmm4, xmm3
+    pslld  xmm3, 16
+    psrld  xmm4, 16
+    por    xmm3, xmm4
+    paddd  xmm2, xmm3
+    pxor   xmm1, xmm2
+    movdqa xmm4, xmm1
+    pslld  xmm1, 12
+    psrld  xmm4, 20
+    por    xmm1, xmm4
+    paddd  xmm0, xmm1
+    pxor   xmm3, xmm0
+    movdqa xmm4, xmm3
+    pslld  xmm3, 8
+    psrld  xmm4, 24
+    por    xmm3, xmm4
+    paddd  xmm2, xmm3
+    pxor   xmm1, xmm2
+    movdqa xmm4, xmm1
+    pslld  xmm1, 7
+    psrld  xmm4, 25
+    por    xmm1, xmm4
+    pshufd xmm1, xmm1, 0x93
+    pshufd xmm2, xmm2, 0x4E
+    pshufd xmm3, xmm3, 0x39
+    dec    ecx
+    jnz    .ChaCha_Block_round
+    movdqu xmm4, [rsi+0]
+    paddd  xmm0, xmm4
+    movdqu [rdi+0], xmm0
+    movdqu xmm4, [rsi+16]
+    paddd  xmm1, xmm4
+    movdqu [rdi+16], xmm1
+    movdqu xmm4, [rsi+32]
+    paddd  xmm2, xmm4
+    movdqu [rdi+32], xmm2
+    movdqu xmm4, [rsi+48]
+    paddd  xmm3, xmm4
+    movdqu [rdi+48], xmm3
+    movdqu xmm0, [rsp+0]
+    movdqu xmm1, [rsp+16]
+    movdqu xmm2, [rsp+32]
+    movdqu xmm3, [rsp+48]
+    movdqu xmm4, [rsp+64]
+    add    rsp, 88
+    ret
+}
+
+// The bare cipher. $base = key, $temp = nonce, $work = length, $value = first counter, $item = in, $admin = out.
+prepare $base@Key, $temp@Nonce, $work@Length, $value@Counter, $item@In, $admin@Out
+public asm methode Crypt(_, keep base, keep temp, keep work, keep value, item, admin){
+    push   rbx
+    push   rbp
+    push   r8
+    push   r9
+    push   r10
+    push   r11
+    push   r12
+    push   r13
+    push   r14
+    push   r15
+    sub    rsp, 144                 ; [rsp+0] state, [rsp+64] noise
+    mov    dword [rsp], 0x61707865
+    mov    dword [rsp+4], 0x3320646e
+    mov    dword [rsp+8], 0x79622d32
+    mov    dword [rsp+12], 0x6b206574
+    mov    rax, [r14]
+    mov    [rsp+16], rax
+    mov    rax, [r14+8]
+    mov    [rsp+24], rax
+    mov    rax, [r14+16]
+    mov    [rsp+32], rax
+    mov    rax, [r14+24]
+    mov    [rsp+40], rax
+    mov    [rsp+48], r8d
+    mov    rax, [r15]
+    mov    [rsp+52], rax
+    mov    eax, [r15+8]
+    mov    [rsp+60], eax
+    mov    rbp, rsi
+    mov    r9, rdi
+.ChaCha_Crypt_next:
+    test   rbx, rbx
+    jz     .ChaCha_Crypt_done
+    mov    rsi, rsp
+    lea    rdi, [rsp+64]
+    call   ChaCha_Block
+    mov    rcx, 64
+    cmp    rbx, rcx
+    cmovb  rcx, rbx
+    xor    edx, edx
+.ChaCha_Crypt_xor8:
+    lea    rax, [rdx+8]
+    cmp    rax, rcx
+    ja     .ChaCha_Crypt_tail
+    mov    rax, [rsp+64+rdx]
+    xor    rax, [rbp+rdx]
+    mov    [r9+rdx], rax
+    add    rdx, 8
+    jmp    .ChaCha_Crypt_xor8
+.ChaCha_Crypt_tail:
+    cmp    rdx, rcx
+    jae    .ChaCha_Crypt_block
+.ChaCha_Crypt_xor:
+    movzx  eax, byte [rsp+64+rdx]
+    xor    al, [rbp+rdx]
+    mov    [r9+rdx], al
+    inc    edx
+    cmp    rdx, rcx
+    jb     .ChaCha_Crypt_xor
+.ChaCha_Crypt_block:
+    add    rbp, rcx
+    add    r9, rcx
+    sub    rbx, rcx
+    inc    dword [rsp+48]
+    jmp    .ChaCha_Crypt_next
+.ChaCha_Crypt_done:
+    add    rsp, 144
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r12
+    pop    r11
+    pop    r10
+    pop    r9
+    pop    r8
+    pop    rbp
+    pop    rbx
+    ret
+}
+
+// Poly1305 start. rsi = 32 bytes (r and s). Clears h, clamps r.
+private asm methode PolyInit(_, item){
+    mov    rax, 0x0ffffffc0fffffff
+    and    rax, [rsi]
+    mov    [ChaCha_PolySt+24], rax
+    mov    rax, 0x0ffffffc0ffffffc
+    and    rax, [rsi+8]
+    mov    [ChaCha_PolySt+32], rax
+    mov    rax, [rsi+16]
+    mov    [ChaCha_PolySt+40], rax
+    mov    rax, [rsi+24]
+    mov    [ChaCha_PolySt+48], rax
+    xor    eax, eax
+    mov    [ChaCha_PolySt], rax
+    mov    [ChaCha_PolySt+8], rax
+    mov    [ChaCha_PolySt+16], rax
+    ret
+}
+
+// Poly1305 data. rsi = data, rcx = length. The last partial block is padded with zeros to 16 bytes (as AEAD wants).
+private asm methode PolyData(_, item){
+    push   rbx
+    push   r8
+    push   r9
+    push   r10
+    push   r11
+    push   r12
+    push   r13
+    sub    rsp, 16
+    mov    r11, [ChaCha_PolySt]
+    mov    r12, [ChaCha_PolySt+8]
+    mov    r13, [ChaCha_PolySt+16]
+.ChaCha_PolyData_loop:
+    test   rcx, rcx
+    jz     .ChaCha_PolyData_end
+    cmp    rcx, 16
+    jb     .ChaCha_PolyData_tail
+    mov    r8, [rsi]
+    mov    r9, [rsi+8]
+    add    rsi, 16
+    sub    rcx, 16
+    jmp    .ChaCha_PolyData_mul
+.ChaCha_PolyData_tail:
+    xor    eax, eax
+    mov    [rsp], rax
+    mov    [rsp+8], rax
+    xor    edx, edx
+.ChaCha_PolyData_cp:
+    mov    al, [rsi+rdx]
+    mov    [rsp+rdx], al
+    inc    edx
+    cmp    rdx, rcx
+    jb     .ChaCha_PolyData_cp
+    mov    r8, [rsp]
+    mov    r9, [rsp+8]
+    xor    ecx, ecx
+.ChaCha_PolyData_mul:
+    add    r11, r8
+    adc    r12, r9
+    adc    r13, 1
+    mov    rax, r11
+    mul    qword [ChaCha_PolySt+24]
+    mov    r8, rax
+    mov    r9, rdx
+    xor    r10d, r10d
+    xor    ebx, ebx
+    mov    rax, r12
+    mul    qword [ChaCha_PolySt+24]
+    add    r9, rax
+    adc    r10, rdx
+    adc    rbx, 0
+    mov    rax, r11
+    mul    qword [ChaCha_PolySt+32]
+    add    r9, rax
+    adc    r10, rdx
+    adc    rbx, 0
+    mov    rax, r12
+    mul    qword [ChaCha_PolySt+32]
+    add    r10, rax
+    adc    rbx, rdx
+    mov    rax, r13
+    imul   rax, [ChaCha_PolySt+24]
+    add    r10, rax
+    adc    rbx, 0
+    mov    rax, r13
+    imul   rax, [ChaCha_PolySt+32]
+    add    rbx, rax
+    mov    r11, r8
+    mov    r12, r9
+    mov    r13, r10
+    and    r13, 3
+    mov    rax, r10
+    shr    rax, 2
+    mov    rdx, rbx
+    shl    rdx, 62                  ; (rbx:r10) >> 2 without shrd: the own assembler has none
+    or     rax, rdx
+    mov    rdx, rbx
+    shr    rdx, 2
+    add    r11, rax
+    adc    r12, rdx
+    adc    r13, 0
+    and    r10, -4
+    add    r11, r10
+    adc    r12, rbx
+    adc    r13, 0
+    jmp    .ChaCha_PolyData_loop
+.ChaCha_PolyData_end:
+    mov    [ChaCha_PolySt], r11
+    mov    [ChaCha_PolySt+8], r12
+    mov    [ChaCha_PolySt+16], r13
+    add    rsp, 16
+    pop    r13
+    pop    r12
+    pop    r11
+    pop    r10
+    pop    r9
+    pop    r8
+    pop    rbx
+    ret
+}
+
+// Poly1305 end. rdi = 16 bytes for the tag.
+private asm methode PolyEnd(_, admin){
+    mov    r8, [ChaCha_PolySt]
+    mov    r9, [ChaCha_PolySt+8]
+    mov    r10, [ChaCha_PolySt+16]
+    mov    rax, r8
+    mov    rdx, r9
+    mov    rcx, r10
+    add    rax, 5
+    adc    rdx, 0
+    adc    rcx, 0
+    cmp    rcx, 4
+    jb     .ChaCha_PolyEnd_keep
+    mov    r8, rax
+    mov    r9, rdx
+.ChaCha_PolyEnd_keep:
+    add    r8, [ChaCha_PolySt+40]
+    adc    r9, [ChaCha_PolySt+48]
+    mov    [rdi], r8
+    mov    [rdi+8], r9
+    ret
+}
+
+// The tag over aad + padding + data (rsi, rcx bytes) + padding + both lengths. The key stands at [rsp-based] pointer in r8: 32 bytes.
+// rsi = encrypted data, rcx = its length, rdi = place for the 16 byte tag, r8 = Poly key (32 bytes).
+private asm methode Tag(_, item, admin){
+    push   rbx
+    push   rbp
+    push   r12
+    sub    rsp, 32
+    mov    rbx, rsi
+    mov    rbp, rcx
+    mov    r12, rdi
+    mov    rsi, r8
+    call   ChaCha_PolyInit
+    mov    rsi, [ChaCha_chaPub64]
+    mov    rcx, [ChaCha_chaPub64+8]
+    call   ChaCha_PolyData
+    mov    rsi, rbx
+    mov    rcx, rbp
+    call   ChaCha_PolyData
+    mov    rax, [ChaCha_chaPub64+8]
+    mov    [rsp], rax
+    mov    [rsp+8], rbp
+    mov    rsi, rsp
+    mov    ecx, 16
+    call   ChaCha_PolyData
+    mov    rdi, r12
+    call   ChaCha_PolyEnd
+    add    rsp, 32
+    pop    r12
+    pop    rbp
+    pop    rbx
+    ret
+}
+
+// Poly1305 key for this key + nonce: 32 bytes of block 0 into [rdi]. Needs r14 = key, r15 = nonce. Keeps rbx.
+private asm methode PolyKey(_, admin){
+    push   rbx
+    push   r8
+    xor    eax, eax
+    mov    [rdi], rax
+    mov    [rdi+8], rax
+    mov    [rdi+16], rax
+    mov    [rdi+24], rax
+    mov    rsi, rdi
+    mov    ebx, 32
+    xor    r8d, r8d
+    call   ChaCha_Crypt
+    pop    r8
+    pop    rbx
+    ret
+}
+
+// Seals. $base = key, $temp = nonce, $work = length, $item = plain, $admin = out (length + 16 bytes).
+prepare $base@Key, $temp@Nonce, $work@Length, $item@Plain, $admin@Out
+public asm methode Seal(_, keep base, keep temp, keep work, item, admin){
+    push   rbx
+    push   r8
+    push   r12
+    push   r13
+    sub    rsp, 48                  ; [rsp] the Poly1305 key
+    mov    r12, rdi
+    mov    r13, rsi
+    mov    rdi, rsp
+    call   ChaCha_PolyKey
+    mov    rsi, r13
+    mov    rdi, r12
+    mov    r8d, 1
+    call   ChaCha_Crypt
+    mov    r8, rsp
+    mov    rsi, r12
+    mov    rcx, rbx
+    lea    rdi, [r12+rbx]
+    call   ChaCha_Tag
+    add    rsp, 48
+    pop    r13
+    pop    r12
+    pop    r8
+    pop    rbx
+    ret
+}
+
+// Opens. $base = key, $temp = nonce, $work = length without tag, $item = sealed (length + 16), $admin = plain out. Carry = 1: genuine.
+prepare $base@Key, $temp@Nonce, $work@Length, $item@Sealed, $admin@Plain
+public asm methode Open(_, keep base, keep temp, keep work, item, admin){
+    push   rbx
+    push   r8
+    push   r12
+    push   r13
+    sub    rsp, 48
+    mov    r12, rdi
+    mov    r13, rsi
+    mov    rdi, rsp
+    call   ChaCha_PolyKey
+    mov    r8, rsp
+    mov    rsi, r13
+    mov    rcx, rbx
+    lea    rdi, [ChaCha_TagTmp]
+    call   ChaCha_Tag
+    mov    rax, [ChaCha_TagTmp]
+    xor    rax, [r13+rbx]
+    mov    rdx, [ChaCha_TagTmp+8]
+    xor    rdx, [r13+rbx+8]
+    or     rax, rdx
+    jnz    .ChaCha_Open_bad
+    mov    rsi, r13
+    mov    rdi, r12
+    mov    r8d, 1
+    call   ChaCha_Crypt
+    lea    rsp, [rsp+48]
+    pop    r13
+    pop    r12
+    pop    r8
+    pop    rbx
+    stc
+    ret
+.ChaCha_Open_bad:
+    lea    rsp, [rsp+48]
+    pop    r13
+    pop    r12
+    pop    r8
+    pop    rbx
+    clc
+    ret
+}
+
+// Wipe: clears the one-time Poly1305 key and the computed tag that stayed in the module.
+public asm methode Wipe(){
+    push   rax
+    push   rcx
+    push   rdi
+    mov    rdi, ChaCha_PolySt
+    xor    eax, eax
+    mov    ecx, 8
+    rep    stosq
+    mov    [ChaCha_TagTmp], rax
+    mov    [ChaCha_TagTmp+8], rax
+    pop    rdi
+    pop    rcx
+    pop    rax
+    ret
+}

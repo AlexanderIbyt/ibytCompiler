@@ -1,206 +1,206 @@
 # Net
 
-**Netzwerk: TCP und UDP, Client und Server, IPv4 und IPv6 (nur Linux, über die Systemaufrufe, ohne libc).**
+**Networking: TCP and UDP, client and server, IPv4 and IPv6 (Linux only, through the system calls, without libc).**
 
-## Einbinden
+## Include
 
 ```
 import <Sys.ibyt>
 import <Net.ibyt>
 ```
-(Die Reihenfolge ist wichtig: Net ruft Sys auf, deren Module zuerst eingebunden sein müssen.)
+(The order is important: Net calls Sys, whose modules must be imported first.)
 
-Aufruf: `call Net.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Net.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Adressen: ein Puffer "Addr" von 32 Byte (sockaddr). Er wird von ParseIP gefüllt und kann direkt in die Aufrufe.
-    IPv4: Byte 0-1 = 2, Byte 2-3 = Port (Netzwerk-Reihenfolge), Byte 4-7 = Adresse.
-    IPv6: Byte 0-1 = 10, Byte 2-3 = Port, Byte 8-23 = Adresse.
-  Die Länge, die der Kernel braucht, liefert AddrLen (16 oder 28).
-Namen wie "example.org" löst das Modul Dns auf (Dns.Resolve füllt denselben Addr-Puffer).
-Ergebnis: carry = 1 Erfolg, carry = 0: $counter = Fehlernummer (errno, siehe Sys: 111 abgelehnt, 110 Zeit abgelaufen, 11 Zeit beim Lesen abgelaufen, 98 Port belegt, 97 Familie nicht unterstützt).
-Zeitgrenze: Timeout (Millisekunden, Vorgabe 10000, 0 = unbegrenzt) gilt für neue Verbindungen, Senden, Empfangen und Verbinden.
-Alle Register außer den gelisteten (und rax, rcx, rdx, rsi, rdi, r11) bleiben erhalten.
+Addresses: a buffer "Addr" of 32 bytes (sockaddr). It is filled by ParseIP and can go straight into the calls.
+    IPv4: bytes 0-1 = 2, bytes 2-3 = port (network order), bytes 4-7 = address.
+    IPv6: bytes 0-1 = 10, bytes 2-3 = port, bytes 8-23 = address.
+  The length the kernel needs is returned by AddrLen (16 or 28).
+Names like "example.org" are resolved by the module Dns (Dns.Resolve fills the same Addr buffer).
+Result: carry = 1 success, carry = 0: $counter = error number (errno, see Sys: 111 refused, 110 timed out, 11 timed out while reading, 98 port in use, 97 family not supported).
+Time limit: Timeout (milliseconds, default 10000, 0 = unlimited) applies to new connections, send, receive and connect.
+All registers except the listed ones (and rax, rcx, rdx, rsi, rdi, r11) are preserved.
 ```
 
-## Methoden
+## Methods
 
 ### `Net.ParseIP(_, keep base, keep temp, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-ParseIP: liest eine IP-Adresse aus dem Text $base ("192.168.0.1", "::1", "2001:db8::ff00:42:8329", "::ffff:1.2.3.4")
-und füllt den Addr-Puffer $temp (32 Byte, wird erst gelöscht). Der Port ist 0.
-Ergebnis: carry = 1: $counter = 2 (IPv4) oder 10 (IPv6). carry = 0: kein gültiger Text (zum Beispiel ein Hostname), $counter = 0.
+ParseIP: reads an IP address from the text $base ("192.168.0.1", "::1", "2001:db8::ff00:42:8329", "::ffff:1.2.3.4")
+and fills the Addr buffer $temp (32 bytes, cleared first). The port is 0.
+Result: carry = 1: $counter = 2 (IPv4) or 10 (IPv6). carry = 0: not a valid text (for example a host name), $counter = 0.
 ```
 
 ### `Net.FormatIP(_, keep base, keep temp, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-FormatIP: schreibt die Adresse im Addr-Puffer $base als Text nach $temp (mindestens 46 Byte, 0-terminiert).
-IPv6 wird nach RFC 5952 gekürzt (kleinste Schreibweise: die längste Folge von Nullgruppen wird zu "::").
-Ergebnis: carry = 1: $counter = Länge des Textes. carry = 0: unbekannte Familie.
+FormatIP: writes the address in the Addr buffer $base as text to $temp (at least 46 bytes, 0-terminated).
+IPv6 is shortened according to RFC 5952 (shortest notation: the longest run of zero groups becomes "::").
+Result: carry = 1: $counter = length of the text. carry = 0: unknown family.
 ```
 
 ### `Net.SetPort(_, keep base, keep value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-SetPort: schreibt den Port $value (0..65535) in den Addr-Puffer $base.
+SetPort: writes the port $value (0..65535) into the Addr buffer $base.
 ```
 
 ### `Net.GetPort(_, keep base, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-GetPort: liest den Port aus dem Addr-Puffer $base. Ergebnis: $counter.
+GetPort: reads the port from the Addr buffer $base. Result: $counter.
 ```
 
 ### `Net.AddrLen(_, keep base, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-AddrLen: Länge der Adresse im Puffer $base, wie der Kernel sie braucht. Ergebnis: $counter = 16 (IPv4) oder 28 (IPv6).
-carry = 0: unbekannte Familie, $counter = 0.
+AddrLen: length of the address in the buffer $base, as the kernel needs it. Result: $counter = 16 (IPv4) or 28 (IPv6).
+carry = 0: unknown family, $counter = 0.
 ```
 
 ### `Net.SetTimeout(_, keep base, keep value, focus counter, item)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-SetTimeout: stellt die Zeitgrenze des Sockets $base (fd) auf $value Millisekunden (0 = unbegrenzt).
+SetTimeout: sets the time limit of the socket $base (fd) to $value milliseconds (0 = unlimited).
 ```
 
 ### `Net.TcpConnect(_, keep base, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-TcpConnect: verbindet sich mit der Adresse im Addr-Puffer $base (Port gesetzt, IPv4 oder IPv6). Ergebnis: $counter = fd.
+TcpConnect: connects to the address in the Addr buffer $base (port set, IPv4 or IPv6). Result: $counter = fd.
 ```
 
 ### `Net.TcpListen(_, keep base, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-TcpListen: legt einen Server-Socket an: Adresse im Addr-Puffer $base (Port gesetzt; "0.0.0.0" oder "::" = alle Netzkarten).
-Der Port darf sofort wieder benutzt werden (SO_REUSEADDR). Bei IPv6 nimmt der Socket auch IPv4 an (V6ONLY aus).
-Ergebnis: $counter = fd.
+TcpListen: creates a server socket: address in the Addr buffer $base (port set; "0.0.0.0" or "::" = all network cards).
+The port may be reused immediately (SO_REUSEADDR). With IPv6 the socket also accepts IPv4 (V6ONLY off).
+Result: $counter = fd.
 ```
 
 ### `Net.Accept(_, keep base, keep temp, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Accept: wartet auf eine Verbindung am Server-Socket $base. Ergebnis: $counter = fd der neuen Verbindung (mit Zeitgrenze und NODELAY).
-$temp = Addr-Puffer (mindestens 28 Byte) für die Adresse des Gegenübers, oder 0.
+Accept: waits for a connection at the server socket $base. Result: $counter = fd of the new connection (with time limit and NODELAY).
+$temp = Addr buffer (at least 28 bytes) for the address of the peer, or 0.
 ```
 
 ### `Net.Send(_, keep base, keep temp, keep work, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Send: sendet genau $work Byte aus $temp über $base (fd), wiederholt bei Teilsendungen.
-Ergebnis: $counter = $work. Fehler: zum Beispiel 32 EPIPE (Gegenüber hat geschlossen), 11 Zeit abgelaufen.
+Send: sends exactly $work bytes from $temp over $base (fd), repeats on partial sends.
+Result: $counter = $work. Errors: for example 32 EPIPE (peer has closed), 11 timed out.
 ```
 
 ### `Net.Recv(_, keep base, keep temp, keep work, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Recv: empfängt höchstens $work Byte von $base (fd) nach $temp. Ergebnis: $counter = empfangene Bytes (0 = Gegenüber hat geschlossen).
-Bei Zeitüberschreitung: carry = 0, $counter = 11.
+Recv: receives at most $work bytes from $base (fd) to $temp. Result: $counter = bytes received (0 = peer has closed).
+On timeout: carry = 0, $counter = 11.
 ```
 
 ### `Net.RecvFull(_, keep base, keep temp, keep work, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-RecvFull: empfängt genau $work Byte (wartet auf den Rest), bricht ab, wenn das Gegenüber vorher schließt.
-Ergebnis: carry = 1: $counter = $work. carry = 0: $counter = Fehlernummer, oder 0, wenn das Gegenüber zu früh geschlossen hat (die bis dahin empfangenen Daten liegen im Puffer, wie viele, weiß der Aufrufer nicht: dafür Recv benutzen).
+RecvFull: receives exactly $work bytes (waits for the rest), aborts if the peer closes before that.
+Result: carry = 1: $counter = $work. carry = 0: $counter = error number, or 0 if the peer closed too early (the data received until then is in the buffer, the caller does not know how much: use Recv for that).
 ```
 
 ### `Net.Close(_, keep base, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Close: schließt den Socket $base (fd).
+Close: closes the socket $base (fd).
 ```
 
 ### `Net.Shutdown(_, keep base, keep value, focus counter, item)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Shutdown: beendet das Senden ($value = 1) oder Empfangen (0) oder beides (2) auf dem Socket $base; das Gegenüber sieht "Ende der Daten".
+Shutdown: ends sending ($value = 1) or receiving (0) or both (2) on the socket $base; the peer sees "end of data".
 ```
 
 ### `Net.UdpSocket(_, keep base, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-UdpSocket: legt einen UDP-Socket an. $base = Familie (2 = IPv4, 10 = IPv6). Ergebnis: $counter = fd (mit Zeitgrenze).
+UdpSocket: creates a UDP socket. $base = family (2 = IPv4, 10 = IPv6). Result: $counter = fd (with time limit).
 ```
 
 ### `Net.Bind(_, keep base, keep temp, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Bind: bindet den Socket $base (UDP oder TCP) an die Adresse im Addr-Puffer $temp (Port gesetzt).
+Bind: binds the socket $base (UDP or TCP) to the address in the Addr buffer $temp (port set).
 ```
 
 ### `Net.Connect(_, keep base, keep temp, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Connect: verbindet den Socket $base mit der Adresse $temp. Bei UDP legt das nur den Standard-Empfänger fest (danach reichen Send und Recv).
+Connect: connects the socket $base to the address $temp. With UDP this only sets the default receiver (afterwards Send and Recv are enough).
 ```
 
 ### `Net.SendTo(_, keep base, keep temp, keep work, keep value, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-SendTo: sendet $work Byte aus $temp über den UDP-Socket $base an die Adresse im Addr-Puffer $value. Ergebnis: $counter = gesendete Bytes.
+SendTo: sends $work bytes from $temp over the UDP socket $base to the address in the Addr buffer $value. Result: $counter = bytes sent.
 ```
 
 ### `Net.RecvFrom(_, keep base, keep temp, keep work, keep value, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-RecvFrom: empfängt höchstens $work Byte vom UDP-Socket $base nach $temp; die Adresse des Absenders kommt in den Addr-Puffer $value (mindestens 28 Byte, oder 0).
-Ergebnis: $counter = empfangene Bytes.
+RecvFrom: receives at most $work bytes from the UDP socket $base to $temp; the address of the sender goes into the Addr buffer $value (at least 28 bytes, or 0).
+Result: $counter = bytes received.
 ```
 
 ### `Net.Wait(_, keep base, keep value, focus counter, item)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Wait: wartet bis zu $value Millisekunden, ob am Socket $base etwas zu lesen da ist (neue Verbindung, Daten oder Ende).
-carry = 1: ja. carry = 0: nein ($counter = 0: Zeit abgelaufen).
+Wait: waits up to $value milliseconds to see whether there is something to read at the socket $base (new connection, data or end).
+carry = 1: yes. carry = 0: no ($counter = 0: time expired).
 ```
 
-## Beispiel
+## Example
 
 ```
 import <Basic.ibyt>
@@ -209,72 +209,72 @@ import <Net.ibyt>
 
 byte Addr[32]
 byte Buf[64]
-int64 Sock{ Server, Client, Peer }
 
 Start{
-    // 127.0.0.1:5599 als Adresse
+    // 127.0.0.1:5599 as the address
     $pBase@Text: "127.0.0.1"
     $pTemp@Address: Addr
     prepare $base@Text, $temp@Address
     call Net.ParseIP(_, keep base, keep temp, focus counter, item, admin)
-    goto_flag not_carry Fehler
+    goto_flag not_carry Failed
     $pBase@Address: Addr
     $value@Port: 5599
     prepare $base@Address, $value@Port
     call Net.SetPort(_, keep base, keep value)
 
-    // Server: horcht; Client: verbindet sich (der Kernel nimmt die Verbindung in die Warteschlange)
+    // server: listens; client: connects (the kernel puts the connection in the queue)
     $pBase@Address: Addr
     prepare $base@Address
     call Net.TcpListen(_, keep base, focus counter, item, admin)
-    goto_flag not_carry Fehler
-    Sock.Server: $counter@Fd
+    goto_flag not_carry Failed
+    $slot: $counter@Fd                               // server socket: slot, client: unit, accepted: peta (the Net methods do not list them)
     $pBase@Address: Addr
     prepare $base@Address
     call Net.TcpConnect(_, keep base, focus counter, item, admin)
-    goto_flag not_carry Fehler
-    Sock.Client: $counter@Fd
+    goto_flag not_carry Failed
+    $unit: $counter@Fd
 
-    $base@Server: Sock.Server
+    $base@Server: $slot
     $temp@Address: 0
     prepare $base@Server, $temp@Address
     call Net.Accept(_, keep base, keep temp, focus counter)
-    goto_flag not_carry Fehler
-    Sock.Peer: $counter@Fd
+    goto_flag not_carry Failed
+    $peta: $counter@Fd
 
-    // Client sendet 5 Byte, Server empfängt und gibt sie aus
-    $base@Fd: Sock.Client
-    $pTemp@Data: "Hallo"
+    // the client sends 5 bytes, the server receives them and prints them
+    $base@Fd: $unit
+    $pTemp@Data: "Hello"
     $work@Count: 5
     prepare $base@Fd, $temp@Data, $work@Count
     call Net.Send(_, keep base, keep temp, keep work, focus counter)
-    goto_flag not_carry Fehler
+    goto_flag not_carry Failed
 
-    $base@Fd: Sock.Peer
+    $base@Fd: $peta
     $pTemp@Buffer: Buf
     $work@Count: 5
     prepare $base@Fd, $temp@Buffer, $work@Count
     call Net.RecvFull(_, keep base, keep temp, keep work, focus counter)
-    goto_flag not_carry Fehler
+    goto_flag not_carry Failed
 
     $pBase@Text: Buf
     prepare $base@Text
-    call Basic.Print(keep base, item, admin)         // Hallo
+    call Basic.Print(keep base, item, admin)         // Hello
 
-    $base@Fd: Sock.Peer
+    $base@Fd: $peta
     prepare $base@Fd
     call Net.Close(_, keep base, focus counter)
-    $base@Fd: Sock.Client
+    $base@Fd: $unit
     prepare $base@Fd
     call Net.Close(_, keep base, focus counter)
-    $base@Fd: Sock.Server
+    $base@Fd: $slot
     prepare $base@Fd
     call Net.Close(_, keep base, focus counter)
-    exit
+    goto Stop↓
 
-    ->Fehler->
-        $pBase@Text: "Netzwerkfehler\n"
+    ->Failed
+        $pBase@Text: "network error\n"
         prepare $base@Text
         call Basic.Print(keep base, item, admin)
+    ->Stop
 }
 ```

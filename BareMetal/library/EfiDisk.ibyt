@@ -1,0 +1,196 @@
+// EfiDisk - drives through the block I/O of the UEFI firmware (only with ibyt_efi, only BEFORE Efi.Boot).
+//
+// Purpose:    Disk reads and writes sectors with the BIOS (INT 13h). A UEFI computer has no BIOS, but the firmware knows all its
+//             drives (hard disks, SSDs, USB sticks) and offers them as "block I/O". EfiDisk lists them and puts them into Disk as
+//             drives 0xC0 to 0xCF. Then Disk, Fat, FatWrite, ExFat and Ntfs work with them as they do with BIOS drives.
+// Usage:      import <Efi.ibyt> <Disk.ibyt> <EfiDisk.ibyt> (and Fat.ibyt ...)
+//             call EfiDisk.Init(base, work, temp, value, unit, counter, item, admin)   → $counter = number of drives (0: none); drive 0xC0 is the first
+//             prepare $base: 0xC0 call Disk.Info(keep base, focus value, focus counter, admin)    → $counter = sectors
+//             prepare $base: 0xC0 call Disk.SetDrive(keep base)   then Disk.Read / Disk.Write as always
+//             prepare $base: 0xC0 call Fat.Scan(keep base, keep work, keep temp, focus counter)   ... as with any drive
+// Notes:      Only whole drives (no partitions: Fat finds the partitions itself) with a medium in them and 512 bytes per sector are listed.
+//             After Efi.Boot the firmware is gone and so are these drives (error 0xAA); the program then needs its own drivers (Usb for
+//             USB sticks). So a program that wants files from the stick reads them before Efi.Boot.
+//             A drive's number depends on the order the firmware lists them. To find the stick that the program was started from, look for
+//             the drive whose FAT partition holds EFI/BOOT/BOOTX64.EFI.
+
+needs ibyt_bare
+
+private int64 EfiDiskVar{ Count: 0 }
+private int64 EfiDiskTab[16]
+
+// Init: lists the drives, enters them into Disk (0xC0...). Call it once, before Efi.Boot.
+public asm methode Init(base, work, temp, value, unit, counter, item, admin){
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov  rbp, rsp
+    and  rsp, -16
+    sub  rsp, 0x50
+    lea  rax, [rel .EfiDisk_Init_read]
+    mov  [Disk_diskPri64 + 0], rax
+    lea  rax, [rel .EfiDisk_Init_write]
+    mov  [Disk_diskPri64 + 8], rax
+    lea  rax, [rel .EfiDisk_Init_info]
+    mov  [Disk_diskPri64 + 16], rax
+    mov  qword [EfiDisk_EfiDiskVar + 0], 0
+    ; LocateHandleBuffer(ByProtocol, guid, 0, &count, &buffer)
+    mov  rax, [0x3FFF008]
+    mov  rax, [rax + 0x60]
+    mov  ecx, 2
+    lea  rdx, [rel .EfiDisk_Init_guid]
+    xor  r8d, r8d
+    lea  r9, [rsp + 0x30]
+    lea  r10, [rsp + 0x38]
+    mov  [rsp + 0x20], r10
+    call [rax + 0x138]
+    test rax, rax
+    jnz  .EfiDisk_Init_done
+    mov  r13, [rsp + 0x30]              ; number of handles
+    mov  r14, [rsp + 0x38]              ; handles
+    xor  r15d, r15d
+.EfiDisk_Init_next:
+    cmp  r15, r13
+    jae  .EfiDisk_Init_done
+    mov  rax, [0x3FFF008]
+    mov  rax, [rax + 0x60]
+    mov  rcx, [r14 + r15*8]
+    lea  rdx, [rel .EfiDisk_Init_guid]
+    lea  r8, [rsp + 0x40]
+    call [rax + 0x98]                   ; HandleProtocol
+    inc  r15
+    test rax, rax
+    jnz  .EfiDisk_Init_next
+    mov  rsi, [rsp + 0x40]              ; block I/O protocol
+    mov  rdi, [rsi + 8]                 ; media
+    cmp  byte [rdi + 5], 0              ; media present
+    je   .EfiDisk_Init_next
+    cmp  byte [rdi + 6], 0              ; logical partition: no, we want whole drives
+    jne  .EfiDisk_Init_next
+    cmp  dword [rdi + 12], 512          ; block size
+    jne  .EfiDisk_Init_next
+    mov  rax, [EfiDisk_EfiDiskVar + 0]
+    cmp  rax, 16
+    jae  .EfiDisk_Init_done
+    lea  rcx, [EfiDisk_EfiDiskTab]
+    mov  [rcx + rax*8], rsi
+    inc  qword [EfiDisk_EfiDiskVar + 0]
+    jmp  .EfiDisk_Init_next
+.EfiDisk_Init_done:
+    mov  rsp, rbp
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  rbp
+    pop  rbx
+    mov  r12, [EfiDisk_EfiDiskVar + 0]
+    test r12, r12
+    jz   .EfiDisk_Init_none
+    stc
+    ret
+.EfiDisk_Init_none:
+    clc
+    ret
+
+; the entry points that Disk calls (eax = drive number 0xC0...; r14 = sector, r15 = target / source, rbx = count; Disk keeps r14, r15, rbx)
+.EfiDisk_Init_read:
+    mov  r11d, 24                       ; ReadBlocks
+    jmp  .EfiDisk_Init_rw
+.EfiDisk_Init_write:
+    mov  r11d, 32                       ; WriteBlocks
+.EfiDisk_Init_rw:
+    push rbp
+    push r13
+    push r14
+    push r15
+    push rbx
+    mov  rbp, rsp
+    mov  r13, r11                       ; offset in the protocol: ReadBlocks or WriteBlocks
+    and  rsp, -16
+    sub  rsp, 0x30
+    cmp  qword [0x3FFF010], 0           ; boot services gone?
+    jne  .EfiDisk_Init_rwfail
+    sub  eax, 0xC0
+    cmp  rax, [EfiDisk_EfiDiskVar + 0]
+    jae  .EfiDisk_Init_rwfail
+    lea  rcx, [EfiDisk_EfiDiskTab]
+    mov  rsi, [rcx + rax*8]             ; protocol
+    mov  rdx, [rsi + 8]                 ; media
+    mov  edi, [rdx]                     ; media id
+    mov  rax, [rdx + 24]                ; last block
+    inc  rax
+    mov  r10, r14
+    add  r10, rbx
+    cmp  r10, rax                       ; behind the end of the drive
+    ja   .EfiDisk_Init_rwend
+.EfiDisk_Init_rwloop:
+    test rbx, rbx
+    jz   .EfiDisk_Init_rwok
+    mov  r12, rbx
+    cmp  r12, 128
+    jbe  .EfiDisk_Init_rwchunk
+    mov  r12d, 128
+.EfiDisk_Init_rwchunk:
+    mov  rcx, rsi
+    mov  edx, edi
+    mov  r8, r14
+    mov  r9, r12
+    shl  r9, 9
+    mov  [rsp + 0x20], r15
+    call [rsi + r13]
+    test rax, rax
+    jnz  .EfiDisk_Init_rwfail
+    add  r14, r12
+    mov  rax, r12
+    shl  rax, 9
+    add  r15, rax
+    sub  rbx, r12
+    jmp  .EfiDisk_Init_rwloop
+.EfiDisk_Init_rwok:
+    xor  r12d, r12d
+    stc
+    jmp  .EfiDisk_Init_rwout
+.EfiDisk_Init_rwend:
+    mov  r12d, 0x04                     ; sector not found
+    clc
+    jmp  .EfiDisk_Init_rwout
+.EfiDisk_Init_rwfail:
+    mov  r12d, 0xAA
+    clc
+.EfiDisk_Init_rwout:
+    mov  rsp, rbp
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  rbp
+    ret
+
+.EfiDisk_Init_info:
+    cmp  qword [0x3FFF010], 0
+    jne  .EfiDisk_Init_infofail
+    sub  eax, 0xC0
+    cmp  rax, [EfiDisk_EfiDiskVar + 0]
+    jae  .EfiDisk_Init_infofail
+    lea  rcx, [EfiDisk_EfiDiskTab]
+    mov  rsi, [rcx + rax*8]
+    mov  rsi, [rsi + 8]
+    mov  r12, [rsi + 24]
+    inc  r12
+    mov  r8d, 512
+    stc
+    ret
+.EfiDisk_Init_infofail:
+    xor  r12d, r12d
+    xor  r8d, r8d
+    clc
+    ret
+
+align 8
+.EfiDisk_Init_guid:
+    db 0x21, 0x5B, 0x4E, 0x96, 0x59, 0x64, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B
+}

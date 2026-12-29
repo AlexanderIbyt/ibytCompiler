@@ -1,0 +1,100 @@
+// Perf — full speed for BareMetal programs (ibyt_img, ibyt_app, ibyt_efi): the CPU runs at its highest clock, not at the base clock the firmware left it at.
+//
+// Purpose:    Linux raises the clock when there is work; without an operating system nobody does it, and the firmware usually leaves the
+//             CPU at its normal clock. A program that wants speed (benchmarks, games, compilers) imports this module: import <Perf.ibyt>.
+//             The compiler then calls Perf.FullSpeed at the start of Main, and on the second core too when the program has `core`.
+//             The program never calls it by hand (it can, e.g. to restore after a pause).
+// Method:     Intel with HWP (Skylake and newer):  HWP on (MSR 0x770), minimum = maximum = highest performance, energy bias 0 (MSR 0x774).
+//             Intel with turbo (Nehalem and newer): requested ratio = highest turbo ratio (MSR 0x199 from 0x1AD, else 0xCE).
+//             AMD with hardware P-states:          P-state 0 (MSR 0xC0010062).
+//             Every MSR is only used after its CPUID bit says it exists (no interrupt table here: a missing MSR would stop the machine).
+//             The clock is a request: the CPU can still lower it (heat, power limits, firmware settings that lock the clock).
+// Result:     nothing is returned, all registers and flags are kept.
+// Notes:      The setting is per logical core: the second core gets it from the compiler's call as well.
+//             In a virtual machine (no HWP, no EIST in CPUID) nothing happens.
+//             Not yet tested on real hardware.
+
+needs ibyt_bare
+
+public asm methode FullSpeed(_){
+    pushfq
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    xor  eax, eax
+    cpuid
+    cmp  ebx, 0x756E6547                ; "Genu"
+    je   .Perf_FullSpeed_intel
+    cmp  ebx, 0x68747541                ; "Auth"
+    jne  .Perf_FullSpeed_done
+    ; AMD: hardware P-states?
+    mov  eax, 0x80000000
+    cpuid
+    cmp  eax, 0x80000007
+    jb   .Perf_FullSpeed_done
+    mov  eax, 0x80000007
+    cpuid
+    bt   edx, 7
+    jnc  .Perf_FullSpeed_done
+    mov  ecx, 0xC0010062                ; P-state control: state 0 is the fastest
+    xor  eax, eax
+    xor  edx, edx
+    db   0x0F, 0x30                     ; wrmsr
+    jmp  .Perf_FullSpeed_done
+.Perf_FullSpeed_intel:
+    mov  eax, 6
+    cpuid
+    mov  esi, eax                       ; thermal and power leaf
+    bt   esi, 7                         ; HWP
+    jnc  .Perf_FullSpeed_nohwp
+    mov  ecx, 0x771                     ; HWP capabilities: bits 7..0 = highest performance
+    db   0x0F, 0x32                     ; rdmsr
+    movzx edi, al
+    mov  ecx, 0x770                     ; HWP on (stays on until reset)
+    mov  eax, 1
+    xor  edx, edx
+    db   0x0F, 0x30
+    mov  eax, edi                       ; minimum = highest
+    mov  edx, edi
+    shl  edx, 8
+    or   eax, edx                       ; maximum = highest, desired 0 (the CPU decides), energy bias 0 = performance
+    xor  edx, edx
+    mov  ecx, 0x774                     ; HWP request
+    db   0x0F, 0x30
+    jmp  .Perf_FullSpeed_done
+.Perf_FullSpeed_nohwp:
+    bt   esi, 1                         ; turbo (Nehalem and newer have the two MSRs below)
+    jnc  .Perf_FullSpeed_done
+    mov  eax, 1
+    cpuid
+    bt   ecx, 7                         ; Enhanced SpeedStep
+    jnc  .Perf_FullSpeed_done
+    mov  ecx, 0x1AD                     ; turbo ratio limit: bits 7..0 = highest ratio for one core
+    db   0x0F, 0x32
+    movzx edi, al
+    test edi, edi
+    jnz  .Perf_FullSpeed_set
+    mov  ecx, 0xCE                      ; platform info: bits 15..8 = highest normal ratio
+    db   0x0F, 0x32
+    movzx edi, ah
+    test edi, edi
+    jz   .Perf_FullSpeed_done
+.Perf_FullSpeed_set:
+    mov  eax, edi
+    shl  eax, 8
+    xor  edx, edx
+    mov  ecx, 0x199                     ; performance request
+    db   0x0F, 0x30
+.Perf_FullSpeed_done:
+    pop  rdi
+    pop  rsi
+    pop  rdx
+    pop  rcx
+    pop  rbx
+    pop  rax
+    popfq
+    ret
+}

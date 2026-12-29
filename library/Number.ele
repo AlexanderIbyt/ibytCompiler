@@ -1,0 +1,17 @@
+// Number.ele — calculations with the flowing number. The argument behind the element name is the second operand.
+//   element 7 | Number.Add 5 | Number.Mul 3 | Console.PrintInt
+needs <Number.ibyt>
+needs <Math.ibyt>
+
+element Add: number, number > number | Number.Add(keep base{CT}, keep temp, focus counter{OT})
+element Sub: number, number > number | Number.Sub(keep base{CT}, keep temp, focus counter{OT})
+element Mul: number, number > number | Number.Mul(keep base{CT}, keep temp, focus counter{OT})
+element Min: number, number > number | Number.Min(keep base{CT}, keep temp, focus counter{OT})
+element Max: number, number > number | Number.Max(keep base{CT}, keep temp, focus counter{OT})
+// a result in _ goes straight into the chain: ${OUT}: _ stands behind the call
+element Pow: number, number > number | =$work: ${IN} prepare $work, $value: {1} call Math.Pow(_, work, value) ${OUT}: _
+element Gcd: number, number > number | =$work: ${IN} prepare $work, $value: {1} call Math.Gcd(_, work, value) ${OUT}: _
+element Abs: number > number | =$work: ${IN} prepare $work call Math.Abs(_, work) ${OUT}: _
+element Sqrt: number > number | =$work: ${IN} prepare $work call Math.SqrtInt(_, work, item) ${OUT}: _
+element Sign: number > number | =$work: ${IN} prepare $work call Math.Sign(_, work) ${OUT}: _
+element ToText: number, name > text | =prepare ${IN}, $pTemp: {1} call Number.ToText(_, focus base, keep temp, value, item, admin)

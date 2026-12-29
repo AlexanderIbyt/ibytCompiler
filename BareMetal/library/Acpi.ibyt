@@ -1,0 +1,193 @@
+// Acpi — find and read the ACPI tables of the BIOS: number of processor cores (only with ibyt_bare and ibyt_app).
+//
+// Purpose:    The BIOS puts description tables into memory (ACPI). The MADT ("APIC") lists all processor cores.
+//             CPUID only knows the core it is running on; the MADT knows all of them.
+// Method:     Find looks for the root pointer (RSDP, text "RSD PTR ") first in the cell 0x4CB8 (a loader like Efi.Boot puts the pointer of the UEFI
+//             configuration table there), then in the BIOS data area (EBDA) and in 0xE0000-0xFFFFF.
+//             Table walks through the XSDT (from ACPI 2.0) or the RSDT and returns the table with the wanted signature.
+//             CpuCount reads the MADT and counts the enabled cores (Local APIC and x2APIC).
+//             The tables are often in the upper RAM, for example at 3.9 GiB. ibytBMS maps only the first GiB, so call
+//             Paging.MapAll first. Acpi checks every pointer against the upper limit at 0x4C18 (default 1 GiB,
+//             Paging.MapAll raises it) and reads nothing that is not mapped. Then 0 is returned.
+// Usage:      call Acpi.CpuCount(keep base, focus counter, item, admin)                      → $counter = number of cores (0: not found or not reachable)
+//             call Acpi.Find(focus counter, item)                          → $counter = address of the RSDP (0: not found)
+//             prepare $base: 0x43495041   call Acpi.Table(keep base, keep value, keep unit, focus counter, item, admin)
+//                                         → $counter = address of the table (0: not there); signature as a number, here "APIC" (MADT)
+// Notes:      Read only. It only checks that the table lies in mapped memory and that its sum is 0 (for the
+//             MADT). Not tested on real hardware yet.
+
+// Find: looks for the RSDP → $counter (r12) = address, 0 if none was found. Changes: rax, rcx, rdx, rsi, r11, r12.
+needs ibyt_bare
+
+public asm methode Find(focus counter, item){
+    mov  r12, [0x4CB8]                  ; root pointer from the loader (Efi.Boot): used if the signature is there
+    cmp  r12, 0x1000
+    jb   .Acpi_Find_scan0
+    cmp  r12, [0x4C18]
+    jae  .Acpi_Find_scan0
+    mov  rax, 0x2052545020445352
+    cmp  rax, [r12]
+    je   .Acpi_Find_end0
+.Acpi_Find_scan0:
+    mov  rsi, 0x2052545020445352        ; "RSD PTR "
+    xor  edx, edx                       ; Phase 0: EBDA, phase 1: 0xE0000 to 0xFFFFF
+    movzx r11d, word [0x40E]
+    shl  r11d, 4
+    mov  ecx, 64                        ; 1 KiB in steps of 16 bytes
+    cmp  r11d, 0x400
+    jb   .Acpi_Find_bios
+    cmp  r11d, 0xA0000
+    jb   .Acpi_Find_scan
+.Acpi_Find_bios:
+    mov  edx, 1
+    mov  r11d, 0xE0000
+    mov  ecx, 0x2000
+.Acpi_Find_scan:
+    cmp  [r11], rsi
+    jne  .Acpi_Find_next
+    xor  eax, eax
+    mov  r12d, 20
+.Acpi_Find_sum:
+    add  al, [r11 + r12 - 1]
+    dec  r12d
+    jnz  .Acpi_Find_sum
+    test al, al
+    jz   .Acpi_Find_found
+.Acpi_Find_next:
+    add  r11d, 16
+    dec  ecx
+    jnz  .Acpi_Find_scan
+    test edx, edx
+    jnz  .Acpi_Find_none
+    mov  edx, 1
+    mov  r11d, 0xE0000
+    mov  ecx, 0x2000
+    jmp  .Acpi_Find_scan
+.Acpi_Find_found:
+    mov  r12d, r11d
+    ret
+.Acpi_Find_none:
+    xor  r12d, r12d
+.Acpi_Find_end0:
+    ret
+}
+
+// Table: $base = signature (4 characters as a number) → $counter (r12) = address of the table, 0 if it does not exist or is not
+// mapped. $base is kept. Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
+prepare $base@Kennung
+public asm methode Table(keep base, keep value, keep unit, focus counter, item, admin){
+    push r8
+    push r9
+    mov  r9d, r14d
+    call Acpi_Find
+    test r12, r12
+    jz   .Acpi_Table_none
+    mov  rsi, r12
+    cmp  byte [rsi + 15], 2             ; Revision: from 2 on there is the XSDT
+    jb   .Acpi_Table_rsdt
+    mov  rdx, [rsi + 24]
+    test rdx, rdx
+    jz   .Acpi_Table_rsdt
+    mov  r8d, 8
+    jmp  .Acpi_Table_have
+.Acpi_Table_rsdt:
+    mov  edx, [rsi + 16]
+    mov  r8d, 4
+.Acpi_Table_have:
+    mov  rax, [0x4C18]                  ; upper limit of the mapped memory
+    lea  rcx, [rdx + 36]
+    cmp  rcx, rax
+    ja   .Acpi_Table_none
+    mov  ecx, [rdx + 4]                 ; length of the root table
+    cmp  ecx, 36
+    jb   .Acpi_Table_none
+    cmp  ecx, 0x100000
+    ja   .Acpi_Table_none
+    lea  rsi, [rdx + rcx]
+    cmp  rsi, rax
+    ja   .Acpi_Table_none
+    lea  rdi, [rdx + 36]
+.Acpi_Table_loop:
+    lea  rax, [rdi + r8]
+    cmp  rax, rsi
+    ja   .Acpi_Table_none
+    cmp  r8d, 4
+    je   .Acpi_Table_e4
+    mov  rax, [rdi]
+    jmp  .Acpi_Table_e
+.Acpi_Table_e4:
+    mov  eax, [rdi]
+.Acpi_Table_e:
+    add  rdi, r8
+    test rax, rax
+    jz   .Acpi_Table_loop
+    mov  rcx, [0x4C18]
+    lea  rdx, [rax + 36]
+    cmp  rdx, rcx
+    ja   .Acpi_Table_loop               ; table not reachable
+    cmp  [rax], r9d
+    jne  .Acpi_Table_loop
+    mov  edx, [rax + 4]
+    add  rdx, rax
+    cmp  rdx, rcx
+    ja   .Acpi_Table_loop
+    mov  r12, rax
+    pop  r9
+    pop  r8
+    ret
+.Acpi_Table_none:
+    xor  r12d, r12d
+    pop  r9
+    pop  r8
+    ret
+}
+
+// CpuCount: number of enabled processor cores according to the MADT → $counter (r12). 0 if there is no MADT, it is not reachable
+// or its sum is wrong. Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
+public asm methode CpuCount(keep base, focus counter, item, admin){
+    push r14
+    mov  r14d, 0x43495041               ; "APIC"
+    call Acpi_Table
+    pop  r14
+    mov  rsi, r12
+    xor  r12d, r12d
+    test rsi, rsi
+    jz   .Acpi_CpuCount_end
+    mov  ecx, [rsi + 4]
+    xor  eax, eax
+    xor  edx, edx
+.Acpi_CpuCount_sum:
+    add  al, [rsi + rdx]
+    inc  edx
+    cmp  edx, ecx
+    jb   .Acpi_CpuCount_sum
+    test al, al
+    jnz  .Acpi_CpuCount_end
+    lea  rdi, [rsi + 44]                ; first entry
+    add  rcx, rsi                       ; end of the table
+.Acpi_CpuCount_ent:
+    lea  rax, [rdi + 2]
+    cmp  rax, rcx
+    ja   .Acpi_CpuCount_end
+    movzx eax, byte [rdi]               ; type
+    movzx edx, byte [rdi + 1]           ; length
+    test edx, edx
+    jz   .Acpi_CpuCount_end
+    test eax, eax
+    jnz  .Acpi_CpuCount_t9
+    test byte [rdi + 4], 1              ; Local APIC: flags bit 0 = enabled
+    jz   .Acpi_CpuCount_nx
+    inc  r12d
+    jmp  .Acpi_CpuCount_nx
+.Acpi_CpuCount_t9:
+    cmp  eax, 9                         ; x2APIC
+    jne  .Acpi_CpuCount_nx
+    test byte [rdi + 8], 1
+    jz   .Acpi_CpuCount_nx
+    inc  r12d
+.Acpi_CpuCount_nx:
+    add  rdi, rdx
+    jmp  .Acpi_CpuCount_ent
+.Acpi_CpuCount_end:
+    ret
+}

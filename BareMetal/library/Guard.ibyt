@@ -1,0 +1,449 @@
+// Guard - memory protection for BareMetal: the code cannot be changed, everything else cannot be run.
+//
+// Purpose:    A second wall behind the length checks. If an error in a program or driver lets foreign data reach memory,
+//             that data cannot be executed, and the code itself cannot be overwritten.
+// Method:     On changes the page tables: the pages of the code become read-only, all other memory gets the "no execute" bit.
+//             CR0.WP makes read-only count for the program itself. An access against this stops the computer with a message.
+//             The page 0x5000 is switched off: it lies below the stack (0x7C00 downwards, about 7 KB remain). A stack that
+//             grows too deep stops there instead of overwriting the cells and driver pointers further down.
+//             A loaded app has its stack at 0x90000: App and Free switch off the page 0x80000 (60 KB remain), so it cannot
+//             grow down into the system.
+// Usage:      import <BasicBare.ibyt>  import <Guard.ibyt>
+//             ibyt_img: call Guard.On(...)     ibyt_app: nothing to do, ibytBMS protects the program; On reports whether it did.
+//             A system that loads programs (ibytBMS): On, OpenBios, then App or Free before it jumps into a program.
+//             See Guard.md.
+// Limits:     BIOS start only (not UEFI). Programs run with full rights and can switch the protection off again: this stops
+//             foreign data from being run, not a program that is hostile itself. A second processor core is not write-protected.
+
+needs ibyt_bare
+
+private byte guardPt[8192]              // page table for the first 2 MiB (4096 bytes, aligned inside this room)
+private byte guardIdt[256]              // exception table (vectors 0 to 15)
+private byte guardPtr[16]               // limit and address for lidt and sgdt
+private byte guardApp[16384]            // 3 page tables for the code of a loaded app (up to 6 MiB)
+private byte guardState[8]              // 1: On was successful in this program
+private byte guardGdt[80]               // copy of the segment table with one more entry for the TSS
+private byte guardTss[128]              // task state segment: only for its pointer to a spare stack
+private byte guardSpare[512]            // stack for exceptions (the normal one may be full)
+
+// On: switches the protection on (inside ibytBMS: reports it). Carry = 1: active. Carry = 0: $counter = 1 the processor has no
+// "no execute" bit, 2 no page boundary between code and data, 3 the program is not an image below 2 MiB, 4 started inside a
+// system that did not protect it (nothing is changed).
+public asm methode On(base, work, temp, value, focus counter, item, admin){
+; 4 KB of padding behind the code: a page boundary then always lies between the code (.text) and the data.
+; (Aligning the data section would be simpler, but the own assembler ignores it.)
+section .rodata
+    times 4096 db 0
+section .text
+    mov  r12d, 4                            ; 4: inside ibytBMS, protecting is the job of the system
+    mov  eax, _start
+    cmp  eax, 0x200000
+    jbe  .Guard_On_image
+    ; inside ibytBMS: it has protected this app if "no execute" and write protection are both on
+    mov  ecx, 0xC0000080
+    db   0x0F, 0x32
+    test eax, 0x800
+    jz   .Guard_On_no
+    mov  rax, cr0
+    bt   eax, 16
+    jnc  .Guard_On_no
+    mov  rdx, 0x000FFFFFFFFFF000
+    mov  rax, cr3
+    and  rax, rdx
+    mov  rax, [rax]
+    and  rax, rdx
+    mov  rax, [rax]
+    and  rax, rdx                           ; directory of the first GiB
+    mov  rax, [rax + 4 * 8]                 ; the 2 MiB at 0x800000, where the app lies
+    and  eax, 0x281
+    cmp  eax, 0x201                         ; a table of Guard: the switch in ibytBMS is on
+    jne  .Guard_On_no
+    xor  r12d, r12d
+    stc
+    ret
+.Guard_On_image:
+    mov  r12d, 3
+    cmp  eax, 0x8000
+    jb   .Guard_On_no
+    cmp  byte [Guard_guardState], 1         ; already on: nothing to do
+    je   .Guard_On_again
+    mov  eax, section..data.start
+    cmp  eax, 0x200000
+    ja   .Guard_On_no
+    mov  r12d, 2
+    and  eax, -4096                         ; the last page boundary before the data ...
+    mov  edx, section..rodata.start
+    cmp  eax, edx                           ; ... must lie behind the whole code
+    jb   .Guard_On_no
+    mov  r12d, 1
+    mov  eax, 0x80000000
+    cpuid
+    cmp  eax, 0x80000001
+    jb   .Guard_On_no
+    mov  eax, 0x80000001
+    cpuid
+    bt   edx, 20
+    jnc  .Guard_On_no
+    cli
+    ; the processor writes an "accessed" bit into a segment descriptor at first use: set it now, the table gets read-only
+    mov  eax, Guard_guardPtr
+    db   0x0F, 0x01, 0x00                   ; sgdt [rax] (as bytes: the own assembler of ibyt_app has no name for it)
+    mov  rsi, [Guard_guardPtr + 2]
+    movzx ecx, word [Guard_guardPtr]
+    mov  edx, 8
+.Guard_On_gdt:
+    cmp  edx, ecx
+    jae  .Guard_On_gdtdone
+    or   byte [rsi + rdx + 5], 1
+    add  edx, 8
+    jmp  .Guard_On_gdt
+.Guard_On_gdtdone:
+    ; exception table: double fault (8), general protection (13), page fault (14)
+    mov  eax, .Guard_On_f8
+    mov  edi, Guard_guardIdt + 8 * 16
+    call .Guard_On_gate
+    mov  eax, .Guard_On_f13
+    mov  edi, Guard_guardIdt + 13 * 16
+    call .Guard_On_gate
+    mov  eax, .Guard_On_f14
+    mov  edi, Guard_guardIdt + 14 * 16
+    call .Guard_On_gate
+    mov  word [Guard_guardPtr], 255
+    mov  qword [Guard_guardPtr + 2], Guard_guardIdt
+    lidt [Guard_guardPtr]
+    ; a spare stack for these three exceptions: with a full stack the processor could not store where it was
+    mov  eax, Guard_guardPtr
+    db   0x0F, 0x01, 0x00                   ; sgdt [rax]
+    cmp  word [Guard_guardPtr], 47          ; the table of the start code (6 entries)
+    jne  .Guard_On_notss
+    mov  rsi, [Guard_guardPtr + 2]
+    mov  edi, Guard_guardGdt
+    mov  ecx, 48
+    cld
+    rep  movsb
+    mov  eax, Guard_guardTss
+    mov  rdx, rax
+    and  rdx, 0x00FFFFFF
+    shl  rdx, 16                            ; base, bits 0 to 23
+    shr  rax, 24
+    shl  rax, 56                            ; base, bits 24 to 31
+    or   rax, rdx
+    mov  rdx, 0x0000890000000067            ; present, 64 bit TSS, 104 bytes
+    or   rax, rdx
+    mov  [Guard_guardGdt + 48], rax
+    mov  qword [Guard_guardGdt + 56], 0
+    mov  eax, Guard_guardSpare + 512
+    and  rax, -16
+    mov  [Guard_guardTss + 36], rax         ; spare stack 1
+    mov  byte [Guard_guardTss + 102], 104   ; no port map
+    mov  word [Guard_guardPtr], 63
+    mov  qword [Guard_guardPtr + 2], Guard_guardGdt
+    mov  eax, Guard_guardPtr
+    db   0x0F, 0x01, 0x10                   ; lgdt [rax]
+    mov  eax, 0x30
+    db   0x0F, 0x00, 0xD8                   ; ltr ax
+    mov  byte [Guard_guardIdt + 8 * 16 + 4], 1
+    mov  byte [Guard_guardIdt + 13 * 16 + 4], 1
+    mov  byte [Guard_guardIdt + 14 * 16 + 4], 1
+.Guard_On_notss:
+    mov  ecx, 0xC0000080                    ; EFER: allow the "no execute" bit
+    db   0x0F, 0x32                         ; rdmsr
+    or   eax, 0x800
+    db   0x0F, 0x30                         ; wrmsr
+    ; page table of the first 2 MiB: code read-only, everything else writable but not executable
+    mov  r15d, Guard_guardPt + 4095
+    and  r15d, -4096
+    mov  edx, section..data.start
+    and  edx, -4096                         ; end of the protected code
+    xor  ecx, ecx
+.Guard_On_pt:
+    mov  eax, ecx
+    shl  eax, 12
+    cmp  eax, 0x5000                        ; below the stack: not present
+    jne  .Guard_On_present
+    xor  eax, eax
+    jmp  .Guard_On_store
+.Guard_On_present:
+    cmp  eax, 0x8000
+    jb   .Guard_On_data
+    cmp  eax, edx
+    jae  .Guard_On_data
+    or   eax, 1                             ; present, read-only
+    jmp  .Guard_On_store
+.Guard_On_data:
+    or   eax, 3                             ; present, writable
+    bts  rax, 63                            ; no execute
+.Guard_On_store:
+    mov  [r15 + rcx * 8], rax
+    inc  ecx
+    cmp  ecx, 512
+    jb   .Guard_On_pt
+    ; all other pages: no execute
+    mov  rsi, 0x000FFFFFFFFFF000
+    mov  rax, cr3
+    and  rax, rsi
+    mov  rbx, [rax]
+    and  rbx, rsi                           ; rbx = PDPT
+    xor  ecx, ecx
+.Guard_On_gib:
+    mov  rdi, [rbx + rcx * 8]
+    test edi, 1
+    jz   .Guard_On_nextgib
+    test edi, 0x80                          ; a 1 GiB page
+    jz   .Guard_On_dir
+    test ecx, ecx
+    jz   .Guard_On_no3
+    bts  qword [rbx + rcx * 8], 63
+    jmp  .Guard_On_nextgib
+.Guard_On_dir:
+    and  rdi, rsi
+    xor  edx, edx
+.Guard_On_pd:
+    test byte [rdi + rdx * 8], 1
+    jz   .Guard_On_nextpd
+    bts  qword [rdi + rdx * 8], 63
+.Guard_On_nextpd:
+    inc  edx
+    cmp  edx, 512
+    jb   .Guard_On_pd
+.Guard_On_nextgib:
+    inc  ecx
+    cmp  ecx, 512
+    jb   .Guard_On_gib
+    mov  rdi, [rbx]
+    and  rdi, rsi                           ; PD of the first GiB
+    lea  rax, [r15 + 0x203]                 ; bit 9 (free for programs) marks the table of Guard: Paging and Smp look for it
+    mov  [rdi], rax                         ; first 2 MiB through the new page table
+    mov  byte [Guard_guardState], 1
+    mov  rax, cr0
+    or   eax, 0x10000                       ; WP: read-only counts for the program too
+    mov  cr0, rax
+    mov  rax, cr3
+    mov  cr3, rax
+.Guard_On_again:
+    xor  r12d, r12d
+    stc
+    ret
+.Guard_On_no3:
+    mov  r12d, 3
+.Guard_On_no:
+    clc
+    ret
+; eax = handler, edi = gate
+.Guard_On_gate:
+    mov  [rdi], ax
+    mov  word [rdi + 2], 0x18
+    mov  word [rdi + 4], 0x8E00
+    shr  eax, 16
+    mov  [rdi + 6], ax
+    mov  qword [rdi + 8], 0
+    ret
+; ---- exception handlers: [rsp] = error code, [rsp + 8] = address of the instruction ----
+.Guard_On_f8:
+    mov  r15d, 8
+    jmp  .Guard_On_stop
+.Guard_On_f13:
+    mov  r15d, 13
+    jmp  .Guard_On_stop
+.Guard_On_f14:
+    mov  r15d, 14
+.Guard_On_stop:
+    cli
+    cld
+    mov  rbx, [rsp]                         ; error code
+    mov  r13, [rsp + 8]                     ; instruction
+    mov  rsp, 0x7C00                        ; fresh stack: we never return
+    mov  r14, .Guard_On_sexc
+    cmp  r15d, 14
+    jne  .Guard_On_ssay
+    mov  r14, .Guard_On_sexec
+    test ebx, 0x10                          ; instruction fetch
+    jnz  .Guard_On_ssay
+    mov  r14, .Guard_On_sstack
+    mov  rax, cr2
+    sub  rax, 0x5000
+    cmp  rax, 0x1000
+    jb   .Guard_On_ssay
+    mov  rax, cr2
+    sub  rax, 0x80000
+    cmp  rax, 0x1000
+    jb   .Guard_On_ssay
+    mov  r14, .Guard_On_swrite
+    test ebx, 2
+    jnz  .Guard_On_ssay
+    mov  r14, .Guard_On_sexc
+.Guard_On_ssay:
+    push r13
+    call BasicBare_Print
+    mov  r14, .Guard_On_sat
+    call BasicBare_Print
+    mov  r14, cr2
+    call BasicBare_PrintHex
+    mov  r14, .Guard_On_sby
+    call BasicBare_Print
+    pop  r14
+    call BasicBare_PrintHex
+    mov  r14, .Guard_On_send
+    call BasicBare_Print
+.Guard_On_shalt:
+    hlt
+    jmp  .Guard_On_shalt
+.Guard_On_sexec:  db 10, "GUARD: stopped, the program tried to run data.", 0
+.Guard_On_swrite: db 10, "GUARD: stopped, the program tried to write to read-only memory.", 0
+.Guard_On_sstack: db 10, "GUARD: stopped, stack full (endless recursion or a keep loop).", 0
+.Guard_On_sexc:   db 10, "GUARD: stopped by a processor exception.", 0
+.Guard_On_sat:    db 10, "address: ", 0
+.Guard_On_sby:    db "  instruction at: ", 0
+.Guard_On_send:   db 10, "The computer is halted. Switch it off.", 10, 0
+}
+
+// ── For a system that loads programs (ibytBMS) ─────────────────────────────────────────────────────────────────────────
+
+// OpenBios: the page at 0x8000 (BIOS call and its data) stays writable and executable. Only after a successful On.
+public asm methode OpenBios(){
+    cmp  byte [Guard_guardState], 1
+    jne  .Guard_OpenBios_end
+    mov  rax, Guard_guardPt + 4095
+    and  rax, -4096
+    mov  qword [rax + 8 * 8], 0x8003
+    mov  rax, cr3
+    mov  cr3, rax
+.Guard_OpenBios_end:
+    ret
+}
+
+// App: $base = number of code bytes of the program loaded at 0x800000 (from its header, offset 32). Its code pages become
+// read-only and executable, all other memory stays writable and not executable. Only after a successful On.
+public asm methode App(keep base){
+    cmp  byte [Guard_guardState], 1
+    jne  .Guard_App_end
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    mov  rbx, r14
+    add  rbx, 0x800000 + 4095
+    and  rbx, -4096                         ; end of the code pages
+    mov  rsi, 0x000FFFFFFFFFF000
+    mov  rax, cr3
+    and  rax, rsi
+    mov  rax, [rax]
+    and  rax, rsi
+    mov  rdx, [rax]
+    and  rdx, rsi                           ; rdx = page directory of the first GiB
+    mov  rdi, Guard_guardApp + 4095
+    and  rdi, -4096
+    mov  eax, 0x800000                      ; rax = address of the page
+    mov  ecx, 4                             ; entry 4 = 8 MiB
+.Guard_App_table:
+    mov  rsi, rdi
+.Guard_App_page:
+    push rax
+    cmp  rax, rbx
+    jae  .Guard_App_data
+    or   rax, 1                             ; present, read-only
+    jmp  .Guard_App_store
+.Guard_App_data:
+    or   rax, 3
+    bts  rax, 63
+.Guard_App_store:
+    mov  [rsi], rax
+    pop  rax
+    add  rsi, 8
+    add  rax, 4096
+    test eax, 0x1FFFFF
+    jnz  .Guard_App_page
+    lea  rsi, [rdi + 0x203]
+    mov  [rdx + rcx * 8], rsi
+    add  rdi, 4096
+    inc  ecx
+    cmp  ecx, 7
+    jb   .Guard_App_table
+    mov  rax, Guard_guardPt + 4095
+    and  rax, -4096
+    mov  qword [rax + 0x80 * 8], 0          ; page 0x80000 not present: below the stack of the app
+    mov  rax, cr3
+    mov  cr3, rax
+    pop  rdi
+    pop  rsi
+    pop  rdx
+    pop  rcx
+    pop  rbx
+    pop  rax
+.Guard_App_end:
+    ret
+}
+
+// Free: for a program that runs without protection (switched off, or built without the information App needs). The system in the
+// first 2 MiB stays protected; all memory above may be run and written. Only after a successful On.
+public asm methode Free(){
+    cmp  byte [Guard_guardState], 1
+    jne  .Guard_Free_end
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    mov  r8, 0x000FFFFFFFFFF000
+    mov  rax, cr3
+    and  rax, r8
+    mov  rbx, [rax]
+    and  rbx, r8                            ; rbx = PDPT
+    xor  ecx, ecx
+.Guard_Free_gib:
+    mov  rdi, [rbx + rcx * 8]
+    test edi, 1
+    jz   .Guard_Free_nextgib
+    btr  qword [rbx + rcx * 8], 63
+    test edi, 0x80
+    jnz  .Guard_Free_nextgib
+    and  rdi, r8
+    xor  edx, edx
+    test ecx, ecx
+    jnz  .Guard_Free_pd
+    mov  rsi, [rdi]                         ; the table of the first 2 MiB stays as it is,
+    and  rsi, r8
+    btr  qword [rsi + 6 * 8], 63            ; only the start page of the second core (0x6000) may be run
+    mov  edx, 1
+.Guard_Free_pd:
+    test byte [rdi + rdx * 8], 1
+    jz   .Guard_Free_nextpd
+    btr  qword [rdi + rdx * 8], 63
+.Guard_Free_nextpd:
+    inc  edx
+    cmp  edx, 512
+    jb   .Guard_Free_pd
+.Guard_Free_nextgib:
+    inc  ecx
+    cmp  ecx, 512
+    jb   .Guard_Free_gib
+    mov  rax, Guard_guardPt + 4095
+    and  rax, -4096
+    mov  qword [rax + 0x80 * 8], 0          ; page 0x80000 not present: below the stack of the app
+    mov  rax, cr3
+    mov  cr3, rax
+    pop  r8
+    pop  rdi
+    pop  rsi
+    pop  rdx
+    pop  rcx
+    pop  rbx
+    pop  rax
+.Guard_Free_end:
+    ret
+}
+
+// Active: Carry = 1: On was successful in this program.
+public asm methode Active(){
+    cmp  byte [Guard_guardState], 1
+    je   .Guard_Active_yes
+    clc
+    ret
+.Guard_Active_yes:
+    stc
+    ret
+}

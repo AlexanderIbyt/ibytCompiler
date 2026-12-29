@@ -1,0 +1,474 @@
+// Ahci - SATA hard disks and SSDs through the AHCI controller, without firmware or operating system
+// (with ibyt_bare, ibyt_app and ibyt_efi, also after Efi.Boot).
+//
+// Purpose:    Many computers have their internal drive on SATA. Ahci finds the AHCI controller on the PCI bus, takes it over from the
+//             firmware, finds the drives at its ports and puts them into Disk as drives 0xD8 to 0xDF. Then Disk, Fat, FatWrite, ExFat
+//             and Ntfs work with them as with every other drive.
+// Method:     Registers of the controller (PCI BAR5, memory mapped). Per port one command list, one answer area and one command table,
+//             commands one at a time (slot 0) with polling (no interrupt). The data goes through a bounce buffer of 64 KiB (up to
+//             128 sectors per command) with READ DMA EXT and WRITE DMA EXT (48-bit sector numbers).
+// Usage:      import <Pci.ibyt>  import <Paging.ibyt>  import <Disk.ibyt>  import <Ahci.ibyt>  (and Fat.ibyt ...)
+//             Paging.MapAll and (for registers above the mapped memory) Paging.Pool and Paging.MapPci come first.
+//             call Ahci.Need(focus counter)                                  → $counter = bytes the room must have
+//             prepare $base: room call Ahci.Init(base, work, temp, value, unit, index, focus counter, item, admin)
+//                                                                            → Carry = 1: $counter = number of drives, the first is 0xD8
+//                                                                              Carry = 0: $counter = error code (see below)
+//             prepare $base: 0xD8 call Disk.Info(keep base, focus value, focus counter, admin)    → $counter = sectors
+//             prepare $base: 0xD8 call Fat.Scan(keep base, keep work, keep temp, focus counter)   ... as with any drive
+//             room: 4096-aligned address in mapped memory, Need() bytes free, reserved for the driver afterwards. If the controller cannot
+//             do 64-bit addresses (rare), the room must lie below 4 GiB.
+// Errors:     1 no AHCI controller   2 registers not mapped (Paging.MapPci)   3 a port does not stop   5 BAR5 unusable
+//             6 room not 4096-aligned (or above 4 GiB and the controller cannot reach it)   9 no SATA disk found (48-bit LBA, 512-byte sectors)
+// Notes:      Only the first working controller, at most 8 disks. Computers whose BIOS is set to RAID mode (Intel RST) hide the disks
+//             from AHCI: set "SATA mode" to AHCI there. CD/DVD drives (ATAPI) are skipped. Read and Write errors: Carry = 0,
+//             $counter = 0x04 (behind the end of the drive) or 0xAA (drive does not answer). WARNING: Write overwrites data without asking.
+
+needs ibyt_bare
+
+private int64 ahciPri64{ Regs: 0, Room: 0, Count: 0, Err: 0, High: 0 }
+private int64 ahciDr[32]               // 8 drives of 4 values: port registers, port room, sectors, reserved
+
+// Need: bytes of the room → $counter (r12). 8 ports of 4 KiB (command list, answer area, command table), bounce buffer 64 KiB.
+public asm methode Need(focus counter){
+    mov  r12d, 0x18000
+    ret
+}
+
+prepare $base@Room
+public asm methode Init(base, work, temp, value, unit, index, focus counter, item, admin){
+    push rbx
+    push rbp
+    push r10
+    test r14d, 0xFFF
+    jnz  .Ahci_Init_e6
+    mov  [Ahci_ahciPri64 + 8], r14
+    mov  qword [Ahci_ahciPri64 + 16], 0
+    mov  qword [Ahci_ahciPri64 + 24], 0
+    xor  eax, eax
+    lea  rcx, [r14 + 0x18000]
+    shr  rcx, 32
+    jz   .Ahci_Init_low
+    mov  eax, 1                         ; room beyond 4 GiB: the controller must be able to do 64-bit addresses
+.Ahci_Init_low:
+    mov  [Ahci_ahciPri64 + 32], rax
+    xor  r13d, r13d                     ; number of the controller
+.Ahci_Init_next:
+    mov  r14d, 0x010601                 ; class 01 (storage), 06 (SATA), 01 (AHCI)
+    mov  ebx, r13d
+    call Pci_Find
+    jnc  .Ahci_Init_none
+    mov  r15, r12                       ; PCI address of the controller
+    call .Ahci_Init_setup
+    jc   .Ahci_Init_ok
+    cmp  r12, [Ahci_ahciPri64 + 24]     ; keep the largest error (the one that got furthest)
+    jbe  .Ahci_Init_cont
+    mov  [Ahci_ahciPri64 + 24], r12
+.Ahci_Init_cont:
+    inc  r13d
+    cmp  r13d, 4
+    jb   .Ahci_Init_next
+.Ahci_Init_none:
+    mov  r12, [Ahci_ahciPri64 + 24]
+    test r12, r12
+    jnz  .Ahci_Init_fail
+    mov  r12d, 1
+    jmp  .Ahci_Init_fail
+.Ahci_Init_e6:
+    mov  r12d, 6
+.Ahci_Init_fail:
+    pop  r10
+    pop  rbp
+    pop  rbx
+    clc
+    ret
+.Ahci_Init_ok:
+    lea  rax, [rel .Ahci_Init_read]
+    mov  [Disk_diskPri64 + 48], rax
+    lea  rax, [rel .Ahci_Init_write]
+    mov  [Disk_diskPri64 + 56], rax
+    lea  rax, [rel .Ahci_Init_info]
+    mov  [Disk_diskPri64 + 64], rax
+    mov  r12, [Ahci_ahciPri64 + 16]
+    pop  r10
+    pop  rbp
+    pop  rbx
+    stc
+    ret
+
+; setup: r15 = PCI address of the controller. Carry = 1: running, disks entered. Carry = 0: r12 = error code.
+.Ahci_Init_setup:
+    lea  r14, [r15 + 4]
+    call Pci_Read
+    movzx ebx, r12w
+    or   ebx, 0x406                     ; memory access, bus master, interrupt line off
+    call Pci_Write
+    lea  r14, [r15 + 0x24]
+    call Pci_Read                       ; BAR5 (ABAR)
+    mov  eax, r12d
+    test al, 1
+    jnz  .Ahci_Init_e5
+    mov  r8d, eax
+    and  r8d, 0xFFFFFFF0
+    and  eax, 6
+    cmp  eax, 4                         ; 64-bit BAR: the next dword is the upper half
+    jne  .Ahci_Init_bar
+    lea  r14, [r15 + 0x28]
+    call Pci_Read
+    shl  r12, 32
+    or   r8, r12
+.Ahci_Init_bar:
+    test r8, r8
+    jz   .Ahci_Init_e5
+    lea  rcx, [r8 + 0x1100]             ; the end of the registers must be mapped (below 0x4C18 or in an area of Paging.MapMmio)
+    cmp  rcx, [0x4C18]
+    jbe  .Ahci_Init_okb
+    push rax
+    push rdx
+    mov  edx, 0x4CC0
+.Ahci_Init_rng:
+    mov  rax, [rdx + 8]
+    test rax, rax
+    jz   .Ahci_Init_nob
+    cmp  r8, [rdx]
+    jb   .Ahci_Init_nxt
+    cmp  rcx, rax
+    jbe  .Ahci_Init_inb
+.Ahci_Init_nxt:
+    add  edx, 16
+    cmp  edx, 0x4D00
+    jb   .Ahci_Init_rng
+.Ahci_Init_nob:
+    pop  rdx
+    pop  rax
+    jmp  .Ahci_Init_e2
+.Ahci_Init_inb:
+    pop  rdx
+    pop  rax
+.Ahci_Init_okb:
+    mov  eax, [r8]                      ; CAP
+    cmp  eax, -1                        ; does not answer
+    je   .Ahci_Init_e5
+    cmp  qword [Ahci_ahciPri64 + 32], 0
+    je   .Ahci_Init_s64
+    test eax, 0x80000000                ; S64A: 64-bit addresses
+    jz   .Ahci_Init_e6s
+.Ahci_Init_s64:
+    mov  [Ahci_ahciPri64 + 0], r8
+    mov  eax, [r8 + 0x24]               ; CAP2: BIOS/OS handoff
+    test al, 1
+    jz   .Ahci_Init_noho
+    or   dword [r8 + 0x28], 2           ; BOHC: OS owned
+    mov  ecx, 20000000
+.Ahci_Init_ho:
+    test dword [r8 + 0x28], 1           ; BIOS owned: wait until it lets go (no hard error if it does not)
+    jz   .Ahci_Init_noho
+    pause
+    dec  ecx
+    jnz  .Ahci_Init_ho
+.Ahci_Init_noho:
+    mov  eax, [r8 + 4]
+    or   eax, 0x80000000                ; GHC: AHCI enable
+    and  eax, -3                        ; no interrupts
+    mov  [r8 + 4], eax
+    mov  ebx, [r8 + 0x0C]               ; ports implemented
+    xor  ebp, ebp                       ; port number
+.Ahci_Init_port:
+    cmp  ebp, 32
+    jae  .Ahci_Init_ports
+    mov  eax, ebx
+    mov  ecx, ebp
+    shr  eax, cl
+    test al, 1
+    jz   .Ahci_Init_pnext
+    cmp  qword [Ahci_ahciPri64 + 16], 8
+    jae  .Ahci_Init_ports
+    mov  r8, [Ahci_ahciPri64 + 0]
+    imul eax, ebp, 0x80
+    lea  r8, [r8 + rax + 0x100]         ; registers of the port
+    mov  eax, [r8 + 0x28]               ; SSTS: device present (3) and active (1)
+    and  eax, 0xF0F
+    cmp  eax, 0x103
+    jne  .Ahci_Init_pnext
+    cmp  dword [r8 + 0x24], 0x101       ; SIG: SATA disk (not ATAPI)
+    jne  .Ahci_Init_pnext
+    mov  eax, [r8 + 0x18]               ; stop the port
+    and  eax, 0xFFFFFFEE
+    mov  [r8 + 0x18], eax
+    mov  ecx, 20000000
+.Ahci_Init_stop:
+    test dword [r8 + 0x18], 0xC000
+    jz   .Ahci_Init_stopped
+    pause
+    dec  ecx
+    jnz  .Ahci_Init_stop
+    mov  qword [Ahci_ahciPri64 + 24], 3
+    jmp  .Ahci_Init_pnext
+.Ahci_Init_stopped:
+    mov  r9, [Ahci_ahciPri64 + 16]
+    shl  r9, 12
+    add  r9, [Ahci_ahciPri64 + 8]       ; room of this port
+    mov  rdi, r9
+    xor  eax, eax
+    mov  ecx, 512
+    rep  stosq
+    mov  [r8], r9d                      ; CLB
+    mov  rax, r9
+    shr  rax, 32
+    mov  [r8 + 4], eax
+    lea  rax, [r9 + 0x400]
+    mov  [r8 + 8], eax                  ; FB
+    shr  rax, 32
+    mov  [r8 + 0x0C], eax
+    mov  dword [r8 + 0x10], -1
+    mov  dword [r8 + 0x30], -1
+    or   dword [r8 + 0x18], 0x10        ; FIS receive on
+    or   dword [r8 + 0x18], 1           ; start
+    push r13
+    mov  r13d, 0xEC                     ; IDENTIFY DEVICE into the bounce buffer
+    xor  edx, edx
+    xor  ecx, ecx
+    mov  r11d, 512
+    mov  rax, [Ahci_ahciPri64 + 8]
+    add  rax, 0x8000
+    call .Ahci_Init_build
+    call .Ahci_Init_issue
+    pop  r13
+    jnc  .Ahci_Init_pnext
+    mov  rsi, [Ahci_ahciPri64 + 8]
+    add  rsi, 0x8000
+    movzx eax, word [rsi + 166]         ; word 83: bit 10 = 48-bit sector numbers
+    test eax, 0x400
+    jz   .Ahci_Init_pnext
+    movzx eax, word [rsi + 212]         ; word 106: logical sector size
+    and  eax, 0xC000
+    cmp  eax, 0x4000
+    jne  .Ahci_Init_size
+    test word [rsi + 212], 0x1000
+    jz   .Ahci_Init_size
+    cmp  dword [rsi + 234], 256         ; words 117, 118: sector size in words (512 bytes = 256)
+    jne  .Ahci_Init_pnext
+.Ahci_Init_size:
+    mov  rax, [rsi + 200]               ; words 100 to 103: number of sectors
+    test rax, rax
+    jz   .Ahci_Init_pnext
+    mov  rcx, [Ahci_ahciPri64 + 16]
+    shl  rcx, 5
+    lea  rdx, [Ahci_ahciDr]
+    mov  [rdx + rcx], r8
+    mov  [rdx + rcx + 8], r9
+    mov  [rdx + rcx + 16], rax
+    inc  qword [Ahci_ahciPri64 + 16]
+.Ahci_Init_pnext:
+    inc  ebp
+    jmp  .Ahci_Init_port
+.Ahci_Init_ports:
+    cmp  qword [Ahci_ahciPri64 + 16], 0
+    je   .Ahci_Init_e9
+    stc
+    ret
+.Ahci_Init_e2:
+    mov  r12d, 2
+    clc
+    ret
+.Ahci_Init_e5:
+    mov  r12d, 5
+    clc
+    ret
+.Ahci_Init_e6s:
+    mov  r12d, 6
+    clc
+    ret
+.Ahci_Init_e9:
+    mov  r12d, 9
+    clc
+    ret
+
+; build: prepares slot 0 of the port. r9 = port room, r13d = command (0xEC, 0x25, 0x35), rdx = first sector, ecx = number of sectors,
+; r11d = bytes, rax = buffer. Changes: rax, rcx, rdx, rdi.
+.Ahci_Init_build:
+    push rax
+    mov  rdi, r9
+    mov  eax, 0x10005                   ; command header: 5 dwords, one entry in the table
+    cmp  r13d, 0x35
+    jne  .Ahci_Init_bnw
+    or   eax, 0x40                      ; write
+.Ahci_Init_bnw:
+    mov  [rdi], eax
+    mov  dword [rdi + 4], 0
+    lea  rax, [r9 + 0x500]
+    mov  [rdi + 8], eax
+    shr  rax, 32
+    mov  [rdi + 12], eax
+    lea  rdi, [r9 + 0x500]              ; command table: clear, then command FIS and one entry
+    push rcx
+    push rdx
+    xor  eax, eax
+    mov  ecx, 18
+    rep  stosq
+    pop  rdx
+    pop  rcx
+    lea  rdi, [r9 + 0x500]
+    mov  eax, r13d
+    shl  eax, 16
+    or   eax, 0x8027                    ; FIS type 0x27, command bit
+    mov  [rdi], eax
+    mov  eax, edx
+    and  eax, 0xFFFFFF
+    or   eax, 0x40000000                ; LBA mode
+    mov  [rdi + 4], eax
+    mov  rax, rdx
+    shr  rax, 24
+    and  eax, 0xFFFFFF
+    mov  [rdi + 8], eax
+    mov  [rdi + 12], ecx
+    pop  rax
+    mov  [rdi + 0x80], eax
+    shr  rax, 32
+    mov  [rdi + 0x84], eax
+    lea  eax, [r11 - 1]
+    mov  [rdi + 0x8C], eax
+    ret
+
+; issue: r8 = port registers. Starts slot 0 and waits. Carry = 1: done without error. Changes: rcx.
+.Ahci_Init_issue:
+    mov  ecx, 100000000
+.Ahci_Init_iw1:
+    test dword [r8 + 0x20], 0x88        ; busy or data request
+    jz   .Ahci_Init_go
+    pause
+    dec  ecx
+    jnz  .Ahci_Init_iw1
+    clc
+    ret
+.Ahci_Init_go:
+    mov  dword [r8 + 0x10], -1
+    mov  dword [r8 + 0x30], -1
+    mov  dword [r8 + 0x38], 1
+    mov  ecx, 300000000
+.Ahci_Init_iw2:
+    test dword [r8 + 0x38], 1
+    jz   .Ahci_Init_idone
+    test dword [r8 + 0x10], 0x40000000  ; task file error
+    jnz  .Ahci_Init_ierr
+    pause
+    dec  ecx
+    jnz  .Ahci_Init_iw2
+    clc
+    ret
+.Ahci_Init_idone:
+    test dword [r8 + 0x20], 0x21        ; error or fault
+    jnz  .Ahci_Init_ierr
+    stc
+    ret
+.Ahci_Init_ierr:
+    clc
+    ret
+
+; the entry points that Disk calls (eax = drive 0xD8 ...; r14 = sector, r15 = target / source, rbx = count; all registers except
+; rax, rcx, rdx, rsi, rdi, r11, r12 are kept)
+.Ahci_Init_read:
+    mov  r11d, 0x25                     ; READ DMA EXT
+    jmp  .Ahci_Init_rw
+.Ahci_Init_write:
+    mov  r11d, 0x35                     ; WRITE DMA EXT
+.Ahci_Init_rw:
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r13
+    push r14
+    push r15
+    push rbx
+    mov  r13d, r11d
+    sub  eax, 0xD8
+    cmp  rax, [Ahci_ahciPri64 + 16]
+    jae  .Ahci_Init_rwfail
+    shl  eax, 5
+    lea  rcx, [Ahci_ahciDr]
+    mov  r8, [rcx + rax]                ; port registers
+    mov  r9, [rcx + rax + 8]            ; room of the port
+    mov  rbp, [rcx + rax + 16]          ; sectors
+    mov  r10, r14
+    add  r10, rbx
+    cmp  r10, rbp                       ; behind the end of the drive
+    ja   .Ahci_Init_rwend
+.Ahci_Init_rwloop:
+    test rbx, rbx
+    jz   .Ahci_Init_rwok
+    mov  r10, rbx
+    cmp  r10, 128
+    jbe  .Ahci_Init_rwchunk
+    mov  r10d, 128                      ; at most 128 sectors (64 KiB) per command
+.Ahci_Init_rwchunk:
+    cmp  r13d, 0x35
+    jne  .Ahci_Init_rwcmd
+    mov  rsi, r15                       ; write: data into the bounce buffer
+    mov  rdi, [Ahci_ahciPri64 + 8]
+    add  rdi, 0x8000
+    mov  rcx, r10
+    shl  rcx, 9
+    rep  movsb
+.Ahci_Init_rwcmd:
+    mov  rdx, r14
+    mov  ecx, r10d
+    mov  r11, r10
+    shl  r11, 9
+    mov  rax, [Ahci_ahciPri64 + 8]
+    add  rax, 0x8000
+    call .Ahci_Init_build
+    call .Ahci_Init_issue
+    jnc  .Ahci_Init_rwfail
+    cmp  r13d, 0x25
+    jne  .Ahci_Init_rwadv
+    mov  rsi, [Ahci_ahciPri64 + 8]      ; read: data from the bounce buffer to the target
+    add  rsi, 0x8000
+    mov  rdi, r15
+    mov  rcx, r10
+    shl  rcx, 9
+    rep  movsb
+.Ahci_Init_rwadv:
+    add  r14, r10
+    mov  rax, r10
+    shl  rax, 9
+    add  r15, rax
+    sub  rbx, r10
+    jmp  .Ahci_Init_rwloop
+.Ahci_Init_rwok:
+    xor  r12d, r12d
+    stc
+    jmp  .Ahci_Init_rwout
+.Ahci_Init_rwend:
+    mov  r12d, 0x04                     ; sector not found
+    clc
+    jmp  .Ahci_Init_rwout
+.Ahci_Init_rwfail:
+    mov  r12d, 0xAA                     ; drive not ready
+    clc
+.Ahci_Init_rwout:
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbp
+    ret
+
+.Ahci_Init_info:
+    sub  eax, 0xD8
+    cmp  rax, [Ahci_ahciPri64 + 16]
+    jae  .Ahci_Init_infofail
+    shl  eax, 5
+    lea  rcx, [Ahci_ahciDr]
+    mov  r12, [rcx + rax + 16]
+    mov  r8d, 512
+    stc
+    ret
+.Ahci_Init_infofail:
+    xor  r12d, r12d
+    xor  r8d, r8d
+    clc
+    ret
+}

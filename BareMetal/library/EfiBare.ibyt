@@ -1,0 +1,388 @@
+// EfiBare - brings an ibyt_efi program into the state that an ibyt_bare program has at its start.
+// ibyt_bare: BootBare has left the BIOS, the memory map is at 0x4000, the first GiB is mapped, Gfx.Open works.
+// ibyt_efi:  the compiler enters this module on its own and calls Run before the program: Efi.Init, Efi.Gop (screen of the firmware), Efi.Boot (the firmware leaves),
+//            then the registers of the PCI devices above 1 GiB are mapped (Paging.Pool, Paging.MapPci, 64 KiB from the free memory)
+//            and Memmap.Claim hands out the free memory behind that. From here on the program behaves like a BareMetal program.
+// The directive ibyt_efi_firmware switches this start off (for a program that works with the firmware itself, for example reads
+// the stick with EfiDisk before Efi.Boot).
+// Carry = 0: the firmware is still there (Efi.Boot refused); the program is not started then.
+
+private int64 TxtCfg[2]               // 0 = Scale, 8 = byte offset of the top left corner of the text area in the frame buffer
+private int32 Pal[16]                 // the 16 VGA colours in the pixel format of the screen
+private int16 Shadow[2000]
+private int16 TextMem[2000]          // the text memory of Basic (80x25 cells), not the VGA window at 0xB8000
+private byte  PalRgb[]: {0,0,0, 0,0,170, 0,170,0, 0,170,170, 170,0,0, 170,0,170, 170,85,0, 170,170,170, 85,85,85, 85,85,255, 85,255,85, 85,255,255, 255,85,85, 255,85,255, 255,255,85, 255,255,255}
+
+public asm methode Run(_){
+    call Efi_Init
+    call Efi_Gop                        ; no GOP: no graphics, the rest works
+    call Efi_Boot
+    jnc  .EfiBare_Run_fail
+    call Memmap_Claim                   ; r14 = start, r12 = size of the free memory
+    jnc  .EfiBare_Run_ok
+    cmp  r12, 0x40000
+    jb   .EfiBare_Run_ok
+    lea  rax, [r14 + 0x10000]           ; the program gets the memory behind a 64 KiB pool for page tables
+    lea  rdx, [r14 + r12]
+    push rax
+    push rdx
+    mov  ebx, 0x10000
+    call Paging_Pool
+    call Paging_MapPci
+    pop  rdx
+    pop  rax
+    add  rax, 0xFFF                     ; the room of the storage drivers (NVMe, SATA), 4096-aligned, from the free memory
+    and  rax, -4096
+    lea  rbx, [rax + 0x2E000]
+    cmp  rbx, rdx
+    ja   .EfiBare_Run_nostor
+    cmp  rbx, [0x4C18]
+    ja   .EfiBare_Run_nostor
+    push rax
+    push rdx
+    mov  r14, rax
+    call Storage_Init
+    pop  rdx
+    pop  rax
+    add  rax, 0x2E000
+.EfiBare_Run_nostor:
+    call .EfiBare_Run_usb
+    call .EfiBare_Run_map
+    mov  [0x4C28], rdx
+    mov  [0x4C20], rax
+    jmp  .EfiBare_Run_ok
+; usb: starts the xHCI controller, mounts USB drives (0xE0 ...) and sets up a USB keyboard. In: rax = start of the free memory, rdx = end.
+; Out: rax = new start (behind the room of the driver), rdx kept. Without a controller or room nothing happens.
+.EfiBare_Run_usb:
+    push rdx
+    push rax
+    call Usb_Init
+    jnc  .EfiBare_Run_ue
+    call Usb_Need
+    jnc  .EfiBare_Run_ue
+    mov  rax, [rsp]
+    add  rax, 0xFFF
+    and  rax, -4096
+    lea  rcx, [rax + r12]
+    cmp  rcx, [rsp + 8]
+    ja   .EfiBare_Run_ue
+    cmp  rcx, [0x4C18]
+    ja   .EfiBare_Run_ue
+    mov  rsi, 0x100000000               ; the room must lie below 4 GiB
+    cmp  rcx, rsi
+    jae  .EfiBare_Run_ue
+    mov  [rsp], rcx
+    mov  r14, rax
+    call Usb_Start
+    jnc  .EfiBare_Run_ue
+    call Usb_Scan
+    jnc  .EfiBare_Run_ue
+    call Usb_Mount
+    call Usb_KeyStart
+.EfiBare_Run_ue:
+    pop  rax
+    pop  rdx
+    ret
+; map: the BIOS numbers 0x80 ... become the internal drives (NVMe first, then SATA), so that programs for the BIOS run unchanged.
+; Disk.Redirect does the same for single drives. The rest of the 16 numbers become 0xCF (Disk: no such drive). Boot drive (cell 0x4C10) = 0x80.
+.EfiBare_Run_map:
+    push rax
+    push rcx
+    push rdx
+    xor  ecx, ecx                       ; index of the BIOS number
+    xor  edx, edx                       ; NVMe drives entered
+.EfiBare_Run_mn:
+    cmp  rdx, [Storage_storagePri64 + 8]
+    jae  .EfiBare_Run_ms
+    cmp  ecx, 16
+    jae  .EfiBare_Run_md
+    lea  eax, [rdx + 0xD0]
+    mov  [rcx + 0x4CA8], al
+    inc  ecx
+    inc  edx
+    jmp  .EfiBare_Run_mn
+.EfiBare_Run_ms:
+    xor  edx, edx
+.EfiBare_Run_ma:
+    cmp  rdx, [Storage_storagePri64 + 16]
+    jae  .EfiBare_Run_md
+    cmp  ecx, 16
+    jae  .EfiBare_Run_md
+    lea  eax, [rdx + 0xD8]
+    mov  [rcx + 0x4CA8], al
+    inc  ecx
+    inc  edx
+    jmp  .EfiBare_Run_ma
+.EfiBare_Run_md:
+.EfiBare_Run_mf:
+    cmp  ecx, 16                        ; the other BIOS numbers: 0xCF (no such drive), never the BIOS (it is gone after Efi.Boot)
+    jae  .EfiBare_Run_me
+    mov  byte [rcx + 0x4CA8], 0xCF
+    inc  ecx
+    jmp  .EfiBare_Run_mf
+.EfiBare_Run_me:
+    mov  byte [0x4C10], 0x80
+    pop  rdx
+    pop  rcx
+    pop  rax
+    ret
+.EfiBare_Run_ok:
+    call EfiBare_TextInit               ; text of Basic on the screen (needs the pool, the frame buffer is mapped here)
+    stc
+    ret
+.EfiBare_Run_fail:
+    clc
+    ret
+}
+
+// ── Text on the screen ──────────────────────────────────────────────────────────────────────────────────────────────
+// Basic writes 80x25 characters into the VGA text memory at 0xB8000, which is not on the screen under UEFI. Text keeps a copy (Shadow) of what is
+// on the screen and draws every cell that is different from the text memory (TextMem) with the 8x16 font of Efi.Gop into the frame buffer, enlarged by a whole
+// number (Scale) so that 80x25 characters fill as much of the screen as fits, centred. Basic calls Text after every PutChar and Clear (SetHook).
+
+// TextInit: sets up Scale, position and colours, clears the screen and the text memory, installs the hook. Without GOP nothing happens.
+public asm methode TextInit(_){
+    cmp  qword [Vbe_vbePri64+64], 0     ; screen adopted (Efi.Gop)?
+    je   .EfiBare_TextInit_end
+    mov  rax, [Vbe_vbePri64+0]          ; the frame buffer must be mapped (after Efi.Boot only the first GiB is)
+    mov  rcx, [Vbe_vbePri64+24]
+    imul rcx, [Vbe_vbePri64+8]
+    add  rcx, rax
+    cmp  rcx, [0x4C18]
+    jbe  .EfiBare_TextInit_mapped
+    mov  r14, rax
+    mov  rbx, [Vbe_vbePri64+24]
+    imul rbx, [Vbe_vbePri64+8]
+    call Paging_MapMmio
+    jnc  .EfiBare_TextInit_end
+.EfiBare_TextInit_mapped:
+    mov  r14, [Vbe_vbePri64+0]          ; write-combining for the frame buffer: without it every pixel is a separate slow write
+    mov  rbx, [Vbe_vbePri64+24]
+    imul rbx, [Vbe_vbePri64+8]
+    call Paging_Wc                      ; no PAT in the CPU: stays as it is
+    mov  rax, [Vbe_vbePri64+16]         ; width
+    xor  edx, edx
+    mov  ecx, 640
+    div  rcx
+    mov  r11, rax                       ; width / 640
+    mov  rax, [Vbe_vbePri64+24]         ; height
+    xor  edx, edx
+    mov  ecx, 400
+    div  rcx
+    cmp  rax, r11
+    cmova rax, r11                      ; Scale = the smaller one
+    test rax, rax
+    jz   .EfiBare_TextInit_end          ; screen smaller than 640x400: no text on the screen
+    cmp  rax, 8
+    jbe  .EfiBare_TextInit_s
+    mov  eax, 8
+.EfiBare_TextInit_s:
+    mov  [EfiBare_TxtCfg], rax
+    mov  r11, rax
+    ; origin: ((height - 400 * scale) / 2) * pitch + ((width - 640 * scale) / 2) * 4
+    imul rcx, r11, 400
+    mov  rax, [Vbe_vbePri64+24]
+    sub  rax, rcx
+    shr  rax, 1
+    imul rax, [Vbe_vbePri64+8]
+    mov  rdx, rax
+    imul rcx, r11, 640
+    mov  rax, [Vbe_vbePri64+16]
+    sub  rax, rcx
+    shr  rax, 1
+    shl  rax, 2
+    add  rax, rdx
+    mov  [EfiBare_TxtCfg+8], rax
+    ; colours
+    xor  esi, esi
+.EfiBare_TextInit_pal:
+    lea  rdi, [rsi + rsi*2]
+    lea  rdx, [EfiBare_PalRgb]
+    movzx eax, byte [rdx + rdi]         ; red
+    mov  rcx, [Vbe_vbePri64+40]
+    shl  eax, cl
+    mov  r11d, eax
+    movzx eax, byte [rdx + rdi + 1]     ; green
+    mov  rcx, [Vbe_vbePri64+48]
+    shl  eax, cl
+    or   r11d, eax
+    movzx eax, byte [rdx + rdi + 2]     ; blue
+    mov  rcx, [Vbe_vbePri64+56]
+    shl  eax, cl
+    or   r11d, eax
+    lea  rdx, [EfiBare_Pal]
+    mov  [rdx + rsi*4], r11d
+    inc  esi
+    cmp  esi, 16
+    jb   .EfiBare_TextInit_pal
+    ; black screen
+    mov  rdi, [Vbe_vbePri64+0]
+    mov  rax, [Vbe_vbePri64+8]
+    imul rax, [Vbe_vbePri64+24]
+    mov  rcx, rax
+    shr  rcx, 2
+    xor  eax, eax
+    cld
+    rep  stosd
+    ; text memory: spaces, grey on black; Shadow differs everywhere (the first Text draws all)
+    lea  rdi, [EfiBare_TextMem]
+    mov  [Basic_basicBarePub32+4], edi
+    mov  eax, 0x0720
+    mov  ecx, 2000
+    rep  stosw
+    lea  rdi, [EfiBare_Shadow]
+    mov  eax, 0xFFFF
+    mov  ecx, 2000
+    rep  stosw
+    mov  dword [Basic_basicBarePub32+0], 0
+    mov  r14, EfiBare_Text
+    call Basic_SetHook
+    call EfiBare_Text
+.EfiBare_TextInit_end:
+    ret
+}
+
+// Text: draws the cells of the text memory that differ from Shadow. Changes rax, rcx, rdx, rsi, rdi, r11 (like PutChar), all the others are kept.
+public asm methode Text(_){
+    push rbx
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r12
+    push r13
+    push r15
+    push r14
+    cld
+    lea  r14, [EfiBare_TextMem]
+    mov  r8, [Vbe_vbePri64+0]
+    test r8, r8
+    jz   .EfiBare_Text_end
+    add  r8, [EfiBare_TxtCfg+8]         ; top left corner of the text area
+    mov  r9, [Vbe_vbePri64+8]           ; bytes per row
+    mov  r10, [Vbe_vbePri64+72]         ; font, 16 bytes per character
+    mov  r15, [EfiBare_TxtCfg]          ; scale
+    xor  ebx, ebx                       ; cell number
+.EfiBare_Text_cell:
+    movzx eax, word [r14 + rbx*2]
+    lea  rsi, [EfiBare_Shadow]
+    cmp  ax, [rsi + rbx*2]
+    je   .EfiBare_Text_next
+    mov  [rsi + rbx*2], ax
+    imul edx, ebx, 52429
+    shr  edx, 22                        ; edx = row (cell / 80)
+    imul ecx, edx, 80
+    mov  ebp, ebx
+    sub  ebp, ecx                       ; ebp = column
+    mov  ecx, eax
+    shr  ecx, 8                         ; attribute
+    mov  r12d, ecx
+    and  r12d, 15
+    lea  rsi, [EfiBare_Pal]
+    mov  r12d, [rsi + r12*4]            ; foreground
+    shr  ecx, 4
+    and  ecx, 15
+    mov  r13d, [rsi + rcx*4]            ; background
+    movzx eax, al
+    shl  eax, 4
+    lea  rsi, [r10 + rax]               ; the 16 bytes of the character
+    shl  edx, 4                         ; row * 16
+    imul rdx, r15
+    imul rdx, r9
+    shl  ebp, 5                         ; column * 8 * 4
+    imul rbp, r15
+    lea  rdi, [r8 + rdx]
+    add  rdi, rbp                       ; top left pixel of the cell
+    lea  rax, [rsi + 16]
+    push rax                            ; end of the character bytes
+.EfiBare_Text_y:
+    movzx edx, byte [rsi]
+    inc  rsi
+    push rsi
+    mov  rbp, rdi                       ; start of this pixel row
+    mov  ecx, 8
+.EfiBare_Text_x:
+    test dl, 0x80
+    mov  eax, r13d
+    cmovnz eax, r12d
+    add  dl, dl
+    mov  r11, r15
+.EfiBare_Text_sx:
+    stosd
+    dec  r11
+    jnz  .EfiBare_Text_sx
+    dec  ecx
+    jnz  .EfiBare_Text_x
+    mov  rdi, rbp
+    mov  r11, r15
+    dec  r11
+    jz   .EfiBare_Text_norep
+.EfiBare_Text_rep:
+    add  rdi, r9
+    mov  rsi, rbp
+    mov  ecx, r15d
+    shl  ecx, 3
+    push rdi
+    rep  movsd
+    pop  rdi
+    dec  r11
+    jnz  .EfiBare_Text_rep
+.EfiBare_Text_norep:
+    mov  rax, r15
+    imul rax, r9
+    lea  rdi, [rbp + rax]               ; next character row
+    pop  rsi
+    cmp  rsi, [rsp]
+    jb   .EfiBare_Text_y
+    add  rsp, 8
+.EfiBare_Text_next:
+    inc  ebx
+    cmp  ebx, 2000
+    jb   .EfiBare_Text_cell
+.EfiBare_Text_end:
+    db   0x0F, 0xAE, 0xF8              ; sfence: flush the write-combining buffers, the text shows at once
+    pop  r14
+    pop  r15
+    pop  r13
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbp
+    pop  rbx
+    ret
+}
+
+// Link - never called. It only names the modules that Run needs, so that the compiler loads them on its own (the assembler text above
+// reaches them by their labels, which does not load a module), and it calls Run so that Run is not taken for dead code.
+private methode Link(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    call Run(_)
+    call TextInit(_)
+    call Text(_)
+    call Basic.SetHook(keep base)
+    call Efi.Init(keep base, item, admin)
+    call Efi.Gop(base, item, admin)
+    call Efi.Boot(base, work, temp, value, unit, counter, item, admin)
+    call Memmap.Claim(focus base, focus counter)
+    prepare $base, $work
+    call Paging.Pool(keep base, keep work)
+    call Paging.MapMmio(keep base, keep work, item, admin)
+    call Paging.MapPci(base, work, temp, value, unit, counter, item, admin)
+    prepare $base
+    call Storage.Init(admin, base, focus counter, index, item, temp, unit, value, work)
+    call Nvme.Init(admin, base, focus counter, index, item, temp, unit, value, work)
+    call Ahci.Init(admin, base, focus counter, index, item, temp, unit, value, work)
+    prepare $base
+    call Pci.Read(keep base, focus counter)
+    call Vbe.Frame(focus counter)
+    call Paging.Wc(keep base, keep work, item, admin)
+    prepare $base, $work
+    call Disk.Redirect(keep base, keep work)
+    call Usb.Init(keep base, keep work, keep value, keep unit, focus counter, item, admin)
+    call Usb.Need(focus counter)
+    prepare $base
+    call Usb.Start(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin)
+    call Usb.Scan(keep work, keep temp, keep value, keep unit, focus counter, admin)
+    call Usb.Mount(keep work, keep temp, keep value, keep unit, focus counter)
+    call Usb.KeyStart(keep work, keep value, keep unit, focus counter)
+}

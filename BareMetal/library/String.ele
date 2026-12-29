@@ -1,0 +1,8 @@
+// String.ele — string elements
+needs <String.ibyt>
+
+element GetLength: text > number | String.StrLen(keep base{CT}, focus counter{OT}, admin)
+element Upper: text | String.StrUpper(keep base{CT}, focus counter, item)
+element Lower: text | String.StrLower(keep base{CT}, focus counter, item)
+element Reverse: text | String.StrReverse(keep base{CT}, focus counter, item, admin)
+element TrimEnd: text | String.StrTrimEnd(keep base{CT}, focus counter, item, admin)

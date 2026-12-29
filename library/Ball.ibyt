@@ -1,0 +1,92 @@
+// Ball.ibyt — bouncing balls for the terminal demo (elements Ball.Init and Ball.Update, see Ball.ele)
+//
+// Every ball is a sprite with the same number. Its data lives in the arrays below, the ball number is the index.
+// Ball 0 shows up at once, ball n appears after n * 30 frames.
+
+define BALL_COUNT: 3
+define BALL_DELAY: 30                   // frames between the balls appearing
+
+private int64 BallX[BALL_COUNT]         // start position
+private int64 BallY[BALL_COUNT]
+private int64 BallDx[BALL_COUNT]        // direction: -1 or +1 per frame
+private int64 BallDy[BALL_COUNT]
+private int64 BallActive[BALL_COUNT]    // 0 = not yet visible, 1 = visible
+private int64 BallTimer[BALL_COUNT]     // frames until the ball appears
+
+// Init: random position (x 5..30, y 3..15) and random direction; ball 0 is drawn at once.
+// in: $base = ball number
+prepare $base@Ball
+public methode Init(_, base, temp, work, index, counter, admin, keep peta){
+    $index@Ball: $base
+
+    prepare $base: 5, $temp: 30 call Basic.Random(=)
+    BallX[$index@Ball]: $counter
+    prepare $base: 3, $temp: 15 call Basic.Random(=)
+    BallY[$index@Ball]: $counter
+
+    // random direction without if: 0 or 1, times 2, minus 1 = -1 or +1
+    prepare $base: 0, $temp: 1 call Basic.Random(=)
+    $counter *: 2
+    $counter -: 1
+    BallDx[$index@Ball]: $counter
+    prepare $base: 0, $temp: 1 call Basic.Random(=)
+    $counter *: 2
+    $counter -: 1
+    BallDy[$index@Ball]: $counter
+
+    BallActive[$index@Ball]: 0
+    BallTimer[$index@Ball]: 0
+    compare ($index@Ball != 0) goto_true Done
+
+    // ball 0: visible from the start
+    BallActive[$index@Ball]: 1
+    $base: $index@Ball
+    $temp: BallX[$index@Ball]
+    $work: BallY[$index@Ball]
+    prepare $base, $temp, $work call ConsoleGfx.DrawSprite(=)
+
+    ->Done
+}
+
+// Update: one frame for the ball. A ball that is not yet visible counts frames, the others move one step
+// and turn around at the border. in: $base = ball number
+prepare $base@Ball
+public methode Update(_, keep base, temp, work, admin, keep peta){
+    _: BallActive[$base]
+    compare (_ = 0) goto_true Waiting
+
+    // horizontal step; blocked: reverse the direction
+    $temp: BallDx[$base]
+    prepare $base, $temp, $work: 0 call ConsoleGfx.MoveSprite(=)
+    goto_flag carry MoveY
+    $temp: BallDx[$base]
+    $work: 0
+    $work -: $temp
+    BallDx[$base]: $work
+
+    // vertical step
+    ->MoveY
+        $work: BallDy[$base]
+        prepare $base, $temp: 0, $work call ConsoleGfx.MoveSprite(=)
+        goto_flag carry Done
+        $temp: BallDy[$base]
+        $work: 0
+        $work -: $temp
+        BallDy[$base]: $work
+        return
+
+    // not yet visible: count, and draw the ball when its time has come
+    ->Waiting
+        $temp: BallTimer[$base]
+        $temp++
+        BallTimer[$base]: $temp
+        $work: $base
+        $work *: BALL_DELAY
+        compare ($temp <= $work) goto_true Done
+        BallActive[$base]: 1
+        $temp: BallX[$base]
+        $work: BallY[$base]
+        prepare $base, $temp, $work call ConsoleGfx.DrawSprite(=)
+
+    ->Done
+}

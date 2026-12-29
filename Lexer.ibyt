@@ -63,7 +63,7 @@ private flag LexState{
     ShortIdx    // Short form Container.Field instead of Container[Container.Field]: no [ and no ] in the source text
 }
 private int32 LexerPri32{ VarNameSlot: 0, ContNameSlot: 0, DcInitLen: 0, GotoJumpStart: 0, GotoLabelStart: 0, MaxStreamData: 0, PrepSlotS: 0, PrepSlotE: 0, PrepColon: 0, PowerSrcStart: 0, PowerHeadSave: 0, PowerSrcLine: 0, PwBodyStart: 0, PwEnd: 0, PwLine: 0, PwLine0: 0, MaxSlot: 0, }
-private int16 LexerPri16{ CondSaveStart: 0, BxCount: 0, MemoryMethodeIndex: 0, PowerJoinReg: 0, PrepAssignOn: 0, CmovEntry: 0, PowerRegion: 0, PendingPrepareStart: 0 }
+private int16 LexerPri16{ CondSaveStart: 0, BxCount: 0, MemoryMethodeIndex: 0, PowerJoinReg: 0, PrepAssignOn: 0, CmovEntry: 0, PowerRegion: 0, PendingPrepareStart: 0, PrepAsnX: 0 }
 // and/or: tree of the condition (BoolExpr_Parse). Node = partial condition (leaf) or parenthesis group
 private byte BxKind[BX_MAX]           // 0 leaf, 1 group
 private byte BxOp[BX_MAX]             // Group: 0 still open, 1 and, 2 or
@@ -99,7 +99,7 @@ public int32 LexerPub32{ CurrentLine: 1 }
 // but only in methods that are used themselves. A jump or call from a dead method does not
 // keep its target alive any more. The loop repeats until no new entry is added
 // (A needs B, B needs C). Codeblocks are placed inline and are always searched.
-public methode AsmDeadScan(_, base, temp, work, counter, value, unit, index, slot, item, admin){
+public methode AsmDeadScan(_, base, temp, work, counter, value, unit, index, slot, item, admin, peta){
     LexerPri8.AsmDeadModul: LexerPub8.CurrentModulID
 
     ->Again->
@@ -148,7 +148,7 @@ public methode AsmDeadScan(_, base, temp, work, counter, value, unit, index, slo
 // enters every method name into the DeadCode table (= used).
 // Rule: a call inside asm methods is private, the name has no module prefix.
 prepare $work@Method
-private methode AsmCallScan(_, base, temp, work, counter, value, unit, item, admin){
+private methode AsmCallScan(_, base, temp, work, counter, value, unit, item, admin, peta){
     $work: Data.AsmMethodeBodyStart[ $work ]
     $pBase: Data.AsmMethodeBody_Pool[ $work ]
     Data.DataPub64.AsmScanBodyAdr: $pBase
@@ -157,6 +157,32 @@ private methode AsmCallScan(_, base, temp, work, counter, value, unit, item, adm
     ->NextCall->
         call Data.AsmNextCall(_, base, temp, work, counter, value, unit, admin, item)
         goto_flag not_carry Done
+
+        // "call Name_Method" where Name is not an imported module: if it is a library module, say who has to import it
+        _: Data.DataPub8.AsmCallUnknownPrefix
+        compare (_ = 0) goto_true KnownPrefix
+        $pBase: Data.AsmModulBuf
+        $value: 0
+        _: LexerPub8.CurrentModulID
+        $work: _
+        _: Data.ImportModulTyp[ $work ]
+        compare (_ != Data.ModulTyp.Library) goto_true AsmWho
+        $work: $work << 5
+        $pValue: Data.ImportModulName_Pool[ $work ]
+    ->AsmWho
+        prepare $base, $value
+        call Data.ImportHint(keep base, temp, work, counter, keep value, unit, item, admin)
+        goto_flag not_carry KnownPrefix
+        $pItem: Message.Modul_Not_Imported
+        $pAdmin: Data.ImportHintBuf
+        $pPeta: Data.AsmModulBuf
+        compare ($value = 0) goto_true AsmFatal
+        $pItem: Message.Modul_Library_Needs
+    ->AsmFatal
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+
+    ->KnownPrefix
 
         // Search / enter the method name (without module prefix)
         $work: Data.DataPub32.AsmCallNameLen
@@ -572,6 +598,70 @@ private methode InitList_RangeCheck(_, base, temp, work, counter, value, item, a
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 }
+
+// ReadText - reads a text literal up to the closing quotation mark.
+// in:  $pBase = the 256-byte place of the entry, $slot = first character behind the opening quotation mark
+// out: $counter = length of the text, $slot = on the closing quotation mark
+// A text with 254 characters or more is written to Data.TextPool. The place then holds the marker 1
+// and the start in the pool (3 bytes). Short texts stay in the place as before.
+prepare $base@Place, $slot@Source
+private methode ReadText(_, keep base, temp, work, focus counter, focus slot, value, item, admin, peta){
+    $pTemp: IO.Source[$slot]
+    $counter: 0
+    ->TextScan->
+        _: $pTemp[$counter]
+        compare (_ = QUAOTATION_MARKS) goto_true TextScanned
+        compare (_ = 0) goto_true TextScanned
+        $counter++
+        goto TextScan↑
+    ->TextScanned
+    compare ($counter >= UNIVERSAL_STRING_LENGTH) goto_true TextLong
+
+    $work: 0
+    loop ($work < $counter){
+        _: $pTemp[$work]
+        $pBase[$work]: _
+        $work++
+    }
+    $pBase[$counter]: 0
+    $slot +: $counter
+    return
+
+    ->TextLong
+    $value: Data.TextPoolCtl.Next
+    $work: $value
+    $work +: $counter
+    $work +: 1
+    compare ($work >= TEXT_POOL) goto_true TextPoolFull
+    $pBase[0]: 1
+    $work: $value
+    $pBase[1]: $work
+    $work >>: 8
+    $pBase[2]: $work
+    $work >>: 8
+    $pBase[3]: $work
+    $pItem: Data.TextPool[$value]
+    $work: 0
+    loop ($work < $counter){
+        _: $pTemp[$work]
+        $pItem[$work]: _
+        $work++
+    }
+    $pItem[$counter]: 0
+    $value +: $counter
+    $value++
+    Data.TextPoolCtl.Next: $value
+    $slot +: $counter
+    return
+
+    ->TextPoolFull
+        $pItem: Message.Text_Pool_Full
+        $pAdmin: Message.Text_Pool_Full_Hint
+        $pPeta: Data.XuserValueName_Pool[0]
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+}
+
 
 // Checks an array start list ({1, 2, 3}) for names. Carry = a list element begins with a letter or _ (text in quotation marks does not count).
 // Numbers like 0x1F or 0b101 are allowed because they begin with a digit.
@@ -1638,8 +1728,8 @@ codeblock Import_Parse(base, temp, work, index, counter, slot, value, unit, xmm2
 		$pTemp: Data.LibraryRoot      // ibyt_library "Path"; without the directive "library/"
 		$work: Data.DataPub8.LibraryRootLen
 		compare ($work != 0) goto_true LibRootSet
-		$pTemp: "library/"
-		$work: 8 // library/ = 8 characters
+		$pTemp: Folder.DefaultLib
+		$work: Folder.folderPub64.LibLen
 	->LibRootSet
 		prepare $base, $temp, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
 
@@ -1676,6 +1766,12 @@ codeblock Import_Parse(base, temp, work, index, counter, slot, value, unit, xmm2
         call Data.FindModulID(keep base, temp, work, focus counter, value, unit, admin, item)
         goto_flag carry ErrorDuplicate
 
+		// Remember where the import stands (for the error "file could not be opened")
+		_: LexerPub32.CurrentLine
+		Data.ImportModulLine[ $index ]: _
+		_: LexerPub8.CurrentModulID
+		Data.ImportModulFrom[ $index ]: _
+
 		Data.DataPub8.ImportModulIndex +: 1 	// One module more
 	
 	    end
@@ -1698,7 +1794,7 @@ codeblock Import_Parse(base, temp, work, index, counter, slot, value, unit, xmm2
     ->ErrorCounts     
         $pItem: Message.Import_TooMany
         $pPeta: " "
-        $admin: 0
+        $pAdmin: Message.Import_TooMany_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -1719,7 +1815,7 @@ codeblock Import_Parse(base, temp, work, index, counter, slot, value, unit, xmm2
     ->ErrorTooMutch
         $pItem: Message.Import_TooMany
 		$pPeta: IMPORT
-		$admin: 0
+		$pAdmin: Message.Import_TooMany_Hint
 		prepare $item, $admin, $peta
 		call Error.Fatal(=)
 
@@ -1873,6 +1969,9 @@ public methode Lexer_Run(_, base, temp, work, index, counter, slot, value, unit,
         $pTemp: IBYT_DEBUG, $work: 10
         prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry IbytDebug
 
+        $pTemp: IBYT_TRAP, $work: 9 // ibyt_trap
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry IbytTrap
+
         $pTemp: IBYT_BOUNDS, $work: 11
         prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry IbytBounds
 
@@ -1900,11 +1999,29 @@ public methode Lexer_Run(_, base, temp, work, index, counter, slot, value, unit,
         $pTemp: IBYT_BARE, $work: 9 // ibyt_bare
         prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry IbytBare
 
+        $pTemp: IBYT_IMG, $work: 8 // ibyt_img (= ibyt_bare)
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry IbytImg
+
         $pTemp: IBYT_APP, $work: 8 // ibyt_app
         prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry IbytApp
 
+        $pTemp: IBYT_EFI_FIRMWARE, $work: 17 // ibyt_efi_firmware
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry IbytEfiFirmware
+
+        $pTemp: IBYT_EFI, $work: 8 // ibyt_efi
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry IbytEfi
+
         $pTemp: IBYT_REGLIST_FREE, $work: 17 // ibyt_reglist_free
         prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry IbytRegListFree
+
+        $pTemp: IBYT_WATCH, $work: 10 // ibyt_watch
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry IbytWatch
+
+        $pTemp: IBYT_ENSURE, $work: 11 // ibyt_ensure
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry IbytEnsure
+
+        $pTemp: IBYT_NO_FIX, $work: 11 // ibyt_no_fix
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry IbytNoFix
 
         $pTemp: IBYT_LABELCHECK, $work: 15 // ibyt_labelcheck
         prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry IbytLabelCheck
@@ -2002,16 +2119,18 @@ public methode Lexer_Run(_, base, temp, work, index, counter, slot, value, unit,
         prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry ErrorDeclareLate
 
 
+        // Something left over that no rule knows? Say what it is, before asking for Start
+        _: IO.Source[$slot]
+        if (_ != 0){
+            prepare $slot
+            call UnknownType_Check(admin, base, focus slot, focus temp, value, work) goto_flag carry ErrorUnknownType
+            goto ErrorUnknownSign
+        }
+
         // Done! Is Start present in the main module?
         _: LexerPub8.CurrentModulID
         if (_ = 0){
             compare ( LexState.isStartFound ) goto_flag not_carry ErrorNoStart
-        }
-    
-        // Error
-        _: IO.Source[$slot]
-        if (_ != 0){
-            goto ErrorUnknownSign
         }
 
         // $slot = length of the source text: remember the biggest module (Report.General, buffer IO.MAX_BYTES)
@@ -2318,6 +2437,17 @@ public methode Lexer_Run(_, base, temp, work, index, counter, slot, value, unit,
 
         goto NextToken↑
 
+    ->IbytTrap
+        _: LexerPri8.ScanTopLevelIndex
+	    compare (_ > ScanTopLevel.Directive) goto_true ErrorDirective
+
+        $slot +: 9
+        Data.Modus2.isTrap: true
+        _: LexerPub32.CurrentLine
+        Data.DataPub32.TrapLine: _          // for the message when the directive does not fit the program
+
+        goto NextToken↑
+
     ->IbytBounds
         _: LexerPri8.ScanTopLevelIndex
 	    compare (_ > ScanTopLevel.Directive) goto_true ErrorDirective
@@ -2338,6 +2468,16 @@ public methode Lexer_Run(_, base, temp, work, index, counter, slot, value, unit,
 
         goto NextToken↑
 
+    ->IbytImg
+        _: LexerPri8.ScanTopLevelIndex
+	    compare (_ > ScanTopLevel.Directive) goto_true ErrorDirective
+
+        if (Data.Modus.isBounds){ goto ErrorBoundsBare }
+        $slot +: 8
+        Data.Modus.isBare: true      // ibyt_img is the BIOS image, the same as ibyt_bare
+
+        goto NextToken↑
+
     ->IbytApp
         _: LexerPri8.ScanTopLevelIndex
 	    compare (_ > ScanTopLevel.Directive) goto_true ErrorDirective
@@ -2346,6 +2486,36 @@ public methode Lexer_Run(_, base, temp, work, index, counter, slot, value, unit,
         $slot +: 8
         Data.Modus.isBare: true      // ibyt_app is an ibyt_bare image without boot code
         Data.Modus.isApp: true
+
+        goto NextToken↑
+
+    ->IbytEfi
+        _: LexerPri8.ScanTopLevelIndex
+	    compare (_ > ScanTopLevel.Directive) goto_true ErrorDirective
+
+        if (Data.Modus.isBounds){ goto ErrorBoundsBare }
+        $slot +: 8
+        Data.Modus.isBare: true      // ibyt_efi is an ibyt_app image with a UEFI head
+        Data.Modus.isApp: true
+        Data.Modus.isEfi: true
+
+        // Like a BareMetal program: the module EfiBare (start code) is loaded on its own
+        $pBase: "EfiBare"
+        prepare $base
+        call Data.AutoImport(keep base, temp, work, focus counter, value, unit, item, admin)
+
+        goto NextToken↑
+
+    ->IbytEfiFirmware
+        _: LexerPri8.ScanTopLevelIndex
+	    compare (_ > ScanTopLevel.Directive) goto_true ErrorDirective
+
+        if (Data.Modus.isBounds){ goto ErrorBoundsBare }
+        $slot +: 17
+        Data.Modus.isBare: true      // the program works with the firmware itself: no EfiBare start
+        Data.Modus.isApp: true
+        Data.Modus.isEfi: true
+        Data.DataPub8.EfiFw: 1
 
         goto NextToken↑
 
@@ -2448,12 +2618,39 @@ public methode Lexer_Run(_, base, temp, work, index, counter, slot, value, unit,
 
         goto NextToken↑
 
+    ->IbytWatch
+        _: LexerPri8.ScanTopLevelIndex
+	    compare (_ > ScanTopLevel.Directive) goto_true ErrorDirective
+
+        $slot +: 10
+        Data.Modus2.isWatch: true
+
+        goto NextToken↑
+
     ->IbytLabelCheck
         _: LexerPri8.ScanTopLevelIndex
 	    compare (_ > ScanTopLevel.Directive) goto_true ErrorDirective
 
         $slot +: 15
         // The check itself runs while reading (LabelCheck.Run); here only the word is taken over
+
+        goto NextToken↑
+
+    ->IbytEnsure
+        _: LexerPri8.ScanTopLevelIndex
+	    compare (_ > ScanTopLevel.Directive) goto_true ErrorDirective
+
+        $slot +: 11
+        Data.DataPub8.EnsureOn: 1
+
+        goto NextToken↑
+
+    ->IbytNoFix
+        _: LexerPri8.ScanTopLevelIndex
+	    compare (_ > ScanTopLevel.Directive) goto_true ErrorDirective
+
+        $slot +: 11
+        Data.DataPub8.NoFix: 1
 
         goto NextToken↑
 
@@ -2759,15 +2956,35 @@ public methode Lexer_Run(_, base, temp, work, index, counter, slot, value, unit,
     ->ErrorDirective
         $pItem: Message.Directive_NotAtTop
         $pAdmin: Message.Directive_NotAtTop_Hint
-        $pBase[SMALL_VALUE_LENGTH]: 0
+        // only the directive itself, not the line behind it
+        $counter: 0
+        ->ErrorDirectiveFind->
+            _: $pBase[$counter]
+            compare (_ = 0) goto_true ErrorDirectiveStop
+            compare (_ = 10) goto_true ErrorDirectiveStop
+            compare (_ = 13) goto_true ErrorDirectiveStop
+            compare (_ = 32) goto_true ErrorDirectiveStop
+            compare (_ = 9) goto_true ErrorDirectiveStop
+            $counter++
+            compare ($counter < SMALL_VALUE_LENGTH) goto_true ErrorDirectiveFind↑
+
+        ->ErrorDirectiveStop
+        $pBase[$counter]: 0
         $pPeta: $base
 		prepare $item, $admin, $peta
 		call Error.Fatal(=)
 
+    ->ErrorUnknownType
+        $pItem: Message.Type_Unknown
+        $pAdmin: Message.Type_Unknown_Hint
+        $pPeta: $temp
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+
     ->ErrorNoStart
     	$pItem: Message.Start_Not_Found
         $pPeta: MAIN_MODULE_FILE_NAME
-        $admin: 0
+        $pAdmin: Message.Start_Not_Found_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
         
@@ -2779,9 +2996,28 @@ public methode Lexer_Run(_, base, temp, work, index, counter, slot, value, unit,
 		call Error.Fatal(=)
 
 	->ErrorUnknownSign
+		// the statement is the rest of this line only
+		$value: $slot
+		->ErrorUnknownSignEnd->
+			_: IO.Source[$value]
+			compare (_ = 0) goto_true ErrorUnknownSignCut
+			compare (_ = 10) goto_true ErrorUnknownSignCut
+			compare (_ = 13) goto_true ErrorUnknownSignCut
+			$value++
+			goto ErrorUnknownSignEnd↑
+
+		->ErrorUnknownSignCut
+		IO.Source[$value]: 0
+		$pPeta: IO.Source[$slot]
 		$pItem: Message.Unknown_Char
 		$pAdmin: Message.Unknown_Char_Hint
-		$pPeta: IO.Source[$slot]
+
+		// a comma that no rule takes is a list of values without braces
+		_: IO.Source[$slot]
+		if (_ = 44){
+			$pItem: Message.List_NeedsBraces
+			$pAdmin: Message.List_NeedsBraces_Hint
+		}
 		prepare $item, $admin, $peta
 		call Error.Fatal(=)		
 
@@ -3190,7 +3426,7 @@ codeblock Define_Parse(base, temp, work, index, counter, slot, value, unit, keep
         call Basic.GetByteRegion(_, keep base, keep temp, focus work, focus counter, item, admin)
         
         $slot +: $counter
-        compare($counter >= UNIVERSAL_STRING_LENGTH) goto_true ErrorNameLength_253
+        compare($counter >= UNIVERSAL_STRING_LENGTH) goto_true ErrorDefineTextLong
         
         $pBase[$counter]: 0
         
@@ -3302,6 +3538,14 @@ codeblock Define_Parse(base, temp, work, index, counter, slot, value, unit, keep
 		$admin: 0
 		prepare $item, $admin, $peta
 		call Error.Fatal(=)
+
+    ->ErrorDefineTextLong
+        $pItem: Message.Define_Text_Long
+        $pAdmin: Message.Define_Text_Long_Hint
+        $temp: $index << BS_LENGTH_32
+        $pPeta: Data.DefineName_Pool[$temp]
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
 
     ->ErrorNameLength_253
         $pItem: Message.Identifier_Length_253
@@ -3642,7 +3886,7 @@ codeblock Enum_Parse(base, temp, work, keep index, counter, slot, value, unit, x
         $pItem: Message.Container_FieldBlock_Missing
         $temp: $index << 5
         $pPeta: Data.EnumTypeName_Pool[ $temp ]
-        $admin: 0
+        $pAdmin: Message.Container_FieldBlock_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -3756,6 +4000,7 @@ codeblock ASM_Parse(base, temp, work, index, counter, slot, item, admin, peta){
 
     // Check "
     _: IO.Source[$slot]
+    compare (_ = 123) goto_true ErrorAsmBrace               // asm{ ... } does not exist inside a methode
     compare (_ != QUAOTATION_MARKS) goto_true ErrorQuote
     $slot++  // consume "
 
@@ -3794,6 +4039,13 @@ codeblock ASM_Parse(base, temp, work, index, counter, slot, item, admin, peta){
     	$admin: 0
     	prepare $item, $admin, $peta
     	call Error.Fatal(=)
+
+    ->ErrorAsmBrace
+        $pItem: Message.AsmBlock_InMethode
+        $pAdmin: Message.AsmBlock_InMethode_Hint
+        $pPeta: "asm{"
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
 
     ->ErrorTooMutch
         $pItem: Message.ASMCODE_Limit_Exceeded
@@ -4173,18 +4425,41 @@ codeblock Call_Parse(base, temp, work, index, counter, slot, value, unit, xmm2, 
 
 
 	->ErrorModul
+        // Is the module in the library but not imported? Then say who has to import it.
+        $temp: $index << 5
+        $pPeta: Data.JumpTargetName_Pool[ $temp ]
+        $pBase: $pPeta
+        $value: 0
+        _: LexerPub8.CurrentModulID
+        $work: _
+        _: Data.ImportModulTyp[ $work ]
+        compare (_ != Data.ModulTyp.Library) goto_true ErrorModulWho
+        $work: $work << 5
+        $pValue: Data.ImportModulName_Pool[ $work ]
+    ->ErrorModulWho
+        prepare $base, $value
+        call Data.ImportHint(keep base, temp, work, counter, keep value, unit, item, admin)
+        goto_flag carry ErrorModulKnown
 		$pItem: Message.Modul_Not_Found
 		$pAdmin: Message.Modul_Not_Found_Hint
-        $temp: $index << 5
-		$pPeta: Data.JumpTargetName_Pool[ $temp ]
 		prepare $item, $admin, $peta
 		call Error.Fatal(=)
+    ->ErrorModulKnown
+        $pItem: Message.Modul_Not_Imported
+        $pAdmin: Data.ImportHintBuf
+        $temp: $index << 5
+        $pPeta: Data.JumpTargetName_Pool[ $temp ]
+        compare ($value = 0) goto_true ErrorModulKnownGo
+        $pItem: Message.Modul_Library_Needs
+    ->ErrorModulKnownGo
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
 
     ->ErrorRegisterNotFound
         $pItem: Message.RegisterNotFound
         $temp: $index << 5
         $pPeta: Data.JumpParameterName_Pool[ $temp ]
-        $admin: 0
+        $pAdmin: Message.RegisterNotFound_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -4271,6 +4546,13 @@ private methode RegisterListMeth_Parse(_, base, temp, work, keep index, counter,
         // rax Check ? '_'
         _: IO.Source[$slot]
         compare (_ = UNDERSCORE) goto_true Rax_Unserscore
+
+        // "()": an empty list is the same as no list, the compiler writes the list (RegCheck.InferLists)
+        compare (_ != ROUND_BRACKET_R) goto_true NotEmptyList
+        _: LexerPub16.LoopIdx
+        compare (_ = 0) goto_true Finished
+        ->NotEmptyList
+        _: IO.Source[$slot]
 
         // Recognize $, but COMPLAIN instead of consuming
         compare (_ = DOLLAR_SIGN) goto_true ErrorNoSpecialChars
@@ -5374,7 +5656,7 @@ codeblock Label_Parse(base, keep temp, keep work, index, counter, slot, value, x
 			$pItem: Message.Label_Operator_Invalid
 			$pPeta: IO.Source[$slot]
             $pPeta[3]: 0
-			$admin: 0
+			$pAdmin: Message.Label_Operator_Invalid_Hint
 			prepare $item, $admin, $peta
 			call Error.Fatal(=)
 
@@ -5631,7 +5913,7 @@ codeblock Free_Parse(base, temp, work, index, counter, slot, value, unit, keep x
     ->ErrorRegister
         $pItem: Message.RegisterNotFound
         $pPeta: "free Name[Anzahl]"
-        $admin: 0
+        $pAdmin: Message.RegisterNotFound_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -6016,7 +6298,7 @@ codeblock Heap_Parse(base, temp, work, index, counter, slot, value, unit, keep x
     ->ErrorRegister
         $pItem: Message.RegisterNotFound
         $pPeta: "heap Typ Name[Größe]"
-        $admin: 0
+        $pAdmin: Message.RegisterNotFound_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -6109,7 +6391,7 @@ codeblock Else_Parse(slot, item, admin, peta){
         $pItem: Message.BlockBraces_Missing
         $pPeta: IO.Source[$slot]
         $pPeta[SMALL_VALUE_LENGTH]: 0
-        $admin: 0
+        $pAdmin: Message.BlockBraces_Missing_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 }
@@ -6346,22 +6628,6 @@ codeblock GotoFalse_Parse(base, temp, work, index, counter, slot, value, item, a
 }
 
 
-// Warning at the line of the label counter (message base, hint temp, statement = the name of the label).
-// counter (the label) stays untouched, and so does index (the goto that is being checked): Warn.Add keeps them.
-prepare $base@Msg, $temp@Hint, $counter@Label
-private methode LabelWarn(base, temp, work, keep index, keep counter, slot, value, unit, peta){
-    $work: $counter << 5
-    $pValue: Data.LabelName_Pool[ $work ]
-
-    // the warning belongs to the line of the label
-    $peta: LexerPub32.CurrentLine
-    LexerPub32.CurrentLine: Data.LabelLine[ $counter ]
-    prepare $base, $temp, $value
-    call Warn.Add(=)
-    LexerPub32.CurrentLine: $peta
-}
-
-
 // N-017: the same label name twice in one method. A goto would silently jump to the first one.
 // The error stands at the line of the second label; the statement shows the name and the line of the first one.
 // Copies the text at $pTemp (with its 0) to $pBase. $counter = length without the 0.
@@ -6463,42 +6729,12 @@ private methode GotoLabel_Check(_, base, temp, work, index, counter, slot, value
         $counter++
         goto NextLabel↑
 
-    // The goto found its label. Only a goto that jumps back (its line is behind the label) makes the label a loop
-    // target: a loop target is written ->Name->, every other label ->Name (simple jumps forward, names of blocks).
+    // The goto found its label. Both writings of a label are the same: ->Name and ->Name-> (the second arrow is
+    // only a hint for the reader). So there is nothing to warn about, the compiler ignores the trailing arrow.
     ->Found
-        _: Data.JumpSourceLine[ $index ]
-        $temp: Data.LabelLine[ $counter ]
-        compare (_ <= $temp) goto_true SkipJump
-        _: Data.LabelUsed[$counter]
-        compare (_ = true) goto_true SkipJump
-        Data.LabelUsed[$counter]: true
-        _: Data.LabelIsJump[$counter]
-        compare (_ = true) goto_true SkipJump
-
-        // jump back to a label that is written as a plain block name
-        prepare $pBase: Message.Label_PlainJump, $pTemp: Message.Label_PlainJump_Hint, $counter
-        call LabelWarn(=)
         goto SkipJump
 
     ->Done
-        // a label with the second arrow that no goto jumps back to is not a loop target: ->Name
-        $counter: LexerPri32.GotoLabelStart
-
-    ->NextDecl->
-        compare ($counter >= Data.DataPub16.LabelIndex) goto_true AllDone
-        _: Data.LabelIsJump[$counter]
-        compare (_ = false) goto_true DeclNext
-        _: Data.LabelUsed[$counter]
-        compare (_ = true) goto_true DeclNext
-
-        prepare $pBase: Message.Label_UnusedJump, $pTemp: Message.Label_UnusedJump_Hint, $counter
-        call LabelWarn(=)
-
-    ->DeclNext
-        $counter++
-        goto NextDecl↑
-
-    ->AllDone
         return
 
     // ── Error handling ─────────────────────────────────────────
@@ -6581,10 +6817,155 @@ private methode JumpTarget_Parse2(_, base, temp, work, focus index, counter, slo
 
 }
 
+// Is the text at $value the name of a type that ibyt does not have? The name ends with one blank.
+// out: carry = yes, then $pTemp is that word (with the blank) and $work its length
+prepare $value@TextPos
+private methode TypeWord_Check(base, focus temp, focus work, keep value, admin){
+
+    $pBase: IO.Source[$value]
+
+    $pTemp: "int8 ", $work: 5
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "uint8 ", $work: 6
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "uint16 ", $work: 7
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "uint32 ", $work: 7
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "uint64 ", $work: 7
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "uint ", $work: 5
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "int ", $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "short ", $work: 6
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "long ", $work: 5
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "bool ", $work: 5
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "char ", $work: 5
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "string ", $work: 7
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "float ", $work: 6
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "double ", $work: 7
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "void ", $work: 5
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "word ", $work: 5
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "dword ", $work: 6
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "u8 ", $work: 3
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "u16 ", $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "u32 ", $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "u64 ", $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "i8 ", $work: 3
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "i16 ", $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "i32 ", $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    $pTemp: "i64 ", $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Found
+
+    unset_carry
+    return
+
+    ->Found
+        set_carry
+        return
+}
+
+
+// Does the line at $slot start with a type that ibyt does not have (int8, uint32, bool, ...)?
+// "public", "private" and "const" in front of it are skipped. carry = yes, then $pTemp is the type word.
+// out: $temp
+prepare $slot@SourcePos
+private methode UnknownType_Check(base, focus temp, work, focus slot, value, admin){
+
+    // Back to the start of the line
+    $value: $slot
+    ->Back
+        compare ($value = 0) goto_true SkipSpace
+        $value--
+        _: IO.Source[$value]
+        compare (_ != 10) goto_true Back
+        $value++
+
+    ->SkipSpace
+        _: IO.Source[$value]
+        compare (_ = 32) goto_true SkipOne
+        compare (_ = 9) goto_true SkipOne
+
+    // Skip the modifiers
+    $pBase: IO.Source[$value]
+    $pTemp: "public ", $work: 7
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag not_carry NotPublic
+    $value +: 7
+    goto SkipSpace
+
+    ->NotPublic
+    $pTemp: "private ", $work: 8
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag not_carry NotPrivate
+    $value +: 8
+    goto SkipSpace
+
+    ->NotPrivate
+    $pTemp: "const ", $work: 6
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag not_carry Words
+    $value +: 6
+    goto SkipSpace
+
+    ->SkipOne
+        $value++
+        goto SkipSpace
+
+    ->Words
+        prepare $value
+        call TypeWord_Check(base, focus temp, focus work, keep value, admin) goto_flag not_carry NoType
+        set_carry
+        return
+
+    ->NoType
+        unset_carry
+}
+
+
 // Operators behind variables: ++ , -- or : etc.
 // ASM - ok 02.08.2026
 prepare $slot@SourcePos
-private methode Operator_Parse(_, temp, work, index, focus slot, item, admin, peta){
+private methode Operator_Parse(_, base, temp, work, index, focus slot, value, item, admin, peta){
     
     $work: Data.DataPub16.OperatorIndex
     $index: Data.DataPub16.XuserIndex
@@ -6921,6 +7302,16 @@ private methode Operator_Parse(_, temp, work, index, focus slot, item, admin, pe
         goto SaveOp
 
     ->ErrorOperator
+        prepare $slot
+        call UnknownType_Check(admin, base, focus slot, focus temp, value, work) goto_flag not_carry OperatorMessage
+
+        $pItem: Message.Type_Unknown
+        $pAdmin: Message.Type_Unknown_Hint
+        $pPeta: $temp
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+
+    ->OperatorMessage
     	$pItem: Message.Variable_Operator_Invalid
         $temp: $slot +3
         IO.Source[$temp]: 0
@@ -6935,6 +7326,59 @@ private methode Operator_Parse(_, temp, work, index, focus slot, item, admin, pe
 		$pPeta: " "
 		prepare $item, $admin, $peta
 		call Error.Fatal(=)      
+}
+
+
+// Prepare_Contract: behind the name of a prepare declaration may stand a contract (in A..B, < N, <= N, > N, >= N, = N, != N).
+// Its text (up to a comma, the end of the line or a comment) goes into Data.MethodePrepareContract_Pool, 32 bytes per entry. $slot moves behind it.
+prepare $slot@Pos
+private methode Prepare_Contract(_, base, temp, work, index, counter, focus slot){
+    _: IO.Source[$slot]
+    $work: 0
+    if (_ = 60 or _ = 62 or _ = 61 or _ = 33){
+        $work: 1
+    }
+    if (_ = 105){
+        $temp: $slot + 1
+        $temp: IO.Source[$temp]
+        if ($temp = 110){
+            $temp: $slot + 2
+            $temp: IO.Source[$temp]
+            if ($temp = 32){
+                $work: 1
+            }
+        }
+    }
+    if ($work = 0){
+        return
+    }
+    Data.DataPub8.HasContract: 1
+
+    $index: Data.DataPub16.MethodePrepareIndex
+    $index--
+    $index <<: 5
+    $pBase: Data.MethodePrepareContract_Pool[ $index ]
+    $counter: 0
+    _: IO.Source[$slot]
+    loop (_ != NEWLINE and _ != 0 and _ != COMMA_SIGN and _ != SLASH_SIGN){
+        if ($counter < 30){
+            $pBase[$counter]: _
+            $counter++
+        }
+        $slot++
+        _: IO.Source[$slot]
+    }
+    // blanks at the end are cut
+    loop ($counter > 0){
+        $temp: $counter - 1
+        $work: $pBase[$temp]
+        if ($work != 32 and $work != 9){
+            goto Cut
+        }
+        $counter--
+    }
+    ->Cut
+    $pBase[$counter]: 0
 }
 
 
@@ -6981,6 +7425,12 @@ codeblock Prepare_Parse(base, temp, work, index, counter, slot, value, item, adm
         $temp: Data.DataPub16.MethodePrepareIndex
         $temp -: LexerPri16.PendingPrepareStart
         compare ($temp > 6) goto_true ErrorTooMany
+
+        // A contract behind the name: in 0..99, < 100 ... (the text is kept for Ensure.ibyt)
+        prepare $slot
+        call Whitespace_Tab_Consum2(_, focus slot, item, admin, peta)
+        prepare $slot
+        call Prepare_Contract(_, base, temp, work, index, counter, focus slot)
 
         // Comma: next register of the list
         prepare $slot
@@ -7201,18 +7651,16 @@ private methode SimpleValue_Parse(_, base, temp, work, keep index, counter, focu
         $slot++                             // consume "
         _: $index << BS_LENGTH_256
         $pBase: Data.XuserValueName_Pool[ _ ]
-        $pTemp: IO.Source[$slot]
-        $work: QUAOTATION_MARKS
-        prepare $base, $temp, $work, 254
-        call Basic.GetByteRegion(_, keep base, keep temp, focus work, focus counter, item, admin)
-        compare ($counter >= UNIVERSAL_STRING_LENGTH) goto_true SV_ErrorNameLength_253
-        $pBase[$counter]: 0
-        $slot +: $counter
+        prepare $base, $slot
+        call ReadText(_, keep base, temp, work, focus counter, focus slot, value, item, admin, peta)
+        $temp: $counter                      // length of the text
 
         _: IO.Source[$slot]
         compare (_ != QUAOTATION_MARKS) goto_true SV_ErrorQuotation
         $slot++                             // consume the closing "
 
+        // Long texts (marker 1) are never searched for duplicates
+        compare ($temp >= UNIVERSAL_STRING_LENGTH) goto_true SV_NewString
         // $pBase: already loaded
         prepare $base
         call Data.FindConstantDuplicate(focus _, keep base, temp, work, counter, value, unit, admin)
@@ -7221,6 +7669,7 @@ private methode SimpleValue_Parse(_, base, temp, work, keep index, counter, focu
             Data.XuserValueTokenID[ $index ]: Token.ID.StringDuplicate
             goto SV_Done
         }
+        ->SV_NewString
         Data.XuserTargetRodataID[ $index ]: Data.DataPub16.RodataIndex
         Data.XuserValueTokenID[ $index ]: Token.ID.String
         Data.DataPub16.RodataIndex +: 1
@@ -7351,7 +7800,7 @@ private methode SimpleValue_Parse(_, base, temp, work, keep index, counter, focu
         $pItem: Message.RegisterNotFound
         $temp: $index << BS_LENGTH_256
         $pPeta: Data.XuserValueName_Pool[ $temp ]
-        $admin: 0
+        $pAdmin: Message.RegisterNotFound_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -7416,6 +7865,7 @@ codeblock PrepareCall_Parse(base, temp, work, index, counter, slot, value, unit,
         call PrepAssign_Peek(_, base, temp, work, keep slot)
         goto_flag not_carry PC_Plain
         LexerPri32.PrepSlotS: $slot
+        LexerPri16.PrepAsnX: Data.DataPub16.XuserIndex     // entry of the assignment statement (for the order check)
         LexState.isPrepare: false
         inline XUser_Parse(base, temp, work, index, counter, focus slot, value, unit, xmm2, xmm3, xmm4, keep xmm15, item, admin, peta)
         LexerPri32.PrepSlotE: $slot
@@ -7429,6 +7879,15 @@ codeblock PrepareCall_Parse(base, temp, work, index, counter, slot, value, unit,
     ->PC_Plain
         $index: Data.DataPub16.XuserIndex
         compare ($index = XUSER_MAX) goto_true PC_ErrorTooMuch
+
+        // Width word before a pointer register: prepare byte $pBase[0]  (the value at that place, width as in an assignment)
+        Data.XuserPtrWidth[ $index ]: 0
+        prepare $slot
+        call PtrWidth_Parse(_, base, temp, work, keep slot, focus value, focus unit, item, admin, peta)
+        if_flag carry{
+            Data.XuserPtrWidth[ $index ]: $unit
+            $slot: $value
+        }
 
         prepare $index, $slot
         call SimpleValue_Parse(_, base, temp, work, keep index, counter, focus slot, value, unit, xmm2, xmm3, keep xmm15, item, admin, peta)
@@ -7448,6 +7907,8 @@ codeblock PrepareCall_Parse(base, temp, work, index, counter, slot, value, unit,
         Data.PrepareCallID[ $temp ]: Data.DataPub16.JumpIndex
         $work: LexerPri16.PrepAssignOn
         Data.PrepareIsAssign[ $temp ]: $work
+        _: LexerPri16.PrepAsnX
+        Data.PrepareAssignXID[ $temp ]: _
         
         // Own stream entry
         call Data.WriteStreamLine(_) // The position is written for error handling
@@ -7624,7 +8085,7 @@ codeblock RegisterLabel_Parse(base, temp, work, index, counter, slot, value, uni
     ->ErrorRegisterNotFound
         $pItem: Message.RegisterNotFound
 		$pPeta:  Buffer
-		$admin: 0
+		$pAdmin: Message.RegisterNotFound_Hint
 		prepare $item, $admin, $peta
 		call Error.Fatal(=)
 
@@ -7941,7 +8402,7 @@ codeblock Loop_Parse(base, temp, work, index, counter, slot, value, unit, xmm2, 
 		$pItem: Message.BlockBraces_Missing
 		$pPeta: IO.Source[$slot]
         $pPeta[1]: 0
-		$admin: 0
+		$pAdmin: Message.BlockBraces_Missing_Hint
 		prepare $item, $admin, $peta
 		call Error.Fatal(=)
 
@@ -8162,7 +8623,7 @@ codeblock If_Parse(base, temp, work, keep index, counter, slot, value, unit, xmm
         $pItem: Message.BlockBraces_Missing
         $pPeta: IO.Source[$slot]
         $pPeta[2]: 0
-        $admin: 0
+        $pAdmin: Message.BlockBraces_Missing_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -8765,7 +9226,7 @@ private methode ReadArithmetic(_, base, temp, work, index, counter, focus slot, 
     ->Error_RegisterNotFound
         $pItem: Message.RegisterNotFound
         $pPeta: " "
-        $admin: 0
+        $pAdmin: Message.RegisterNotFound_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -9355,7 +9816,7 @@ private methode ReadArrayIndex_XUser(_, focus base, temp, work, keep index, coun
     ->Error_RegisterNotFound
         $pItem: Message.RegisterNotFound
 		$pPeta:  " "
-		$admin: 0
+		$pAdmin: Message.RegisterNotFound_Hint
 		prepare $item, $admin, $peta
 		call Error.Fatal(=)
 }
@@ -9556,17 +10017,9 @@ codeblock Variable_Modul_Parse(base, temp, work, index, counter, keep slot, valu
     
         _: $index << BS_LENGTH_256
         $pBase: Data.VariableReadValue_Pool[ _ ]
-        $pTemp: IO.Source[$slot]
-        $work: QUAOTATION_MARKS
-        prepare $base, $temp, $work, 256
-        call Basic.GetByteRegion(_, keep base, keep temp, focus work, focus counter, item, admin)
-        $pBase[$counter]: 0
+        prepare $base, $slot
+        call ReadText(_, keep base, temp, work, focus counter, focus slot, value, item, admin, peta)
 
-        $slot +: $counter
-
-        // Length check
-        compare($counter >= UNIVERSAL_STRING_LENGTH) goto_true ErrorNameLength_253
-    
         _: IO.Source[$slot]
         compare (_ != QUAOTATION_MARKS) goto_true ErrorQuote
         $slot++  // consume "
@@ -9841,7 +10294,7 @@ codeblock Variable_Modul_Parse(base, temp, work, index, counter, keep slot, valu
     ->ErrorCurly
         $pItem: Message.ArrayDeclaration_Brackets
         //Error.pStatement: Data.ModulVarName[ Data.VariableIndex, … ]
-        $admin: 0
+        $pAdmin: Message.ArrayDeclaration_Brackets_Hint
         $peta: 0
         prepare $item, $admin, $peta
         call Error.Fatal(=)
@@ -10196,6 +10649,17 @@ private methode BoolExpr_Parse(_, base, temp, work, index, counter, focus slot, 
         call Error.Fatal(=)
 
     ->BX_ErrExpected
+        // "$" at this place: a width word on the right side (= int16 $pBase[0]), say so
+        _: IO.Source[$slot]
+        compare (_ != DOLLAR_SIGN) goto_true BX_ErrNoWidth
+        $pItem: Message.Condition_WidthWord
+        $pAdmin: Message.Condition_WidthWord_Hint
+        $pPeta: IO.Source[$slot]
+        $pPeta[3]: 0
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+
+    ->BX_ErrNoWidth
         $pItem: Message.Cond_AndOr_Expected
         $pAdmin: Message.Cond_AndOr_Expected_Hint
         $pPeta: IO.Source[$slot]
@@ -10211,6 +10675,42 @@ private methode BoolExpr_Parse(_, base, temp, work, index, counter, focus slot, 
         call Error.Fatal(=)
 }
 
+
+// WidthWord_Check - a name followed by "$" can only be a width word (int16 $pBase[0]), which is not possible
+// inside a condition: the compiler stops with a clear message. $slot = position of the operand, unchanged.
+private methode WidthWord_Check(_, temp, keep slot, item, admin, peta){
+    $temp: $slot
+    _: IO.Source[$temp]
+    compare (_ = DOLLAR_SIGN) goto_true CW_None
+
+    ->CW_Word
+        _: IO.Source[$temp]
+        compare (_ = SPACE_SIGN) goto_true CW_Blank
+        compare (_ = TAB) goto_true CW_Blank
+        compare (_ < 48) goto_true CW_None
+        compare (_ = 61) goto_true CW_None
+        compare (_ = 60) goto_true CW_None
+        compare (_ = 62) goto_true CW_None
+        compare (_ = 91) goto_true CW_None
+        $temp++
+        goto CW_Word
+
+    ->CW_Blank
+        $temp++
+        _: IO.Source[$temp]
+        compare (_ = SPACE_SIGN) goto_true CW_Blank
+        compare (_ = TAB) goto_true CW_Blank
+        compare (_ != DOLLAR_SIGN) goto_true CW_None
+        $pItem: Message.Condition_WidthWord
+        $pAdmin: Message.Condition_WidthWord_Hint
+        $pPeta: IO.Source[$slot]
+        $temp -: $slot
+        $pPeta[$temp]: 0
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+
+    ->CW_None
+}
 
 // Conditions: loop,if,compare
 // Left side only a register allowed, incl. rax through '_'
@@ -10259,6 +10759,8 @@ private methode Condition_Parse(_, base, temp, work, index, counter, focus slot,
         call Whitespace_Tab_Consum2(_, focus slot, item, admin, peta)
 
     ->NoSignedLeft
+
+        call WidthWord_Check(_, temp, keep slot, item, admin, peta)
 
         $unit: false   // No register as long as no '$' is read (otherwise a rest of the previous statement)
         Data.ConditionIsTest[ $index ]: false
@@ -10560,9 +11062,18 @@ private methode Condition_Parse(_, base, temp, work, index, counter, focus slot,
         $pBase: IO.Source[$slot]
         $pTemp: "false"
         prepare $base, $temp, $work: 5 call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
-        goto_flag not_carry ErrorOperator
+        goto_flag not_carry FlagTruthBad
         $slot +: 5
         goto FtFalse
+
+    // "Name.Field = 4": the name is no flag but a value, and a value cannot stand on the left side
+    ->FlagTruthBad
+        $pItem: Message.Condition_LeftOperand_Invalid
+        $pAdmin: Message.Condition_LeftOp_Hint
+        $temp: $index << BS_LENGTH_32
+        $pPeta: Data.ConditionLeftName_Pool[ $temp ]
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
 
     ->FtTrue
         $slot +: 4
@@ -10684,6 +11195,8 @@ private methode Condition_Parse(_, base, temp, work, index, counter, focus slot,
         call Whitespace_Tab_Consum2(_, focus slot, item, admin, peta)
 
     ->NoSignedRight
+
+        call WidthWord_Check(_, temp, keep slot, item, admin, peta)
 
         // Negative number: compare($work > -5)
         _: IO.Source[$slot]
@@ -11065,7 +11578,7 @@ private methode Condition_Parse(_, base, temp, work, index, counter, focus slot,
     ->Error_RegisterNotFound
         $pItem: Message.RegisterNotFound
             $pPeta: " "
-            $admin: 0
+            $pAdmin: Message.RegisterNotFound_Hint
             prepare $item, $admin, $peta
             call Error.Fatal(=)
 
@@ -11405,7 +11918,7 @@ private methode RegPtrPrefix(_, focus slot){
 // in: $slot = source position. out: carry = recognized, $unit = Token.ID of the type, $value = position of the "$" (behind word and blanks).
 // $slot stays unchanged. Only "type word <blank> $p" is recognized, names like int16Count or "int32 $work" are not.
 prepare $slot@SourcePos
-private methode PtrWidth_Parse(_, base, temp, work, keep slot, focus value, focus unit, admin){
+private methode PtrWidth_Parse(_, base, temp, work, keep slot, focus value, focus unit, item, admin, peta){
     $pBase: IO.Source[$slot]
 
     $pTemp: BYTE, $work: 4
@@ -11458,7 +11971,33 @@ private methode PtrWidth_Parse(_, base, temp, work, keep slot, focus value, focu
         set_carry
         return
 
+    // Not a width word. A type that ibyt does not have in this place (int8 $pBase) is named as such
     ->PW_Fail
+        $value: $slot
+        prepare $value
+        call TypeWord_Check(base, focus temp, focus work, keep value, admin) goto_flag not_carry PW_NoWord
+        $value +: $work
+
+    ->PW_TypeBlank
+        _: IO.Source[$value]
+        compare (_ = SPACE_SIGN) goto_true PW_TypeSkip
+        compare (_ = TAB) goto_true PW_TypeSkip
+        compare (_ != DOLLAR_SIGN) goto_true PW_NoWord
+        $value++
+        _: IO.Source[$value]
+        compare (_ != POINTER_SIGN) goto_true PW_NoWord
+
+        $pItem: Message.Type_Unknown
+        $pAdmin: Message.Type_Unknown_Hint
+        $pPeta: $temp
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+
+    ->PW_TypeSkip
+        $value++
+        goto PW_TypeBlank
+
+    ->PW_NoWord
         unset_carry
 }
 
@@ -11631,7 +12170,7 @@ codeblock XUser_Parse(base, temp, work, index, counter, focus slot, value, unit,
 
         // Width word before the pointer register (Iron-77)
         prepare $slot
-        call PtrWidth_Parse(_, base, temp, work, keep slot, focus value, focus unit, admin)
+        call PtrWidth_Parse(_, base, temp, work, keep slot, focus value, focus unit, item, admin, peta)
         if_flag carry{
             Data.XuserPtrWidth[ $index ]: $unit
             $slot: $value
@@ -11903,7 +12442,7 @@ codeblock XUser_Parse(base, temp, work, index, counter, focus slot, value, unit,
         // it is a parameter hand-over for the next call
         
 		prepare $slot
-		call Operator_Parse(_, temp, work, index, focus slot, item, admin, peta) // Do not catch error handling, it is handled internally
+		call Operator_Parse(_, base, temp, work, index, focus slot, value, item, admin, peta) // Do not catch error handling, it is handled internally
 		
         // Carry flag set = ++ or -- operator
         goto_flag carry WriteStream // ++ and -- have no read part, skip all read blocks
@@ -11996,7 +12535,7 @@ codeblock XUser_Parse(base, temp, work, index, counter, focus slot, value, unit,
         ->VF_NoAdr
         // Width word before the pointer register on the value side (Iron-77)
         prepare $slot
-        call PtrWidth_Parse(_, base, temp, work, keep slot, focus value, focus unit, admin)
+        call PtrWidth_Parse(_, base, temp, work, keep slot, focus value, focus unit, item, admin, peta)
         if_flag carry{
             Data.XuserPtrWidth[ $index ]: $unit
             $slot: $value
@@ -12256,7 +12795,7 @@ codeblock XUser_Parse(base, temp, work, index, counter, focus slot, value, unit,
 
                 // Width word after signed: $value: signed int32 $pBase[2]
                 prepare $slot
-                call PtrWidth_Parse(_, base, temp, work, keep slot, focus value, focus unit, admin)
+                call PtrWidth_Parse(_, base, temp, work, keep slot, focus value, focus unit, item, admin, peta)
                 if_flag carry{
                     Data.XuserPtrWidth[ $index ]: $unit
                     $slot: $value
@@ -12328,21 +12867,17 @@ codeblock XUser_Parse(base, temp, work, index, counter, focus slot, value, unit,
 
         _: $index << BS_LENGTH_256
         $pBase: Data.XuserValueName_Pool[ _ ]
-        
-		$pTemp: IO.Source[$slot]
-		$work: QUAOTATION_MARKS
-        prepare $base, $temp, $work, 256
-		call Basic.GetByteRegion(_, keep base, keep temp, focus work, focus counter, item, admin)
-        $pBase[$counter]: 0
+        prepare $base, $slot
+        call ReadText(_, keep base, temp, work, focus counter, focus slot, value, item, admin, peta)
+        $temp: $counter                      // length of the text
 
-		$slot +: $counter
-        compare ($counter >= UNIVERSAL_STRING_LENGTH) goto_true ErrorNameLength_253
-	
         _: IO.Source[$slot]
 		compare (_ != QUAOTATION_MARKS) goto_true ErrorString
 
 		$slot++  // consume the closing "
 
+        // Long texts (marker 1) are never searched for duplicates
+        compare ($temp >= UNIVERSAL_STRING_LENGTH) goto_true NewTextEntry
         // First search for duplicates
         // $pBase: already loaded
         prepare $base
@@ -12353,6 +12888,7 @@ codeblock XUser_Parse(base, temp, work, index, counter, focus slot, value, unit,
             Data.XuserValueTokenID[ $index ]: Token.ID.StringDuplicate
             goto WriteStream // Store immediately
         }
+        ->NewTextEntry
         
         // Not found, assign a new ID
         Data.XuserTargetRodataID[ $index ]: Data.DataPub16.RodataIndex
@@ -12596,7 +13132,7 @@ codeblock XUser_Parse(base, temp, work, index, counter, focus slot, value, unit,
     ->Error_RegisterNotFound
         $pItem: Message.RegisterNotFound
         $pPeta: " "
-        $admin: 0
+        $pAdmin: Message.RegisterNotFound_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
 
@@ -12657,7 +13193,7 @@ codeblock XUser_Parse(base, temp, work, index, counter, focus slot, value, unit,
 		$pItem: Message.Var_Name_Empty
 		$pPeta: IO.Source[$slot]
         $pPeta[5]: 0
-		$admin: 0
+		$pAdmin: Message.Var_Name_Empty_Hint
 		prepare $item, $admin, $peta
 		call Error.Fatal(=)
 
@@ -12886,6 +13422,8 @@ codeblock Methode_Parse(base, temp, work, index, counter, slot, value, unit, xmm
         $work: Data.AsmMethodeBodyStart[$temp] // Get the start in the pool
 		$pBase: Data.AsmMethodeBody_Pool[$work] // Pointer to the entry
         $xmm4: $work    // Remember the start point
+        _: LexerPub32.CurrentLine
+        Data.AsmMethodeLine[$temp]: _   // Start line of the body (asm view)
 
 		$pTemp: IO.Source[$slot]	// Pointer to source
         $value: NEWLINE // These characters are to be counted in it
@@ -13051,6 +13589,9 @@ codeblock Methode_Parse(base, temp, work, index, counter, slot, value, unit, xmm
         $pTemp: CARRY_UNSET, $work: 11
         prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry CarryUnset
 
+        $pTemp: SET, $work: 4
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry SetInstr
+
 		$pTemp: DEBUG_SIGN, $work: 2
 	    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Debug
 		
@@ -13059,6 +13600,10 @@ codeblock Methode_Parse(base, temp, work, index, counter, slot, value, unit, xmm
 
         $pTemp: PREPARE, $work: 7
         prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Prepare
+
+        // ensure (condition): a contract (Ensure.ibyt checks it), no code. The rest of the line is skipped.
+        $pTemp: "ensure ", $work: 7
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Ensure
 
         $pTemp: WATCH, $work: 5
 	    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Watch
@@ -13079,7 +13624,7 @@ codeblock Methode_Parse(base, temp, work, index, counter, slot, value, unit, xmm
 
         // Width word before pointer register: "int32 $pBase++", "int64 $pTemp[3]: ..." (Iron-77)
         prepare $slot
-        call PtrWidth_Parse(_, base, temp, work, keep slot, focus value, focus unit, admin)
+        call PtrWidth_Parse(_, base, temp, work, keep slot, focus value, focus unit, item, admin, peta)
         goto_flag carry XUserRun
         $pBase: IO.Source[$slot]
 
@@ -13195,6 +13740,20 @@ codeblock Methode_Parse(base, temp, work, index, counter, slot, value, unit, xmm
         LexMod.isWatch: true
         goto Loop↑
 
+    ->Ensure
+        Data.DataPub8.HasContract: 1
+        $slot +: 7
+        _: Data.DataPub8.EnsureOn
+        if (_ = 1){
+            inline Ensure_Parse(base, temp, work, index, counter, keep slot, value, unit, item, admin, peta)
+        }
+        _: IO.Source[$slot]
+        loop (_ != NEWLINE and _ != 0){
+            $slot++
+            _: IO.Source[$slot]
+        }
+        goto Loop↑
+
     ->CarrySet
         set_carry
         goto Carry_Parse_Run
@@ -13205,6 +13764,12 @@ codeblock Methode_Parse(base, temp, work, index, counter, slot, value, unit, xmm
 
     ->Asm
         inline ASM_Parse(base, temp, work, index, counter, slot, item, admin, peta)
+        goto Loop↑
+
+    // set Name p1, p2: the lines of an instruction (Instr.ibyt) as asm lines
+    ->SetInstr
+        $slot +: 3
+        prepare $slot call Instr.Set(_, base, temp, work, index, counter, focus slot, value, unit, item, admin, peta)
         goto Loop↑
 
     ->Label
@@ -13600,6 +14165,50 @@ codeblock Methode_Parse(base, temp, work, index, counter, slot, value, unit, xmm
 
 
 
+// Ensure_Parse (ibyt_ensure): the text of the contract (slot is behind "ensure ") goes into a site of the table and a token EnsureSign
+// with the number of the site into the stream. The slot is not moved (the caller skips the line).
+codeblock Ensure_Parse(base, temp, work, index, counter, keep slot, value, unit, item, admin, peta){
+    $index: Data.DataPub16.EnsureIndex
+    compare ($index >= 512) goto_true Full
+    Data.EnsureSiteLine[ $index ]: LexerPub32.CurrentLine
+    Data.EnsureSiteMod[ $index ]: LexerPub8.CurrentModulID
+
+    // the text up to the end of the line or a comment (//), at most 126 characters
+    $temp: $index << 7
+    $pBase: Data.EnsureSiteText_Pool[ $temp ]
+    $counter: 0
+    $work: $slot
+    _: IO.Source[$work]
+    loop (_ != NEWLINE and _ != 0 and $counter < 126){
+        if (_ = 47){
+            $value: $work + 1
+            $value: IO.Source[$value]
+            compare ($value = 47) goto_true EndText
+        }
+        if (_ = 34){
+            _: 39
+        }
+        $pBase[$counter]: _
+        $counter++
+        $work++
+        _: IO.Source[$work]
+    }
+    ->EndText
+    $pBase[$counter]: 0
+
+    // the token
+    call Data.WriteStreamLine(_)
+    Data.StreamData[ Data.DataPub32.StreamIndex ]: Token.ID.EnsureSign
+    Data.DataPub32.StreamIndex ++
+    $index: Data.DataPub16.EnsureIndex
+    Data.DataPub16.Value16: $index
+    call Data.WriteValue()
+    $index++
+    Data.DataPub16.EnsureIndex: $index
+    ->Full
+}
+
+
 codeblock Debug_Parse(base, temp, work, index, counter, slot, value, unit, item, admin, peta){
 
     
@@ -13721,7 +14330,7 @@ codeblock Debug_Parse(base, temp, work, index, counter, slot, value, unit, item,
         ->Error_RegisterNotFound
             $pItem: Message.RegisterNotFound
            // Error.pStatement: Data.DebugName[ $index, … ]
-            $admin: 0
+            $pAdmin: Message.RegisterNotFound_Hint
             $peta: 0
             prepare $item, $admin, $peta
             call Error.Fatal(=)

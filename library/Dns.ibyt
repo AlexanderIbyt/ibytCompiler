@@ -1,19 +1,19 @@
-// Dns — Namen auflösen: "example.org" -> IP-Adresse (nur Linux, ohne libc, über Net).
+// Dns — resolve names: "example.org" -> IP address (Linux only, without libc, via Net).
 //
 // Dns.Resolve(_, keep base, keep temp, keep work, focus counter)
-//   $base = Name (0-terminiert), $temp = Addr-Puffer (32 Byte, siehe Net), $work = gewünschte Familie: 0 = egal, 4 = nur IPv4, 6 = nur IPv6.
-//   carry = 1: Adresse im Addr-Puffer (Port 0), $counter = Familie (2 oder 10).
-//   carry = 0: $counter = 1 nicht gefunden, 2 kein Namensserver hat geantwortet (Zeit abgelaufen / nicht erreichbar),
-//                        3 ungültiger Name, 4 Fehler des Namensservers (SERVFAIL, REFUSED ...).
-// Reihenfolge: eine IP-Adresse als Text wird nur umgewandelt (kein Netz); dann /etc/hosts; dann die Namensserver aus /etc/resolv.conf
-// (bis zu 3, ohne Eintrag 127.0.0.1) per UDP, bei abgeschnittener Antwort (TC) per TCP. "localhost" geht auch ohne hosts-Datei.
-// Bei Familie 0 wird zuerst IPv4 (A) gesucht, dann IPv6 (AAAA), damit ein Rechner ohne IPv6-Anbindung nicht an einer IPv6-Adresse hängen bleibt.
-// Antworten werden geprüft: Nummer der Anfrage, Frage, und nur Einträge, die zum Namen oder zur CNAME-Kette gehören, zählen.
-// Namen mit nur einem Teil ("rechner") werden nicht um Suchdomains ergänzt. Hinter dem Namen darf ein Punkt stehen.
+//   $base = name (0-terminated), $temp = Addr buffer (32 bytes, see Net), $work = wanted family: 0 = any, 4 = IPv4 only, 6 = IPv6 only.
+//   carry = 1: address in the Addr buffer (port 0), $counter = family (2 or 10).
+//   carry = 0: $counter = 1 not found, 2 no name server answered (timeout / not reachable),
+//                        3 invalid name, 4 error of the name server (SERVFAIL, REFUSED ...).
+// Order: an IP address as text is only converted (no network); then /etc/hosts; then the name servers from /etc/resolv.conf
+// (up to 3, 127.0.0.1 if there is no entry) via UDP, with a truncated answer (TC) via TCP. "localhost" also works without a hosts file.
+// With family 0 IPv4 (A) is searched first, then IPv6 (AAAA), so that a computer without IPv6 connection does not get stuck on an IPv6 address.
+// Answers are checked: number of the request, question, and only entries that belong to the name or to the CNAME chain count.
+// Names with only one part ("computer") are not extended by search domains. A dot may follow the name.
 //
-// Dns.SetFiles(_, keep base, keep temp): andere Dateien statt /etc/resolv.conf ($base) und /etc/hosts ($temp), zum Beispiel für Tests (Pfade bis 127 Zeichen).
-// Dns.SetServer(_, keep base): feste Adresse des Namensservers (Addr-Puffer mit Port, meist 53) statt resolv.conf; $base = 0 hebt das wieder auf.
-// Dns.Timeout (ms, Vorgabe 2000) und Dns.Attempts (Versuche je Server, Vorgabe 2) steuern das Warten.
+// Dns.SetFiles(_, keep base, keep temp): other files instead of /etc/resolv.conf ($base) and /etc/hosts ($temp), for example for tests (paths up to 127 characters).
+// Dns.SetServer(_, keep base): fixed address of the name server (Addr buffer with port, usually 53) instead of resolv.conf; $base = 0 removes it again.
+// Dns.Timeout (ms, default 2000) and Dns.Attempts (tries per server, default 2) control the waiting.
 
 needs not ibyt_bare
 
@@ -37,7 +37,7 @@ private byte OutAddr[32]
 private byte TmpAddr[32]
 private byte Localhost[]: "localhost"
 
-// SetFiles: andere Dateien für Namensserver und hosts.
+// SetFiles: other files for name servers and hosts.
 prepare $base@ResolvFile, $temp@HostsFile
 public asm methode SetFiles(_, keep base, keep temp, item, admin){
     push   r13
@@ -71,13 +71,13 @@ public asm methode SetFiles(_, keep base, keep temp, item, admin){
 .Dns_SetFiles_done:
     mov    qword [Dns_dnsPri64+0], 1
     mov    qword [Dns_dnsPri64+8], 1
-    mov    qword [Dns_dnsPri64+24], 0       ; resolv.conf neu lesen
+    mov    qword [Dns_dnsPri64+24], 0       ; read resolv.conf again
     stc
     pop    r13
     ret
 }
 
-// SetServer: fester Namensserver. $base = Addr-Puffer (Familie und Port gesetzt) oder 0.
+// SetServer: fixed name server. $base = Addr buffer (family and port set) or 0.
 prepare $base@Address
 public asm methode SetServer(_, keep base){
     test   r14, r14
@@ -101,7 +101,7 @@ public asm methode SetServer(_, keep base){
     ret
 }
 
-// intern: Datei laden. in: r14 = Pfad. out: carry, r12 = Länge; Inhalt in FileBuf, 0-terminiert. (verändert rax, rcx, rdx, rsi, rdi, r11)
+// internal: load a file. in: r14 = path. out: carry, r12 = length; content in FileBuf, 0-terminated. (changes rax, rcx, rdx, rsi, rdi, r11)
 private asm methode LoadFile(keep base, keep temp, keep counter, item){
     push   r13
     push   r14
@@ -141,24 +141,24 @@ private asm methode LoadFile(keep base, keep temp, keep counter, item){
     ret
 }
 
-// intern: Name aus r14 nach NameBuf kopieren (klein geschrieben, ohne Punkt am Ende) und prüfen. carry = ok. (verändert rax, rcx, rdx, rsi, rdi)
+// internal: copy the name from r14 to NameBuf (lowercase, without a dot at the end) and check it. carry = ok. (changes rax, rcx, rdx, rsi, rdi)
 private asm methode Normalize(keep base, item, admin){
     lea    rdi, [Dns_NameBuf]
     mov    rsi, r14
-    xor    ecx, ecx                  ; Länge
-    xor    edx, edx                  ; Länge des laufenden Teils
+    xor    ecx, ecx                  ; length
+    xor    edx, edx                  ; length of the current part
 .Dns_Normalize_loop:
     movzx  eax, byte [rsi]
     test   eax, eax
     jz     .Dns_Normalize_end
     cmp    eax, 33
-    jb     .Dns_Normalize_bad        ; Leerzeichen und Steuerzeichen
+    jb     .Dns_Normalize_bad        ; space and control characters
     cmp    eax, 127
     jae    .Dns_Normalize_bad
     cmp    eax, '.'
     jne    .Dns_Normalize_char
     test   edx, edx
-    jz     .Dns_Normalize_bad        ; leerer Teil ("..", oder Punkt am Anfang)
+    jz     .Dns_Normalize_bad        ; empty part (".." or a dot at the start)
     xor    edx, edx
     jmp    .Dns_Normalize_store
 .Dns_Normalize_char:
@@ -179,7 +179,7 @@ private asm methode Normalize(keep base, item, admin){
 .Dns_Normalize_end:
     test   ecx, ecx
     jz     .Dns_Normalize_bad
-    cmp    byte [rdi+rcx-1], '.'     ; Punkt am Ende erlaubt
+    cmp    byte [rdi+rcx-1], '.'     ; a dot at the end is allowed
     jne    .Dns_Normalize_term
     test   edx, edx
     jnz    .Dns_Normalize_term
@@ -194,7 +194,7 @@ private asm methode Normalize(keep base, item, admin){
     ret
 }
 
-// intern: Namensserver laden (Überschreibung, sonst resolv.conf). Danach NServers >= 1.
+// internal: load the name servers (override, otherwise resolv.conf). Afterwards NServers >= 1.
 private asm methode LoadServers(keep base, keep temp, keep value, keep item, admin){
     push   r8
     push   r13
@@ -219,7 +219,7 @@ private asm methode LoadServers(keep base, keep temp, keep value, keep item, adm
     call   Dns_LoadFile
     jnc    .Dns_LoadServers_default
     lea    rsi, [Dns_FileBuf]
-    xor    r13d, r13d                ; Anzahl gefundener Server
+    xor    r13d, r13d                ; number of servers found
 .Dns_LoadServers_line:
     movzx  eax, byte [rsi]
     cmp    al, ' '
@@ -228,7 +228,7 @@ private asm methode LoadServers(keep base, keep temp, keep value, keep item, adm
     je     .Dns_LoadServers_skip
     test   al, al
     jz     .Dns_LoadServers_end
-    ; "nameserver" + Leerzeichen?
+    ; "nameserver" + space?
     cmp    dword [rsi], 'name'
     jne    .Dns_LoadServers_eol
     cmp    dword [rsi+4], 'serv'
@@ -320,7 +320,7 @@ private asm methode LoadServers(keep base, keep temp, keep value, keep item, adm
     ret
 }
 
-// intern: sucht den Namen aus NameBuf in der hosts-Datei. in: r8d = Familie (2 oder 10). out: carry, Adresse in OutAddr.
+// internal: looks for the name from NameBuf in the hosts file. in: r8d = family (2 or 10). out: carry, address in OutAddr.
 private asm methode HostsFind(keep base, keep temp, keep value, keep unit, keep item, admin){
     push   r9
     push   r10
@@ -350,7 +350,7 @@ private asm methode HostsFind(keep base, keep temp, keep value, keep unit, keep 
     je     .Dns_HostsFind_next
     cmp    al, 13
     je     .Dns_HostsFind_next
-    ; erstes Wort = Adresse
+    ; first word = address
     lea    rdi, [Dns_TokBuf]
     xor    ecx, ecx
 .Dns_HostsFind_ip:
@@ -376,7 +376,7 @@ private asm methode HostsFind(keep base, keep temp, keep value, keep unit, keep 
     movzx  eax, word [Dns_TmpAddr]
     cmp    eax, r10d
     jne    .Dns_HostsFind_eol
-    ; weitere Wörter = Namen
+    ; further words = names
 .Dns_HostsFind_names:
     movzx  eax, byte [rsi]
     cmp    al, ' '
@@ -410,7 +410,7 @@ private asm methode HostsFind(keep base, keep temp, keep value, keep unit, keep 
     jmp    .Dns_HostsFind_cmp
 .Dns_HostsFind_tokend:
     cmp    byte [rdi], 0
-    jne    .Dns_HostsFind_names      ; Name länger als das Wort
+    jne    .Dns_HostsFind_names      ; name longer than the word
     lea    rsi, [Dns_TmpAddr]
     lea    rdi, [Dns_OutAddr]
     mov    ecx, 4
@@ -423,7 +423,7 @@ private asm methode HostsFind(keep base, keep temp, keep value, keep unit, keep 
     pop    r9
     ret
 .Dns_HostsFind_skiptok:
-    movzx  eax, byte [rsi]            ; Rest des Wortes überspringen
+    movzx  eax, byte [rsi]            ; skip the rest of the word
     cmp    al, 33
     jb     .Dns_HostsFind_names
     cmp    al, '#'
@@ -457,11 +457,11 @@ private asm methode HostsFind(keep base, keep temp, keep value, keep unit, keep 
     ret
 }
 
-// intern: baut die Anfrage für NameBuf und QType in Query (QLen, QId).
+// internal: builds the request for NameBuf and QType in Query (QLen, QId).
 private asm methode BuildQuery(keep work, item, keep admin){
     push   rbx
     lea    rdi, [Dns_Query]
-    mov    eax, 318                  ; getrandom: die Nummer der Anfrage
+    mov    eax, 318                  ; getrandom: the number of the request
     push   rdi
     xor    edx, edx
     mov    rsi, 2
@@ -469,8 +469,8 @@ private asm methode BuildQuery(keep work, item, keep admin){
     pop    rdi
     movzx  eax, word [Dns_Query]
     mov    [Dns_dnsPri64+56], rax
-    mov    word [Dns_Query+2], 0x0001   ; Flags: RD (Rekursion gewünscht)
-    mov    word [Dns_Query+4], 0x0100   ; eine Frage
+    mov    word [Dns_Query+2], 0x0001   ; flags: RD (recursion desired)
+    mov    word [Dns_Query+4], 0x0100   ; one question
     xor    eax, eax
     mov    [Dns_Query+6], ax
     mov    [Dns_Query+8], eax
@@ -503,7 +503,7 @@ private asm methode BuildQuery(keep work, item, keep admin){
     mov    rax, [Dns_dnsPri64+48]
     xchg   al, ah
     mov    [rdi], ax
-    mov    word [rdi+2], 0x0100         ; Klasse IN
+    mov    word [rdi+2], 0x0100         ; class IN
     add    rdi, 4
     lea    rax, [Dns_Query]
     sub    rdi, rax
@@ -512,7 +512,7 @@ private asm methode BuildQuery(keep work, item, keep admin){
     ret
 }
 
-// intern: prüft die Antwort in Resp (RespLen): Nummer, Antwortbit, genau eine Frage, Frage gleich der gestellten (Groß/Klein egal). carry = ok.
+// internal: checks the answer in Resp (RespLen): number, answer bit, exactly one question, question equal to the one asked (upper/lower case does not matter). carry = ok.
 private asm methode CheckResp(_, item, admin){
     mov    rcx, [Dns_dnsPri64+40]
     cmp    rcx, 12
@@ -559,9 +559,9 @@ private asm methode CheckResp(_, item, admin){
     ret
 }
 
-// intern: schickt Query an den Namensserver Nummer ecx (UDP, bei abgeschnittener Antwort TCP). out: eax = 0 Antwort in Resp, 2 keine Antwort.
+// internal: sends Query to the name server number ecx (UDP, with a truncated answer TCP). out: eax = 0 answer in Resp, 2 no answer.
 private asm methode Ask(keep base, keep work, keep temp, keep counter, item, admin){
-    push   r12                        ; keep counter: wird unten wieder zurueckgeholt
+    push   r12                        ; keep counter: is fetched again below
     push   rbx
     push   r13
     push   r14
@@ -576,14 +576,14 @@ private asm methode Ask(keep base, keep work, keep temp, keep counter, item, adm
     jnc    .Dns_Ask_fail
     mov    r13, r12
     mov    r14, r13
-    call   Net_Connect              ; r14 = fd, r15 = Adresse
+    call   Net_Connect              ; r14 = fd, r15 = address
     jnc    .Dns_Ask_closefail
     mov    r14, r13
     lea    r15, [Dns_Query]
     mov    rbx, [Dns_dnsPri64+32]
     call   Net_Send
     jnc    .Dns_Ask_closefail
-    mov    ebx, 6                    ; höchstens 6 Pakete lesen, falls Fremdes dazwischenkommt
+    mov    ebx, 6                    ; read at most 6 packets, in case something foreign comes in between
 .Dns_Ask_rx:
     mov    r14, r13
     lea    r15, [Dns_Resp]
@@ -602,7 +602,7 @@ private asm methode Ask(keep base, keep work, keep temp, keep counter, item, adm
     mov    r14, r13
     mov    rdi, r14
     call   Sys_Close
-    test   byte [Dns_Resp+2], 2       ; TC: abgeschnitten -> TCP
+    test   byte [Dns_Resp+2], 2       ; TC: truncated -> TCP
     jnz    .Dns_Ask_tcp
     xor    eax, eax
     pop    r15
@@ -612,13 +612,13 @@ private asm methode Ask(keep base, keep work, keep temp, keep counter, item, adm
     pop    r12
     ret
 .Dns_Ask_tcp:
-    ; Server-Adresse noch einmal berechnen (rbx wurde verbraucht): aus der Anfrage-Nummer ist sie in r15 nicht mehr sicher
+    ; compute the server address again (rbx was used up): from the request number it is no longer safe in r15
     mov    r15, [Dns_dnsPri64+88]
     mov    r14, r15
     call   Net_TcpConnect
     jnc    .Dns_Ask_fail
     mov    r13, r12
-    ; Länge (2 Byte, big-endian) + Anfrage
+    ; length (2 bytes, big-endian) + request
     lea    rdi, [Dns_Resp]
     mov    rax, [Dns_dnsPri64+32]
     xchg   al, ah
@@ -675,15 +675,15 @@ private asm methode Ask(keep base, keep work, keep temp, keep counter, item, adm
     ret
 }
 
-// intern: liest einen Namen aus der Antwort. in: edx = Stelle in Resp, rdi = Ausgabe (klein geschrieben, mit Punkten, 0-terminiert) oder 0 = nur überspringen.
-// out: carry = ok, eax = Stelle hinter dem Namen (hinter dem ersten Zeiger oder der abschließenden 0). Folgt Kompressionszeigern (höchstens 16 Sprünge).
-// verändert rax, rcx, rdx, rbx, r9, r10, r11, rsi, rdi
+// internal: reads a name from the answer. in: edx = position in Resp, rdi = output (lowercase, with dots, 0-terminated) or 0 = only skip.
+// out: carry = ok, eax = position behind the name (behind the first pointer or the terminating 0). Follows compression pointers (at most 16 jumps).
+// changes rax, rcx, rdx, rbx, r9, r10, r11, rsi, rdi
 private asm methode ReadName(focus work, focus value, focus unit, item, admin){
     lea    rsi, [Dns_Resp]
     mov    r9, [Dns_dnsPri64+40]
-    xor    r10d, r10d                ; Stelle hinter dem Namen (0 = noch nicht bestimmt)
-    xor    ebx, ebx                  ; Länge der Ausgabe
-    xor    ecx, ecx                  ; Anzahl Sprünge
+    xor    r10d, r10d                ; position behind the name (0 = not determined yet)
+    xor    ebx, ebx                  ; length of the output
+    xor    ecx, ecx                  ; number of jumps
 .Dns_ReadName_next:
     cmp    edx, r9d
     jae    .Dns_ReadName_bad
@@ -695,7 +695,7 @@ private asm methode ReadName(focus work, focus value, focus unit, item, admin){
     cmp    r11d, 0xC0
     je     .Dns_ReadName_ptr
     test   r11d, r11d
-    jnz    .Dns_ReadName_bad         ; 0x40 / 0x80: nicht erlaubt
+    jnz    .Dns_ReadName_bad         ; 0x40 / 0x80: not allowed
     inc    edx
     lea    r11d, [rdx+rax]
     cmp    r11d, r9d
@@ -764,7 +764,7 @@ private asm methode ReadName(focus work, focus value, focus unit, item, admin){
     ret
 }
 
-// intern: wertet die Antwort in Resp aus. out: eax = 0 gefunden (OutAddr), 1 nicht gefunden (NXDOMAIN oder keine passenden Einträge), 4 Fehler (Serverfehler oder kaputte Antwort).
+// internal: evaluates the answer in Resp. out: eax = 0 found (OutAddr), 1 not found (NXDOMAIN or no matching entries), 4 error (server error or broken answer).
 private asm methode ParseAnswer(keep work, keep value, keep unit, item, admin){
     push   rbx
     push   r8
@@ -786,14 +786,14 @@ private asm methode ParseAnswer(keep work, keep value, keep unit, item, admin){
     mov    [Dns_dnsPri64+224], rax
     mov    edx, 12
     xor    edi, edi
-    call   Dns_ReadName               ; Frage überspringen
+    call   Dns_ReadName               ; skip the question
     jnc    .Dns_ParseAnswer_err
     add    eax, 4
     cmp    rax, [Dns_dnsPri64+40]
     ja     .Dns_ParseAnswer_err
     mov    [Dns_dnsPri64+216], rax
     mov    qword [Dns_dnsPri64+200], 8
-    ; Verfolgter Name = die Frage
+    ; followed name = the question
     lea    rsi, [Dns_NameBuf]
     lea    rdi, [Dns_CurBuf]
     mov    ecx, 34
@@ -833,7 +833,7 @@ private asm methode ParseAnswer(keep work, keep value, keep unit, item, admin){
     mov    [Dns_dnsPri64+160], rdx
     cmp    qword [Dns_dnsPri64+176], 1
     jne    .Dns_ParseAnswer_adv
-    ; gehört der Eintrag zum verfolgten Namen?
+    ; does the entry belong to the followed name?
     lea    rsi, [Dns_OwnBuf]
     lea    rdi, [Dns_CurBuf]
 .Dns_ParseAnswer_eq:
@@ -896,7 +896,7 @@ private asm methode ParseAnswer(keep work, keep value, keep unit, item, admin){
     mov    rdx, [Dns_dnsPri64+152]
     lea    rdi, [Dns_OwnBuf]
     call   Dns_ReadName
-    jnc    .Dns_ParseAnswer_adv      ; kaputter Zielname: Eintrag ignorieren
+    jnc    .Dns_ParseAnswer_adv      ; broken target name: ignore the entry
     lea    rsi, [Dns_OwnBuf]
     lea    rdi, [Dns_CurBuf]
     mov    ecx, 34
@@ -930,7 +930,7 @@ private asm methode ParseAnswer(keep work, keep value, keep unit, item, admin){
     ret
 }
 
-// Resolve: siehe oben.
+// Resolve: see above.
 prepare $base@Name, $temp@Address, $work@Family
 public asm methode Resolve(_, keep base, keep temp, keep work, focus counter, item, admin){
     push   rbx
@@ -942,7 +942,7 @@ public asm methode Resolve(_, keep base, keep temp, keep work, focus counter, it
     push   r15
     mov    [Dns_dnsPri64+80], r15
     mov    [Dns_dnsPri64+96], rbx
-    ; 1. ist es schon eine IP-Adresse?
+    ; 1. is it already an IP address?
     call   Net_ParseIP
     jnc    .Dns_Resolve_name
     cmp    qword [Dns_dnsPri64+96], 4
@@ -971,7 +971,7 @@ public asm methode Resolve(_, keep base, keep temp, keep work, focus counter, it
     mov    [Dns_dnsPri64+64], rax
     mov    rax, [Dns_dnsPub64+0]
     mov    [Net_netPub64+0], rax
-    ; 2. hosts-Datei
+    ; 2. hosts file
     cmp    qword [Dns_dnsPri64+96], 6
     je     .Dns_Resolve_h6
     mov    r8d, 2
@@ -983,7 +983,7 @@ public asm methode Resolve(_, keep base, keep temp, keep work, focus counter, it
     mov    r8d, 10
     call   Dns_HostsFind
     jc     .Dns_Resolve_have
-    ; 3. "localhost" ohne hosts-Datei
+    ; 3. "localhost" without a hosts file
 .Dns_Resolve_lo:
     lea    rsi, [Dns_NameBuf]
     lea    rdi, [Dns_Localhost]
@@ -1005,14 +1005,14 @@ public asm methode Resolve(_, keep base, keep temp, keep work, focus counter, it
     mov    word [rdi], 10
     mov    byte [rdi+23], 1
     jmp    .Dns_Resolve_have
-    ; 4. Namensserver fragen
+    ; ask the 4th name server
 .Dns_Resolve_dns:
     call   Dns_LoadServers
     mov    qword [Dns_dnsPri64+128], 0
     mov    qword [Dns_dnsPri64+136], 0
     mov    qword [Dns_dnsPri64+104], 0
 .Dns_Resolve_qloop:
-    ; welcher Typ ist als nächstes dran?
+    ; which type is next?
     mov    rax, [Dns_dnsPri64+104]
     mov    rcx, [Dns_dnsPri64+96]
     mov    edx, 1                     ; A
@@ -1021,7 +1021,7 @@ public asm methode Resolve(_, keep base, keep temp, keep work, focus counter, it
     test   rax, rax
     jz     .Dns_Resolve_tgot
     cmp    rcx, 0
-    jne    .Dns_Resolve_end           ; nur IPv4: nach A ist Schluss
+    jne    .Dns_Resolve_end           ; IPv4 only: after A it is over
     mov    edx, 28
     cmp    rax, 1
     je     .Dns_Resolve_tgot
@@ -1046,13 +1046,13 @@ public asm methode Resolve(_, keep base, keep temp, keep work, focus counter, it
     mov    rcx, [Dns_dnsPri64+112]
     call   Dns_Ask
     test   eax, eax
-    jnz    .Dns_Resolve_anext         ; keine Antwort: nochmal
+    jnz    .Dns_Resolve_anext         ; no answer: again
     call   Dns_ParseAnswer
     test   eax, eax
     jz     .Dns_Resolve_have
     cmp    eax, 1
     je     .Dns_Resolve_notfound
-    mov    qword [Dns_dnsPri64+136], 1      ; Serverfehler: nächster Server
+    mov    qword [Dns_dnsPri64+136], 1      ; server error: next server
     jmp    .Dns_Resolve_snext
 .Dns_Resolve_anext:
     inc    qword [Dns_dnsPri64+120]
@@ -1061,7 +1061,7 @@ public asm methode Resolve(_, keep base, keep temp, keep work, focus counter, it
     inc    qword [Dns_dnsPri64+112]
     jmp    .Dns_Resolve_sloop
 .Dns_Resolve_notfound:
-    mov    qword [Dns_dnsPri64+128], 1       ; für diesen Typ gibt es nichts: nächster Typ
+    mov    qword [Dns_dnsPri64+128], 1       ; nothing for this type: next type
 .Dns_Resolve_qnext:
     inc    qword [Dns_dnsPri64+104]
     jmp    .Dns_Resolve_qloop

@@ -1,0 +1,1472 @@
+// Instruction.ibyt — instructions: the dynamic inline assembler (read by the compiler when it is there)
+//
+// instruction Name a, b{        a, b, c ... = the parameters in the order they are written
+//     asm "text with <a> and <b>"   one or more lines; <a> is replaced by the first parameter, <b> by the second ...
+// }
+// <a:d> = the 32-bit name of the register of the parameter (rbx becomes ebx, r14 becomes r14d)
+// Use in a methode:  set Name p1, p2   (no brackets: set is not a call)
+// ibyt registers in a parameter ($work, $pBase, $xmm10 ...) become the real registers (rbx, r14, xmm10 ...).
+// A name in Instruction.ibyt in the program folder replaces the same name from here.
+
+instruction align a{
+    asm "align <a>"
+}
+
+instruction mov a, b{
+    asm "mov <a>, <b>"
+}
+
+// ── SSE/SSE2: float arithmetic, logic and shuffle (ps = 4x float32, pd = 2x float64, ss/sd = one lane) ───
+
+instruction addps a, b{
+    asm   "addps <a>, <b>"
+    bytes "0F 58 /r"
+}
+
+instruction addpd a, b{
+    asm   "addpd <a>, <b>"
+    bytes "66 0F 58 /r"
+}
+
+instruction addss a, b{
+    asm   "addss <a>, <b>"
+    bytes "F3 0F 58 /r"
+}
+
+instruction addsd a, b{
+    asm   "addsd <a>, <b>"
+    bytes "F2 0F 58 /r"
+}
+
+instruction mulps a, b{
+    asm   "mulps <a>, <b>"
+    bytes "0F 59 /r"
+}
+
+instruction mulpd a, b{
+    asm   "mulpd <a>, <b>"
+    bytes "66 0F 59 /r"
+}
+
+instruction mulss a, b{
+    asm   "mulss <a>, <b>"
+    bytes "F3 0F 59 /r"
+}
+
+instruction mulsd a, b{
+    asm   "mulsd <a>, <b>"
+    bytes "F2 0F 59 /r"
+}
+
+instruction subps a, b{
+    asm   "subps <a>, <b>"
+    bytes "0F 5C /r"
+}
+
+instruction subpd a, b{
+    asm   "subpd <a>, <b>"
+    bytes "66 0F 5C /r"
+}
+
+instruction subss a, b{
+    asm   "subss <a>, <b>"
+    bytes "F3 0F 5C /r"
+}
+
+instruction subsd a, b{
+    asm   "subsd <a>, <b>"
+    bytes "F2 0F 5C /r"
+}
+
+instruction minps a, b{
+    asm   "minps <a>, <b>"
+    bytes "0F 5D /r"
+}
+
+instruction minpd a, b{
+    asm   "minpd <a>, <b>"
+    bytes "66 0F 5D /r"
+}
+
+instruction minss a, b{
+    asm   "minss <a>, <b>"
+    bytes "F3 0F 5D /r"
+}
+
+instruction minsd a, b{
+    asm   "minsd <a>, <b>"
+    bytes "F2 0F 5D /r"
+}
+
+instruction divps a, b{
+    asm   "divps <a>, <b>"
+    bytes "0F 5E /r"
+}
+
+instruction divpd a, b{
+    asm   "divpd <a>, <b>"
+    bytes "66 0F 5E /r"
+}
+
+instruction divss a, b{
+    asm   "divss <a>, <b>"
+    bytes "F3 0F 5E /r"
+}
+
+instruction divsd a, b{
+    asm   "divsd <a>, <b>"
+    bytes "F2 0F 5E /r"
+}
+
+instruction maxps a, b{
+    asm   "maxps <a>, <b>"
+    bytes "0F 5F /r"
+}
+
+instruction maxpd a, b{
+    asm   "maxpd <a>, <b>"
+    bytes "66 0F 5F /r"
+}
+
+instruction maxss a, b{
+    asm   "maxss <a>, <b>"
+    bytes "F3 0F 5F /r"
+}
+
+instruction maxsd a, b{
+    asm   "maxsd <a>, <b>"
+    bytes "F2 0F 5F /r"
+}
+
+instruction sqrtps a, b{
+    asm   "sqrtps <a>, <b>"
+    bytes "0F 51 /r"
+}
+
+instruction sqrtpd a, b{
+    asm   "sqrtpd <a>, <b>"
+    bytes "66 0F 51 /r"
+}
+
+instruction sqrtss a, b{
+    asm   "sqrtss <a>, <b>"
+    bytes "F3 0F 51 /r"
+}
+
+instruction sqrtsd a, b{
+    asm   "sqrtsd <a>, <b>"
+    bytes "F2 0F 51 /r"
+}
+
+instruction rsqrtps a, b{
+    asm   "rsqrtps <a>, <b>"
+    bytes "0F 52 /r"
+}
+
+instruction rsqrtss a, b{
+    asm   "rsqrtss <a>, <b>"
+    bytes "F3 0F 52 /r"
+}
+
+instruction rcpps a, b{
+    asm   "rcpps <a>, <b>"
+    bytes "0F 53 /r"
+}
+
+instruction rcpss a, b{
+    asm   "rcpss <a>, <b>"
+    bytes "F3 0F 53 /r"
+}
+
+instruction andps a, b{
+    asm   "andps <a>, <b>"
+    bytes "0F 54 /r"
+}
+
+instruction andpd a, b{
+    asm   "andpd <a>, <b>"
+    bytes "66 0F 54 /r"
+}
+
+instruction andnps a, b{
+    asm   "andnps <a>, <b>"
+    bytes "0F 55 /r"
+}
+
+instruction andnpd a, b{
+    asm   "andnpd <a>, <b>"
+    bytes "66 0F 55 /r"
+}
+
+instruction orps a, b{
+    asm   "orps <a>, <b>"
+    bytes "0F 56 /r"
+}
+
+instruction orpd a, b{
+    asm   "orpd <a>, <b>"
+    bytes "66 0F 56 /r"
+}
+
+instruction xorps a, b{
+    asm   "xorps <a>, <b>"
+    bytes "0F 57 /r"
+}
+
+instruction xorpd a, b{
+    asm   "xorpd <a>, <b>"
+    bytes "66 0F 57 /r"
+}
+
+
+// ── SSE/SSE2: float compare (to mask, or flags) ─────────────────────────────────────────────────
+
+instruction ucomiss a, b{
+    asm   "ucomiss <a>, <b>"
+    bytes "0F 2E /r"
+}
+
+instruction ucomisd a, b{
+    asm   "ucomisd <a>, <b>"
+    bytes "66 0F 2E /r"
+}
+
+instruction comiss a, b{
+    asm   "comiss <a>, <b>"
+    bytes "0F 2F /r"
+}
+
+instruction comisd a, b{
+    asm   "comisd <a>, <b>"
+    bytes "66 0F 2F /r"
+}
+
+instruction cmpps a, b, c{
+    asm   "cmpps <a>, <b>, <c>"
+    bytes "0F C2 /r ib"
+}
+
+instruction cmpeqps a, b{
+    asm   "cmpeqps <a>, <b>"
+    bytes "0F C2 /r 00"
+}
+
+instruction cmpltps a, b{
+    asm   "cmpltps <a>, <b>"
+    bytes "0F C2 /r 01"
+}
+
+instruction cmpleps a, b{
+    asm   "cmpleps <a>, <b>"
+    bytes "0F C2 /r 02"
+}
+
+instruction cmpunordps a, b{
+    asm   "cmpunordps <a>, <b>"
+    bytes "0F C2 /r 03"
+}
+
+instruction cmpneqps a, b{
+    asm   "cmpneqps <a>, <b>"
+    bytes "0F C2 /r 04"
+}
+
+instruction cmpnltps a, b{
+    asm   "cmpnltps <a>, <b>"
+    bytes "0F C2 /r 05"
+}
+
+instruction cmpnleps a, b{
+    asm   "cmpnleps <a>, <b>"
+    bytes "0F C2 /r 06"
+}
+
+instruction cmpordps a, b{
+    asm   "cmpordps <a>, <b>"
+    bytes "0F C2 /r 07"
+}
+
+instruction cmppd a, b, c{
+    asm   "cmppd <a>, <b>, <c>"
+    bytes "66 0F C2 /r ib"
+}
+
+instruction cmpeqpd a, b{
+    asm   "cmpeqpd <a>, <b>"
+    bytes "66 0F C2 /r 00"
+}
+
+instruction cmpltpd a, b{
+    asm   "cmpltpd <a>, <b>"
+    bytes "66 0F C2 /r 01"
+}
+
+instruction cmplepd a, b{
+    asm   "cmplepd <a>, <b>"
+    bytes "66 0F C2 /r 02"
+}
+
+instruction cmpunordpd a, b{
+    asm   "cmpunordpd <a>, <b>"
+    bytes "66 0F C2 /r 03"
+}
+
+instruction cmpneqpd a, b{
+    asm   "cmpneqpd <a>, <b>"
+    bytes "66 0F C2 /r 04"
+}
+
+instruction cmpnltpd a, b{
+    asm   "cmpnltpd <a>, <b>"
+    bytes "66 0F C2 /r 05"
+}
+
+instruction cmpnlepd a, b{
+    asm   "cmpnlepd <a>, <b>"
+    bytes "66 0F C2 /r 06"
+}
+
+instruction cmpordpd a, b{
+    asm   "cmpordpd <a>, <b>"
+    bytes "66 0F C2 /r 07"
+}
+
+instruction cmpss a, b, c{
+    asm   "cmpss <a>, <b>, <c>"
+    bytes "F3 0F C2 /r ib"
+}
+
+instruction cmpeqss a, b{
+    asm   "cmpeqss <a>, <b>"
+    bytes "F3 0F C2 /r 00"
+}
+
+instruction cmpltss a, b{
+    asm   "cmpltss <a>, <b>"
+    bytes "F3 0F C2 /r 01"
+}
+
+instruction cmpless a, b{
+    asm   "cmpless <a>, <b>"
+    bytes "F3 0F C2 /r 02"
+}
+
+instruction cmpunordss a, b{
+    asm   "cmpunordss <a>, <b>"
+    bytes "F3 0F C2 /r 03"
+}
+
+instruction cmpneqss a, b{
+    asm   "cmpneqss <a>, <b>"
+    bytes "F3 0F C2 /r 04"
+}
+
+instruction cmpnltss a, b{
+    asm   "cmpnltss <a>, <b>"
+    bytes "F3 0F C2 /r 05"
+}
+
+instruction cmpnless a, b{
+    asm   "cmpnless <a>, <b>"
+    bytes "F3 0F C2 /r 06"
+}
+
+instruction cmpordss a, b{
+    asm   "cmpordss <a>, <b>"
+    bytes "F3 0F C2 /r 07"
+}
+
+instruction cmpsd a, b, c{
+    asm   "cmpsd <a>, <b>, <c>"
+    bytes "F2 0F C2 /r ib"
+}
+
+instruction cmpeqsd a, b{
+    asm   "cmpeqsd <a>, <b>"
+    bytes "F2 0F C2 /r 00"
+}
+
+instruction cmpltsd a, b{
+    asm   "cmpltsd <a>, <b>"
+    bytes "F2 0F C2 /r 01"
+}
+
+instruction cmplesd a, b{
+    asm   "cmplesd <a>, <b>"
+    bytes "F2 0F C2 /r 02"
+}
+
+instruction cmpunordsd a, b{
+    asm   "cmpunordsd <a>, <b>"
+    bytes "F2 0F C2 /r 03"
+}
+
+instruction cmpneqsd a, b{
+    asm   "cmpneqsd <a>, <b>"
+    bytes "F2 0F C2 /r 04"
+}
+
+instruction cmpnltsd a, b{
+    asm   "cmpnltsd <a>, <b>"
+    bytes "F2 0F C2 /r 05"
+}
+
+instruction cmpnlesd a, b{
+    asm   "cmpnlesd <a>, <b>"
+    bytes "F2 0F C2 /r 06"
+}
+
+instruction cmpordsd a, b{
+    asm   "cmpordsd <a>, <b>"
+    bytes "F2 0F C2 /r 07"
+}
+
+
+// ── SSE/SSE2: move between xmm registers and to/from general registers ──────────────────────────
+
+instruction movaps a, b{
+    asm   "movaps <a>, <b>"
+    bytes "0F 28 /r"
+}
+
+instruction movapd a, b{
+    asm   "movapd <a>, <b>"
+    bytes "66 0F 28 /r"
+}
+
+instruction movups a, b{
+    asm   "movups <a>, <b>"
+    bytes "0F 10 /r"
+}
+
+instruction movupd a, b{
+    asm   "movupd <a>, <b>"
+    bytes "66 0F 10 /r"
+}
+
+instruction movdqa a, b{
+    asm   "movdqa <a>, <b>"
+    bytes "66 0F 6F /r"
+}
+
+instruction movdqu a, b{
+    asm   "movdqu <a>, <b>"
+    bytes "F3 0F 6F /r"
+}
+
+instruction movss a, b{
+    asm   "movss <a>, <b>"
+    bytes "F3 0F 10 /r"
+}
+
+instruction movsd a, b{
+    asm   "movsd <a>, <b>"
+    bytes "F2 0F 10 /r"
+}
+
+instruction movq a, b{
+    asm   "movq <a>, <b>"
+    bytes "F3 0F 7E /r"
+}
+
+instruction movhlps a, b{
+    asm   "movhlps <a>, <b>"
+    bytes "0F 12 /r"
+}
+
+instruction movlhps a, b{
+    asm   "movlhps <a>, <b>"
+    bytes "0F 16 /r"
+}
+
+instruction movddup a, b{
+    asm   "movddup <a>, <b>"
+    bytes "F2 0F 12 /r"
+}
+
+instruction movshdup a, b{
+    asm   "movshdup <a>, <b>"
+    bytes "F3 0F 16 /r"
+}
+
+instruction movsldup a, b{
+    asm   "movsldup <a>, <b>"
+    bytes "F3 0F 12 /r"
+}
+
+instruction movmskps a, b{
+    asm   "movmskps <a:d>, <b>"
+    bytes "0F 50 /r"
+}
+
+instruction movmskpd a, b{
+    asm   "movmskpd <a:d>, <b>"
+    bytes "66 0F 50 /r"
+}
+
+instruction movd_to_xmm a, b{
+    asm   "movd <a>, <b:d>"
+    bytes "66 0F 6E /r"
+}
+
+instruction movq_to_xmm a, b{
+    asm   "movq <a>, <b>"
+    bytes "66 REX.W 0F 6E /r"
+}
+
+instruction movd_from_xmm a, b{
+    asm   "movd <a:d>, <b>"
+    bytes "66 0F 7E /x"
+}
+
+instruction movq_from_xmm a, b{
+    asm   "movq <a>, <b>"
+    bytes "66 REX.W 0F 7E /x"
+}
+
+
+// ── SSE2: integer lanes (b=byte w=int16 d=int32 q=int64), shifts, pack, unpack, shuffle ─────────
+
+instruction paddb a, b{
+    asm   "paddb <a>, <b>"
+    bytes "66 0F FC /r"
+}
+
+instruction paddw a, b{
+    asm   "paddw <a>, <b>"
+    bytes "66 0F FD /r"
+}
+
+instruction paddd a, b{
+    asm   "paddd <a>, <b>"
+    bytes "66 0F FE /r"
+}
+
+instruction paddq a, b{
+    asm   "paddq <a>, <b>"
+    bytes "66 0F D4 /r"
+}
+
+instruction psubb a, b{
+    asm   "psubb <a>, <b>"
+    bytes "66 0F F8 /r"
+}
+
+instruction psubw a, b{
+    asm   "psubw <a>, <b>"
+    bytes "66 0F F9 /r"
+}
+
+instruction psubd a, b{
+    asm   "psubd <a>, <b>"
+    bytes "66 0F FA /r"
+}
+
+instruction psubq a, b{
+    asm   "psubq <a>, <b>"
+    bytes "66 0F FB /r"
+}
+
+instruction paddsb a, b{
+    asm   "paddsb <a>, <b>"
+    bytes "66 0F EC /r"
+}
+
+instruction paddsw a, b{
+    asm   "paddsw <a>, <b>"
+    bytes "66 0F ED /r"
+}
+
+instruction paddusb a, b{
+    asm   "paddusb <a>, <b>"
+    bytes "66 0F DC /r"
+}
+
+instruction paddusw a, b{
+    asm   "paddusw <a>, <b>"
+    bytes "66 0F DD /r"
+}
+
+instruction psubsb a, b{
+    asm   "psubsb <a>, <b>"
+    bytes "66 0F E8 /r"
+}
+
+instruction psubsw a, b{
+    asm   "psubsw <a>, <b>"
+    bytes "66 0F E9 /r"
+}
+
+instruction psubusb a, b{
+    asm   "psubusb <a>, <b>"
+    bytes "66 0F D8 /r"
+}
+
+instruction psubusw a, b{
+    asm   "psubusw <a>, <b>"
+    bytes "66 0F D9 /r"
+}
+
+instruction pmullw a, b{
+    asm   "pmullw <a>, <b>"
+    bytes "66 0F D5 /r"
+}
+
+instruction pmulhw a, b{
+    asm   "pmulhw <a>, <b>"
+    bytes "66 0F E5 /r"
+}
+
+instruction pmulhuw a, b{
+    asm   "pmulhuw <a>, <b>"
+    bytes "66 0F E4 /r"
+}
+
+instruction pmuludq a, b{
+    asm   "pmuludq <a>, <b>"
+    bytes "66 0F F4 /r"
+}
+
+instruction pmaddwd a, b{
+    asm   "pmaddwd <a>, <b>"
+    bytes "66 0F F5 /r"
+}
+
+instruction psadbw a, b{
+    asm   "psadbw <a>, <b>"
+    bytes "66 0F F6 /r"
+}
+
+instruction pavgb a, b{
+    asm   "pavgb <a>, <b>"
+    bytes "66 0F E0 /r"
+}
+
+instruction pavgw a, b{
+    asm   "pavgw <a>, <b>"
+    bytes "66 0F E3 /r"
+}
+
+instruction pmaxub a, b{
+    asm   "pmaxub <a>, <b>"
+    bytes "66 0F DE /r"
+}
+
+instruction pmaxsw a, b{
+    asm   "pmaxsw <a>, <b>"
+    bytes "66 0F EE /r"
+}
+
+instruction pminub a, b{
+    asm   "pminub <a>, <b>"
+    bytes "66 0F DA /r"
+}
+
+instruction pminsw a, b{
+    asm   "pminsw <a>, <b>"
+    bytes "66 0F EA /r"
+}
+
+instruction pand a, b{
+    asm   "pand <a>, <b>"
+    bytes "66 0F DB /r"
+}
+
+instruction pandn a, b{
+    asm   "pandn <a>, <b>"
+    bytes "66 0F DF /r"
+}
+
+instruction por a, b{
+    asm   "por <a>, <b>"
+    bytes "66 0F EB /r"
+}
+
+instruction pxor a, b{
+    asm   "pxor <a>, <b>"
+    bytes "66 0F EF /r"
+}
+
+instruction pcmpeqb a, b{
+    asm   "pcmpeqb <a>, <b>"
+    bytes "66 0F 74 /r"
+}
+
+instruction pcmpeqw a, b{
+    asm   "pcmpeqw <a>, <b>"
+    bytes "66 0F 75 /r"
+}
+
+instruction pcmpeqd a, b{
+    asm   "pcmpeqd <a>, <b>"
+    bytes "66 0F 76 /r"
+}
+
+instruction pcmpgtb a, b{
+    asm   "pcmpgtb <a>, <b>"
+    bytes "66 0F 64 /r"
+}
+
+instruction pcmpgtw a, b{
+    asm   "pcmpgtw <a>, <b>"
+    bytes "66 0F 65 /r"
+}
+
+instruction pcmpgtd a, b{
+    asm   "pcmpgtd <a>, <b>"
+    bytes "66 0F 66 /r"
+}
+
+instruction psllw a, b{
+    asm   "psllw <a>, <b>"
+    bytes "66 0F F1 /r"
+}
+
+instruction pslld a, b{
+    asm   "pslld <a>, <b>"
+    bytes "66 0F F2 /r"
+}
+
+instruction psllq a, b{
+    asm   "psllq <a>, <b>"
+    bytes "66 0F F3 /r"
+}
+
+instruction psrlw a, b{
+    asm   "psrlw <a>, <b>"
+    bytes "66 0F D1 /r"
+}
+
+instruction psrld a, b{
+    asm   "psrld <a>, <b>"
+    bytes "66 0F D2 /r"
+}
+
+instruction psrlq a, b{
+    asm   "psrlq <a>, <b>"
+    bytes "66 0F D3 /r"
+}
+
+instruction psraw a, b{
+    asm   "psraw <a>, <b>"
+    bytes "66 0F E1 /r"
+}
+
+instruction psrad a, b{
+    asm   "psrad <a>, <b>"
+    bytes "66 0F E2 /r"
+}
+
+instruction packsswb a, b{
+    asm   "packsswb <a>, <b>"
+    bytes "66 0F 63 /r"
+}
+
+instruction packssdw a, b{
+    asm   "packssdw <a>, <b>"
+    bytes "66 0F 6B /r"
+}
+
+instruction packuswb a, b{
+    asm   "packuswb <a>, <b>"
+    bytes "66 0F 67 /r"
+}
+
+instruction punpcklbw a, b{
+    asm   "punpcklbw <a>, <b>"
+    bytes "66 0F 60 /r"
+}
+
+instruction punpcklwd a, b{
+    asm   "punpcklwd <a>, <b>"
+    bytes "66 0F 61 /r"
+}
+
+instruction punpckldq a, b{
+    asm   "punpckldq <a>, <b>"
+    bytes "66 0F 62 /r"
+}
+
+instruction punpckhbw a, b{
+    asm   "punpckhbw <a>, <b>"
+    bytes "66 0F 68 /r"
+}
+
+instruction punpckhwd a, b{
+    asm   "punpckhwd <a>, <b>"
+    bytes "66 0F 69 /r"
+}
+
+instruction punpckhdq a, b{
+    asm   "punpckhdq <a>, <b>"
+    bytes "66 0F 6A /r"
+}
+
+instruction punpcklqdq a, b{
+    asm   "punpcklqdq <a>, <b>"
+    bytes "66 0F 6C /r"
+}
+
+instruction punpckhqdq a, b{
+    asm   "punpckhqdq <a>, <b>"
+    bytes "66 0F 6D /r"
+}
+
+instruction psllwi a, b{
+    asm   "psllw <a>, <b>"
+    bytes "66 0F 71 /6 ib"
+}
+
+instruction pslldi a, b{
+    asm   "pslld <a>, <b>"
+    bytes "66 0F 72 /6 ib"
+}
+
+instruction psllqi a, b{
+    asm   "psllq <a>, <b>"
+    bytes "66 0F 73 /6 ib"
+}
+
+instruction psrlwi a, b{
+    asm   "psrlw <a>, <b>"
+    bytes "66 0F 71 /2 ib"
+}
+
+instruction psrldi a, b{
+    asm   "psrld <a>, <b>"
+    bytes "66 0F 72 /2 ib"
+}
+
+instruction psrlqi a, b{
+    asm   "psrlq <a>, <b>"
+    bytes "66 0F 73 /2 ib"
+}
+
+instruction psrawi a, b{
+    asm   "psraw <a>, <b>"
+    bytes "66 0F 71 /4 ib"
+}
+
+instruction psradi a, b{
+    asm   "psrad <a>, <b>"
+    bytes "66 0F 72 /4 ib"
+}
+
+instruction pslldqi a, b{
+    asm   "pslldq <a>, <b>"
+    bytes "66 0F 73 /7 ib"
+}
+
+instruction psrldqi a, b{
+    asm   "psrldq <a>, <b>"
+    bytes "66 0F 73 /3 ib"
+}
+
+instruction pshufd a, b, c{
+    asm   "pshufd <a>, <b>, <c>"
+    bytes "66 0F 70 /r ib"
+}
+
+instruction pshufhw a, b, c{
+    asm   "pshufhw <a>, <b>, <c>"
+    bytes "F3 0F 70 /r ib"
+}
+
+instruction pshuflw a, b, c{
+    asm   "pshuflw <a>, <b>, <c>"
+    bytes "F2 0F 70 /r ib"
+}
+
+
+// ── SSE/SSE2: float arithmetic, logic and shuffle (ps = 4x float32, pd = 2x float64, ss/sd = one lane) ───
+
+instruction shufps a, b, c{
+    asm   "shufps <a>, <b>, <c>"
+    bytes "0F C6 /r ib"
+}
+
+instruction shufpd a, b, c{
+    asm   "shufpd <a>, <b>, <c>"
+    bytes "66 0F C6 /r ib"
+}
+
+instruction unpcklps a, b{
+    asm   "unpcklps <a>, <b>"
+    bytes "0F 14 /r"
+}
+
+instruction unpckhps a, b{
+    asm   "unpckhps <a>, <b>"
+    bytes "0F 15 /r"
+}
+
+instruction unpcklpd a, b{
+    asm   "unpcklpd <a>, <b>"
+    bytes "66 0F 14 /r"
+}
+
+instruction unpckhpd a, b{
+    asm   "unpckhpd <a>, <b>"
+    bytes "66 0F 15 /r"
+}
+
+
+// ── SSE2: integer lanes (b=byte w=int16 d=int32 q=int64), shifts, pack, unpack, shuffle ─────────
+
+instruction pmovmskb a, b{
+    asm   "pmovmskb <a:d>, <b>"
+    bytes "66 0F D7 /r"
+}
+
+instruction pextrw a, b, c{
+    asm   "pextrw <a:d>, <b>, <c>"
+    bytes "66 0F C5 /r ib"
+}
+
+instruction pinsrw a, b, c{
+    asm   "pinsrw <a>, <b:d>, <c>"
+    bytes "66 0F C4 /r ib"
+}
+
+
+// ── SSE/SSE2: convert between int32, int64, float32 and float64 ─────────────────────────────────
+
+instruction cvtdq2ps a, b{
+    asm   "cvtdq2ps <a>, <b>"
+    bytes "0F 5B /r"
+}
+
+instruction cvtps2dq a, b{
+    asm   "cvtps2dq <a>, <b>"
+    bytes "66 0F 5B /r"
+}
+
+instruction cvttps2dq a, b{
+    asm   "cvttps2dq <a>, <b>"
+    bytes "F3 0F 5B /r"
+}
+
+instruction cvtdq2pd a, b{
+    asm   "cvtdq2pd <a>, <b>"
+    bytes "F3 0F E6 /r"
+}
+
+instruction cvttpd2dq a, b{
+    asm   "cvttpd2dq <a>, <b>"
+    bytes "66 0F E6 /r"
+}
+
+instruction cvtpd2dq a, b{
+    asm   "cvtpd2dq <a>, <b>"
+    bytes "F2 0F E6 /r"
+}
+
+instruction cvtps2pd a, b{
+    asm   "cvtps2pd <a>, <b>"
+    bytes "0F 5A /r"
+}
+
+instruction cvtpd2ps a, b{
+    asm   "cvtpd2ps <a>, <b>"
+    bytes "66 0F 5A /r"
+}
+
+instruction cvtss2sd a, b{
+    asm   "cvtss2sd <a>, <b>"
+    bytes "F3 0F 5A /r"
+}
+
+instruction cvtsd2ss a, b{
+    asm   "cvtsd2ss <a>, <b>"
+    bytes "F2 0F 5A /r"
+}
+
+instruction cvtsi2ss a, b{
+    asm   "cvtsi2ss <a>, <b>"
+    bytes "F3 REX.W 0F 2A /r"
+}
+
+instruction cvtsi2sd a, b{
+    asm   "cvtsi2sd <a>, <b>"
+    bytes "F2 REX.W 0F 2A /r"
+}
+
+instruction cvtss2si a, b{
+    asm   "cvtss2si <a>, <b>"
+    bytes "F3 REX.W 0F 2D /r"
+}
+
+instruction cvtsd2si a, b{
+    asm   "cvtsd2si <a>, <b>"
+    bytes "F2 REX.W 0F 2D /r"
+}
+
+instruction cvttss2si a, b{
+    asm   "cvttss2si <a>, <b>"
+    bytes "F3 REX.W 0F 2C /r"
+}
+
+instruction cvttsd2si a, b{
+    asm   "cvttsd2si <a>, <b>"
+    bytes "F2 REX.W 0F 2C /r"
+}
+
+
+// ── fences and pause ────────────────────────────────────────────────────────────────────────────
+
+instruction sfence{
+    asm   "sfence"
+    bytes "0F AE F8"
+}
+
+instruction lfence{
+    asm   "lfence"
+    bytes "0F AE E8"
+}
+
+instruction mfence{
+    asm   "mfence"
+    bytes "0F AE F0"
+}
+
+instruction pause{
+    asm   "pause"
+    bytes "F3 90"
+}
+
+
+// ── SSE3 (all CPUs since 2005) ──────────────────────────────────────────────────────────────────
+
+instruction haddpd a, b{
+    asm   "haddpd <a>, <b>"
+    bytes "66 0F 7C /r"
+}
+
+instruction haddps a, b{
+    asm   "haddps <a>, <b>"
+    bytes "F2 0F 7C /r"
+}
+
+instruction hsubpd a, b{
+    asm   "hsubpd <a>, <b>"
+    bytes "66 0F 7D /r"
+}
+
+instruction hsubps a, b{
+    asm   "hsubps <a>, <b>"
+    bytes "F2 0F 7D /r"
+}
+
+instruction addsubpd a, b{
+    asm   "addsubpd <a>, <b>"
+    bytes "66 0F D0 /r"
+}
+
+instruction addsubps a, b{
+    asm   "addsubps <a>, <b>"
+    bytes "F2 0F D0 /r"
+}
+
+
+// ── SSSE3 ───────────────────────────────────────────────────────────────────────────────────────
+
+instruction pshufb a, b{
+    asm   "pshufb <a>, <b>"
+    bytes "66 0F 38 00 /r"
+}
+
+instruction phaddw a, b{
+    asm   "phaddw <a>, <b>"
+    bytes "66 0F 38 01 /r"
+}
+
+instruction phaddd a, b{
+    asm   "phaddd <a>, <b>"
+    bytes "66 0F 38 02 /r"
+}
+
+instruction phaddsw a, b{
+    asm   "phaddsw <a>, <b>"
+    bytes "66 0F 38 03 /r"
+}
+
+instruction pmaddubsw a, b{
+    asm   "pmaddubsw <a>, <b>"
+    bytes "66 0F 38 04 /r"
+}
+
+instruction phsubw a, b{
+    asm   "phsubw <a>, <b>"
+    bytes "66 0F 38 05 /r"
+}
+
+instruction phsubd a, b{
+    asm   "phsubd <a>, <b>"
+    bytes "66 0F 38 06 /r"
+}
+
+instruction phsubsw a, b{
+    asm   "phsubsw <a>, <b>"
+    bytes "66 0F 38 07 /r"
+}
+
+instruction psignb a, b{
+    asm   "psignb <a>, <b>"
+    bytes "66 0F 38 08 /r"
+}
+
+instruction psignw a, b{
+    asm   "psignw <a>, <b>"
+    bytes "66 0F 38 09 /r"
+}
+
+instruction psignd a, b{
+    asm   "psignd <a>, <b>"
+    bytes "66 0F 38 0A /r"
+}
+
+instruction pmulhrsw a, b{
+    asm   "pmulhrsw <a>, <b>"
+    bytes "66 0F 38 0B /r"
+}
+
+instruction pabsb a, b{
+    asm   "pabsb <a>, <b>"
+    bytes "66 0F 38 1C /r"
+}
+
+instruction pabsw a, b{
+    asm   "pabsw <a>, <b>"
+    bytes "66 0F 38 1D /r"
+}
+
+instruction pabsd a, b{
+    asm   "pabsd <a>, <b>"
+    bytes "66 0F 38 1E /r"
+}
+
+instruction palignr a, b, c{
+    asm   "palignr <a>, <b>, <c>"
+    bytes "66 0F 3A 0F /r ib"
+}
+
+
+// ── SSE4.1 / SSE4.2 (all CPUs since 2008) ───────────────────────────────────────────────────────
+
+instruction pminsb a, b{
+    asm   "pminsb <a>, <b>"
+    bytes "66 0F 38 38 /r"
+}
+
+instruction pminsd a, b{
+    asm   "pminsd <a>, <b>"
+    bytes "66 0F 38 39 /r"
+}
+
+instruction pminuw a, b{
+    asm   "pminuw <a>, <b>"
+    bytes "66 0F 38 3A /r"
+}
+
+instruction pminud a, b{
+    asm   "pminud <a>, <b>"
+    bytes "66 0F 38 3B /r"
+}
+
+instruction pmaxsb a, b{
+    asm   "pmaxsb <a>, <b>"
+    bytes "66 0F 38 3C /r"
+}
+
+instruction pmaxsd a, b{
+    asm   "pmaxsd <a>, <b>"
+    bytes "66 0F 38 3D /r"
+}
+
+instruction pmaxuw a, b{
+    asm   "pmaxuw <a>, <b>"
+    bytes "66 0F 38 3E /r"
+}
+
+instruction pmaxud a, b{
+    asm   "pmaxud <a>, <b>"
+    bytes "66 0F 38 3F /r"
+}
+
+instruction pmulld a, b{
+    asm   "pmulld <a>, <b>"
+    bytes "66 0F 38 40 /r"
+}
+
+instruction pmuldq a, b{
+    asm   "pmuldq <a>, <b>"
+    bytes "66 0F 38 28 /r"
+}
+
+instruction pcmpeqq a, b{
+    asm   "pcmpeqq <a>, <b>"
+    bytes "66 0F 38 29 /r"
+}
+
+instruction packusdw a, b{
+    asm   "packusdw <a>, <b>"
+    bytes "66 0F 38 2B /r"
+}
+
+instruction ptest a, b{
+    asm   "ptest <a>, <b>"
+    bytes "66 0F 38 17 /r"
+}
+
+instruction phminposuw a, b{
+    asm   "phminposuw <a>, <b>"
+    bytes "66 0F 38 41 /r"
+}
+
+instruction pcmpgtq a, b{
+    asm   "pcmpgtq <a>, <b>"
+    bytes "66 0F 38 37 /r"
+}
+
+instruction pmovsxbw a, b{
+    asm   "pmovsxbw <a>, <b>"
+    bytes "66 0F 38 20 /r"
+}
+
+instruction pmovsxbd a, b{
+    asm   "pmovsxbd <a>, <b>"
+    bytes "66 0F 38 21 /r"
+}
+
+instruction pmovsxbq a, b{
+    asm   "pmovsxbq <a>, <b>"
+    bytes "66 0F 38 22 /r"
+}
+
+instruction pmovsxwd a, b{
+    asm   "pmovsxwd <a>, <b>"
+    bytes "66 0F 38 23 /r"
+}
+
+instruction pmovsxwq a, b{
+    asm   "pmovsxwq <a>, <b>"
+    bytes "66 0F 38 24 /r"
+}
+
+instruction pmovsxdq a, b{
+    asm   "pmovsxdq <a>, <b>"
+    bytes "66 0F 38 25 /r"
+}
+
+instruction pmovzxbw a, b{
+    asm   "pmovzxbw <a>, <b>"
+    bytes "66 0F 38 30 /r"
+}
+
+instruction pmovzxbd a, b{
+    asm   "pmovzxbd <a>, <b>"
+    bytes "66 0F 38 31 /r"
+}
+
+instruction pmovzxbq a, b{
+    asm   "pmovzxbq <a>, <b>"
+    bytes "66 0F 38 32 /r"
+}
+
+instruction pmovzxwd a, b{
+    asm   "pmovzxwd <a>, <b>"
+    bytes "66 0F 38 33 /r"
+}
+
+instruction pmovzxwq a, b{
+    asm   "pmovzxwq <a>, <b>"
+    bytes "66 0F 38 34 /r"
+}
+
+instruction pmovzxdq a, b{
+    asm   "pmovzxdq <a>, <b>"
+    bytes "66 0F 38 35 /r"
+}
+
+instruction roundps a, b, c{
+    asm   "roundps <a>, <b>, <c>"
+    bytes "66 0F 3A 08 /r ib"
+}
+
+instruction roundpd a, b, c{
+    asm   "roundpd <a>, <b>, <c>"
+    bytes "66 0F 3A 09 /r ib"
+}
+
+instruction roundss a, b, c{
+    asm   "roundss <a>, <b>, <c>"
+    bytes "66 0F 3A 0A /r ib"
+}
+
+instruction roundsd a, b, c{
+    asm   "roundsd <a>, <b>, <c>"
+    bytes "66 0F 3A 0B /r ib"
+}
+
+instruction blendps a, b, c{
+    asm   "blendps <a>, <b>, <c>"
+    bytes "66 0F 3A 0C /r ib"
+}
+
+instruction blendpd a, b, c{
+    asm   "blendpd <a>, <b>, <c>"
+    bytes "66 0F 3A 0D /r ib"
+}
+
+instruction pblendw a, b, c{
+    asm   "pblendw <a>, <b>, <c>"
+    bytes "66 0F 3A 0E /r ib"
+}
+
+instruction dpps a, b, c{
+    asm   "dpps <a>, <b>, <c>"
+    bytes "66 0F 3A 40 /r ib"
+}
+
+instruction dppd a, b, c{
+    asm   "dppd <a>, <b>, <c>"
+    bytes "66 0F 3A 41 /r ib"
+}
+
+instruction mpsadbw a, b, c{
+    asm   "mpsadbw <a>, <b>, <c>"
+    bytes "66 0F 3A 42 /r ib"
+}
+
+instruction insertps a, b, c{
+    asm   "insertps <a>, <b>, <c>"
+    bytes "66 0F 3A 21 /r ib"
+}
+
+instruction pextrb a, b, c{
+    asm   "pextrb <a:d>, <b>, <c>"
+    bytes "66 0F 3A 14 /x ib"
+}
+
+instruction pextrd a, b, c{
+    asm   "pextrd <a:d>, <b>, <c>"
+    bytes "66 0F 3A 16 /x ib"
+}
+
+instruction pextrq a, b, c{
+    asm   "pextrq <a>, <b>, <c>"
+    bytes "66 REX.W 0F 3A 16 /x ib"
+}
+
+instruction extractps a, b, c{
+    asm   "extractps <a:d>, <b>, <c>"
+    bytes "66 0F 3A 17 /x ib"
+}
+
+instruction pinsrb a, b, c{
+    asm   "pinsrb <a>, <b:d>, <c>"
+    bytes "66 0F 3A 20 /r ib"
+}
+
+instruction pinsrd a, b, c{
+    asm   "pinsrd <a>, <b:d>, <c>"
+    bytes "66 0F 3A 22 /r ib"
+}
+
+instruction pinsrq a, b, c{
+    asm   "pinsrq <a>, <b>, <c>"
+    bytes "66 REX.W 0F 3A 22 /r ib"
+}
+
+
+// ── general registers: bit scan, count, byte swap ───────────────────────────────────────────────
+
+instruction bsf a, b{
+    asm   "bsf <a>, <b>"
+    bytes "REX.W 0F BC /r"
+}
+
+instruction bsr a, b{
+    asm   "bsr <a>, <b>"
+    bytes "REX.W 0F BD /r"
+}
+
+instruction popcnt a, b{
+    asm   "popcnt <a>, <b>"
+    bytes "F3 REX.W 0F B8 /r"
+}
+
+instruction bswap a{
+    asm   "bswap <a>"
+    bytes "REX.W 0F C8 +r"
+}
+
+instruction lzcnt a, b{
+    asm   "lzcnt <a>, <b>"
+    bytes "F3 REX.W 0F BD /r"
+}
+
+instruction tzcnt a, b{
+    asm   "tzcnt <a>, <b>"
+    bytes "F3 REX.W 0F BC /r"
+}
+
+
+
+// ── SSE4.1 rest: blend with mask in xmm0 (the mask must be in $xmm0, the second compiler register is free to use) ───
+
+instruction blendvps a, b{
+    asm   "blendvps <a>, <b>, xmm0"
+    bytes "66 0F 38 14 /r"
+}
+
+instruction blendvpd a, b{
+    asm   "blendvpd <a>, <b>, xmm0"
+    bytes "66 0F 38 15 /r"
+}
+
+instruction pblendvb a, b{
+    asm   "pblendvb <a>, <b>, xmm0"
+    bytes "66 0F 38 10 /r"
+}
+
+// ── SSE4.2: string compare (i = explicit end by zero byte, e = length in eax/edx; ri = index in ecx, rm = mask in xmm0) ───
+
+instruction pcmpistri a, b, c{
+    asm   "pcmpistri <a>, <b>, <c>"
+    bytes "66 0F 3A 63 /r ib"
+}
+
+instruction pcmpistrm a, b, c{
+    asm   "pcmpistrm <a>, <b>, <c>"
+    bytes "66 0F 3A 62 /r ib"
+}
+
+instruction pcmpestri a, b, c{
+    asm   "pcmpestri <a>, <b>, <c>"
+    bytes "66 0F 3A 61 /r ib"
+}
+
+instruction pcmpestrm a, b, c{
+    asm   "pcmpestrm <a>, <b>, <c>"
+    bytes "66 0F 3A 60 /r ib"
+}
+
+// ── SSE4.2: crc32c (32 bit and 64 bit source; the 8 and 16 bit forms are not included) ───
+
+instruction crc32d a, b{
+    asm   "crc32 <a:d>, <b:d>"
+    bytes "F2 0F 38 F1 /r"
+}
+
+instruction crc32q a, b{
+    asm   "crc32 <a>, <b>"
+    bytes "F2 REX.W 0F 38 F1 /r"
+}
+
+// ── SSE2 rest: masked byte store (writes to [rdi]) ───
+
+instruction maskmovdqu a, b{
+    asm   "maskmovdqu <a>, <b>"
+    bytes "66 0F F7 /r"
+}

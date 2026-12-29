@@ -1,0 +1,697 @@
+// LanBare - two computers talk to each other over one network cable, without an operating system and without IP (with ibyt_bare and ibyt_app).
+//
+// Purpose:    The first step of the BareMetal network: find the other computer on the cable and exchange small blocks of data with it.
+//             The network card is used through Nic. No router, no address setup.
+// Method:     Raw Ethernet frames with the EtherType 0x88B5 (reserved for local experiments):
+//             destination MAC (6), source MAC (6), 88 B5, "IBL2", kind (1), 0 (1), length (2), number (8), data (0 to 1468), tag (16).
+//             Both computers know the same key. Every frame carries a tag: the first 16 bytes of HMAC-SHA256 over the frame.
+//             The partner is the computer that returns our own random value with a correct tag. Data frames are tagged with a
+//             key made for this one connection, and their numbers must rise: forged, changed and repeated frames are dropped.
+//             SendSure sends a block until the partner confirms it (one block on the way at a time), so a flood or a lost frame only
+//             delays it. A number that cannot be right is dropped before the tag is calculated.
+// Usage:      import <Pci.ibyt>  import <Rtl.ibyt>  import <E1000.ibyt>  import <Virtio.ibyt>  import <Rtl8139.ibyt>  import <Nic.ibyt>
+//             import <Sha256.ibyt>  import <LanBare.ibyt>
+//             see LanBare.md
+// Limits:     No encryption: everybody on the cable can read the data. A block sent with Send is not sent again. Others can hold
+//             frames back or throw them away, and a flood that fills the cable can stop everything. The key is only as good as its length.
+
+needs ibyt_bare
+
+private int64 lanPri64{ Found: 0, Dropped: 0, Size: 0, Buf: 0, Kind: 0, Len: 0 }
+private int64 lanCnt64{ Keyed: 0, Sent: 0, Seen: 0, Bad: 0 }
+private byte lanSalt[]: "ibyt-LanBare-v1!"
+private byte lanKey[32]                 // made from the password (SetKey)
+private byte lanSes[32]                 // key of this connection
+private byte lanMine[16]                // our random value of this start
+private byte lanTheirs[16]              // the partner's random value
+private byte lanOwn[8]
+private byte lanPeer[8]
+private byte lanRx[1664]                // 64 bytes room for the HMAC key block, then the frame
+private byte lanTx[1664]                // the same for sending
+private byte lanWork[128]               // HMAC: second round (64 + 32), then the result
+private byte lanMake[160]               // building the session key and the random value
+// SendSure: 0 nothing waiting, 1 waiting for the confirmation, 2 given up; its number, the number of the partner's last block,
+// length of the kept frame, time of the last attempt, attempts, flag byte of the frame being built
+private int64 lanSur64{ State: 0, Num: 0, Got: 0, Len: 0, Time: 0, Tries: 0, Flag: 0, Ack: 0 }
+private int64 lanBrk64{ Window: 0, Count: 0 }   // answers to searches in the current time window
+private byte lanKeep[1664]              // the block that waits for its confirmation
+
+// SetKey: $base = password, $work = its length. Both computers need the same one. Call it before Start. Takes a moment on purpose.
+prepare $base@Password, $work@Length
+public asm methode SetKey(keep base, keep work, keep temp, item, admin){
+    push r15
+    mov  qword [Sha256_sha256Pub64 + 0], 16       ; salt length
+    mov  qword [Sha256_sha256Pub64 + 8], 100000   ; repetitions: makes guessing the password expensive
+    mov  r15, LanBare_lanSalt
+    call Sha256_Pbkdf2
+    mov  rsi, Sha256_Key
+    mov  rdi, LanBare_lanKey
+    mov  ecx, 4
+    rep  movsq
+    mov  qword [LanBare_lanCnt64 + 0], 1
+    pop  r15
+    ret
+}
+
+// Start: $base = room for the card driver (as for Nic.Init). Carry = 1: card running, Carry = 0: $counter = error code of Nic.Init,
+// or 90 when SetKey was not called.
+prepare $base@Room
+public asm methode Start(base, work, temp, value, unit, index, focus counter, item, admin){
+    mov  qword [LanBare_lanPri64 + 0], 0
+    mov  qword [LanBare_lanPri64 + 8], 0
+    mov  qword [LanBare_lanPeer], 0
+    mov  qword [LanBare_lanCnt64 + 8], 0
+    mov  qword [LanBare_lanCnt64 + 16], 0
+    mov  qword [LanBare_lanCnt64 + 24], 0
+    mov  qword [LanBare_lanSur64 + 0], 0
+    mov  qword [LanBare_lanSur64 + 8], 0
+    mov  qword [LanBare_lanSur64 + 16], 0
+    mov  qword [LanBare_lanSur64 + 48], 0
+    cmp  qword [LanBare_lanCnt64 + 0], 0
+    je   .LanBare_Start_nokey
+    call Nic_Init
+    jnc  .LanBare_Start_fail
+    push r12
+    mov  r14, LanBare_lanOwn
+    call Nic_Mac
+    call LanBare_Random
+    pop  r12
+    stc
+    ret
+.LanBare_Start_nokey:
+    mov  r12d, 90
+.LanBare_Start_fail:
+    clc
+    ret
+}
+
+// Random (internal): a value that is new at every start, from the time stamp counter, the clock chip, the own MAC and,
+// where the processor has it, rdrand. It must be new, it need not be secret.
+private asm methode Random(base, work, temp, value, item, admin){
+    mov  rdi, LanBare_lanMake
+    xor  eax, eax
+    mov  ecx, 8
+    rep  stosq
+    rdtsc
+    mov  [LanBare_lanMake + 0], eax
+    mov  [LanBare_lanMake + 4], edx
+    mov  al, 0                              ; clock chip: second, minute, hour, day, month, year
+    out  0x70, al
+    in   al, 0x71
+    mov  [LanBare_lanMake + 8], al
+    mov  al, 2
+    out  0x70, al
+    in   al, 0x71
+    mov  [LanBare_lanMake + 9], al
+    mov  al, 4
+    out  0x70, al
+    in   al, 0x71
+    mov  [LanBare_lanMake + 10], al
+    mov  al, 7
+    out  0x70, al
+    in   al, 0x71
+    mov  [LanBare_lanMake + 11], al
+    mov  al, 8
+    out  0x70, al
+    in   al, 0x71
+    mov  [LanBare_lanMake + 12], al
+    mov  al, 9
+    out  0x70, al
+    in   al, 0x71
+    mov  [LanBare_lanMake + 13], al
+    mov  eax, [LanBare_lanOwn]
+    mov  [LanBare_lanMake + 16], eax
+    mov  ax, [LanBare_lanOwn + 4]
+    mov  [LanBare_lanMake + 20], ax
+    push rbx
+    mov  eax, 1
+    cpuid
+    pop  rbx
+    bt   ecx, 30                            ; rdrand present?
+    jnc  .LanBare_Random_done
+    rdrand rax
+    mov  [LanBare_lanMake + 24], rax
+.LanBare_Random_done:
+    rdtsc
+    mov  [LanBare_lanMake + 32], eax
+    mov  r14, LanBare_lanMake
+    mov  ebx, 40
+    mov  r15, LanBare_lanWork + 96
+    call Sha256_Hash
+    mov  rsi, LanBare_lanWork + 96
+    mov  rdi, LanBare_lanMine
+    mov  ecx, 2
+    rep  movsq
+    ret
+}
+
+// Hmac (internal): rsi = key (32 bytes), r14 = buffer whose first 64 bytes are free and whose message starts at r14 + 64,
+// rbx = message length. The 32 bytes of HMAC-SHA256 stand in lanWork + 96. Keeps r14 and rbx.
+private asm methode Hmac(keep base, keep work, temp, value, item, admin){
+    push r15
+    push r8
+    mov  r8, rsi
+    mov  rdi, r14
+    mov  rax, 0x3636363636363636
+    mov  ecx, 8
+    rep  stosq
+    mov  ecx, 3
+.LanBare_Hmac_in:
+    mov  rax, [r8 + rcx * 8]
+    xor  [r14 + rcx * 8], rax
+    dec  ecx
+    jns  .LanBare_Hmac_in
+    add  rbx, 64
+    mov  r15, LanBare_lanWork + 64          ; inner result
+    call Sha256_Hash
+    sub  rbx, 64
+    mov  rdi, LanBare_lanWork
+    mov  rax, 0x5C5C5C5C5C5C5C5C
+    mov  ecx, 8
+    rep  stosq
+    mov  ecx, 3
+.LanBare_Hmac_out:
+    mov  rax, [r8 + rcx * 8]
+    xor  [LanBare_lanWork + rcx * 8], rax
+    dec  ecx
+    jns  .LanBare_Hmac_out
+    push r14
+    push rbx
+    mov  r14, LanBare_lanWork
+    mov  ebx, 96
+    mov  r15, LanBare_lanWork + 96
+    call Sha256_Hash
+    pop  rbx
+    pop  r14
+    pop  r8
+    pop  r15
+    ret
+}
+
+// Hello: asks "is somebody there?" (to everybody on the cable). Call it again from time to time until Found is 1.
+public asm methode Hello(base, work, temp, value, focus counter, item, admin){
+    mov  rsi, LanBare_lanMine
+    mov  rdi, LanBare_lanTx + 94
+    mov  ecx, 2
+    rep  movsq
+    mov  rax, 0xFFFFFFFFFFFF
+    mov  r15d, 0xF0
+    mov  ebx, 16
+    jmp  LanBare_Build
+}
+
+// Here (internal): answers the computer whose MAC is in lanMake + 128 and whose random value is in lanMake + 144.
+private asm methode Here(base, work, temp, value, focus counter, item, admin){
+    mov  rsi, LanBare_lanMine
+    mov  rdi, LanBare_lanTx + 94
+    mov  ecx, 2
+    rep  movsq
+    mov  rsi, LanBare_lanMake + 144
+    mov  ecx, 2
+    rep  movsq
+    mov  rax, [LanBare_lanMake + 128]
+    mov  r15d, 0xF1
+    mov  ebx, 32
+    jmp  LanBare_Build
+}
+
+// Build (internal): rax = destination MAC, r15 = kind, rbx = data length; the data already stands at lanTx + 94.
+// Writes the header, the number and the tag and sends the frame.
+private asm methode Build(base, work, temp, value, focus counter, item, admin){
+    mov  [LanBare_lanTx + 64], rax            ; destination (6 bytes, the next two are overwritten)
+    mov  eax, [LanBare_lanOwn]
+    mov  [LanBare_lanTx + 70], eax
+    mov  ax, [LanBare_lanOwn + 4]
+    mov  [LanBare_lanTx + 74], ax
+    mov  word [LanBare_lanTx + 76], 0xB588    ; EtherType 0x88B5
+    mov  dword [LanBare_lanTx + 78], 0x324C4249   ; "IBL2"
+    mov  [LanBare_lanTx + 82], r15b
+    mov  al, [LanBare_lanSur64 + 48]          ; 1: the partner has to confirm this block
+    mov  [LanBare_lanTx + 83], al
+    mov  [LanBare_lanTx + 84], bx
+    xor  eax, eax
+    mov  rsi, LanBare_lanKey
+    cmp  r15d, 0xF2                           ; confirmation: number of the confirmed block, key of the connection
+    jne  .LanBare_Build_kind
+    mov  rax, [LanBare_lanSur64 + 56]
+    mov  rsi, LanBare_lanSes
+    jmp  .LanBare_Build_num
+.LanBare_Build_kind:
+    cmp  r15d, 0xF0
+    jae  .LanBare_Build_num                   ; search and answer: number 0, key from the password
+    cmp  byte [LanBare_lanSur64 + 48], 0
+    je   .LanBare_Build_plain
+    mov  rax, [LanBare_lanSur64 + 8]          ; blocks to confirm have their own numbers
+    mov  rsi, LanBare_lanSes
+    jmp  .LanBare_Build_num
+.LanBare_Build_plain:
+    inc  qword [LanBare_lanCnt64 + 8]
+    mov  rax, [LanBare_lanCnt64 + 8]
+    mov  rsi, LanBare_lanSes
+.LanBare_Build_num:
+    mov  [LanBare_lanTx + 86], rax
+    mov  r14, LanBare_lanTx
+    add  rbx, 30                              ; header and data
+    call LanBare_Hmac
+    mov  rax, [LanBare_lanWork + 96]
+    mov  [r14 + rbx + 64], rax
+    mov  rax, [LanBare_lanWork + 104]
+    mov  [r14 + rbx + 72], rax
+    add  r14, 64
+    add  rbx, 16
+    jmp  Nic_Send
+}
+
+// Send: $base = data, $work = length (0 to 1468), $temp = kind (1 to 200, the program's own meaning).
+// Carry = 1: sent. Carry = 0: no partner yet, wrong length or kind, or the card did not send.
+prepare $base@Data, $work@Length, $temp@Kind
+public asm methode Send(keep base, keep work, keep temp, value, focus counter, item, admin){
+    cmp  qword [LanBare_lanPri64 + 0], 0
+    je   .LanBare_Send_no
+    cmp  rbx, 1468
+    ja   .LanBare_Send_no
+    lea  rax, [r15 - 1]
+    cmp  rax, 199
+    ja   .LanBare_Send_no
+    push r14
+    push rbx
+    push r15
+    mov  rsi, r14
+    mov  rdi, LanBare_lanTx + 94
+    mov  rcx, rbx
+    rep  movsb
+    mov  rax, [LanBare_lanPeer]
+    call LanBare_Build
+    pop  r15
+    pop  rbx
+    pop  r14
+    ret
+.LanBare_Send_no:
+    xor  r12d, r12d
+    clc
+    ret
+}
+
+// SendSure: like Send, but the block is sent again until the partner confirms it. Recv does the repeating, so call Recv often.
+// Carry = 1: on its way (ask Waiting). Carry = 0: no partner yet, wrong length or kind, or the block before is still waiting.
+prepare $base@Data, $work@Length, $temp@Kind
+public asm methode SendSure(keep base, keep work, keep temp, value, focus counter, item, admin){
+    cmp  qword [LanBare_lanPri64 + 0], 0
+    je   .LanBare_SendSure_no
+    cmp  qword [LanBare_lanSur64 + 0], 1
+    je   .LanBare_SendSure_no
+    cmp  rbx, 1468
+    ja   .LanBare_SendSure_no
+    lea  rax, [r15 - 1]
+    cmp  rax, 199
+    ja   .LanBare_SendSure_no
+    push r14
+    push rbx
+    push r15
+    mov  rsi, r14
+    mov  rdi, LanBare_lanTx + 94
+    mov  rcx, rbx
+    rep  movsb
+    inc  qword [LanBare_lanSur64 + 8]
+    mov  qword [LanBare_lanSur64 + 48], 1
+    lea  rax, [rbx + 46]                      ; length of the whole frame
+    mov  [LanBare_lanSur64 + 24], rax
+    mov  rax, [LanBare_lanPeer]
+    call LanBare_Build
+    mov  qword [LanBare_lanSur64 + 48], 0
+    mov  rsi, LanBare_lanTx + 64              ; keep the frame for repeating
+    mov  rdi, LanBare_lanKeep + 64
+    mov  rcx, [LanBare_lanSur64 + 24]
+    rep  movsb
+    mov  qword [LanBare_lanSur64 + 0], 1
+    mov  qword [LanBare_lanSur64 + 40], 0
+    rdtsc
+    shl  rdx, 32
+    or   rax, rdx
+    mov  [LanBare_lanSur64 + 32], rax
+    pop  r15
+    pop  rbx
+    pop  r14
+    stc
+    ret
+.LanBare_SendSure_no:
+    xor  r12d, r12d
+    clc
+    ret
+}
+
+// Waiting: state of the last SendSure. $counter = 0 confirmed (or none sent), 1 still waiting, 2 given up after 100 attempts.
+public asm methode Waiting(focus counter){
+    mov  r12, [LanBare_lanSur64 + 0]
+    ret
+}
+
+// Repeat (internal): sends the waiting block again when about a twentieth of a second has passed (2^27 clock ticks).
+private asm methode Repeat(base, work, temp, value, focus counter, item, admin){
+    cmp  qword [LanBare_lanSur64 + 0], 1
+    jne  .LanBare_Repeat_done
+    rdtsc
+    shl  rdx, 32
+    or   rax, rdx
+    mov  rdx, rax
+    sub  rdx, [LanBare_lanSur64 + 32]
+    cmp  rdx, 0x8000000
+    jb   .LanBare_Repeat_done
+    mov  [LanBare_lanSur64 + 32], rax
+    inc  qword [LanBare_lanSur64 + 40]
+    cmp  qword [LanBare_lanSur64 + 40], 100
+    ja   .LanBare_Repeat_give
+    mov  r14, LanBare_lanKeep + 64
+    mov  rbx, [LanBare_lanSur64 + 24]
+    call Nic_Send
+    ret
+.LanBare_Repeat_give:
+    mov  qword [LanBare_lanSur64 + 0], 2
+.LanBare_Repeat_done:
+    ret
+}
+
+// Confirm (internal): tells the partner that block number lanSur64.Ack has arrived.
+private asm methode Confirm(base, work, temp, value, focus counter, item, admin){
+    mov  rax, [LanBare_lanPeer]
+    mov  r15d, 0xF2
+    xor  ebx, ebx
+    jmp  LanBare_Build
+}
+
+// Recv: $base = buffer, $work = its size. Looks at the frames that have arrived; "somebody there?" is answered here.
+// Carry = 1: data of the partner: $counter = length, $temp = kind. Carry = 0: nothing for the program (call again).
+prepare $base@Buffer, $work@Size
+public asm methode Recv(keep base, keep work, focus temp, value, focus counter, item, admin){
+    push r14
+    push rbx
+    mov  [LanBare_lanPri64 + 24], r14
+    mov  [LanBare_lanPri64 + 16], rbx
+    call LanBare_Repeat
+    mov  r15d, 32                         ; at most 32 frames in one call
+.LanBare_Recv_next:
+    push r15
+    mov  r14, LanBare_lanRx + 64
+    mov  ebx, 1600
+    call Nic_Recv
+    pop  r15
+    jnc  .LanBare_Recv_none
+    cmp  r12, 46                          ; header and tag
+    jb   .LanBare_Recv_skip
+    cmp  word [LanBare_lanRx + 76], 0xB588    ; other traffic on the cable is not an error
+    jne  .LanBare_Recv_skip
+    cmp  r12, 1514
+    ja   .LanBare_Recv_drop
+    cmp  dword [LanBare_lanRx + 78], 0x324C4249
+    jne  .LanBare_Recv_drop
+    cmp  byte [LanBare_lanRx + 83], 1         ; 0 plain, 1 to be confirmed
+    ja   .LanBare_Recv_drop
+    movzx ecx, word [LanBare_lanRx + 84]      ; data length
+    cmp  ecx, 1468
+    ja   .LanBare_Recv_drop
+    lea  eax, [rcx + 46]
+    cmp  rax, r12                         ; longer than the frame itself
+    ja   .LanBare_Recv_drop
+    test byte [LanBare_lanRx + 70], 1         ; a sender address is never a group address
+    jnz  .LanBare_Recv_drop
+    mov  eax, [LanBare_lanRx + 70]            ; our own address as sender
+    cmp  eax, [LanBare_lanOwn]
+    jne  .LanBare_Recv_src
+    mov  ax, [LanBare_lanRx + 74]
+    cmp  ax, [LanBare_lanOwn + 4]
+    je   .LanBare_Recv_drop
+.LanBare_Recv_src:
+    movzx eax, byte [LanBare_lanRx + 82]      ; kind
+    cmp  eax, 0xF0
+    jb   .LanBare_Recv_addr
+    cmp  byte [LanBare_lanRx + 83], 0         ; only data can ask for a confirmation
+    jne  .LanBare_Recv_drop
+    cmp  eax, 0xF2
+    je   .LanBare_Recv_addr
+    cmp  qword [LanBare_lanPri64 + 0], 0      ; connected: searches of others are dropped before any calculation
+    je   .LanBare_Recv_addr
+    mov  edx, [LanBare_lanRx + 70]
+    cmp  edx, [LanBare_lanPeer]
+    jne  .LanBare_Recv_drop
+    mov  dx, [LanBare_lanRx + 74]
+    cmp  dx, [LanBare_lanPeer + 4]
+    jne  .LanBare_Recv_drop
+.LanBare_Recv_addr:
+    cmp  eax, 0xF0
+    jne  .LanBare_Recv_direct
+    cmp  ecx, 16
+    jne  .LanBare_Recv_drop
+    cmp  dword [LanBare_lanRx + 64], 0xFFFFFFFF   ; "somebody there?" goes to everybody
+    jne  .LanBare_Recv_drop
+    cmp  word [LanBare_lanRx + 68], 0xFFFF
+    jne  .LanBare_Recv_drop
+    jmp  .LanBare_Recv_tag
+.LanBare_Recv_direct:
+    mov  edx, [LanBare_lanRx + 64]            ; everything else must be addressed to us
+    cmp  edx, [LanBare_lanOwn]
+    jne  .LanBare_Recv_drop
+    mov  dx, [LanBare_lanRx + 68]
+    cmp  dx, [LanBare_lanOwn + 4]
+    jne  .LanBare_Recv_drop
+    cmp  eax, 0xF1
+    jne  .LanBare_Recv_datakind
+    cmp  ecx, 32
+    jne  .LanBare_Recv_drop
+    jmp  .LanBare_Recv_tag
+.LanBare_Recv_datakind:
+    cmp  eax, 0xF2
+    jne  .LanBare_Recv_isdata
+    test ecx, ecx
+    jnz  .LanBare_Recv_drop
+    cmp  qword [LanBare_lanSur64 + 0], 1      ; a confirmation only counts for the block that is waiting
+    jne  .LanBare_Recv_skip
+    mov  rdx, [LanBare_lanRx + 86]
+    cmp  rdx, [LanBare_lanSur64 + 8]
+    jne  .LanBare_Recv_skip
+    jmp  .LanBare_Recv_frompeer
+.LanBare_Recv_isdata:
+    lea  edx, [rax - 1]
+    cmp  edx, 199
+    ja   .LanBare_Recv_drop
+.LanBare_Recv_frompeer:
+    cmp  qword [LanBare_lanPri64 + 0], 0      ; data only from a known partner
+    je   .LanBare_Recv_drop
+    mov  edx, [LanBare_lanRx + 70]
+    cmp  edx, [LanBare_lanPeer]
+    jne  .LanBare_Recv_drop
+    mov  dx, [LanBare_lanRx + 74]
+    cmp  dx, [LanBare_lanPeer + 4]
+    jne  .LanBare_Recv_drop
+    cmp  eax, 0xF2
+    je   .LanBare_Recv_tag
+    mov  rdx, [LanBare_lanRx + 86]            ; before the costly tag: can this number be right at all?
+    test rdx, rdx                             ; numbers start at 1
+    jz   .LanBare_Recv_drop
+    mov  rdi, [LanBare_lanCnt64 + 16]
+    cmp  byte [LanBare_lanRx + 83], 0
+    je   .LanBare_Recv_window
+    mov  rdi, [LanBare_lanSur64 + 16]
+    dec  rdi                                  ; the last one may come again (our confirmation was lost)
+.LanBare_Recv_window:
+    sub  rdx, rdi                             ; must be 1 to 2^32 above
+    jz   .LanBare_Recv_drop
+    shr  rdx, 32
+    jnz  .LanBare_Recv_drop
+.LanBare_Recv_tag:                            ; eax = kind, ecx = data length
+    mov  rsi, LanBare_lanKey
+    cmp  eax, 0xF2
+    je   .LanBare_Recv_ses
+    cmp  eax, 0xF0
+    jae  .LanBare_Recv_key
+.LanBare_Recv_ses:
+    mov  rsi, LanBare_lanSes
+.LanBare_Recv_key:
+    push rax
+    push rcx
+    mov  r14, LanBare_lanRx
+    lea  ebx, [rcx + 30]
+    call LanBare_Hmac
+    pop  rcx
+    pop  rax
+    mov  rdx, [LanBare_lanRx + rcx + 94]      ; compare the whole tag, however early it differs
+    xor  rdx, [LanBare_lanWork + 96]
+    mov  rdi, [LanBare_lanRx + rcx + 102]
+    xor  rdi, [LanBare_lanWork + 104]
+    or   rdx, rdi
+    jz   .LanBare_Recv_genuine
+    inc  qword [LanBare_lanCnt64 + 24]        ; wrong key, forged or changed
+    jmp  .LanBare_Recv_drop
+.LanBare_Recv_genuine:
+    cmp  eax, 0xF2
+    jne  .LanBare_Recv_notack
+    mov  qword [LanBare_lanSur64 + 0], 0      ; confirmed
+    jmp  .LanBare_Recv_skip
+.LanBare_Recv_notack:
+    cmp  eax, 0xF0
+    jae  .LanBare_Recv_partner
+    cmp  byte [LanBare_lanRx + 83], 0
+    je   .LanBare_Recv_plain
+    mov  rdx, [LanBare_lanRx + 86]
+    mov  [LanBare_lanSur64 + 56], rdx
+    cmp  rdx, [LanBare_lanSur64 + 16]
+    jne  .LanBare_Recv_fresh
+    push r15                                  ; already delivered: only confirm again
+    call LanBare_Confirm
+    pop  r15
+    jmp  .LanBare_Recv_skip
+.LanBare_Recv_fresh:
+    cmp  rcx, [LanBare_lanPri64 + 16]         ; does not fit: no confirmation
+    ja   .LanBare_Recv_drop
+    mov  [LanBare_lanSur64 + 16], rdx
+    push rax
+    push rcx
+    mov  rsi, LanBare_lanRx + 94
+    mov  rdi, [LanBare_lanPri64 + 24]
+    rep  movsb
+    call LanBare_Confirm
+    pop  r12
+    pop  r15
+    pop  rbx
+    pop  r14
+    stc
+    ret
+.LanBare_Recv_plain:
+    mov  rdx, [LanBare_lanRx + 86]            ; the number must rise: a repeated frame is dropped
+    cmp  rdx, [LanBare_lanCnt64 + 16]
+    jbe  .LanBare_Recv_drop
+    mov  [LanBare_lanCnt64 + 16], rdx
+    cmp  rcx, [LanBare_lanPri64 + 16]         ; does not fit into the buffer of the program
+    ja   .LanBare_Recv_drop
+    mov  r12, rcx
+    mov  rsi, LanBare_lanRx + 94
+    mov  rdi, [LanBare_lanPri64 + 24]
+    rep  movsb
+    mov  r15, rax
+    pop  rbx
+    pop  r14
+    stc
+    ret
+.LanBare_Recv_partner:                        ; a genuine search (0xF0) or answer (0xF1)
+    mov  rdx, [LanBare_lanRx + 70]            ; sender and its random value
+    mov  rdi, 0xFFFFFFFFFFFF
+    and  rdx, rdi
+    mov  [LanBare_lanMake + 128], rdx
+    mov  rdx, [LanBare_lanRx + 94]
+    mov  [LanBare_lanMake + 144], rdx
+    mov  rdx, [LanBare_lanRx + 102]
+    mov  [LanBare_lanMake + 152], rdx
+    cmp  eax, 0xF0
+    je   .LanBare_Recv_search
+    mov  rdx, [LanBare_lanRx + 110]           ; the answer must return our value of this start
+    cmp  rdx, [LanBare_lanMine]
+    jne  .LanBare_Recv_drop
+    mov  rdx, [LanBare_lanRx + 118]
+    cmp  rdx, [LanBare_lanMine + 8]
+    jne  .LanBare_Recv_drop
+.LanBare_Recv_search:
+    cmp  qword [LanBare_lanPri64 + 0], 0
+    je   .LanBare_Recv_new
+    mov  rdx, [LanBare_lanMake + 128]         ; already connected: only the same partner of the same start counts
+    cmp  edx, [LanBare_lanPeer]
+    jne  .LanBare_Recv_drop
+    shr  rdx, 32
+    cmp  dx, [LanBare_lanPeer + 4]
+    jne  .LanBare_Recv_drop
+    mov  rdx, [LanBare_lanMake + 144]
+    cmp  rdx, [LanBare_lanTheirs]
+    jne  .LanBare_Recv_drop
+    mov  rdx, [LanBare_lanMake + 152]
+    cmp  rdx, [LanBare_lanTheirs + 8]
+    jne  .LanBare_Recv_drop
+    cmp  eax, 0xF0                            ; it still searches: our answer was lost
+    jne  .LanBare_Recv_skip
+    jmp  .LanBare_Recv_answer
+.LanBare_Recv_new:
+    cmp  eax, 0xF0                            ; a search can be an old recording: answer, but do not connect yet
+    je   .LanBare_Recv_answer
+    mov  rdx, [LanBare_lanMake + 128]
+    mov  [LanBare_lanPeer], rdx
+    mov  rdx, [LanBare_lanMake + 144]
+    mov  [LanBare_lanTheirs], rdx
+    mov  rdx, [LanBare_lanMake + 152]
+    mov  [LanBare_lanTheirs + 8], rdx
+    mov  rsi, LanBare_lanOwn                  ; session key = HMAC(key, value of the smaller MAC, value of the other one)
+    mov  rdi, LanBare_lanPeer
+    mov  ecx, 6
+    repe cmpsb
+    mov  rsi, LanBare_lanMine
+    mov  rdx, LanBare_lanTheirs
+    jb   .LanBare_Recv_order
+    xchg rsi, rdx
+.LanBare_Recv_order:
+    mov  rdi, LanBare_lanMake + 64
+    mov  ecx, 2
+    rep  movsq
+    mov  rsi, rdx
+    mov  ecx, 2
+    rep  movsq
+    mov  r14, LanBare_lanMake
+    mov  ebx, 32
+    mov  rsi, LanBare_lanKey
+    call LanBare_Hmac
+    mov  rsi, LanBare_lanWork + 96
+    mov  rdi, LanBare_lanSes
+    mov  ecx, 4
+    rep  movsq
+    mov  qword [LanBare_lanPri64 + 0], 1
+.LanBare_Recv_answer:
+    rdtsc                                     ; brake: at most 4 answers per time window (2^30 clock ticks)
+    shl  rdx, 32
+    or   rax, rdx
+    shr  rax, 30
+    cmp  rax, [LanBare_lanBrk64 + 0]
+    je   .LanBare_Recv_same
+    mov  [LanBare_lanBrk64 + 0], rax
+    mov  qword [LanBare_lanBrk64 + 8], 0
+.LanBare_Recv_same:
+    cmp  qword [LanBare_lanBrk64 + 8], 4
+    jae  .LanBare_Recv_skip
+    inc  qword [LanBare_lanBrk64 + 8]
+    push r15
+    call LanBare_Here
+    pop  r15
+    jmp  .LanBare_Recv_skip
+.LanBare_Recv_drop:
+    inc  qword [LanBare_lanPri64 + 8]
+.LanBare_Recv_skip:
+    dec  r15d
+    jnz  .LanBare_Recv_next
+.LanBare_Recv_none:
+    pop  rbx
+    pop  r14
+    xor  r12d, r12d
+    clc
+    ret
+}
+
+// Found: $counter = 1 when the partner is known, else 0.
+public asm methode Found(focus counter){
+    mov  r12, [LanBare_lanPri64 + 0]
+    ret
+}
+
+// Dropped: $counter = number of frames of our type that were thrown away.
+public asm methode Dropped(focus counter){
+    mov  r12, [LanBare_lanPri64 + 8]
+    ret
+}
+
+// BadKey: $counter = number of frames with a wrong tag: another key on the other computer, or a forged or changed frame.
+public asm methode BadKey(focus counter){
+    mov  r12, [LanBare_lanCnt64 + 24]
+    ret
+}
+
+// Peer: copies the 6 bytes of the partner's MAC address to $base.
+public asm methode Peer(keep base){
+    mov  eax, [LanBare_lanPeer]
+    mov  [r14], eax
+    mov  ax, [LanBare_lanPeer + 4]
+    mov  [r14 + 4], ax
+    ret
+}

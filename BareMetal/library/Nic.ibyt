@@ -1,0 +1,210 @@
+// Nic - one interface for the network card drivers (Rtl = Realtek, E1000 = Intel, Virtio = virtual machines, Rtl8139 = old Realtek PCI) without an operating system (with ibyt_bare and ibyt_app).
+//
+// Purpose:    A program that only wants "the network card" calls Nic and does not care which card is built in. Nic tries the drivers one after the other
+//             and forwards every later call to the driver that found a card. Frames, MAC and link have the same meaning as in the drivers.
+// Method:     Init tries Rtl, then E1000, then Virtio, then Rtl8139 (the next one only when the one before found no card or one of another type). The first driver that starts is used for all later calls.
+// Usage:      import <Pci.ibyt>  import <Rtl.ibyt>  import <E1000.ibyt>  import <Virtio.ibyt>  import <Rtl8139.ibyt>  import <Nic.ibyt>
+//             call Nic.Need(focus counter)                                   → $counter = bytes the room must have (the largest of all drivers)
+//             prepare $base: room call Nic.Init(base, work, temp, value, unit, index, focus counter, item, admin)
+//                                                                            → Carry = 1: running, $counter = chip number of the driver (see Rtl.Chip, E1000.Chip)
+//                                                                              Carry = 0: $counter = error code (1 = no supported card, otherwise the code of the driver, see Which)
+//             call Nic.Which(focus counter)                                  → $counter = 0 no card, 1 Realtek (Rtl), 2 Intel (E1000), 3 virtio-net (Virtio), 4 RTL8139 (Rtl8139)
+//             prepare $base: buffer call Nic.Mac(keep base)                  → the 6 bytes of the own MAC address
+//             call Nic.Link(focus counter)                                   → $counter = status as in Rtl.Link / E1000.Link
+//             prepare $base: frame, $work: length call Nic.Send(keep base, keep work, focus counter, item, admin)
+//             prepare $base: buffer, $work: size call Nic.Recv(keep base, keep work, focus counter, item, admin)
+//             call Nic.Ids(focus counter)                                    → $counter = PCI vendor (low 16 bits) and device (high 16 bits) of the card seen last
+// Notes:      Memory mapping before Init as described in E1000.md (Memmap.Claim, Paging.MapAll). Only one card is used. Nic.Send / Nic.Recv before a
+//             successful Init return Carry = 0 with $counter = 2 (Send) or no frame (Recv).
+
+needs ibyt_bare
+
+private int64 nicPri64{ Which: 0 }
+
+public asm methode Need(focus counter){
+    call Rtl_Need
+    push r12
+    call E1000_Need
+    push r12
+    call Virtio_Need
+    push r12
+    call Rtl8139_Need
+    pop  rax
+    cmp  r12, rax
+    cmovb r12, rax
+    pop  rax
+    cmp  r12, rax
+    cmovb r12, rax
+    pop  rax
+    cmp  r12, rax
+    cmovb r12, rax
+    ret
+}
+
+prepare $base@Room
+public asm methode Init(base, work, temp, value, unit, index, focus counter, item, admin){
+    mov  qword [Nic_nicPri64], 0
+    push r14                             ; [rsp + 8] = the room
+    push qword 1                         ; [rsp] = the best error so far (1 no card, 2 card of another type)
+    call Rtl_Init
+    jc   .Nic_Init_rtl
+    cmp  r12, 3
+    jae  .Nic_Init_fail
+    cmp  r12, [rsp]
+    jbe  .Nic_Init_t2
+    mov  [rsp], r12
+.Nic_Init_t2:
+    mov  r14, [rsp + 8]
+    call E1000_Init
+    jc   .Nic_Init_e1k
+    cmp  r12, 3
+    jae  .Nic_Init_fail
+    cmp  r12, [rsp]
+    jbe  .Nic_Init_t3
+    mov  [rsp], r12
+.Nic_Init_t3:
+    mov  r14, [rsp + 8]
+    call Virtio_Init
+    jc   .Nic_Init_vio
+    cmp  r12, 3
+    jae  .Nic_Init_fail
+    cmp  r12, [rsp]
+    jbe  .Nic_Init_t4
+    mov  [rsp], r12
+.Nic_Init_t4:
+    mov  r14, [rsp + 8]
+    call Rtl8139_Init
+    jc   .Nic_Init_r39
+    cmp  r12, 3
+    jae  .Nic_Init_fail
+    cmp  r12, [rsp]
+    jbe  .Nic_Init_none
+    mov  [rsp], r12
+.Nic_Init_none:
+    pop  r12                             ; no driver found a card: the best error
+    pop  rax
+    clc
+    ret
+.Nic_Init_rtl:
+    mov  qword [Nic_nicPri64], 1
+    jmp  .Nic_Init_ok
+.Nic_Init_e1k:
+    mov  qword [Nic_nicPri64], 2
+    jmp  .Nic_Init_ok
+.Nic_Init_vio:
+    mov  qword [Nic_nicPri64], 3
+    jmp  .Nic_Init_ok
+.Nic_Init_r39:
+    mov  qword [Nic_nicPri64], 4
+.Nic_Init_ok:
+    add  rsp, 16
+    stc
+    ret
+.Nic_Init_fail:
+    add  rsp, 16                         ; a card was found but did not start: its error code
+    clc
+    ret
+}
+
+public asm methode Which(focus counter){
+    mov  r12, [Nic_nicPri64]
+    ret
+}
+
+public asm methode Mac(keep base){
+    cmp  qword [Nic_nicPri64], 4
+    je   .Nic_Mac_r
+    mov  rax, [Nic_nicPri64]
+    cmp  rax, 2
+    je   .Nic_Mac_e
+    cmp  rax, 3
+    je   .Nic_Mac_v
+    jmp  Rtl_Mac
+.Nic_Mac_e:
+    jmp  E1000_Mac
+.Nic_Mac_v:
+    jmp  Virtio_Mac
+.Nic_Mac_r:
+    jmp  Rtl8139_Mac
+}
+
+public asm methode Link(focus counter){
+    cmp  qword [Nic_nicPri64], 4
+    je   .Nic_Link_r
+    mov  rax, [Nic_nicPri64]
+    cmp  rax, 2
+    je   .Nic_Link_e
+    cmp  rax, 3
+    je   .Nic_Link_v
+    jmp  Rtl_Link
+.Nic_Link_e:
+    jmp  E1000_Link
+.Nic_Link_v:
+    jmp  Virtio_Link
+.Nic_Link_r:
+    jmp  Rtl8139_Link
+}
+
+prepare $base@Frame, $work@Length
+public asm methode Send(keep base, keep work, focus counter, item, admin){
+    cmp  qword [Nic_nicPri64], 4
+    je   .Nic_Send_r
+    mov  rax, [Nic_nicPri64]
+    cmp  rax, 3
+    je   .Nic_Send_v
+    cmp  rax, 2
+    je   .Nic_Send_e
+    cmp  rax, 1
+    jne  .Nic_Send_none
+    jmp  Rtl_Send
+.Nic_Send_v:
+    jmp  Virtio_Send
+.Nic_Send_e:
+    jmp  E1000_Send
+.Nic_Send_none:
+    mov  r12d, 2
+    clc
+    ret
+.Nic_Send_r:
+    jmp  Rtl8139_Send
+}
+
+prepare $base@Buffer, $work@Size
+public asm methode Recv(keep base, keep work, focus counter, item, admin){
+    cmp  qword [Nic_nicPri64], 4
+    je   .Nic_Recv_r
+    mov  rax, [Nic_nicPri64]
+    cmp  rax, 3
+    je   .Nic_Recv_v
+    cmp  rax, 2
+    je   .Nic_Recv_e
+    cmp  rax, 1
+    jne  .Nic_Recv_none
+    jmp  Rtl_Recv
+.Nic_Recv_v:
+    jmp  Virtio_Recv
+.Nic_Recv_e:
+    jmp  E1000_Recv
+.Nic_Recv_none:
+    clc
+    ret
+.Nic_Recv_r:
+    jmp  Rtl8139_Recv
+}
+
+public asm methode Ids(focus counter){
+    cmp  qword [Nic_nicPri64], 4
+    je   .Nic_Ids_r
+    mov  rax, [Nic_nicPri64]
+    cmp  rax, 2
+    je   .Nic_Ids_e
+    cmp  rax, 3
+    je   .Nic_Ids_v
+    jmp  Rtl_Ids
+.Nic_Ids_e:
+    jmp  E1000_Ids
+.Nic_Ids_v:
+    jmp  Virtio_Ids
+.Nic_Ids_r:
+    jmp  Rtl8139_Ids
+}

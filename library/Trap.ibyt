@@ -1,42 +1,29 @@
-// Trap — Watchpoint: den Speicher beobachten (nur mit ibyt_bare und ibyt_trap).
+// Trap — watchpoint: watch the memory (only with ibyt_bare and ibyt_trap).
 //
-// Aufgabe:    Der Prozessor hat vier Debug-Register (DR0 bis DR3). Jedes kann eine Adresse beobachten und halten, sobald das
-//             Programm dort schreibt (oder liest). Das kostet keine Laufzeit. Der Halt kommt als Ausnahme 1; der ibyt_trap-
-//             Handler zeigt RIP (der Befehl NACH dem Zugriff), DR6, die beobachtete Adresse und alle Register.
-//             Damit findet man in einem Schritt, wer eine Variable zerstoert.
-// Benutzen:   prepare $pBase: Variable, $work: Groesse, $temp: Modus call Trap.Watch(keep base, keep work, keep temp, item)
-//                Groesse = 1, 2, 4 oder 8 Byte; die Adresse muss durch die Groesse teilbar sein.
-//                Modus = 1: bei Schreiben halten. Modus = 3: bei Schreiben oder Lesen halten.
-//             → Carry = 1: Watchpoint gesetzt. Carry = 0: Eingabe falsch, alle vier belegt, oder ohne ibyt_trap uebersetzt.
-//             call Trap.Clear(_)       → alle Watchpoints aus
-// Nach dem Halt steht der Rechner (wie bei jeder Ausnahme); die Watchpoints sind dann aus.
-// Verändert: rax, rcx, rdx, rsi, r11, DR0 bis DR3, DR6, DR7.
+// Purpose:    The processor has four debug registers (DR0 to DR3). Each can watch an address and halt as soon as the
+//             program writes there (or reads). This costs no run time. The halt comes as exception 1; the ibyt_trap
+//             handler shows RIP (the instruction AFTER the access), DR6, the watched address and all registers.
+//             This finds in one step who destroys a variable.
+// Usage:      prepare $pBase: variable, $work: size, $temp: mode call Trap.Watch(keep base, keep work, keep temp, item)
+//                Size = 1, 2, 4 or 8 bytes; the address must be divisible by the size.
+//                Mode = 1: halt on write. Mode = 3: halt on write or read.
+//             → Carry = 1: watchpoint set. Carry = 0: wrong input, all four taken, or compiled without ibyt_trap.
+//             call Trap.Clear(_)       → all watchpoints off
+// After the halt the computer stands still (as with every exception); the watchpoints are then off.
+// Changes: rax, rcx, rdx, rsi, r11, DR0 to DR3, DR6, DR7.
 
 prepare $base@Address, $work@Size, $temp@Mode
 public asm methode Watch(keep base, keep work, keep temp, item){
 %ifdef IBYT_TRAP
-%macro TRAP_WSLOT 1                     ; einen freien Slot suchen und belegen (Slot-Nummer 0 bis 3)
-    bt   eax, %1 * 2
-    jc   %%used
-    mov  dr%1, rsi
-    mov  [_trap_wadr + %1 * 8], rsi
-    shl  r11, 16 + %1 * 4
-    or   rax, r11
-    or   rax, 1 << (%1 * 2)
-    mov  dr7, rax
-    stc
-    ret
-%%used:
-%endmacro
-    mov  rsi, r14                       ; Adresse
-    mov  rdx, rbx                       ; Groesse
-    mov  rcx, r15                       ; Modus
+    mov  rsi, r14                       ; address
+    mov  rdx, rbx                       ; size
+    mov  rcx, r15                       ; mode
     cmp  rcx, 1
     je   .Trap_Watch_mode
     cmp  rcx, 3
     jne  .Trap_Watch_fail
 .Trap_Watch_mode:
-    xor  r11d, r11d                     ; LEN-Code: 1 Byte = 0, 2 = 1, 4 = 3, 8 = 2
+    xor  r11d, r11d                     ; LEN code: 1 byte = 0, 2 = 1, 4 = 3, 8 = 2
     cmp  rdx, 1
     je   .Trap_Watch_len
     mov  r11d, 1
@@ -50,28 +37,72 @@ public asm methode Watch(keep base, keep work, keep temp, item){
     jne  .Trap_Watch_fail
 .Trap_Watch_len:
     lea  rax, [rdx - 1]
-    test rsi, rax                       ; Adresse muss durch die Groesse teilbar sein
+    test rsi, rax                       ; the address must be divisible by the size
     jnz  .Trap_Watch_fail
     shl  r11d, 2
     or   r11d, ecx                      ; r11 = LEN:RW (4 Bit)
-    mov  rax, dr7
-    TRAP_WSLOT 0
-    TRAP_WSLOT 1
-    TRAP_WSLOT 2
-    TRAP_WSLOT 3
+    db   0x0F, 0x21, 0xF8                 ; mov rax, dr7
+    ; slot 0
+    bt   eax, 0
+    jc   .Trap_Watch_used0
+    db   0x0F, 0x23, 0xC6                 ; mov dr0, rsi  (debug registers as bytes: the assembler of the BareMetal compiler has no name for them)
+    mov  [_trap_wadr + 0], rsi
+    shl  r11, 16
+    or   rax, r11
+    or   rax, 1
+    db   0x0F, 0x23, 0xF8                 ; mov dr7, rax
+    stc
+    ret
+.Trap_Watch_used0:
+    ; slot 1
+    bt   eax, 2
+    jc   .Trap_Watch_used1
+    db   0x0F, 0x23, 0xCE                 ; mov dr1, rsi  (debug registers as bytes: the assembler of the BareMetal compiler has no name for them)
+    mov  [_trap_wadr + 8], rsi
+    shl  r11, 20
+    or   rax, r11
+    or   rax, 4
+    db   0x0F, 0x23, 0xF8                 ; mov dr7, rax
+    stc
+    ret
+.Trap_Watch_used1:
+    ; slot 2
+    bt   eax, 4
+    jc   .Trap_Watch_used2
+    db   0x0F, 0x23, 0xD6                 ; mov dr2, rsi  (debug registers as bytes: the assembler of the BareMetal compiler has no name for them)
+    mov  [_trap_wadr + 16], rsi
+    shl  r11, 24
+    or   rax, r11
+    or   rax, 16
+    db   0x0F, 0x23, 0xF8                 ; mov dr7, rax
+    stc
+    ret
+.Trap_Watch_used2:
+    ; slot 3
+    bt   eax, 6
+    jc   .Trap_Watch_used3
+    db   0x0F, 0x23, 0xDE                 ; mov dr3, rsi  (debug registers as bytes: the assembler of the BareMetal compiler has no name for them)
+    mov  [_trap_wadr + 24], rsi
+    shl  r11, 28
+    or   rax, r11
+    or   rax, 64
+    db   0x0F, 0x23, 0xF8                 ; mov dr7, rax
+    stc
+    ret
+.Trap_Watch_used3:
 .Trap_Watch_fail:
 %endif
     clc
     ret
 }
 
-// Clear: alle Watchpoints aus.
+// Clear: all watchpoints off.
 prepare _
 public asm methode Clear(_){
 %ifdef IBYT_TRAP
     xor  eax, eax
-    mov  dr7, rax
-    mov  dr6, rax
+    db   0x0F, 0x23, 0xF8                 ; mov dr7, rax
+    db   0x0F, 0x23, 0xF0                 ; mov dr6, rax
 %endif
     ret
 }

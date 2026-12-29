@@ -1,179 +1,179 @@
 # Usb
 
-**USB-3-Controller (xHCI) finden, starten, Geräte erkennen, USB-Speicher als Laufwerke und USB-Tastatur benutzen (nur mit ibyt_bare und ibyt_app).**
+**Find and start USB 3 controllers (xHCI), detect devices, use USB storage as drives and a USB keyboard (only with ibyt_bare and ibyt_app).**
 
-## Einbinden
+## Include
 
 ```
 import <Usb.ibyt>
 ```
 
-Aufruf: `call Usb.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Usb.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Aufgabe:    USB-Treiber für ibytBMS. Stufe 1: findet den xHCI-Controller am PCI-Bus, holt ihn vom BIOS, setzt ihn zurück,
-            schaltet die Anschlüsse (Ports) ein und liefert Daten des Controllers und den Zustand jedes Anschlusses.
-            Stufe 2: startet den Controller (Befehls- und Ereignisring), setzt die Anschlüsse mit Geräten zurück, vergibt
-            Adressen und liest die Beschreibungen (Deskriptoren) der Geräte: Hersteller, Produkt, Klasse, Endpunkte.
-            Folgende Stufen: USB-Speicher (Mass Storage), USB-Tastatur (HID).
-Verfahren:  Der Controller wird über seinen Registerblock im Speicher (MMIO, Basisadresse = PCI-BAR0) bedient. Init
-            schaltet im PCI-Befehlsregister Speicherzugriff und Bus-Master ein, liest die Fähigkeitsregister (Version,
-            Zahl der Slots und Ports), übernimmt den Controller vom BIOS (USB Legacy Support: BIOS-Semaphore weg, SMI aus),
-            hält ihn an, setzt ihn zurück (HCRST) und schaltet die Spannung der Anschlüsse ein. Kein Interrupt, alles Polling.
-            Warten geschieht mit Zählschleifen über Registerlesen und mit der TSC (rund 20 ms bis 80 ms für das Einschalten).
-Benutzen:   import <Pci.ibyt>  import <Paging.ibyt>  import <Usb.ibyt>      (Bibliotheken binden sich nicht gegenseitig ein)
-            prepare $base: Platz call Paging.MapAll(keep base, focus counter, item, admin)                  vorher einmal: der Registerblock liegt im oberen Adressraum
-            call Usb.Init(keep base, keep work, keep value, keep unit, focus counter, item, admin)                                    → Carry = 1: $counter = Zahl der Anschlüsse
-                                                                 Carry = 0: $counter = Fehlercode (siehe unten)
-            prepare $base: Nummer call Usb.Info(keep base, focus counter)                      → Carry = 1: $counter = Wert (Nummern siehe unten)
-            prepare $base: Anschluss call Usb.PortStatus(keep base, focus counter)             → Carry = 1: $counter = PORTSC (Anschluss 1 bis Zahl der Ports)
-            call Usb.Need(focus counter)                                    → $counter = Bytes, die der Arbeitsbereich für Start haben muss
-            prepare $base: Platz call Usb.Start(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin)                      → Carry = 1: Controller läuft; Carry = 0: $counter = Fehlercode
-            call Usb.Scan(keep work, keep temp, keep value, keep unit, focus counter, admin)                                    → Carry = 1: $counter = Zahl der erkannten Geräte (höchstens 4)
-            prepare $base: Gerät, $work: Feld call Usb.DevInfo(keep base, keep work, focus counter)        → Carry = 1: $counter = Wert (Felder siehe unten)
-            Platz: 4096-ausgerichtete Adresse unter 4 GiB in abgebildetem Speicher, Need() Bytes frei und danach dem
-            Treiber vorbehalten (Beispiel: 0x1000000, wenn Paging.MapAll bei 0x800000 liegt).
-Fehlercodes: 1 kein xHCI-Controller gefunden
-            2 Registerblock nicht abgebildet (vorher Paging.MapAll aufrufen)
-            3 Controller lässt sich nicht anhalten (Zeitüberschreitung)
-            4 Controller-Reset hängt (Zeitüberschreitung)
-            5 BAR0 unbrauchbar (Ein-/Ausgabe-BAR, 0 oder Controller antwortet nicht)
-            6 Start: Init lief nicht oder Platz falsch (nicht 4096-ausgerichtet oder über 4 GiB)
-            7 Start: Seitengröße des Controllers nicht 4 KiB oder zu viele Scratchpad-Puffer
-            8 Start: Controller läuft nicht an
-            9 Start: der erste Befehl (No-Op) wird nicht beantwortet
-Info:       0 HCIVERSION (BCD, 0x0100 = 1.0)       4 Basisadresse des Registerblocks
-            1 Slots (höchste Geräteanzahl)          5 Größe eines Kontexts (32 oder 64 Byte)
-            2 Anschlüsse                            6 PCI-Adresse des Controllers (Bus<<16 | Gerät<<11 | Funktion<<8)
-            3 PCI Hersteller | Gerät << 16          7 64-Bit-Adressierung (0 oder 1)
-            8 Zahl der erkannten Geräte (nach Scan)
-DevInfo:    0 Anschluss (1..)   1 Geschwindigkeit (wie PORTSC)   2 Vendor-ID   3 Produkt-ID   6 Slot-Nummer
-            4 Gerät: Klasse | Unterklasse << 8 | Protokoll << 16 (Klasse 0 = steht in der Schnittstelle, 9 = Hub)
-            5 Schnittstelle: Klasse | Unterklasse << 8 | Protokoll << 16 (08 06 50 = Speicher, 03 01 01 = Tastatur)
-            7 Endpunktadressen: Bulk-In | Bulk-Out << 8 | Interrupt-In << 16 (0 = keiner)
-            8 Paketgrößen Bulk: In | Out << 16   9 Interrupt: Paketgröße | Intervall << 16
+Purpose:    USB driver for ibytBMS. Stage 1: finds the xHCI controller on the PCI bus, takes it over from the BIOS, resets it,
+            switches the ports on and returns data of the controller and the state of each port.
+            Stage 2: starts the controller (command and event ring), resets the ports that have devices, assigns
+            addresses and reads the descriptions (descriptors) of the devices: vendor, product, class, endpoints.
+            Following stages: USB storage (mass storage), USB keyboard (HID).
+Method:     The controller is operated through its register block in memory (MMIO, base address = PCI BAR0). Init
+            switches on memory access and bus master in the PCI command register, reads the capability registers (version,
+            number of slots and ports), takes the controller over from the BIOS (USB legacy support: BIOS semaphore gone, SMI off),
+            halts it, resets it (HCRST) and switches on the power of the ports. No interrupt, everything is polling.
+            Waiting is done with counting loops over register reads and with the TSC (about 20 ms to 80 ms for powering on).
+Usage:      import <Pci.ibyt>  import <Paging.ibyt>  import <Usb.ibyt>      (libraries do not import each other)
+            prepare $base: room call Paging.MapAll(keep base, focus counter, item, admin)                  once before: the register block is in the upper address space
+            call Usb.Init(keep base, keep work, keep value, keep unit, focus counter, item, admin)                                    → Carry = 1: $counter = number of ports
+                                                                 Carry = 0: $counter = error code (see below)
+            prepare $base: number call Usb.Info(keep base, focus counter)                      → Carry = 1: $counter = value (numbers see below)
+            prepare $base: port call Usb.PortStatus(keep base, focus counter)             → Carry = 1: $counter = PORTSC (port 1 to number of ports)
+            call Usb.Need(focus counter)                                    → $counter = bytes that the work area must have for Start
+            prepare $base: room call Usb.Start(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin)                      → Carry = 1: controller runs; Carry = 0: $counter = error code
+            call Usb.Scan(keep work, keep temp, keep value, keep unit, focus counter, admin)                                    → Carry = 1: $counter = number of devices detected (at most 8)
+            prepare $base: device, $work: field call Usb.DevInfo(keep base, keep work, focus counter)        → Carry = 1: $counter = value (fields see below)
+            Room: 4096-aligned address below 4 GiB in mapped memory, Need() bytes free and reserved for the
+            reserved for the driver (example: 0x1000000, if Paging.MapAll is at 0x800000).
+Error codes: 1 no xHCI controller found
+            2 register block not mapped (call Paging.MapAll first)
+            3 controller cannot be halted (timeout)
+            4 controller reset hangs (timeout)
+            5 BAR0 unusable (I/O BAR, 0 or controller does not answer)
+            6 Start: Init did not run or room wrong (not 4096-aligned or above 4 GiB)
+            7 Start: page size of the controller not 4 KiB or too many scratchpad buffers
+            8 Start: controller does not start
+            9 Start: the first command (no-op) is not answered
+Info:       0 HCIVERSION (BCD, 0x0100 = 1.0)       4 base address of the register block
+            1 slots (highest number of devices)          5 size of a context (32 or 64 bytes)
+            2 ports                            6 PCI address of the controller (bus<<16 | device<<11 | function<<8)
+            3 PCI vendor | device << 16          7 64-bit addressing (0 or 1)
+            8 number of devices detected (after Scan)
+DevInfo:    0 port (1..)   1 speed (as PORTSC)   2 vendor ID   3 product ID   6 slot number
+            4 device: class | subclass << 8 | protocol << 16 (class 0 = given in the interface, 9 = hub)
+            5 interface: class | subclass << 8 | protocol << 16 (08 06 50 = storage, 03 01 01 = keyboard)
+            7 endpoint addresses: bulk-in | bulk-out << 8 | interrupt-in << 16 (0 = none)
+            8 packet sizes bulk: In | Out << 16   9 interrupt: packet size | interval << 16
             10 Schnittstellennummer | Konfigurationsnummer << 8
-PORTSC:     Bit 0 Gerät angeschlossen (CCS), Bit 1 Anschluss aktiv (PED), Bit 4 im Reset, Bits 5 bis 8 Zustand (PLS),
-            Bit 9 Spannung an (PP), Bits 10 bis 13 Geschwindigkeit (1 Full 12 MBit/s, 2 Low 1,5 MBit/s, 3 High 480 MBit/s,
-            4 Super 5 GBit/s, 5 Super+ 10 GBit/s), Bit 17 Anschlussänderung (CSC)
-Hinweise:   Nach Init ist der Controller angehalten (R/S = 0) und zurückgesetzt; Start startet ihn. Ein Hub wird erkannt (Klasse 9),
-            aber nicht bedient: Geräte hinter einem Hub erscheinen nicht. Höchstens 4 Geräte an den Hauptanschlüssen.
-            Der Controller muss in einem abgebildeten Bereich liegen, sonst Fehler 2. Auf echter Hardware noch nicht getestet.
+PORTSC:     bit 0 device connected (CCS), bit 1 port enabled (PED), bit 4 in reset, bits 5 to 8 state (PLS),
+            bit 9 power on (PP), bits 10 to 13 speed (1 full 12 Mbit/s, 2 low 1.5 Mbit/s, 3 high 480 Mbit/s,
+            4 super 5 Gbit/s, 5 super+ 10 Gbit/s), bit 17 port change (CSC)
+Notes:      After Init the controller is halted (R/S = 0) and reset; Start starts it. A hub is detected (class 9),
+            but not served: devices behind a hub do not appear. At most 8 devices on the main ports.
+            The controller must be in a mapped area, otherwise error 2. Not yet tested on real hardware.
 ```
 
-## Methoden
+## Methods
 
 ### `Usb.Init(keep base, keep work, keep value, keep unit, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Init: findet den ersten xHCI-Controller, übernimmt, resettet ihn und schaltet die Anschlüsse ein.
-Carry = 1: $counter (r12) = Zahl der Anschlüsse. Carry = 0: $counter = Fehlercode. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+Init: finds the first xHCI controller, takes it over, resets it and switches the ports on.
+Carry = 1: $counter (r12) = number of ports. Carry = 0: $counter = error code. Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
 ### `Usb.Info(keep base, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Info: $base = Nummer (0 bis 7, siehe oben) → Carry = 1: $counter (r12) = Wert. Carry = 0: kein Controller (Init lief nicht)
-oder falsche Nummer. Verändert: rax, r12.
+Info: $base = number (0 to 7, see above) → Carry = 1: $counter (r12) = value. Carry = 0: no controller (Init did not run)
+or wrong number. Changes: rax, r12.
 ```
 
 ### `Usb.PortStatus(keep base, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-PortStatus: $base = Anschluss (1 bis Zahl der Ports) → Carry = 1: $counter (r12) = PORTSC. Carry = 0: falsche Nummer
-oder Init lief nicht. Verändert: rax, rcx, r12.
+PortStatus: $base = port (1 to number of ports) → Carry = 1: $counter (r12) = PORTSC. Carry = 0: wrong number
+or Init did not run. Changes: rax, rcx, r12.
 ```
 
 ### `Usb.Need(focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Need: Größe des Arbeitsbereichs für Start → Carry = 1: $counter (r12) = Bytes. Carry = 0: Init lief nicht.
-Verändert: rax, rcx, r12.
+Need: size of the work area for Start → Carry = 1: $counter (r12) = bytes. Carry = 0: Init did not run.
+Changes: rax, rcx, r12.
 ```
 
 ### `Usb.Start(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Start: $base = Platz (siehe oben) → Carry = 1: Controller läuft. Carry = 0: $counter (r12) = Fehlercode (2, 6, 7, 8, 9).
-Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+Start: $base = room (see above) → Carry = 1: controller runs. Carry = 0: $counter (r12) = error code (2, 6, 7, 8, 9).
+Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
 ### `Usb.Scan(keep work, keep temp, keep value, keep unit, focus counter, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Scan: geht alle Anschlüsse mit Gerät durch und erkennt die Geräte. Carry = 1: $counter (r12) = Zahl der Geräte (0 bis 4).
-Carry = 0: $counter = 6 (Start lief nicht). Ruft man Scan erneut auf, beginnt es von vorn (Slots werden neu vergeben).
-Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+Scan: goes through all ports that have a device and detects the devices. Carry = 1: $counter (r12) = number of devices (0 to 8).
+Carry = 0: $counter = 6 (Start did not run). If Scan is called again, it begins from the start (slots are assigned anew).
+Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
 ### `Usb.DevInfo(keep base, keep work, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-DevInfo: $base = Gerät (0 bis Zahl-1), $work = Feld (0 bis 10, siehe oben) → Carry = 1: $counter (r12) = Wert.
-Carry = 0: falsches Gerät oder Feld. Verändert: rax, rcx, r12.
+DevInfo: $base = device (0 to number-1), $work = field (0 to 10, see above) → Carry = 1: $counter (r12) = value.
+Carry = 0: wrong device or field. Changes: rax, rcx, r12.
 ```
 
 ### `Usb.Mount(keep work, keep temp, keep value, keep unit, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Mount: richtet alle erkannten USB-Speicher (Schnittstelle 08 06 50, Sektorgröße 512) als Laufwerke ein: 0xE0, 0xE1, ...
-Carry = 1: $counter (r12) = Zahl der Laufwerke (0 bis 4). Carry = 0: $counter = 6 (Scan lief nicht).
-Danach gehen Disk.SetDrive(keep base), Disk.Read, Disk.Write und Disk.Info auf den Stick (Bibliothek Disk importieren).
-Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+Mount: sets up all detected USB storage devices (interface 08 06 50, sector size 512) as drives: 0xE0, 0xE1, ...
+Carry = 1: $counter (r12) = number of drives (0 to 4). Carry = 0: $counter = 6 (Scan did not run).
+After that Disk.SetDrive(keep base), Disk.Read, Disk.Write and Disk.Info work on the stick (import the Disk library).
+Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
 ### `Usb.Read(_)`, `Usb.Write`
 
-*asm-Methoden*
+*asm methods*
 
 ```text
-Read/Write: $index = Laufwerk (0 = erstes), $base = Sektor, $pTemp = Puffer, $work = Zahl der Sektoren.
-Carry = 1: fertig, $counter = 0. Carry = 0: $counter = 0xAA (kein solches Laufwerk), 0x04 (hinter dem Ende)
-oder 0x100 + Status beziehungsweise Completion Code des USB-Transfers. Write überschreibt ohne Rückfrage.
+Read/Write: $index = drive (0 = first), $base = sector, $pTemp = buffer, $work = number of sectors.
+Carry = 1: done, $counter = 0. Carry = 0: $counter = 0xAA (no such drive), 0x04 (beyond the end)
+or 0x100 + status or completion code of the USB transfer. Write overwrites without asking.
 ```
 
 ### `Usb.DiskSize(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-DiskSize: $index = Laufwerk → Carry = 1: $counter (r12) = Zahl der Sektoren, $value (r8) = 512. Carry = 0: kein solches Laufwerk.
+DiskSize: $index = drive → Carry = 1: $counter (r12) = number of sectors, $value (r8) = 512. Carry = 0: no such drive.
 ```
 
 ### `Usb.KeyStart(keep work, keep value, keep unit, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-KeyStart: richtet die erste USB-Tastatur (Schnittstelle 03 01 01, Boot-Protokoll) ein. Danach liefert Keyboard.TryKey/GetKey auch ihre Tasten
-(Bibliothek Keyboard importieren; Layout, Shift und AltGr wie bei PS/2). Aufrufen nach Scan.
-Carry = 1: $counter (r12) = Nummer des Geräts. Carry = 0: $counter = 6 (Scan lief nicht), 10 (keine Tastatur), 11 (Einrichten schlug fehl).
-Es gibt keine Tastenwiederholung, und eine zweite Tastatur wird nicht bedient. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+KeyStart: sets up the first USB keyboard (interface 03 01 01, boot protocol). After that Keyboard.TryKey/GetKey also return its keys
+(import library Keyboard; layout, Shift and AltGr as with PS/2). Call after Scan.
+Carry = 1: $counter (r12) = number of the device. Carry = 0: $counter = 6 (Scan did not run), 10 (no keyboard), 11 (setup failed).
+There is no key repeat, and a second keyboard is not served. Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
-Wie es zusammenhängt: `KeyStart` trägt bei 0x4CA0 eine Abfrage-Routine ein. `Keyboard.TryKey` ruft sie auf, wenn kein Scancode bereitliegt; sie liest fertige Tastenberichte, wandelt die Änderungen in Scancodes (Satz 1) um und legt sie in einen Ring bei 0x4C60, aus dem `TryKey` sie wie PS/2-Bytes liest. Läuft ein Programm unter ibytBMS, das USB schon gestartet hat, funktioniert die USB-Tastatur deshalb auch dort ohne eigenen Usb-Code.
+How it fits together: `KeyStart` registers a polling routine at 0x4CA0. `Keyboard.TryKey` calls it when no scancode is ready; it reads finished key reports, converts the changes into scancodes (set 1) and puts them into a ring at 0x4C60, from which `TryKey` reads them like PS/2 bytes. If a program runs under ibytBMS, which has already started USB, the USB keyboard therefore works there too without any Usb code of its own.
 
-## Beispiel
+## Example
 
-Controller starten, Geräte erkennen und ausgeben (das fertige Programm liegt als `apps/usbinfo`; getestet in QEMU mit `-device qemu-xhci -device usb-kbd -device usb-storage`, auf echter Hardware noch nicht):
+Start the controller, detect devices and print them (the finished program is available as `apps/usbinfo`; tested in QEMU with `-device qemu-xhci -device usb-kbd -device usb-storage`, not yet on real hardware):
 
 ```
 ibyt_bare
@@ -185,40 +185,40 @@ import <Usb.ibyt>
 Start{
     $base@Space: 0x800000
     prepare $base@Space
-    call Paging.MapAll(keep base, focus counter, item, admin)    // der Registerblock des Controllers liegt über 1 GiB
+    call Paging.MapAll(keep base, focus counter, item, admin)    // the register block of the controller lies above 1 GiB
     call Usb.Init(keep base, keep work, keep value, keep unit, focus counter, item, admin)
-    goto_flag not_carry Fehler
+    goto_flag not_carry Failed
     call Usb.Need(focus counter)
-    $base@Space: 0x1000000                                       // Arbeitsbereich: Ringe, Kontexte, Puffer
+    $base@Space: 0x1000000                                       // work area: rings, contexts, buffers
     prepare $base@Space
     call Usb.Start(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin)
-    goto_flag not_carry Fehler
+    goto_flag not_carry Failed
     call Usb.Scan(keep work, keep temp, keep value, keep unit, focus counter, admin)
-    goto_flag not_carry Fehler
+    goto_flag not_carry Failed
     $base@Number: $counter@Devices
     prepare $base@Number
-    call BasicBare.PrintInt(keep base, item)                     // Zahl der Geräte
+    call BasicBare.PrintInt(keep base, item)                     // number of devices
     exit
 
-    ->Fehler->
-        $pBase@Text: "kein USB\n"
+    ->Failed->
+        $pBase@Text: "no USB\n"
         prepare $base@Text
         call BasicBare.Print(keep base, item)
         exit
 }
 ```
 
-## Hinweise
+## Notes
 
-- Stufe 4 (Tastatur): Das fertige Beispiel liegt als `apps/usbkey`. Getestet in QEMU (`-machine pc,i8042=off -device qemu-xhci -device usb-kbd`). Ohne PS/2-Controller liest man am Port 0x64 dauernd 0xFF; Keyboard erkennt das jetzt. Auf echter Hardware noch nicht getestet; manche Tastaturen melden sich nur im Boot-Protokoll richtig (SET_PROTOCOL wird gesendet).
-- Nach Init gehört der Controller dem Treiber: das BIOS kann USB-Sticks nicht mehr lesen (INT 13h). Läuft das System von einem USB-Stick, vorher die Anfänge der BIOS-Laufwerke merken und danach mit Disk.Redirect auf die USB-Laufwerke umleiten (ibytBMS macht das beim Start).
+- Stage 4 (keyboard): The finished example is available as `apps/usbkey`. Tested in QEMU (`-machine pc,i8042=off -device qemu-xhci -device usb-kbd`). Without a PS/2 controller, port 0x64 constantly reads 0xFF; Keyboard now detects that. Not yet tested on real hardware; some keyboards only report correctly in boot protocol (SET_PROTOCOL is sent).
+- After Init the controller belongs to the driver: the BIOS can no longer read USB sticks (INT 13h). If the system runs from a USB stick, note the starts of the BIOS drives beforehand and redirect to the USB drives afterwards with Disk.Redirect (ibytBMS does this at startup).
 
-- Stufe 3 (Speicher): Das fertige Beispiel liegt als `apps/usbdisk` (Mount, Größe, Sektor lesen, Testsektor schreiben und vergleichen; **schreibt auf das Laufwerk**, nur mit Teststick). Nur Sektorgröße 512 und 32-Bit-LBA; ein Stick, der nicht antwortet, wird nicht neu zurückgesetzt (kein Stall-/Reset-Recovery). Getestet in QEMU mit `-device qemu-xhci -device usb-storage`, auf echter Hardware noch nicht.
+- Stage 3 (storage): The finished example is available as `apps/usbdisk` (mount, size, read a sector, write a test sector and compare; **writes to the drive**, only with a test stick). Sector size 512 and 32-bit LBA only; a stick that does not answer is not reset again (no stall/reset recovery). Tested in QEMU with `-device qemu-xhci -device usb-storage`, not yet on real hardware.
 
-- Nur Controller mit xHCI-Schnittstelle (Klasse 0C0330), der erste gefundene. Rechner mit nur EHCI/UHCI (vor etwa 2012) bleiben außen vor.
-- Auf Rechnern mit EHCI **und** xHCI (wie viele Laptops um 2013) hängen manche Buchsen zunächst am EHCI-Controller und werden erst vom BIOS oder Treiber an den xHCI umgeschaltet. Dann zeigt Init Anschlüsse ohne Gerät. Bei Intel-Controllern schaltet `Init` jetzt selbst um (wie Linux: PCI-Register USB3PRM 0xDC → USB3_PSSEN 0xD8 und XUSB2PRM 0xD4 → XUSB2PR 0xD0, danach rund 100 ms Wartezeit). Auf echter Hardware noch nicht getestet; ohne Intel-Register liest man 0 und nichts ändert sich. Rechner mit nur EHCI (kein xHCI) bleiben weiter außen vor.
-- Die Wartezeiten sind Zählschleifen über Registerzugriffe beziehungsweise TSC-Takte, keine festen Millisekunden. Befehle und Übertragungen warten 1 bis 2,5 Sekunden auf eine Antwort.
-- Der Registerblock des Controllers wird nur mit dword-Zugriffen gelesen (QEMU liefert bei Byte- und Wortzugriffen auf Fähigkeits- und Anschlussregister Unsinn). Ausnahme: das Setzen des Betriebssystem-Semaphors bei der BIOS-Übergabe schreibt ein einzelnes Byte, wie Linux es tut.
-- Scratchpad-Puffer (viele echte Controller verlangen welche, QEMU keine) sind eingebaut, aber noch nicht an echter Hardware geprüft.
-- Alle Geräte müssen direkt am Controller hängen; ein Hub wird erkannt (Klasse 9), seine Anschlüsse aber nicht bedient.
-- QEMU mit `-machine q35` startet bisher kein ibyt_bare-Image (auch Hello World nicht); getestet wurde mit dem Standardrechner `pc`.
+- Only controllers with an xHCI interface (class 0C0330), the first one found. Computers with only EHCI/UHCI (before about 2012) are left out.
+- On computers with EHCI **and** xHCI (like many laptops around 2013) some ports are initially attached to the EHCI controller and are switched over to the xHCI only by the BIOS or the driver. Init then shows ports without a device. On Intel controllers `Init` now switches over by itself (like Linux: PCI register USB3PRM 0xDC → USB3_PSSEN 0xD8 and XUSB2PRM 0xD4 → XUSB2PR 0xD0, followed by a wait of about 100 ms). Not yet tested on real hardware; without the Intel registers you read 0 and nothing changes. Computers with only EHCI (no xHCI) are still left out.
+- The waiting times are counting loops over register accesses or TSC ticks, not fixed milliseconds. Commands and transfers wait 1 to 2.5 seconds for an answer.
+- The register block of the controller is read with dword accesses only (QEMU returns nonsense for byte and word accesses to capability and port registers). Exception: setting the operating system semaphore during the BIOS handoff writes a single byte, as Linux does.
+- Scratchpad buffers (many real controllers require them, QEMU none) are built in, but not yet checked on real hardware.
+- All devices must be attached directly to the controller; a hub is detected (class 9), but its ports are not served.
+- QEMU with `-machine q35` does not start an ibyt_bare image so far (not even Hello World); testing was done with the default machine `pc`.

@@ -1,0 +1,18 @@
+// Edit.ibyt - BareMetal: no command line edit (needs a second process).
+public byte EditPub8{ Kind: 0 }
+public int64 EditPub64{ N: 0, TextAdr: 0 }
+
+prepare $base@Text
+public methode SetKind(_, keep base, temp, work, admin){
+}
+
+prepare $base@Text
+public methode SetNumber(_, keep base, temp, work){
+    set_carry
+}
+
+public methode Usage(base, item, admin){
+}
+
+public methode Run(admin, base, counter, index, item, slot, temp, unit, value, work){
+}

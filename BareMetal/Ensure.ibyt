@@ -1,0 +1,1624 @@
+// Ensure.ibyt — contracts: ensure (...) in a methode and a range behind the name of a prepare declaration
+//
+// Task:    A contract states what the programmer assumes about a register. The compiler checks it while translating:
+//            ensure ($work < 100)               in the body: at this place $work is below 100
+//            ensure ($work in 0..99)            the same as a range
+//            prepare $base@Value in 0..99       in the declaration: the caller must hand over a value in this range
+//            prepare $base@Value < 100, $temp@Size >= 1
+//          Written as   in A..B   <  <=  >  >=  =  !=   with a number (decimal, 0x.. hex, - sign, _ allowed).
+//          The contract stays in the source. The lexer skips the ensure line (it makes no code); the text of a contract at a
+//          prepare name goes into Data.MethodePrepareContract_Pool.
+// Proof:   The registers have a known range [lo, hi]: a constant is [N, N]. Known from  $reg: N  ,  $reg: $other  ,  $reg: $other + N
+//          (- * & >> <<), ++ -- +: -: *: &: >>: <<: with a number, from the contracts of the methode at its start, and from an ensure
+//          that was passed (afterwards it is assumed to hold). A call makes the registers it changes unknown (keep stays).
+//          A label, a brace, an unconditional jump or a line that is not understood makes everything unknown (line by line).
+//          The result of every contract:  proven (the known range lies inside),  unproven (cannot be decided),
+//          violated (the known range lies completely outside: a compile error).
+// Where:   Main.ibyt calls Run after the register-list check. Watch.ibyt (monitoring mode) calls it quiet and shows the results.
+// Notes:   Only if the program has a contract (Data.DataPub8.HasContract); otherwise Run does nothing. Library modules are not checked.
+//          A contract in a prepare declaration is checked at every call (the register of the prepare name at the call).
+
+public byte EnsurePub8{ Quiet: 0 }                       // 1 = no error box (monitoring mode): the result is only recorded
+public int32 EnsurePub32{ ResN: 0, SiteReg: 0, SiteState: 0, MsgLen: 0 }   // SiteReg: register 0..10 of a site; SiteState: 1 proven, 2 unproven, 3 violated, 0 no result; MsgLen: length of EnsureMsg
+public int64 EnsurePub64{ SiteLo: 0, SiteHi: 0, SiteNe: 0, SiteNeVal: 0 }   // the bound of a site (EN_INF = no bound)
+public byte EnsureMsg[320]                               // the message of a site for the runtime check (BuildMsg)                      // number of recorded results
+public int32 EnsureResMod[4096]                          // module of the result
+public int32 EnsureResLine[4096]                         // line of the result
+public byte EnsureResState[4096]                         // 1 = proven, 2 = unproven, 3 = violated
+
+public define EN_INF: 0x4000000000000000                 // "infinite" (2^62): no value is larger or smaller
+private int64 EnLo[11]
+private int64 EnHi[11]
+private int64 EnPri64{ Num: 0, BLo: 0, BHi: 0, BNe: 0, BNeVal: 0, BufAdr: 0, SrcLo: 0, SrcHi: 0, OpN: 0 }
+private int32 EnPri32{ Known: 0, P: 0, Line: 0, Mod: 0, Pos: 0, DeclN: 0, DeclNext: 0, Reg: 0, PtrForm: 0, Status: 0, SrcKnown: 0, Op: 0, SaveP: 0, Callee: 0, InBlock: 0, WordLen: 0, MsgKind: 0, EntryReg: 0, MsgPos: 0 }
+private int32 EnDeclLine[2048]
+private int32 EnDeclMeth[2048]
+private byte EnLine[1024]                                // the cleaned line (no comment, strings blank, blanks in front cut)
+private byte EnTxt[128]                                  // the text of a contract / a prepare name
+private byte EnWord[64]                                  // a name read from the line
+private byte EnNames[]: "base temp work index counter slot value unit item admin peta "
+private int32 EnNameOff[]: {0, 5, 10, 15, 21, 29, 34, 40, 45, 50, 56}
+private int32 EnAliasIdx[]: {6, 0, 10, 2, 8, 4, 12, 14, 16, 18, 20}
+
+
+// ══ The run ═════════════════════════════════════════════════════════════════════════════
+
+// Run: all user modules. A violated contract is an error (Error.Soft) unless EnsurePub8.Quiet = 1.
+public methode Run(admin, base, counter, index, item, peta, slot, temp, unit, value, keep work){
+    EnsurePub32.ResN: 0
+    _: Data.DataPub8.HasContract
+    if (_ = 0){
+        return
+    }
+
+    EnPri32.Mod: 0
+    ->NextMod->
+        $slot: EnPri32.Mod
+        $value: Data.DataPub8.ImportModulIndex
+        compare ($slot >= $value) goto_true Done
+        _: Data.ImportModulTyp[ $slot ]
+        if (_ != Data.ModulTyp.Library){
+            call ScanModule(admin, base, counter, index, item, peta, slot, temp, unit, value, keep work)
+        }
+        EnPri32.Mod++
+        goto NextMod↑
+    ->Done
+
+    // the contracts that could not be proven are notes in Debug/Errors.json (not in the monitoring mode)
+    _: EnsurePub8.Quiet
+    if (_ = 0){
+        $index: 0
+        ->Notes->
+            $value: EnsurePub32.ResN
+            compare ($index >= $value) goto_true NotesEnd
+            _: EnsureResState[ $index ]
+            if (_ = 2){
+                $temp: EnsureResMod[ $index ]
+                Lexer.LexerPub8.CurrentModulID: $temp
+                $temp: EnsureResLine[ $index ]
+                Lexer.LexerPub32.CurrentLine: $temp
+                EnPri32.Op: $index
+                prepare $pBase: "note", $pItem: Message.Ensure_NotProven, $pAdmin: Message.Ensure_NotProven_Hint call Error.Note(_, base, temp, item, admin)
+                $index: EnPri32.Op
+            }
+            $index++
+            goto Notes↑
+        ->NotesEnd
+    }
+}
+
+
+// ScanModule: reads the module EnPri32.Mod and goes through its lines
+private methode ScanModule(admin, base, counter, index, item, peta, slot, temp, unit, value, keep work){
+
+    // the methodes of this module with their lines (in the order of the source)
+    EnPri32.DeclN: 0
+    $index: 0
+    $value: Data.DataPub16.MethodeIndex
+    loop ($index < $value){
+        $slot: Data.MethodeIModulID[ $index ]
+        $temp: EnPri32.Mod
+        if ($slot = $temp){
+            $work: EnPri32.DeclN
+            if ($work < 2048){
+                $unit: Data.MethodeLine[ $index ]
+                EnDeclLine[$work]: $unit
+                EnDeclMeth[$work]: $index
+                $work++
+                EnPri32.DeclN: $work
+            }
+        }
+        $index++
+    }
+    $work: EnPri32.DeclN
+    if ($work = 0){
+        return
+    }
+
+    // the text of the module
+    $slot: EnPri32.Mod
+    prepare $slot call Watch.ModulPath(_, focus base, keep slot, temp)
+    IO.ioPub64.FilePathAdr: $base
+    IO.ioPub32.Flag: 0
+    IO.ioPub32.Mode: 0
+    call IO.Open(_, item, admin)
+    goto_flag carry Done
+    call IO.Read(_, item, admin)
+    goto_flag carry CloseIt
+
+    EnPri32.Pos: 0
+    EnPri32.Line: 0
+    EnPri32.DeclNext: 0
+    EnPri32.Known: 0
+    EnPri32.InBlock: 0
+    $pBase: EnLine
+    EnPri64.BufAdr: $base
+
+    ->NextLine->
+        call GetLine(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto_flag not_carry CloseIt
+        call DoLine(admin, base, counter, index, item, peta, slot, temp, unit, value, work)
+        goto NextLine↑
+
+    ->CloseIt
+    call IO.Close(_, admin)
+    ->Done
+}
+
+
+// GetLine: the next line of IO.Source into EnLine (cleaned). EnPri32.Line = its number. carry = 0: the text has ended
+private methode GetLine(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $index: EnPri32.Pos
+    $pBase: IO.Source
+    _: $pBase[$index]
+    compare (_ = 0) goto_true Ended
+    EnPri32.Line++
+
+    $counter: 0                                         // position in EnLine
+    $slot: 0                                            // 1 = in a text, 2 = comment (rest of the line)
+    $unit: 0                                            // 1 = a character that is not a blank was seen
+
+    ->Next->
+        $pBase: IO.Source
+        _: $pBase[$index]
+        compare (_ = 0) goto_true LineEnd
+        compare (_ = NEWLINE) goto_true LineEnd
+
+        // inside a block comment /* ... */
+        $work: EnPri32.InBlock
+        if ($work = 1){
+            if (_ = 42){
+                $work: $index + 1
+                $work: $pBase[$work]
+                if ($work = 47){
+                    EnPri32.InBlock: 0
+                    $index++
+                }
+            }
+            $index++
+            goto Next↑
+        }
+
+        // a comment: the rest of the line is not read
+        if ($slot = 2){
+            $index++
+            goto Next↑
+        }
+        if ($slot = 0){
+            if (_ = 47){
+                $work: $index + 1
+                $work: $pBase[$work]
+                if ($work = 47){
+                    $slot: 2
+                    goto Next↑
+                }
+                if ($work = 42){
+                    EnPri32.InBlock: 1
+                    $index +: 2
+                    goto Next↑
+                }
+            }
+        }
+
+        // a text in quotes: the content becomes blanks
+        if (_ = 34){
+            if ($slot = 1){
+                $slot: 0
+            } else{
+                $slot: 1
+            }
+        } else{
+            if ($slot = 1){
+                _: 32
+            }
+        }
+        if (_ = 9){
+            _: 32
+        }
+
+        // blanks in front of the line are cut
+        if (_ = 32){
+            if ($unit = 0){
+                $index++
+                goto Next↑
+            }
+        } else{
+            $unit: 1
+        }
+        if ($counter < 1020){
+            EnLine[$counter]: _
+            $counter++
+        }
+        $index++
+        goto Next↑
+
+    ->LineEnd
+    EnLine[$counter]: 0
+    // behind the line break
+    $pBase: IO.Source
+    loop (_ != 0 and _ != NEWLINE){
+        $index++
+        _: $pBase[$index]
+    }
+    if (_ = NEWLINE){
+        $index++
+    }
+    EnPri32.Pos: $index
+    set_carry
+    return
+
+    ->Ended
+    unset_carry
+}
+
+
+// DoLine: the cleaned line EnLine
+private methode DoLine(admin, base, counter, index, item, peta, slot, temp, unit, value, work){
+    $pBase: EnLine
+    EnPri64.BufAdr: $base
+    EnPri32.P: 0
+
+    // the start of a methode: nothing is known, then the contracts of its prepare names
+    $index: EnPri32.DeclNext
+    $work: EnPri32.DeclN
+    if ($index < $work){
+        $unit: EnDeclLine[$index]
+        $slot: EnPri32.Line
+        if ($slot >= $unit){
+            $temp: EnDeclMeth[$index]
+            $index++
+            EnPri32.DeclNext: $index
+            EnPri32.Known: 0
+            prepare $temp call EntryContracts(admin, base, keep counter, index, item, peta, slot, temp, unit, value, work)
+            return
+        }
+    }
+
+    // the first word of the line
+    $pBase: EnLine
+    _: $pBase[0]
+    compare (_ = 0) goto_true Done                       // empty line: nothing changes
+    compare (_ = 36) goto_true IsAssign                  // $
+
+    $pTemp: "ensure "
+    $work: 7
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    goto_flag carry IsEnsure
+    $pBase: EnLine
+    $pTemp: "prepare "
+    $work: 8
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    goto_flag carry IsPrepare
+    $pBase: EnLine
+    $pTemp: "call "
+    $work: 5
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    goto_flag carry IsCall
+
+    // lines that change no register (a conditional jump goes on with the same values)
+    $pBase: EnLine
+    $pTemp: "compare"
+    $work: 7
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    goto_flag carry Done
+    $pBase: EnLine
+    $pTemp: "goto_"
+    $work: 5
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    goto_flag carry Done
+    $pBase: EnLine
+    $pTemp: "unset_carry"
+    $work: 11
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    goto_flag carry Done
+    $pBase: EnLine
+    $pTemp: "set_carry"
+    $work: 9
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    goto_flag carry Done
+
+    // everything else (if, loop, labels, jumps, inline, asm ...): nothing is known any more
+    EnPri32.Known: 0
+    return
+
+    ->IsAssign
+        call Assign(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto Done
+
+    ->IsEnsure
+        EnPri32.P: 7
+        call OnEnsure(admin, base, counter, index, item, peta, slot, temp, unit, value, work)
+        goto Done
+
+    ->IsPrepare
+        EnPri32.P: 8
+        call OnPrepare(admin, base, counter, index, item, peta, slot, temp, unit, value, work)
+        goto Done
+
+    ->IsCall
+        EnPri32.P: 0
+        call OnCall(admin, base, counter, index, item, peta, slot, keep temp, unit, value, work)
+
+    ->Done
+    // a brace or a label ends the straight line: nothing is known any more
+    $index: 0
+    $pBase: EnLine
+    _: $pBase[$index]
+    compare (_ = 45) goto_true Brace0
+    loop (_ != 0){
+        if (_ = 123 or _ = 125){
+            EnPri32.Known: 0
+            return
+        }
+        $index++
+        _: $pBase[$index]
+    }
+    return
+    ->Brace0
+    $index++
+    _: $pBase[$index]
+    if (_ = 62){
+        EnPri32.Known: 0
+    }
+}
+
+
+// ══ Reading the line ════════════════════════════════════════════════════════════════════
+
+// SkipBlank: EnPri32.P moves over blanks of the buffer EnPri64.BufAdr
+private methode SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $base: EnPri64.BufAdr
+    $index: EnPri32.P
+    _: $pBase[$index]
+    loop (_ = 32){
+        $index++
+        _: $pBase[$index]
+    }
+    EnPri32.P: $index
+}
+
+
+// RegAt: at the position P stands $name. EnPri32.Reg = 0..10 (base temp work index counter slot value unit item admin peta), 99 = not one
+// of these. EnPri32.PtrForm = 1 for $pBase, $pTemp ... P is behind the name. carry = 1: it was a $name
+private methode RegAt(admin, base, counter, index, item, slot, temp, unit, value, work){
+    EnPri32.Reg: 99
+    EnPri32.PtrForm: 0
+    $base: EnPri64.BufAdr
+    $index: EnPri32.P
+    _: $pBase[$index]
+    compare (_ != 36) goto_true No
+    $index++
+
+    // the word: letters, digits, underscore. A p in front of a capital letter is a pointer register: $pBase = base
+    $counter: 0
+    _: $pBase[$index]
+    if (_ = 112){
+        $work: $index + 1
+        $work: $pBase[$work]
+        if ($work >= 65 and $work <= 90){
+            EnPri32.PtrForm: 1
+            $index++
+            _: $pBase[$index]
+            _ +: 32
+            EnWord[$counter]: _
+            $counter++
+            $index++
+            _: $pBase[$index]
+        }
+    }
+    loop ((_ >= 48 and _ <= 57) or (_ >= 65 and _ <= 90) or (_ >= 97 and _ <= 122) or _ = 95){
+        if ($counter < 40){
+            EnWord[$counter]: _
+            $counter++
+        }
+        $index++
+        _: $pBase[$index]
+    }
+    EnWord[$counter]: 0
+    EnPri32.P: $index
+    EnPri32.WordLen: $counter
+
+    // which of the eleven?
+    $unit: 0
+    ->TryReg->
+        compare ($unit >= 11) goto_true Found
+        $slot: EnNameOff[$unit]
+        $value: 0
+        ->Cmp->
+            $work: $slot + $value
+            $work: EnNames[$work]
+            $temp: EnWord[$value]
+            compare ($temp = 0) goto_true NameEnd
+            compare ($work != $temp) goto_true Next
+            $value++
+            goto Cmp↑
+        ->NameEnd
+            // the table name must end here, too
+            compare ($work = 32) goto_true Hit
+        ->Next
+        $unit++
+        goto TryReg↑
+
+    ->Hit
+        EnPri32.Reg: $unit
+
+    ->Found
+    set_carry
+    return
+
+    ->No
+    unset_carry
+}
+
+
+// ParseNum: a number at P (blanks skipped): - sign, 0x.. hex or decimal digits (_ allowed). EnPri64.Num. carry = 1: there was one
+private methode ParseNum(admin, base, counter, index, item, slot, temp, unit, value, work){
+    call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $base: EnPri64.BufAdr
+    $index: EnPri32.P
+    $slot: 0                                            // 1 = negative
+    _: $pBase[$index]
+    if (_ = 45){
+        $slot: 1
+        $index++
+        _: $pBase[$index]
+    }
+    $counter: 0                                         // the value
+    $unit: 0                                            // number of digits
+
+    // hex: 0x
+    if (_ = 48){
+        $work: $index + 1
+        $work: $pBase[$work]
+        if ($work = 120){
+            $index +: 2
+            _: $pBase[$index]
+            ->Hex->
+                $work: 99
+                if (_ >= 48 and _ <= 57){ $work: _ - 48 }
+                if (_ >= 97 and _ <= 102){ $work: _ - 87 }
+                if (_ >= 65 and _ <= 70){ $work: _ - 55 }
+                if (_ = 95){ $work: 98 }
+                compare ($work = 99) goto_true Done
+                if ($work != 98){
+                    $counter <<: 4
+                    $counter +: $work
+                    $unit++
+                }
+                $index++
+                _: $pBase[$index]
+                goto Hex↑
+        }
+    }
+
+    ->Dec->
+        $work: 99
+        if (_ >= 48 and _ <= 57){ $work: _ - 48 }
+        if (_ = 95){ $work: 98 }
+        compare ($work = 99) goto_true Done
+        if ($work != 98){
+            $counter *: 10
+            $counter +: $work
+            $unit++
+        }
+        $index++
+        _: $pBase[$index]
+        goto Dec↑
+
+    ->Done
+    compare ($unit = 0) goto_true No
+    if ($slot = 1){
+        $work: 0
+        $work -: $counter
+        $counter: $work
+    }
+    EnPri64.Num: $counter
+    EnPri32.P: $index
+    set_carry
+    return
+    ->No
+    unset_carry
+}
+
+
+// ParseBound: a contract at P:  in A..B  <  <=  >  >=  =  !=  N. Result EnPri64.BLo, BHi (and BNe = 1, BNeVal for !=).
+// The text must end (blanks, then the end or a closing bracket). carry = 1: it could be read
+private methode ParseBound(admin, base, counter, index, item, slot, temp, unit, value, work){
+    EnPri64.BNe: 0
+    EnPri64.BLo: 0
+    EnPri64.BHi: 0
+    call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $base: EnPri64.BufAdr
+    $index: EnPri32.P
+    _: $pBase[$index]
+
+    // in A..B
+    if (_ = 105){
+        $work: $index + 1
+        $work: $pBase[$work]
+        compare ($work != 110) goto_true Bad
+        $index +: 2
+        EnPri32.P: $index
+        call ParseNum(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto_flag not_carry Bad
+        $work: EnPri64.Num
+        EnPri64.BLo: $work
+        call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+        $base: EnPri64.BufAdr
+        $index: EnPri32.P
+        _: $pBase[$index]
+        compare (_ != 46) goto_true Bad
+        $index++
+        _: $pBase[$index]
+        compare (_ != 46) goto_true Bad
+        $index++
+        EnPri32.P: $index
+        call ParseNum(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto_flag not_carry Bad
+        $work: EnPri64.Num
+        EnPri64.BHi: $work
+        goto Ending
+    }
+
+    // the operators
+    $base: EnPri64.BufAdr
+    $index: EnPri32.P
+    _: $pBase[$index]
+    $counter: 0                                         // 1 <  2 <=  3 >  4 >=  5 =  6 !=
+    if (_ = 60){
+        $counter: 1
+        $work: $index + 1
+        $work: $pBase[$work]
+        if ($work = 61){ $counter: 2 }
+    }
+    if (_ = 62){
+        $counter: 3
+        $work: $index + 1
+        $work: $pBase[$work]
+        if ($work = 61){ $counter: 4 }
+    }
+    if (_ = 61){
+        $counter: 5
+        $work: $index + 1
+        $work: $pBase[$work]
+        if ($work = 61){ $counter: 7 }                  // == : the same as =
+    }
+    if (_ = 33){
+        $work: $index + 1
+        $work: $pBase[$work]
+        compare ($work != 61) goto_true Bad
+        $counter: 6
+    }
+    compare ($counter = 0) goto_true Bad
+    $index++
+    if ($counter = 2 or $counter = 4 or $counter = 6 or $counter = 7){
+        $index++
+    }
+    EnPri32.P: $index
+    EnPri32.Op: $counter
+    call ParseNum(admin, base, counter, index, item, slot, temp, unit, value, work)
+    goto_flag not_carry Bad
+    $work: EnPri64.Num
+    $counter: EnPri32.Op
+
+    // lo and hi
+    $index: EN_INF
+    $slot: 0
+    $slot -: $index                                     // -infinity
+    EnPri64.BLo: $slot
+    EnPri64.BHi: $index
+    if ($counter = 1){
+        $work--
+        EnPri64.BHi: $work
+    }
+    if ($counter = 2){
+        EnPri64.BHi: $work
+    }
+    if ($counter = 3){
+        $work++
+        EnPri64.BLo: $work
+    }
+    if ($counter = 4){
+        EnPri64.BLo: $work
+    }
+    if ($counter = 5 or $counter = 7){
+        EnPri64.BLo: $work
+        EnPri64.BHi: $work
+    }
+    if ($counter = 6){
+        EnPri64.BNe: 1
+        EnPri64.BNeVal: $work
+    }
+
+    ->Ending
+    call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $base: EnPri64.BufAdr
+    $index: EnPri32.P
+    _: $pBase[$index]
+    compare (_ = 0) goto_true Good
+    compare (_ = 41) goto_true Good
+    ->Bad
+    unset_carry
+    return
+    ->Good
+    set_carry
+}
+
+
+// ══ The contracts ═══════════════════════════════════════════════════════════════════════
+
+// Eval: the known range of the register EnPri32.Reg against the bound (BLo, BHi, BNe). EnPri32.Status: 1 proven, 2 unproven, 3 violated
+private methode Eval(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $index: EnPri32.Reg
+    $counter: EN_INF
+    $slot: 0
+    $slot -: $counter                                   // lo = -infinity
+    $unit: EN_INF                                       // hi = infinity
+    $work: EnPri32.Known
+    $work >>: $index
+    $work &: 1
+    if ($work = 1){
+        $slot: EnLo[$index]
+        $unit: EnHi[$index]
+    }
+    $value: EnPri64.BLo
+    $temp: EnPri64.BHi
+
+    // outside: the known range ends before the bound or starts behind it
+    compare (signed $unit < $value) goto_true Violated
+    compare (signed $slot > $temp) goto_true Violated
+    $work: EnPri64.BNe
+    if ($work = 1){
+        $work: EnPri64.BNeVal
+        compare ($slot != $unit) goto_true NeOpen
+        compare ($slot = $work) goto_true Violated
+        ->NeOpen
+        // proven: the excluded value is not in the known range
+        compare (signed $work < $slot) goto_true NeProven
+        compare (signed $work > $unit) goto_true NeProven
+        goto Unproven
+        ->NeProven
+        EnPri32.Status: 1
+        return
+    }
+
+    // inside: the known range lies in the bound
+    compare (signed $slot < $value) goto_true Unproven
+    compare (signed $unit > $temp) goto_true Unproven
+    EnPri32.Status: 1
+    return
+
+    ->Unproven
+    EnPri32.Status: 2
+    return
+
+    ->Violated
+    EnPri32.Status: 3
+}
+
+
+// Narrow: after a contract the register is assumed to be in the bound (not for !=)
+private methode Narrow(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $work: EnPri64.BNe
+    if ($work = 1){
+        return
+    }
+    $index: EnPri32.Reg
+    $counter: EN_INF
+    $slot: 0
+    $slot -: $counter
+    $unit: EN_INF
+    $work: EnPri32.Known
+    $work >>: $index
+    $work &: 1
+    if ($work = 1){
+        $slot: EnLo[$index]
+        $unit: EnHi[$index]
+    }
+    $value: EnPri64.BLo
+    $temp: EnPri64.BHi
+    compare (signed $slot >= $value) goto_true LoOk
+    $slot: $value
+    ->LoOk
+    compare (signed $unit <= $temp) goto_true HiOk
+    $unit: $temp
+    ->HiOk
+    EnLo[$index]: $slot
+    EnHi[$index]: $unit
+    $work: 1
+    $work <<: $index
+    $slot: EnPri32.Known
+    $slot |: $work
+    EnPri32.Known: $slot
+}
+
+
+// Record: the result EnPri32.Status of the line EnPri32.Line. Violated: the error box (not in the monitoring mode)
+private methode Record(admin, keep base, keep counter, index, item, peta, keep slot, keep temp, keep unit, keep value, work){
+    $index: EnsurePub32.ResN
+    if ($index < 4096){
+        $work: EnPri32.Mod
+        EnsureResMod[$index]: $work
+        $work: EnPri32.Line
+        EnsureResLine[$index]: $work
+        $work: EnPri32.Status
+        EnsureResState[$index]: $work
+        $index++
+        EnsurePub32.ResN: $index
+    }
+    $work: EnPri32.Status
+    compare ($work != 3) goto_true Done
+    call Violation(admin, keep base, keep counter, keep index, item, peta, keep slot, keep temp, keep unit, keep value, work)
+    ->Done
+}
+
+
+// Violation: the contract cannot hold at this place (EnPri32.MsgKind 0 = ensure, 1 = prepare contract of a callee, 2 = unreadable)
+private methode Violation(admin, keep base, keep counter, keep index, item, peta, keep slot, keep temp, keep unit, keep value, work){
+    _: EnsurePub8.Quiet
+    if (_ = 1){
+        return
+    }
+    _: EnPri32.Mod
+    Lexer.LexerPub8.CurrentModulID: _
+    _: EnPri32.Line
+    Lexer.LexerPub32.CurrentLine: _
+    $pPeta: EnLine
+    $work: EnPri32.MsgKind
+    if ($work = 2){
+        $pItem: Message.Ensure_Unreadable
+        $pAdmin: Message.Ensure_Unreadable_Hint
+        prepare $item, $admin, $peta
+        call Error.Soft(=)
+        return
+    }
+    if ($work = 1){
+        $pItem: Message.Ensure_CallViolated
+        $pAdmin: Message.Ensure_CallViolated_Hint
+        prepare $item, $admin, $peta
+        call Error.Soft(=)
+        return
+    }
+    $pItem: Message.Ensure_Violated
+    $pAdmin: Message.Ensure_Violated_Hint
+    prepare $item, $admin, $peta
+    call Error.Soft(=)
+}
+
+
+// ensure ( $reg bound )  — P is behind the word ensure
+private methode OnEnsure(admin, base, counter, index, item, peta, slot, temp, unit, value, work){
+    call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $base: EnPri64.BufAdr
+    $index: EnPri32.P
+    _: $pBase[$index]
+    if (_ = 40){
+        $index++
+        EnPri32.P: $index
+    }
+    call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+    call RegAt(admin, base, counter, index, item, slot, temp, unit, value, work)
+    goto_flag not_carry Unreadable
+    $work: EnPri32.PtrForm
+    compare ($work = 1) goto_true Unreadable
+    $work: EnPri32.Reg
+    compare ($work = 99) goto_true Unreadable
+    call ParseBound(admin, base, counter, index, item, slot, temp, unit, value, work)
+    goto_flag not_carry Unreadable
+    call Eval(admin, base, counter, index, item, slot, temp, unit, value, work)
+    EnPri32.MsgKind: 0
+    call Record(admin, keep base, keep counter, index, item, peta, keep slot, keep temp, keep unit, keep value, work)
+    call Narrow(admin, base, counter, index, item, slot, temp, unit, value, work)
+    return
+
+    ->Unreadable
+    EnPri32.Status: 3
+    EnPri32.MsgKind: 2
+    call Record(admin, keep base, keep counter, index, item, peta, keep slot, keep temp, keep unit, keep value, work)
+}
+
+
+// EntryContracts: the methode $temp starts. Its prepare names with a contract are known in that range
+prepare $temp@Method
+private methode EntryContracts(admin, base, keep counter, index, item, peta, slot, temp, unit, value, work){
+    EnPri32.Callee: $temp
+    $counter: Data.MethodePrepareCount[ $temp ]
+    compare ($counter = 0) goto_true Done
+    $index: Data.MethodePrepareStartID[ $temp ]
+    $counter +: $index
+    EnPri32.EntryReg: $counter                          // the end of the entries (EnPri32.Op: the entry)
+    EnPri32.Op: $index
+
+    ->NextEntry->
+        $index: EnPri32.Op
+        $counter: EnPri32.EntryReg
+        compare ($index >= $counter) goto_true Done
+        prepare $index call EntryRegister(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto_flag not_carry StepEntry
+        // the contract text is in EnTxt, the register in EnPri32.Reg
+        $pBase: EnTxt
+        EnPri64.BufAdr: $base
+        EnPri32.P: 0
+        call ParseBound(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto_flag carry EntryBound
+        // not readable: an error at the line of the methode
+        EnPri32.Status: 3
+        EnPri32.MsgKind: 2
+        call Record(admin, keep base, keep counter, index, item, peta, keep slot, keep temp, keep unit, keep value, work)
+        goto StepEntry
+        ->EntryBound
+        call Narrow(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+        ->StepEntry
+        $pBase: EnLine
+        EnPri64.BufAdr: $base
+        EnPri32.Op++
+        goto NextEntry↑
+
+    ->Done
+}
+
+
+// EntryRegister: the prepare entry $index: if it has a contract, its text goes to EnTxt and the register of its name is EnPri32.Reg.
+// carry = 1: a contract for one of the registers
+prepare $index@Entry
+private methode EntryRegister(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $temp: $index << 5
+    $pBase: Data.MethodePrepareContract_Pool[ $temp ]
+    _: $pBase[0]
+    compare (_ = 0) goto_true No
+
+    // the text of the contract
+    $counter: 0
+    ->CopyC->
+        _: $pBase[$counter]
+        EnTxt[$counter]: _
+        compare (_ = 0) goto_true Copied
+        $counter++
+        compare ($counter < 120) goto_true CopyC↑
+        EnTxt[$counter]: 0
+    ->Copied
+
+    // the register: the name of the prepare entry ($base ...)
+    $temp: $index << 4
+    $pBase: Data.MethodePrepareName_Pool[ $temp ]
+    EnPri64.BufAdr: $base
+    EnPri32.P: 0
+    call RegAt(admin, base, counter, index, item, slot, temp, unit, value, work)
+    goto_flag not_carry No
+    $work: EnPri32.PtrForm
+    compare ($work = 1) goto_true No
+    $work: EnPri32.Reg
+    compare ($work = 99) goto_true No
+    set_carry
+    return
+    ->No
+    unset_carry
+}
+
+
+// ══ Statements ══════════════════════════════════════════════════════════════════════════
+
+// A line that starts with $name: assignment or compound operation
+private methode Assign(admin, base, counter, index, item, slot, temp, unit, value, work){
+    EnPri32.P: 0
+    call RegAt(admin, base, counter, index, item, slot, temp, unit, value, work)
+    goto_flag not_carry Done
+    $work: EnPri32.Reg
+    compare ($work = 99) goto_true Done
+    $work: EnPri32.PtrForm
+    if ($work = 1){
+        // $pBase[...]: a write into memory changes no register. Everything else is a pointer register that changes.
+        call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+        $base: EnPri64.BufAdr
+        $index: EnPri32.P
+        _: $pBase[$index]
+        compare (_ = 91) goto_true Done
+        call Forget(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto Done
+    }
+    call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $base: EnPri64.BufAdr
+    $index: EnPri32.P
+    _: $pBase[$index]
+
+    // $reg: expression
+    compare (_ = 58) goto_true Colon
+
+    // $reg++  $reg--
+    $work: $index + 1
+    $work: $pBase[$work]
+    if (_ = 43){
+        if ($work = 43){
+            EnPri32.Op: 1
+            EnPri64.OpN: 1
+            $index +: 2
+            EnPri32.P: $index
+            goto Compound
+        }
+    }
+    if (_ = 45){
+        if ($work = 45){
+            EnPri32.Op: 2
+            EnPri64.OpN: 1
+            $index +: 2
+            EnPri32.P: $index
+            goto Compound
+        }
+    }
+
+    // $reg +: N   -: N   *: N   &: N   >>: N   <<: N
+    EnPri32.Op: 0
+    if ($work = 58){
+        if (_ = 43){ EnPri32.Op: 1 }
+        if (_ = 45){ EnPri32.Op: 2 }
+        if (_ = 42){ EnPri32.Op: 3 }
+        if (_ = 38){ EnPri32.Op: 4 }
+        $index +: 2
+    }
+    if (_ = 62){
+        if ($work = 62){
+            $work: $index + 2
+            $work: $pBase[$work]
+            if ($work = 58){
+                EnPri32.Op: 5
+                $index +: 3
+            }
+        }
+    }
+    if (_ = 60){
+        if ($work = 60){
+            $work: $index + 2
+            $work: $pBase[$work]
+            if ($work = 58){
+                EnPri32.Op: 6
+                $index +: 3
+            }
+        }
+    }
+    $work: EnPri32.Op
+    compare ($work = 0) goto_true Unknown
+    EnPri32.P: $index
+    call ParseNum(admin, base, counter, index, item, slot, temp, unit, value, work)
+    goto_flag not_carry Unknown
+    $work: EnPri64.Num
+    EnPri64.OpN: $work
+    call AtEnd(admin, base, counter, index, item, slot, temp, unit, value, work)
+    goto_flag not_carry Unknown
+
+    ->Compound
+    // the register is its own source
+    $index: EnPri32.Reg
+    EnPri32.Op: EnPri32.Op
+    call SourceSelf(admin, base, counter, index, item, slot, temp, unit, value, work)
+    call ApplyOp(admin, base, counter, index, item, slot, temp, unit, value, work)
+    return
+
+    ->Colon
+    $index++
+    EnPri32.P: $index
+    call Expr(admin, base, counter, index, item, slot, temp, unit, value, work)
+    return
+
+    ->Unknown
+    call Forget(admin, base, counter, index, item, slot, temp, unit, value, work)
+    ->Done
+}
+
+
+// Forget: the register EnPri32.Reg is not known any more
+private methode Forget(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $index: EnPri32.Reg
+    compare ($index >= 11) goto_true Done
+    $work: 1
+    $work <<: $index
+    $slot: EnPri32.Known
+    $slot |: $work                                      // the bit is set, then removed
+    $slot ^: $work
+    EnPri32.Known: $slot
+    ->Done
+}
+
+
+// AtEnd: only blanks and the end of the line (or , or a closing bracket) follow. carry = 1: yes
+private methode AtEnd(admin, base, counter, index, item, slot, temp, unit, value, work){
+    call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $base: EnPri64.BufAdr
+    $index: EnPri32.P
+    _: $pBase[$index]
+    compare (_ = 0) goto_true Yes
+    compare (_ = 44) goto_true Yes
+    compare (_ = 41) goto_true Yes
+    // the word call (a prepare line): blank, call
+    if (_ = 99){
+        $work: $index + 1
+        $work: $pBase[$work]
+        compare ($work = 97) goto_true Yes
+    }
+    unset_carry
+    return
+    ->Yes
+    set_carry
+}
+
+
+// SourceSelf: the source of the operation is the register EnPri32.Reg itself
+private methode SourceSelf(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $index: EnPri32.Reg
+    $work: EnPri32.Known
+    $work >>: $index
+    $work &: 1
+    EnPri32.SrcKnown: $work
+    $work: EnLo[$index]
+    EnPri64.SrcLo: $work
+    $work: EnHi[$index]
+    EnPri64.SrcHi: $work
+}
+
+
+// Expr: the expression behind  $reg:  (P is behind the colon). Sets the register EnPri32.Reg
+private methode Expr(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $work: EnPri32.Reg
+    EnPri32.EntryReg: $work                             // the target (the line is read with EnPri32.Reg again)
+    call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $base: EnPri64.BufAdr
+    $index: EnPri32.P
+    _: $pBase[$index]
+
+    // a number: a constant
+    compare (_ = 45) goto_true Number
+    if (_ >= 48 and _ <= 57){
+        goto Number
+    }
+
+    // another register
+    compare (_ = 36) goto_true Other
+    goto Unknown
+
+    ->Number
+        call ParseNum(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto_flag not_carry Unknown
+        call AtEnd(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto_flag not_carry Unknown
+        $work: EnPri64.Num
+        EnPri64.SrcLo: $work
+        EnPri64.SrcHi: $work
+        $work: EnPri32.EntryReg
+        EnPri32.Reg: $work
+        call SetRange(admin, base, counter, index, item, slot, temp, unit, value, work)
+        return
+
+    ->Other
+        call RegAt(admin, base, counter, index, item, slot, temp, unit, value, work)
+        $work: EnPri32.PtrForm
+        compare ($work = 1) goto_true Unknown
+        $work: EnPri32.Reg
+        compare ($work = 99) goto_true Unknown
+        call SourceSelf(admin, base, counter, index, item, slot, temp, unit, value, work)
+        $work: EnPri32.EntryReg
+        EnPri32.Reg: $work
+        call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+        $base: EnPri64.BufAdr
+        $index: EnPri32.P
+        _: $pBase[$index]
+
+        // $reg: $other   (a copy)
+        compare (_ = 0) goto_true Copy
+        compare (_ = 44) goto_true Copy
+        compare (_ = 99) goto_true Copy
+
+        // $reg: $other op N
+        EnPri32.Op: 0
+        if (_ = 43){ EnPri32.Op: 1 }
+        if (_ = 45){ EnPri32.Op: 2 }
+        if (_ = 42){ EnPri32.Op: 3 }
+        if (_ = 38){ EnPri32.Op: 4 }
+        if (_ = 62){
+            $work: $index + 1
+            $work: $pBase[$work]
+            if ($work = 62){
+                EnPri32.Op: 5
+                $index++
+            }
+        }
+        if (_ = 60){
+            $work: $index + 1
+            $work: $pBase[$work]
+            if ($work = 60){
+                EnPri32.Op: 6
+                $index++
+            }
+        }
+        $work: EnPri32.Op
+        compare ($work = 0) goto_true Unknown
+        $index++
+        EnPri32.P: $index
+        call ParseNum(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto_flag not_carry Unknown
+        $work: EnPri64.Num
+        EnPri64.OpN: $work
+        call AtEnd(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto_flag not_carry Unknown
+        call ApplyOp(admin, base, counter, index, item, slot, temp, unit, value, work)
+        return
+
+    ->Copy
+        $work: EnPri32.SrcKnown
+        compare ($work = 0) goto_true Unknown
+        call SetRange(admin, base, counter, index, item, slot, temp, unit, value, work)
+        return
+
+    ->Unknown
+        $work: EnPri32.EntryReg
+        EnPri32.Reg: $work
+        call Forget(admin, base, counter, index, item, slot, temp, unit, value, work)
+}
+
+
+// SetRange: the register EnPri32.Reg gets the range EnPri64.SrcLo .. SrcHi
+private methode SetRange(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $index: EnPri32.Reg
+    $work: EnPri64.SrcLo
+    EnLo[$index]: $work
+    $work: EnPri64.SrcHi
+    EnHi[$index]: $work
+    $work: 1
+    $work <<: $index
+    $slot: EnPri32.Known
+    $slot |: $work
+    EnPri32.Known: $slot
+}
+
+
+// ApplyOp: EnPri32.Op (1 + , 2 - , 3 * , 4 & , 5 >> , 6 <<) with the number EnPri64.OpN on the source range (SrcKnown, SrcLo, SrcHi);
+// the result goes to the register EnPri32.Reg. Unknown if it cannot be told (or would be larger than 2^62)
+private methode ApplyOp(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $slot: EnPri64.SrcLo
+    $unit: EnPri64.SrcHi
+    $value: EnPri64.OpN
+    $counter: EnPri32.Op
+    $work: EnPri32.SrcKnown
+    $temp: EN_INF
+
+    // & N with N >= 0: the result is 0 .. N, whatever the source was
+    if ($counter = 4){
+        compare (signed $value < 0) goto_true Unknown
+        $slot: 0
+        $unit: $value
+        goto Set
+    }
+
+    compare ($work = 0) goto_true Unknown
+
+    if ($counter = 1){
+        $slot +: $value
+        $unit +: $value
+        goto Check
+    }
+    if ($counter = 2){
+        $slot -: $value
+        $unit -: $value
+        goto Check
+    }
+    if ($counter = 3){
+        // * N with a source that is not negative and N >= 0
+        compare (signed $value < 0) goto_true Unknown
+        compare (signed $slot < 0) goto_true Unknown
+        compare ($value = 0) goto_true Zero
+        $work: $temp / $value
+        compare (signed $unit > $work) goto_true Unknown
+        $slot *: $value
+        $unit *: $value
+        goto Set
+    }
+    if ($counter = 5){
+        compare (signed $value < 0) goto_true Unknown
+        compare (signed $value > 62) goto_true Unknown
+        compare (signed $slot < 0) goto_true Unknown
+        $slot >>: $value
+        $unit >>: $value
+        goto Set
+    }
+    if ($counter = 6){
+        compare (signed $value < 0) goto_true Unknown
+        compare (signed $value > 61) goto_true Unknown
+        compare (signed $slot < 0) goto_true Unknown
+        $work: $temp
+        $work >>: $value
+        compare (signed $unit > $work) goto_true Unknown
+        $slot <<: $value
+        $unit <<: $value
+        goto Set
+    }
+    goto Unknown
+
+    ->Zero
+    $slot: 0
+    $unit: 0
+    goto Set
+
+    // the sum or difference must stay inside 2^62
+    ->Check
+    $work: 0
+    $work -: $temp
+    compare (signed $slot < $work) goto_true Unknown
+    compare (signed $unit > $temp) goto_true Unknown
+    // an overflow of the 64 bits shows as a range turned around
+    compare (signed $slot > $unit) goto_true Unknown
+
+    ->Set
+    EnPri64.SrcLo: $slot
+    EnPri64.SrcHi: $unit
+    call SetRange(admin, base, counter, index, item, slot, temp, unit, value, work)
+    return
+
+    ->Unknown
+    call Forget(admin, base, counter, index, item, slot, temp, unit, value, work)
+}
+
+
+// prepare $a, $b: value, $c ... call Name(...) — P is behind the word prepare
+private methode OnPrepare(admin, base, counter, index, item, peta, slot, temp, unit, value, work){
+
+    ->NextItem->
+        call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+        $base: EnPri64.BufAdr
+        $index: EnPri32.P
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Done
+        compare (_ = 99) goto_true MaybeCall               // c: the word call
+        compare (_ = 44) goto_true Comma
+        compare (_ != 36) goto_true Odd
+
+        call RegAt(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto_flag not_carry Odd
+        call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+        $base: EnPri64.BufAdr
+        $index: EnPri32.P
+        _: $pBase[$index]
+        compare (_ != 58) goto_true NextItem↑          // only the name: the register keeps what it holds
+
+        // $reg: value
+        $index++
+        EnPri32.P: $index
+        $work: EnPri32.PtrForm
+        if ($work = 1){
+            call Forget(admin, base, counter, index, item, slot, temp, unit, value, work)
+            call SkipValue(admin, base, counter, index, item, slot, temp, unit, value, work)
+            goto NextItem↑
+        }
+        call Expr(admin, base, counter, index, item, slot, temp, unit, value, work)
+        call SkipValue(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto NextItem↑
+
+    ->Comma
+        $index++
+        EnPri32.P: $index
+        goto NextItem↑
+
+    ->MaybeCall
+        $work: $index + 1
+        $work: $pBase[$work]
+        compare ($work != 97) goto_true Odd
+        EnPri32.P: $index
+        call OnCall(admin, base, counter, index, item, peta, slot, keep temp, unit, value, work)
+        return
+
+    // something that is not understood (a pointer value ...): nothing is known any more
+    ->Odd
+        EnPri32.Known: 0
+
+    ->Done
+}
+
+
+// SkipValue: P moves to the next comma, the word call or the end (a value that was not understood)
+private methode SkipValue(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $base: EnPri64.BufAdr
+    $index: EnPri32.P
+    _: $pBase[$index]
+    ->Skip->
+        compare (_ = 0) goto_true Done
+        compare (_ = 44) goto_true Done
+        // the word call right here (the blank in front of it was already skipped)
+        if (_ = 99){
+            $work: $index + 1
+            $work: $pBase[$work]
+            if ($work = 97){
+                $work: $index - 1
+                $work: $pBase[$work]
+                compare ($work = 32) goto_true Done
+            }
+        }
+        if (_ = 32){
+            $work: $index + 1
+            $work: $pBase[$work]
+            if ($work = 99){
+                $work: $index + 2
+                $work: $pBase[$work]
+                compare ($work = 97) goto_true Done
+            }
+        }
+        $index++
+        _: $pBase[$index]
+        goto Skip↑
+    ->Done
+    EnPri32.P: $index
+}
+
+
+// call Name(...) at P: the contracts of the called methode are checked, the registers it changes are unknown afterwards
+private methode OnCall(admin, base, counter, index, item, peta, slot, keep temp, unit, value, work){
+
+    // the name behind the word call
+    $base: EnPri64.BufAdr
+    $index: EnPri32.P
+    _: $pBase[$index]
+    // from the start of the word call (P is at the c of call, or at 0 for a line that starts with call)
+    $index +: 4
+    $counter: 0
+    ->Blank->
+        _: $pBase[$index]
+        compare (_ != 32) goto_true Name
+        $index++
+        goto Blank↑
+    ->Name->
+        _: $pBase[$index]
+        if ((_ >= 48 and _ <= 57) or (_ >= 65 and _ <= 90) or (_ >= 97 and _ <= 122) or _ = 95 or _ = 46){
+            if ($counter < 60){
+                EnWord[$counter]: _
+                $counter++
+            }
+            $index++
+            goto Name↑
+        }
+    EnWord[$counter]: 0
+    compare ($counter = 0) goto_true Unknown
+
+    // the methode: the one of the own module wins
+    $slot: EnPri32.Mod
+    Help.HelpPub16.Modul: $slot
+    $pBase: EnWord
+    prepare $base call Help.SetName(_, keep base, temp, work)
+    call Help.CallLookup(=)
+    goto_flag not_carry Unknown
+    $temp: Help.HelpPub16.Cur
+    EnPri32.Callee: $temp
+
+    // the contracts of the prepare names, then the registers the call changes
+    prepare $temp call CalleeContracts(admin, base, keep counter, index, item, peta, slot, temp, unit, value, work)
+    $temp: EnPri32.Callee
+    prepare $temp call CalleeChanges(admin, base, counter, index, item, slot, temp, unit, value, work)
+    return
+
+    ->Unknown
+    EnPri32.Known: 0
+}
+
+
+// CalleeContracts: every prepare name of the methode $temp with a contract: the register at the call against the contract
+prepare $temp@Method
+private methode CalleeContracts(admin, base, keep counter, index, item, peta, slot, temp, unit, value, work){
+    $counter: Data.MethodePrepareCount[ $temp ]
+    compare ($counter = 0) goto_true Done
+    $index: Data.MethodePrepareStartID[ $temp ]
+    $counter +: $index
+    EnPri32.EntryReg: $counter
+    EnPri32.Op: $index
+
+    ->NextEntry->
+        $index: EnPri32.Op
+        $counter: EnPri32.EntryReg
+        compare ($index >= $counter) goto_true Done
+        prepare $index call EntryRegister(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto_flag not_carry StepEntry
+        $pBase: EnTxt
+        EnPri64.BufAdr: $base
+        EnPri32.P: 0
+        call ParseBound(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto_flag carry Readable
+        EnPri32.Status: 3
+        EnPri32.MsgKind: 2
+        goto Rec
+        ->Readable
+        call Eval(admin, base, counter, index, item, slot, temp, unit, value, work)
+        EnPri32.MsgKind: 1
+        ->Rec
+        call Record(admin, keep base, keep counter, index, item, peta, keep slot, keep temp, keep unit, keep value, work)
+
+        ->StepEntry
+        $pBase: EnLine
+        EnPri64.BufAdr: $base
+        EnPri32.Op++
+        goto NextEntry↑
+
+    ->Done
+}
+
+
+// CalleeChanges: the registers in the list of the methode $temp that are not keep are unknown after the call
+prepare $temp@Method
+private methode CalleeChanges(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $counter: Data.MethodeRegisterListCount[ $temp ]
+    compare ($counter = 0) goto_true Done
+    $index: Data.MethodeRegisterListStart[ $temp ]
+    $counter +: $index
+    EnPri32.EntryReg: $counter
+    EnPri32.Op: $index
+
+    ->NextEntry->
+        $index: EnPri32.Op
+        $counter: EnPri32.EntryReg
+        compare ($index >= $counter) goto_true Done
+        $slot: Data.MethodeRegisterListProperty[ $index ]
+        compare ($slot = RL_SOLID) goto_true StepEntry
+        $value: Data.MethodeRegisterListTokenID[ $index ]
+
+        // which of the eleven registers has this token?
+        $unit: 0
+        ->Find->
+            compare ($unit >= 11) goto_true StepEntry
+            $temp: EnAliasIdx[$unit]
+            $temp: Data.RegisterAliasType[ $temp ]
+            compare ($temp = $value) goto_true Gone
+            $unit++
+            goto Find↑
+        ->Gone
+        EnPri32.Reg: $unit
+        call Forget(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+        ->StepEntry
+        EnPri32.Op++
+        goto NextEntry↑
+
+    ->Done
+}
+
+
+// ══ ibyt_ensure: the sites ══════════════════════════════════════════════════════════════
+
+// SiteState: the result of the proof for the site $index (EnsurePub32.SiteState: 1 proven, 2 not proven, 3 violated, 0 none)
+prepare $index@Site
+public methode SiteState(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $slot: Data.EnsureSiteLine[ $index ]
+    $temp: Data.EnsureSiteMod[ $index ]
+    EnsurePub32.SiteState: 0
+    $counter: 0
+    ->Each->
+        $value: EnsurePub32.ResN
+        compare ($counter >= $value) goto_true Done
+        $work: EnsureResLine[ $counter ]
+        if ($work = $slot){
+            $work: EnsureResMod[ $counter ]
+            if ($work = $temp){
+                $work: EnsureResState[ $counter ]
+                EnsurePub32.SiteState: $work
+            }
+        }
+        $counter++
+        goto Each↑
+    ->Done
+}
+
+
+// SiteParse: the contract of the site $index: register EnsurePub32.SiteReg and bound EnsurePub64.SiteLo/SiteHi/SiteNe/SiteNeVal.
+// carry = 1: it could be read
+prepare $index@Site
+public methode SiteParse(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $temp: $index << 7
+    $pBase: Data.EnsureSiteText_Pool[ $temp ]
+    $pTemp: EnLine
+    $counter: 0
+    ->Copy->
+        _: $pBase[$counter]
+        $pTemp[$counter]: _
+        compare (_ = 0) goto_true Copied
+        $counter++
+        compare ($counter < 126) goto_true Copy↑
+        $pTemp[$counter]: 0
+    ->Copied
+    $pBase: EnLine
+    EnPri64.BufAdr: $base
+    EnPri32.P: 0
+    call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $base: EnPri64.BufAdr
+    $index: EnPri32.P
+    _: $pBase[$index]
+    if (_ = 40){
+        $index++
+        EnPri32.P: $index
+    }
+    call SkipBlank(admin, base, counter, index, item, slot, temp, unit, value, work)
+    call RegAt(admin, base, counter, index, item, slot, temp, unit, value, work)
+    goto_flag not_carry No
+    $work: EnPri32.PtrForm
+    compare ($work = 1) goto_true No
+    $work: EnPri32.Reg
+    compare ($work = 99) goto_true No
+    EnsurePub32.SiteReg: $work
+    call ParseBound(admin, base, counter, index, item, slot, temp, unit, value, work)
+    goto_flag not_carry No
+    $work: EnPri64.BLo
+    EnsurePub64.SiteLo: $work
+    $work: EnPri64.BHi
+    EnsurePub64.SiteHi: $work
+    $work: EnPri64.BNe
+    EnsurePub64.SiteNe: $work
+    $work: EnPri64.BNeVal
+    EnsurePub64.SiteNeVal: $work
+    set_carry
+    return
+    ->No
+    unset_carry
+}
+
+
+// MsgAdd: appends the 0-terminated text at $base to EnsureMsg
+private methode MsgAdd(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $index: EnPri32.MsgPos
+    $counter: 0
+    _: $pBase[$counter]
+    loop (_ != 0 and $index < 300){
+        EnsureMsg[$index]: _
+        $index++
+        $counter++
+        _: $pBase[$counter]
+    }
+    EnPri32.MsgPos: $index
+}
+
+
+// MsgNum: appends the number $work (not negative) to EnsureMsg
+private methode MsgNum(admin, base, counter, index, item, slot, temp, unit, value, work){
+    // the digits
+    $counter: 1
+    $value: $work
+    loop ($value >= 10){
+        $value: $value / 10
+        $counter++
+    }
+    $index: EnPri32.MsgPos
+    $slot: $index + $counter
+    EnPri32.MsgPos: $slot
+    $unit: $counter
+    loop ($unit > 0){
+        $slot--
+        $temp: $work / 10
+        $value: $temp
+        $value *: 10
+        $value: $work - $value
+        $value +: 48
+        EnsureMsg[$slot]: $value
+        $work: $temp
+        $unit--
+    }
+}
+
+
+// BuildMsg: "ensure violated: Module, line N: (condition)" for the site $index into EnsureMsg (0-terminated). EnsurePub32.MsgLen = length
+prepare $index@Site
+public methode BuildMsg(admin, base, counter, index, item, slot, temp, unit, value, work){
+    EnPri32.Callee: $index
+    EnPri32.MsgPos: 0
+    $pBase: "ensure violated: "
+    call MsgAdd(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $index: EnPri32.Callee
+    $temp: Data.EnsureSiteMod[ $index ]
+    $temp <<: 5
+    $pBase: Data.ImportModulName_Pool[ $temp ]
+    call MsgAdd(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $pBase: ", line "
+    call MsgAdd(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $index: EnPri32.Callee
+    $work: Data.EnsureSiteLine[ $index ]
+    call MsgNum(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $pBase: ": ensure "
+    call MsgAdd(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $index: EnPri32.Callee
+    $temp: $index << 7
+    $pBase: Data.EnsureSiteText_Pool[ $temp ]
+    call MsgAdd(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $index: EnPri32.MsgPos
+    EnsureMsg[$index]: 0
+    EnsurePub32.MsgLen: $index
+}

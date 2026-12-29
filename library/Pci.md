@@ -1,60 +1,60 @@
 # Pci
 
-**PCI-Geräte finden und ihre Konfiguration lesen und schreiben (nur mit ibyt_bare und ibyt_app).**
+**find PCI devices and read and write their configuration (only with ibyt_bare and ibyt_app).**
 
-## Einbinden
+## Include
 
 ```
 import <Pci.ibyt>
 ```
 
-Aufruf: `call Pci.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Pci.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Aufgabe:    Fast alle Geräte eines PCs (USB-Controller, Netzwerk, Grafik, SATA) melden sich über den PCI-Konfigurationsraum.
-            Pci liest und schreibt ihn und sucht Geräte nach ihrer Klasse. Damit finden Treiber ihre Hardware.
-Verfahren:  Zugriffsmechanismus 1: Adresse nach Port 0xCF8, Daten über Port 0xCFC. Eine Geräteadresse ist eine Zahl
-            (Bus << 16) | (Gerät << 11) | (Funktion << 8) | Register; das Register ist ein Vielfaches von 4 (ein dword).
-            Find geht die Busse 0 bis 255, Geräte 0 bis 31, Funktionen 0 bis 7 durch.
-Benutzen:   prepare $base: Adresse call Pci.Read(keep base, focus counter)            → $counter = dword aus dem Konfigurationsraum
-            prepare $base: Adresse, $work: Wert call Pci.Write(keep base, keep work)
-            prepare $base: Klasse, $work: Nummer call Pci.Find(keep base, keep work, keep value, keep unit, focus counter, item, admin)   → Carry = 1: $counter = Adresse (Register 0) des Geräts
-                                                         Carry = 0: es gibt kein Gerät mit dieser Nummer
-            Klasse: (Klassencode << 16) | (Unterklasse << 8) | Programmierschnittstelle, zum Beispiel 0x0C0330 für xHCI
-            (USB 3). Nummer 0 ist das erste Gerät, 1 das zweite usw.
-Hinweise:   Nur Konfigurationsraum, keine Interrupts. Auf echter Hardware noch nicht getestet.
+Purpose:    Almost all devices of a PC (USB controller, network, graphics, SATA) report through the PCI configuration space.
+            Pci reads and writes it and searches for devices by their class. This is how drivers find their hardware.
+Method:     Access mechanism 1: address to port 0xCF8, data through port 0xCFC. A device address is a number
+            (bus << 16) | (device << 11) | (function << 8) | register; the register is a multiple of 4 (one dword).
+            Find goes through buses 0 to 255, devices 0 to 31, functions 0 to 7.
+Usage:      prepare $base: address call Pci.Read(keep base, focus counter)            → $counter = dword from the configuration space
+            prepare $base: address, $work: value call Pci.Write(keep base, keep work)
+            prepare $base: class, $work: number call Pci.Find(keep base, keep work, keep value, keep unit, focus counter, item, admin)   → Carry = 1: $counter = address (register 0) of the device
+                                                         Carry = 0: there is no device with this number
+            Class: (class code << 16) | (subclass << 8) | programming interface, for example 0x0C0330 for xHCI
+            (USB 3). Number 0 is the first device, 1 the second and so on.
+Notes:      Configuration space only, no interrupts. Not yet tested on real hardware.
 ```
 
-## Methoden
+## Methods
 
 ### `Pci.Read(keep base, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Read: $base = Adresse → $counter (r12) = dword. $base bleibt erhalten. Verändert: rax, rdx, r12.
+Read: $base = address → $counter (r12) = dword. $base is preserved. Changes: rax, rdx, r12.
 ```
 
 ### `Pci.Write(keep base, keep work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Write: $base = Adresse, $work = Wert (dword). Verändert: rax, rdx.
+Write: $base = address, $work = value (dword). Changes: rax, rdx.
 ```
 
 ### `Pci.Find(keep base, keep work, keep value, keep unit, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Find: $base = Klasse, $work = Nummer → Carry = 1: $counter (r12) = Adresse des Geräts. Carry = 0: keines.
-$base und $work bleiben erhalten. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+Find: $base = class, $work = number → Carry = 1: $counter (r12) = address of the device. Carry = 0: none.
+$base and $work are preserved. Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
-## Beispiel
+## Example
 
 ```
 ibyt_bare
@@ -62,12 +62,12 @@ import <BasicBare.ibyt>
 import <Pci.ibyt>
 
 Start{
-    // Das erste USB-3-Gerät (xHCI, Klasse 0x0C0330) suchen und seine Adresse ausgeben
+    // look for the first USB 3 device (xHCI, class 0x0C0330) and print its address
     $base@Class: 0x0C0330
-    $work@Number: 0                    // 0 = das erste Gerät
+    $work@Number: 0                    // 0 = the first device
     prepare $base@Class, $work@Number
     call Pci.Find(keep base, keep work, keep value, keep unit, focus counter, item, admin)
-    goto_flag not_carry Keins
+    goto_flag not_carry None
 
     $base@Number: $counter@Address
     $work@Digits: 8
@@ -75,8 +75,8 @@ Start{
     call BasicBare.PrintHexFix(keep base, keep work, item)
     exit
 
-    ->Keins->
-        $pBase@Text: "kein xHCI\n"
+    ->None->
+        $pBase@Text: "no xHCI\n"
         prepare $base@Text
         call BasicBare.Print(keep base, item)
 }

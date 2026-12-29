@@ -1,39 +1,39 @@
 # Ascii
 
-**Standard-ASCII-Zeichen (0–127) als Defines**
+**Standard ASCII characters (0–127) as defines**
 
-## Einbinden
+## Include
 
 ```
 import <Ascii.ibyt>
 ```
 
-Aufruf: `call Ascii.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Ascii.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Zweck: Statt dass jeder Programmierer sich seine eigenen Defines
-für Zeichencodes baut, importiert er einfach dieses Modul und
-greift auf einheitliche, geprüfte Konstanten zu.
-Beispiel:
+Purpose: instead of every programmer building their own defines
+for character codes, they simply import this module
+and use uniform, checked constants.
+Example:
   import <Ascii.ibyt>
   prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
-Bewusst als DEFINE, nicht enum8 — ASCII-Codes sind feste,
-historisch vorgegebene Zahlen ohne fortlaufende Zähl-Semantik,
-jeder Wert steht unabhängig für sich.
-Bereich: nur 0–127 (klassisches 7-Bit-ASCII). Umlaute/Erweiterungen
-bewusst nicht enthalten — dafür wäre ein eigenes Modul sinnvoll.
+Deliberately DEFINE, not enum8 — ASCII codes are fixed numbers
+given by history, without running-count semantics,
+each value stands on its own.
+Range: only 0–127 (classic 7-bit ASCII). Umlauts/extensions
+are deliberately not included — a module of its own would make sense for that.
 ```
 
-## Beispiel
+## Example
 
 ```
 import <Basic.ibyt>
 import <Ascii.ibyt>
 
 Start{
-    // Statt Zahlen im Code stehen die Namen der Zeichen: 72 = 'H', NEWLINE = 10
+    // Instead of numbers the code uses the names of the characters: 72 = 'H', NEWLINE = 10
     $base@Char: 72
     prepare $base@Char
     call Basic.PrintChar(keep base, item, admin)

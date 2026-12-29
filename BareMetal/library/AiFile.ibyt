@@ -1,0 +1,141 @@
+// AiFile — save and load the brain of Ai.ibyt as a file on BareMetal (ibytBMS apps; this is the BMS compiler version, no system calls).
+//
+// Purpose:    Same job as AiFile.ibyt (Linux), but without system calls: the file goes through Bms.ibyt, so it lands on the partition
+//             the app was started from. The brain is saved as it is: the learned Q-values, the reward table and the settings.
+//             The file format is the same as in AiFile.ibyt, so a brain trained on Linux can be loaded here and the other way round.
+// Usage:      import <Ai.ibyt>, <Bms.ibyt> and <AiFile.ibyt>        needs ibyt_app (ibytBMS 0.41 or later)
+//             prepare $pBase: Brain, $pTemp: "/ghost.ai" call AiFile.Save(...)       carry = 1: saved
+//             prepare $pBase: Brain, $pTemp: "/ghost.ai" call AiFile.Load(...)       carry = 1: loaded
+// Notes:      Path: with a slash at the start ("/ghost.ai"), as Bms.Open and Bms.Save want it. Only FAT drives can be written (Bms.Save);
+//             exFAT and NTFS can only be read. Do not use it together with Disk (see Bms.ibyt).
+//             Load needs a brain that was prepared with Ai.Init for the same number of states and actions (same size and same numbers in the
+//             header, otherwise carry = 0 and the brain stays as it was). Load takes over the learned values and the reward table, but keeps
+//             the settings the program has made (learning on/off, skill, speed ...).
+//             Not tested on real hardware.
+// Changes:    rax, rcx, rdx, rsi, rdi, r11 (scratch); all other registers are kept.
+
+needs ibyt_app
+
+private byte Head[128]
+
+// Save: writes the brain at $base to the file whose 0-terminated path is at $temp (created or replaced). carry = 1: saved.
+// Example:  prepare $pBase: Brain, $pTemp: "/ghost.ai" call AiFile.Save(keep base, keep temp, focus _, item, admin)
+prepare $base@Brain, $temp@Path
+public asm methode Save(keep base, keep temp, focus _, item, admin){
+    push   rbx
+    push   r12
+    push   r8
+    push   r9
+    push   r14
+    push   r15
+    mov    rbx, [r14 + 8]
+    imul   rbx, [r14 + 16]
+    add    rbx, 80
+    shl    rbx, 3                           ; rbx = bytes to write
+    mov    rax, r14
+    mov    r14, r15                         ; Bms.Save: base = path, temp = data
+    mov    r15, rax
+    call   Bms_Save
+    pop    r15
+    pop    r14
+    pop    r9
+    pop    r8
+    pop    r12
+    pop    rbx
+    ret
+}
+
+// Load: reads the file whose 0-terminated path is at $temp into the brain at $base. The brain must have been prepared with Ai.Init for the same
+// states and actions. carry = 1: loaded. carry = 0: no such file, wrong size or different numbers of states/actions: the brain is not changed.
+// (A file that breaks off while reading leaves the brain half loaded: Init it again.)
+// Example:  prepare $pBase: Brain, $pTemp: "/ghost.ai" call AiFile.Load(keep base, keep temp, focus _, item, admin)
+prepare $base@Brain, $temp@Path
+public asm methode Load(keep base, keep temp, focus _, item, admin){
+    push   rbx
+    push   r12
+    push   r13
+    push   r8
+    push   r9
+    push   r14                              ; [rsp + 8] = brain
+    push   r15                              ; [rsp]     = path
+    mov    r13, [r14 + 8]
+    imul   r13, [r14 + 16]
+    add    r13, 80
+    shl    r13, 3                           ; r13 = bytes the file must have
+    mov    r14, r15
+    call   Bms_Open                         ; r12 = size
+    jnc    .AiFile_Load_fail
+    cmp    r12, r13
+    jne    .AiFile_Load_fail
+    ; read the header first and check it
+    lea    r15, [AiFile_Head]
+    mov    ebx, 128
+    call   Bms_Read
+    jnc    .AiFile_Load_fail
+    cmp    r12, 128
+    jne    .AiFile_Load_fail
+    mov    r14, [rsp + 8]                   ; r14 = brain
+    cmp    dword [AiFile_Head], 0x31494149
+    jne    .AiFile_Load_fail
+    mov    rax, [r14 + 8]
+    cmp    [AiFile_Head + 8], rax
+    jne    .AiFile_Load_fail
+    mov    rax, [r14 + 16]
+    cmp    [AiFile_Head + 16], rax
+    jne    .AiFile_Load_fail
+    ; keep the settings of the program (alpha, gamma, explore, learn, skill, random state), forget the last step
+    mov    rax, [r14 + 24]
+    mov    [AiFile_Head + 24], rax
+    mov    rax, [r14 + 32]
+    mov    [AiFile_Head + 32], rax
+    mov    rax, [r14 + 40]
+    mov    [AiFile_Head + 40], rax
+    mov    rax, [r14 + 48]
+    mov    [AiFile_Head + 48], rax
+    mov    rax, [r14 + 56]
+    mov    [AiFile_Head + 56], rax
+    mov    rax, [r14 + 88]
+    mov    [AiFile_Head + 88], rax
+    mov    qword [AiFile_Head + 64], 0
+    mov    qword [AiFile_Head + 72], 0
+    mov    qword [AiFile_Head + 80], 0
+    mov    qword [AiFile_Head + 112], 0
+    ; everything behind the header goes straight into the brain
+    lea    r15, [r14 + 128]
+    mov    rbx, r13
+    sub    rbx, 128
+.AiFile_Load_loop:
+    test   rbx, rbx
+    jz     .AiFile_Load_done
+    call   Bms_Read
+    jnc    .AiFile_Load_fail
+    test   r12, r12
+    jz     .AiFile_Load_fail
+    add    r15, r12
+    sub    rbx, r12
+    jmp    .AiFile_Load_loop
+.AiFile_Load_done:
+    lea    rsi, [AiFile_Head]
+    mov    rdi, r14
+    mov    ecx, 16
+    rep    movsq
+    pop    r15
+    pop    r14
+    pop    r9
+    pop    r8
+    pop    r13
+    pop    r12
+    pop    rbx
+    stc
+    ret
+.AiFile_Load_fail:
+    pop    r15
+    pop    r14
+    pop    r9
+    pop    r8
+    pop    r13
+    pop    r12
+    pop    rbx
+    clc
+    ret
+}

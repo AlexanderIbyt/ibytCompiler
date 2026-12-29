@@ -1,0 +1,3084 @@
+// Db.ibyt - a small database with tables and typed columns (version 0.2, stage 1: schema, rows in memory).
+//
+// Purpose:    Tables with columns of the types flag, int, time, float and text. Rows are packed: a flag takes 1 bit, a number 32 bits, the length
+//             of a text 12 bits, the texts follow without gaps. A row with five short texts takes about 60 bytes.
+// Types:      1 flag (1 bit), 2 int (32 bit, with sign; decimals = places after the point for display and import), 3 time (32 bit, seconds since 1970),
+//             4 float (32 bit float), 5 text (at most 512 characters; the 12-bit length is stored in the row).
+// Limits:     16 tables, 32 columns per table, about 16 MB of rows, ids up to 262143, a text of at most 512 characters.
+// Using:      import <Basic.ibyt>, <Sys.ibyt>, <String.ibyt> and then <Db.ibyt> in Main.ibyt (libraries do not import)
+//
+//             prepare $pBase@Name call Db.TableAdd(=)                         carry = 1: $counter = table number
+//             prepare $base@Table, $temp@Type, $work@Size, $pSlot@Name call Db.ColAdd(=)    carry = 1: $counter = column number
+//                 Size = maximum length for text (1..512), places after the point for int and float (0..9)
+//             prepare $base@Table call Db.Clear(=)                            empties the cells (the row that is being built)
+//             prepare $base@Col, $temp@Value call Db.SetInt(=)                number, flag, time and float bits
+//             prepare $base@Col, $pTemp@Text call Db.SetText(=)               text (longer texts are cut to the column size)
+//             prepare $base@Col call Db.GetInt(=)                             $counter = value
+//             prepare $base@Col call Db.GetText(=)                            $counter = address of the 0-terminated text
+//             prepare $base@Table, $temp@Owner call Db.Save(=)                the cells become a new row. carry = 1: $counter = id
+//             prepare $base@Id call Db.Load(=)                                the row goes into the cells (dbPub64.Tab, .Owner, .Id)
+//             prepare $base@Id call Db.Replace(=)                             the cells replace the row (table and owner as loaded)
+//             prepare $base@Id call Db.Delete(=)
+//             prepare $base@Table, $temp@Owner, $work@From call Db.Next(=)    the next row of this table and owner (owner -1 = any), From = 0 at first
+//                 carry = 1: $counter = id, the row is in the cells, dbPub64.Cursor = From for the next call.
+
+public define TABMAX: 16
+public define COLMAX: 32
+public define TEXTMAX: 512
+public define CELLSIZE: 520
+public define ROWSMAX: 16000000
+public define IDMAX: 262144
+public define ANYOWNER: 0x7FFFFFFF
+
+// Tab = table of the row in the cells, Owner/Id = its owner and id, Cursor = place for Next, Next = next free id, RowEnd = bytes used in Rows,
+// Live = rows that exist, Dead = bytes of old versions in Rows, Fd/FilePos = the file data.db (Fd 0: no file, memory only), Sync = 1: fsync after every change.
+// Bad = cells that could not be converted by the last change of a column type. Error: 0 ok, 1 no room, 2 not found, 3 wrong input, 4 file error, 5 not a Db 0.2 file
+public int64 dbPub64{ Tab: 0, Owner: 0, Id: 0, Cursor: 0, Next: 1, RowEnd: 0, Live: 0, Error: 0, Fd: 0, FilePos: 0, Dead: 0, Sync: 1, Bad: 0, Imported: 0, Dec: 0, Max: 0, Bom: 0 }
+private int64 dbPri{ row: 0, bit: 0, wantTab: 0, wantOwner: 0, recLen: 0, recId: 0, recTab: 0, recOwner: 0, rec: 0, hLen: 0, hTab: 0, hOp: 0, hId: 0, hOwn: 0, fdOld: 0, syncOld: 0, src: 0, dst: 0, old: 0, dry: 0, cvTab: 0, cvCol: 0, cvOld: 0, cvOldDec: 0, cvNew: 0, cvDec: 0, cvMax: 0, cvOp: 0, cvHas: 0, cvG: 0, cvIdx: 0, cvName: 0, rbPos: 0, rbEnd: 0, rbLen: 0, rbRec: 0 }
+
+// ---- schema: small arrays, packed with bit1, bit4 and bit12 -------------------------------------------------
+private bit1  TabUsed[16]
+private byte  TabName[400]            // 16 names of 24 characters + 0
+private bit1  ColUsed[512]            // 16 tables * 32 columns
+private bit4  ColType[512]
+private bit4  ColDec[512]
+private bit12 ColMax[512]
+private byte  ColName[12800]          // 512 names of 24 characters + 0
+
+// ---- the row that is being built or was loaded (the cells) -------------------------------------------------
+private int32 CInt[32]
+private int16 CLen[32]
+private byte  CTxt[16640]             // 32 cells of 520 bytes
+
+// ---- the rows: packed records one after another, newer versions are appended -------------------------------
+private byte  Rows[16000064]
+private int32 IdMap[262144]           // id -> place in Rows plus 1 (0 = none)
+private byte  Frame[40064]            // a record with its checksum on the way to or from the file
+private byte  Tmp[128]                // schema and delete records are built here
+private byte  Conv[640]               // a cell as text while its type changes
+private byte  CsvOut[8192]
+private byte  CsvIn[4194304]
+private byte  CsvMap[64]
+private int64 dbCsv{ Fd: 0, Pos: 0, Len: 0, Bad: 0, Src: 0, I: 0, Col: 0, Tab: 0, G: 0, First: 0, Cur: 0, Q: 0, P: 0, N: 0, T: 0, Sep: 59, Rows: 0, Size: 0, Fields: 0 }
+private bit1  OldUsed[32]             // the columns of one table before a change (rows are read with these)
+private bit4  OldType[32]
+private bit4  OldDec[32]
+private bit12 OldMax[32]
+private byte  Magic[]: "IBDB0002"
+private byte  NewName[]: "data.db.new"
+private byte  FileName[]: "data.db"
+
+// $base = start of a bit area, $temp = bit position, $work = width (1..32). $counter = the value.
+prepare $base@Area, $temp@Bit, $work@Width
+public asm methode GetBits(_, keep base, keep temp, keep work, focus counter, item, admin){
+    mov    rax, r15
+    shr    rax, 3
+    mov    rax, [r14+rax]
+    mov    rcx, r15
+    and    ecx, 7
+    shr    rax, cl
+    mov    rcx, rbx
+    mov    rdx, 1
+    shl    rdx, cl
+    dec    rdx
+    and    rax, rdx
+    mov    r12, rax
+    ret
+}
+
+// $base = start of a bit area, $temp = bit position, $work = width (1..32), $value = the value (cut to the width).
+prepare $base@Area, $temp@Bit, $work@Width, $value@Number
+public asm methode PutBits(_, keep base, keep temp, keep work, keep value, item, admin){
+    mov    rax, r15
+    shr    rax, 3
+    lea    rsi, [r14+rax]
+    mov    rcx, r15
+    and    ecx, 7
+    push   rcx
+    mov    rcx, rbx
+    mov    rax, 1
+    shl    rax, cl
+    dec    rax
+    pop    rcx
+    mov    rdi, r8
+    and    rdi, rax
+    shl    rdi, cl
+    shl    rax, cl
+    not    rax
+    and    rax, [rsi]
+    or     rax, rdi
+    mov    [rsi], rax
+    ret
+}
+
+// ---- system calls and checksum --------------------------------------------------------------------------------
+
+// pread: $base = fd, $temp = buffer, $work = length, $value = place in the file. Carry = 1: $counter = bytes read.
+prepare $base@Fd, $temp@Buffer, $work@Length, $value@Place
+private asm methode PRead(_, keep base, keep temp, keep work, keep value, focus counter, item, admin){
+    push   r10
+    mov    rdi, r14
+    mov    rsi, r15
+    mov    rdx, rbx
+    mov    r10, r8
+    mov    eax, 17
+    syscall
+    pop    r10
+    cmp    rax, -4096
+    jae    .Db_PRead_fail
+    mov    r12, rax
+    stc
+    ret
+.Db_PRead_fail:
+    clc
+    ret
+}
+
+// pwrite: $base = fd, $temp = buffer, $work = length, $value = place in the file. Carry = 1: $counter = bytes written.
+prepare $base@Fd, $temp@Buffer, $work@Length, $value@Place
+private asm methode PWrite(_, keep base, keep temp, keep work, keep value, focus counter, item, admin){
+    push   r10
+    mov    rdi, r14
+    mov    rsi, r15
+    mov    rdx, rbx
+    mov    r10, r8
+    mov    eax, 18
+    syscall
+    pop    r10
+    cmp    rax, -4096
+    jae    .Db_PWrite_fail
+    mov    r12, rax
+    stc
+    ret
+.Db_PWrite_fail:
+    clc
+    ret
+}
+
+// ftruncate: $base = fd, $temp = new size. Carry = 1: done.
+prepare $base@Fd, $temp@Size
+private asm methode Trunc(_, keep base, keep temp, item, admin){
+    mov    rdi, r14
+    mov    rsi, r15
+    mov    eax, 77
+    syscall
+    cmp    rax, -4096
+    jae    .Db_Trunc_fail
+    stc
+    ret
+.Db_Trunc_fail:
+    clc
+    ret
+}
+
+// fsync: $base = fd. Carry = 1: the data is on the disk.
+prepare $base@Fd
+private asm methode SyncFd(_, keep base, item, admin){
+    mov    rdi, r14
+    mov    eax, 74
+    syscall
+    cmp    rax, -4096
+    jae    .Db_SyncFd_fail
+    stc
+    ret
+.Db_SyncFd_fail:
+    clc
+    ret
+}
+
+// open: $base = path, $temp = flags (0x42 = read/write, create; 0x242 = also start empty), mode 0600. Carry = 1: $counter = fd.
+prepare $base@Path, $temp@Flags
+private asm methode OpenPath(_, keep base, keep temp, focus counter, item, admin){
+    mov    rdi, r14
+    mov    rsi, r15
+    mov    edx, 384
+    mov    eax, 2
+    syscall
+    cmp    rax, -4096
+    jae    .Db_OpenPath_fail
+    mov    r12, rax
+    stc
+    ret
+.Db_OpenPath_fail:
+    clc
+    ret
+}
+
+// close: $base = fd.
+prepare $base@Fd
+private asm methode ClosePath(_, keep base, item, admin){
+    mov    rdi, r14
+    mov    eax, 3
+    syscall
+    ret
+}
+
+// rename: $base = old name, $temp = new name. Carry = 1: done.
+prepare $base@Old, $temp@New
+private asm methode RenamePath(_, keep base, keep temp, item, admin){
+    mov    rdi, r14
+    mov    rsi, r15
+    mov    eax, 82
+    syscall
+    cmp    rax, -4096
+    jae    .Db_RenamePath_fail
+    stc
+    ret
+.Db_RenamePath_fail:
+    clc
+    ret
+}
+
+// unlink: $base = path.
+prepare $base@Path
+private asm methode UnlinkPath(_, keep base, item, admin){
+    mov    rdi, r14
+    mov    eax, 87
+    syscall
+    ret
+}
+
+// Checksum (Fletcher 16) of $temp bytes at $base. $counter = the checksum.
+prepare $base@Area, $temp@Length
+private asm methode Sum16(_, keep base, keep temp, focus counter, item, admin){
+    xor    eax, eax
+    xor    edx, edx
+    xor    ecx, ecx
+.Db_Sum16_loop:
+    cmp    rcx, r15
+    jae    .Db_Sum16_done
+    movzx  esi, byte [r14+rcx]
+    add    rax, rsi
+    add    rdx, rax
+    inc    rcx
+    jmp    .Db_Sum16_loop
+.Db_Sum16_done:
+    mov    rsi, rdx
+    xor    edx, edx
+    mov    ecx, 255
+    div    rcx
+    mov    rdi, rdx
+    mov    rax, rsi
+    xor    edx, edx
+    div    rcx
+    shl    rdx, 8
+    or     rdx, rdi
+    mov    r12, rdx
+    ret
+}
+
+// Type of column $base of the current table ($counter = 0: the column does not exist). While dbPri.old is 1 the columns before the change count.
+prepare $base@Col
+private methode ColKind(base, focus counter, value){
+    $value@Old: dbPri.old
+    compare ( $value != 0 ) goto_true UseOld
+
+    $counter@G: dbPub64.Tab
+    $counter *: 32
+    $counter +: $base
+    $value@Used: ColUsed[$counter]
+    compare ( $value = 0 ) goto_true None
+    $counter: ColType[$counter]
+    return
+
+    ->UseOld
+        $value@Used: OldUsed[$base]
+        compare ( $value = 0 ) goto_true None
+        $counter: OldType[$base]
+        return
+
+    ->None
+        $counter: 0
+}
+
+// Width in bits of column $base in the row (0 = the column does not exist): flag 1, text 12 (its length), the rest 32.
+prepare $base@Col
+private methode ColWidth(base, focus counter, value){
+    prepare $base call ColKind(=)
+    compare ( $counter = 0 ) goto_true Done
+    compare ( $counter = 1 ) goto_true Flag
+    compare ( $counter = 5 ) goto_true Text
+    $counter: 32
+    return
+
+    ->Flag
+        $counter: 1
+        return
+
+    ->Text
+        $counter: 12
+
+    ->Done
+}
+
+// Copies the name $temp to $base: at most 24 characters and the 0.
+prepare $base@Dest, $temp@Source
+private methode CopyName(base, temp, index, value){
+    $index@Pos: 0
+
+    ->Next->
+        $value@Char: $pTemp[$index]
+        $pBase[$index]: $value
+        compare ( $value = 0 ) goto_true Done
+        $index +: 1
+        compare ( $index < 24 ) goto_true Next↑
+        $value@Zero: 0
+        $pBase[$index]: $value
+
+    ->Done
+}
+
+// ---- tables and columns --------------------------------------------------------------------------------------
+
+// New table. $pBase = name (at most 24 characters). Carry = 1: $counter = table number.
+prepare $base@Name
+public methode TableAdd(base, temp, work, index, focus counter, slot, value, unit, item, admin){
+    $slot@Name: $base
+    $index@No: 0
+
+    loop ( $index < TABMAX ){
+        $value@Used: TabUsed[$index]
+        compare ( $value = 0 ) goto_true Found
+        $index +: 1
+    }
+    dbPub64.Error: 1
+    unset_carry
+    return
+
+    ->Found
+        TabUsed[$index]: 1
+        $counter: $index
+        $work@Offset: $index
+        $work *: 25
+        $pBase@Dest: TabName
+        $base +: $work
+        $temp@Source: $slot
+        prepare $base, $temp call CopyName(=)
+
+        dbPri.src: $counter
+        $base@No: $counter
+        prepare $base call LogTable(=)
+        $counter: dbPri.src
+        goto_flag carry Done
+        $item@Zero: 0
+        TabUsed[$counter]: $item
+        dbPub64.Error: 4
+        unset_carry
+        return
+
+    ->Done
+        set_carry
+}
+
+// New column. $base = table, $temp = type (1 flag, 2 int, 3 time, 4 float, 5 text), $work = size (text: longest text 1..512, int and float: decimals 0..9),
+// $slot = name (at most 24 characters). Carry = 1: $counter = column number. A table that already has rows is rebuilt (the new cell is empty).
+prepare $base@Table, $temp@Type, $work@Size, $slot@Name
+public methode ColAdd(base, temp, work, index, counter, slot, value, unit, item, admin){
+    compare ( $base >= TABMAX ) goto_true Bad
+    compare ( $temp < 1 ) goto_true Bad
+    compare ( $temp > 5 ) goto_true Bad
+    $item@Used: TabUsed[$base]
+    compare ( $item = 0 ) goto_true Bad
+
+    dbPri.cvTab: $base
+    dbPri.cvNew: $temp
+    dbPri.cvDec: $work
+    dbPri.cvName: $slot
+
+    $counter@First: $base
+    $counter *: 32
+    $index@Col: 0
+
+    ->Seek->
+        $value@G: $counter + $index
+        $item@Used: ColUsed[$value]
+        compare ( $item = 0 ) goto_true Found
+        $index +: 1
+        compare ( $index < COLMAX ) goto_true Seek↑
+
+    ->Bad
+        dbPub64.Error: 3
+        unset_carry
+        return
+
+    ->Found
+        dbPri.cvIdx: $index
+        dbPri.cvG: $value
+        $base@Table: dbPri.cvTab
+        prepare $base call HasRows(=)
+        $value@Has: 0
+        goto_flag not_carry NoRows
+        $value@Has: 1
+        dbPri.cvHas: $value
+        call PackFirst(=)
+        goto_flag not_carry NoPack
+        $base@Table: dbPri.cvTab
+        prepare $base call SaveOld(=)
+        $value@Has: 1
+        goto NoRows
+
+    ->NoPack
+        unset_carry
+        return
+
+    ->NoRows
+        dbPri.cvHas: $value
+        $value@G: dbPri.cvG
+        $temp@Type: dbPri.cvNew
+        $work@Size: dbPri.cvDec
+        ColUsed[$value]: 1
+        ColType[$value]: $temp
+        compare ( $temp != 5 ) goto_true Numeric
+
+        compare ( $work > TEXTMAX ) goto_false SizeHigh
+        $work: TEXTMAX
+        ->SizeHigh
+        compare ( $work != 0 ) goto_true SizeSet
+        $work: TEXTMAX
+        ->SizeSet
+        ColMax[$value]: $work
+        $item@Zero: 0
+        ColDec[$value]: $item
+        goto Named
+
+    ->Numeric
+        compare ( $work > 9 ) goto_false DecHigh
+        $work: 9
+        ->DecHigh
+        ColDec[$value]: $work
+        $item@Zero: 0
+        ColMax[$value]: $item
+
+    ->Named
+        $work@Offset: $value
+        $work *: 25
+        $pBase@Dest: ColName
+        $base +: $work
+        $temp@Source: dbPri.cvName
+        prepare $base, $temp call CopyName(=)
+
+        $value@Has: dbPri.cvHas
+        compare ( $value != 0 ) goto_true Rebuilt
+        $base@G: dbPri.cvG
+        prepare $base call LogCol(=)
+        goto_flag carry Done
+        $value@G: dbPri.cvG
+        $item@Zero: 0
+        ColUsed[$value]: $item
+        dbPub64.Error: 4
+        unset_carry
+        return
+
+    ->Rebuilt
+        dbPri.cvOp: 0
+        dbPri.dry: 0
+        call Rebuild(=)
+        goto_flag carry Done
+        call Reload(=)
+        unset_carry
+        return
+
+    ->Done
+        $counter: dbPri.cvIdx
+        set_carry
+}
+
+// ---- the cells: the row that is being built or was loaded ----------------------------------------------------
+
+// Empties all cells and sets the table of the row. $base = table.
+prepare $base@Table
+public methode Clear(base, work, index, value){
+    dbPub64.Tab: $base
+    $index@Col: 0
+    $value@Zero: 0
+
+    loop ( $index < COLMAX ){
+        CInt[$index]: $value
+        CLen[$index]: $value
+        $work@Offset: $index
+        $work *: CELLSIZE
+        CTxt[$work]: $value
+        $index +: 1
+    }
+}
+
+// Sets the number, flag, time or float bits of column $base to $temp.
+prepare $base@Col, $temp@Value
+public methode SetInt(base, temp){
+    CInt[$base]: $temp
+}
+
+// Value of column $base. An int is read with its sign, the other types as they are stored (flag 0/1, time and float bits). $counter = the value.
+prepare $base@Col
+public methode GetInt(base, focus counter, value, unit){
+    $unit@Col: $base
+    prepare $base call ColKind(=)
+    $value@Kind: $counter
+    $counter: CInt[$unit]
+    compare ( $value != 2 ) goto_true Done
+    $counter <<: 32
+    signed $counter >>: 32
+
+    ->Done
+}
+
+// Sets the text of column $base to the text $temp. A longer text is cut to the size of the column.
+prepare $base@Col, $temp@Text
+public methode SetText(base, temp, work, index, counter, slot, value, item){
+    $slot@Col: $base
+    $counter@G: dbPub64.Tab
+    $counter *: 32
+    $counter +: $base
+    $value@Max: ColMax[$counter]
+
+    $work@Offset: $base
+    $work *: CELLSIZE
+    $pBase@Cells: CTxt
+    $base +: $work
+    $index@Pos: 0
+
+    ->Copy->
+        compare ( $index >= $value ) goto_true Trim
+        $item@Char: $pTemp[$index]
+        compare ( $item = 0 ) goto_true Trim
+        $pBase[$index]: $item
+        $index +: 1
+        goto Copy↑
+
+    ->Trim->
+        compare ( $index = 0 ) goto_true Stop
+        $item@Char: $pTemp[$index]
+        $item &: 0xC0
+        compare ( $item != 0x80 ) goto_true Stop
+        $index -: 1
+        goto Trim↑
+
+    ->Stop
+        $item@Zero: 0
+        $pBase[$index]: $item
+        CLen[$slot]: $index
+}
+
+// Address of the text of column $base in the cells. $counter = the address of the 0-terminated text.
+prepare $base@Col
+public methode GetText(base, focus counter){
+    $counter@Offset: $base
+    $counter *: CELLSIZE
+    $pBase@Cells: CTxt
+    $counter +: $base
+}
+
+// ---- packing a row into bits and bytes -----------------------------------------------------------------------
+// Record: length (16 bits), table (8), spare (8), id (32), owner (32), then one value per column (flag 1 bit, number 32 bits, text length 12 bits),
+// padded to whole bytes, then the texts without gaps.
+
+// Writes the cells as a record at Rows + RowEnd (table, id and owner from dbPub64). $counter = length of the record.
+private methode PutRow(base, temp, work, index, focus counter, slot, value, unit, item, admin){
+    $unit@Bits: 96
+    $index@Col: 0
+
+    loop ( $index < COLMAX ){
+        $base@Col: $index
+        prepare $base call ColWidth(=)
+        $unit +: $counter
+        $index +: 1
+    }
+
+    $work@Bytes: $unit
+    $work +: 7
+    $work >>: 3
+    $pBase@Row: Rows
+    $slot@Offset: dbPub64.RowEnd
+    $base +: $slot
+    dbPri.row: $base
+    $value@Zero: 0
+    prepare $base, $work, $value call Basic.FillByte(=)
+
+    $base@Row: dbPri.row
+    $temp@Bit: 16
+    $work@Width: 8
+    $value@Number: dbPub64.Tab
+    prepare $base, $temp, $work, $value call PutBits(=)
+
+    $temp@Bit: 32
+    $work@Width: 32
+    $value@Number: dbPub64.Id
+    prepare $base, $temp, $work, $value call PutBits(=)
+
+    $temp@Bit: 64
+    $value@Number: dbPub64.Owner
+    prepare $base, $temp, $work, $value call PutBits(=)
+
+    dbPri.bit: 96
+    $index@Col: 0
+
+    loop ( $index < COLMAX ){
+        $base@Col: $index
+        prepare $base call ColWidth(=)
+        compare ( $counter = 0 ) goto_true NoValue
+        $work@Width: $counter
+
+        $base@Col: $index
+        prepare $base call ColKind(=)
+        compare ( $counter = 5 ) goto_true IsText
+        $value@Number: CInt[$index]
+        goto PutIt
+
+        ->IsText
+            $value@Number: CLen[$index]
+
+        ->PutIt
+            $base@Row: dbPri.row
+            $temp@Bit: dbPri.bit
+            prepare $base, $temp, $work, $value call PutBits(=)
+            $temp +: $work
+            dbPri.bit: $temp
+
+        ->NoValue
+            $index +: 1
+    }
+
+    $slot@Pos: dbPri.bit
+    $slot +: 7
+    $slot >>: 3
+    $index@Col: 0
+
+    loop ( $index < COLMAX ){
+        $base@Col: $index
+        prepare $base call ColKind(=)
+        compare ( $counter != 5 ) goto_true NoText
+        $work@Length: CLen[$index]
+        compare ( $work = 0 ) goto_true NoText
+
+        $unit@Offset: $index
+        $unit *: CELLSIZE
+        $pTemp@Cells: CTxt
+        $temp +: $unit
+        $base@Row: dbPri.row
+        $base +: $slot
+        prepare $base, $temp, $work call Basic.CopyByteMini(=)
+        $slot +: $work
+
+        ->NoText
+            $index +: 1
+    }
+
+    $base@Row: dbPri.row
+    $temp@Bit: 0
+    $work@Width: 16
+    $value@Number: $slot
+    prepare $base, $temp, $work, $value call PutBits(=)
+    $counter: $slot
+}
+
+// Reads the record at dbPri.row into dbPub64 (table, id, owner) and the cells.
+private methode GetRow(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $base@Row: dbPri.row
+    $temp@Bit: 16
+    $work@Width: 8
+    prepare $base, $temp, $work call GetBits(=)
+    dbPub64.Tab: $counter
+
+    $temp@Bit: 32
+    $work@Width: 32
+    prepare $base, $temp, $work call GetBits(=)
+    dbPub64.Id: $counter
+
+    $temp@Bit: 64
+    prepare $base, $temp, $work call GetBits(=)
+    dbPub64.Owner: $counter
+
+    $base@Table: dbPub64.Tab
+    prepare $base call Clear(=)
+
+    dbPri.bit: 96
+    $index@Col: 0
+
+    loop ( $index < COLMAX ){
+        $base@Col: $index
+        prepare $base call ColWidth(=)
+        compare ( $counter = 0 ) goto_true NoValue
+        $work@Width: $counter
+
+        $base@Row: dbPri.row
+        $temp@Bit: dbPri.bit
+        prepare $base, $temp, $work call GetBits(=)
+        $slot@Number: $counter
+        $temp +: $work
+        dbPri.bit: $temp
+
+        $base@Col: $index
+        prepare $base call ColKind(=)
+        compare ( $counter = 5 ) goto_true IsText
+        CInt[$index]: $slot
+        goto NoValue
+
+        ->IsText
+            CLen[$index]: $slot
+
+        ->NoValue
+            $index +: 1
+    }
+
+    $slot@Pos: dbPri.bit
+    $slot +: 7
+    $slot >>: 3
+    $index@Col: 0
+
+    loop ( $index < COLMAX ){
+        $work@Length: CLen[$index]
+        compare ( $work = 0 ) goto_true NoText
+
+        $unit@Offset: $index
+        $unit *: CELLSIZE
+        $pBase@Cells: CTxt
+        $base +: $unit
+        $value@Dest: $base
+        $temp@Row: dbPri.row
+        $temp +: $slot
+        prepare $base, $temp, $work call Basic.CopyByteMini(=)
+        $base: $value
+        $base +: $work
+        $unit@Zero: 0
+        $pBase[0]: $unit
+        $slot +: $work
+
+        ->NoText
+            $index +: 1
+    }
+}
+
+// ---- the file data.db ------------------------------------------------------------------------------------------
+// The file is a journal: 8 bytes "IBDB0002", then records. Each record is written as in memory (length 16 bits, table 8, kind 8, id 32, owner 32,
+// then the data) followed by a 16-bit checksum. Kind 0 = row (a newer version replaces the older), 1 = row deleted, 2 = table (number and name),
+// 3 = column (table, number, type, size, name). The file is written before memory changes and (Sync = 1) fsynced, so a confirmed change survives
+// a power failure. A half written record at the end is cut off at the next start.
+
+// Builds the header of a record at $base from dbPri.hLen, hTab, hOp, hId, hOwn (the 128 bytes at $base are cleared first).
+prepare $base@Record
+private methode PutHead(keep base, temp, work, value, item, admin){
+    dbPri.rec: $base
+    $work@Count: 128
+    $value@Zero: 0
+    prepare $base, $work, $value call Basic.FillByte(=)
+
+    $base@Record: dbPri.rec
+    $temp@Bit: 0
+    $work@Width: 16
+    $value@Number: dbPri.hLen
+    prepare $base, $temp, $work, $value call PutBits(=)
+
+    $temp@Bit: 16
+    $work@Width: 8
+    $value@Number: dbPri.hTab
+    prepare $base, $temp, $work, $value call PutBits(=)
+
+    $temp@Bit: 24
+    $value@Number: dbPri.hOp
+    prepare $base, $temp, $work, $value call PutBits(=)
+
+    $temp@Bit: 32
+    $work@Width: 32
+    $value@Number: dbPri.hId
+    prepare $base, $temp, $work, $value call PutBits(=)
+
+    $temp@Bit: 64
+    $value@Number: dbPri.hOwn
+    prepare $base, $temp, $work, $value call PutBits(=)
+}
+
+// Appends the record at $base to the file (length, bytes, checksum). Carry = 1: done (also when there is no file).
+prepare $base@Record
+private methode Log(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $unit@Fd: dbPub64.Fd
+    compare ( $unit = 0 ) goto_true Done
+    dbPri.rec: $base
+
+    $temp@Bit: 0
+    $work@Width: 16
+    prepare $base, $temp, $work call GetBits(=)
+    dbPri.recLen: $counter
+
+    $pBase@Frame: Frame
+    $temp@Source: dbPri.rec
+    $work@Length: dbPri.recLen
+    prepare $base, $temp, $work call Basic.CopyByteMini(=)
+
+    $pBase@Frame: Frame
+    $temp@Length: dbPri.recLen
+    prepare $base, $temp call Sum16(=)
+    $value@Crc: $counter
+
+    $pBase@Frame: Frame
+    $temp@Bit: dbPri.recLen
+    $temp *: 8
+    $work@Width: 16
+    prepare $base, $temp, $work, $value call PutBits(=)
+
+    $base@Fd: dbPub64.Fd
+    $pTemp@Buffer: Frame
+    $work@Length: dbPri.recLen
+    $work +: 2
+    $value@Place: dbPub64.FilePos
+    prepare $base, $temp, $work, $value call PWrite(=)
+    goto_flag not_carry Failed
+    $work@Length: dbPri.recLen
+    $work +: 2
+    compare ( $counter != $work ) goto_true Failed
+
+    $value@Place: dbPub64.FilePos
+    $value +: $work
+    dbPub64.FilePos: $value
+
+    $unit@Sync: dbPub64.Sync
+    compare ( $unit = 0 ) goto_true Done
+    $base@Fd: dbPub64.Fd
+    prepare $base call SyncFd(=)
+    goto_flag not_carry Failed
+
+    ->Done
+        set_carry
+        return
+
+    ->Failed
+        unset_carry
+}
+
+// Writes the table $base as a record to the file.
+prepare $base@No
+private methode LogTable(base, temp, work, index, counter, slot, value, unit, item, admin){
+    dbPri.hTab: $base
+    dbPri.hLen: 37
+    dbPri.hOp: 2
+    dbPri.hId: 0
+    dbPri.hOwn: 0
+    $pBase@Record: Tmp
+    prepare $base call PutHead(=)
+
+    $work@Offset: dbPri.hTab
+    $work *: 25
+    $pTemp@Source: TabName
+    $temp +: $work
+    $pBase@Record: Tmp
+    $base +: 12
+    $work@Length: 25
+    prepare $base, $temp, $work call Basic.CopyByteMini(=)
+
+    $pBase@Record: Tmp
+    prepare $base call Log(=)
+}
+
+// Writes the column with the global number $base (table * 32 + column) as a record to the file.
+prepare $base@G
+private methode LogCol(base, temp, work, index, counter, slot, value, unit, item, admin){
+    dbPri.src: $base
+    $value@Table: $base
+    $value >>: 5
+    dbPri.hTab: $value
+    dbPri.hLen: 42
+    dbPri.hOp: 3
+    dbPri.hId: 0
+    dbPri.hOwn: 0
+    $pBase@Record: Tmp
+    prepare $base call PutHead(=)
+
+    $pBase@Record: Tmp
+    $temp@Bit: 96
+    $work@Width: 8
+    $value@Col: dbPri.src
+    $value &: 31
+    prepare $base, $temp, $work, $value call PutBits(=)
+
+    $index@G: dbPri.src
+    $temp@Bit: 104
+    $value@Type: ColType[$index]
+    prepare $base, $temp, $work, $value call PutBits(=)
+
+    $temp@Bit: 112
+    $value@Dec: ColDec[$index]
+    prepare $base, $temp, $work, $value call PutBits(=)
+
+    $temp@Bit: 120
+    $work@Width: 16
+    $value@Max: ColMax[$index]
+    prepare $base, $temp, $work, $value call PutBits(=)
+
+    $work@Offset: dbPri.src
+    $work *: 25
+    $pTemp@Source: ColName
+    $temp +: $work
+    $pBase@Record: Tmp
+    $base +: 17
+    $work@Length: 25
+    prepare $base, $temp, $work call Basic.CopyByteMini(=)
+
+    $pBase@Record: Tmp
+    prepare $base call Log(=)
+}
+
+// The record at $base is an old version: its length counts as dead bytes.
+prepare $base@Record
+private methode AddDead(keep base, temp, work, counter, item, admin){
+    $temp@Bit: 0
+    $work@Width: 16
+    prepare $base, $temp, $work call GetBits(=)
+    $work@Dead: dbPub64.Dead
+    $work +: $counter
+    dbPub64.Dead: $work
+}
+
+// Takes the record at dbPri.rec (a row, a deleted row, a table or a column) into memory. Carry = 0: the record is wrong.
+private methode Apply(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $base@Record: dbPri.rec
+    $temp@Bit: 24
+    $work@Width: 8
+    prepare $base, $temp, $work call GetBits(=)
+    $slot@Kind: $counter
+
+    $temp@Bit: 16
+    prepare $base, $temp, $work call GetBits(=)
+    dbPri.recTab: $counter
+
+    $temp@Bit: 32
+    $work@Width: 32
+    prepare $base, $temp, $work call GetBits(=)
+    dbPri.recId: $counter
+
+    compare ( $slot = 0 ) goto_true IsRow
+    compare ( $slot = 1 ) goto_true IsDelete
+    compare ( $slot = 2 ) goto_true IsTable
+    compare ( $slot = 3 ) goto_true IsColumn
+    unset_carry
+    return
+
+    ->IsRow
+        $value@Id: dbPri.recId
+        compare ( $value >= IDMAX ) goto_true Bad
+        $index@Old: IdMap[$value]
+        $work@Place: dbPub64.RowEnd
+        $work +: 1
+        IdMap[$value]: $work
+        compare ( $index = 0 ) goto_true NewRow
+        $index -: 1
+        $pBase@Row: Rows
+        $base +: $index
+        prepare $base call AddDead(=)
+        goto RowDone
+
+        ->NewRow
+            dbPub64.Live++
+
+        ->RowDone
+            $base@Record: dbPri.rec
+            $temp@Bit: 0
+            $work@Width: 16
+            prepare $base, $temp, $work call GetBits(=)
+            $work@Place: dbPub64.RowEnd
+            $work +: $counter
+            dbPub64.RowEnd: $work
+            goto Counted
+
+    ->IsDelete
+        $value@Id: dbPri.recId
+        compare ( $value >= IDMAX ) goto_true Bad
+        $index@Old: IdMap[$value]
+        compare ( $index = 0 ) goto_true Counted
+        $index -: 1
+        $pBase@Row: Rows
+        $base +: $index
+        prepare $base call AddDead(=)
+        $value@Id: dbPri.recId
+        $index@Zero: 0
+        IdMap[$value]: $index
+        dbPub64.Live--
+        goto Counted
+
+    ->IsTable
+        $value@No: dbPri.recTab
+        compare ( $value >= TABMAX ) goto_true Bad
+        TabUsed[$value]: 1
+        $work@Offset: $value
+        $work *: 25
+        $pBase@Dest: TabName
+        $base +: $work
+        $pTemp@Source: dbPri.rec
+        $temp@Record: dbPri.rec
+        $temp +: 12
+        $work@Length: 25
+        prepare $base, $temp, $work call Basic.CopyByteMini(=)
+        set_carry
+        return
+
+    ->IsColumn
+        $value@Tab: dbPri.recTab
+        compare ( $value >= TABMAX ) goto_true Bad
+        $base@Record: dbPri.rec
+        $temp@Bit: 96
+        $work@Width: 8
+        prepare $base, $temp, $work call GetBits(=)
+        compare ( $counter >= COLMAX ) goto_true Bad
+        $slot@G: dbPri.recTab
+        $slot *: 32
+        $slot +: $counter
+        dbPri.src: $slot
+
+        $temp@Bit: 104
+        prepare $base, $temp, $work call GetBits(=)
+        $index@G: dbPri.src
+        $value@Type: $counter
+        ColUsed[$index]: 1
+        ColType[$index]: $value
+
+        $temp@Bit: 112
+        prepare $base, $temp, $work call GetBits(=)
+        $value@Dec: $counter
+        ColDec[$index]: $value
+
+        $temp@Bit: 120
+        $work@Width: 16
+        prepare $base, $temp, $work call GetBits(=)
+        $value@Max: $counter
+        ColMax[$index]: $value
+
+        $work@Offset: $index
+        $work *: 25
+        $pBase@Dest: ColName
+        $base +: $work
+        $temp@Record: dbPri.rec
+        $temp +: 17
+        $work@Length: 25
+        prepare $base, $temp, $work call Basic.CopyByteMini(=)
+        set_carry
+        return
+
+    ->Counted
+        set_carry
+        return
+
+    ->Bad
+        unset_carry
+}
+
+// Opens data.db (it is created if it does not exist) and reads the whole journal into memory. Carry = 0: dbPub64.Error tells why.
+public methode Open(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $pBase@Path: FileName
+    $temp@Flags: 0x42
+    prepare $base, $temp call OpenPath(=)
+    goto_flag not_carry FileError
+    dbPub64.Fd: $counter
+
+    $base@Fd: dbPub64.Fd
+    $pTemp@Buffer: Frame
+    $work@Length: 8
+    $value@Place: 0
+    prepare $base, $temp, $work, $value call PRead(=)
+    goto_flag not_carry FileError
+    compare ( $counter = 0 ) goto_true NewFile
+    compare ( $counter != 8 ) goto_true Foreign
+
+    $pBase@Area: Frame
+    $temp@Bit: 0
+    $work@Width: 32
+    prepare $base, $temp, $work call GetBits(=)
+    compare ( $counter != 0x42444249 ) goto_true Foreign
+    $temp@Bit: 32
+    prepare $base, $temp, $work call GetBits(=)
+    compare ( $counter != 0x32303030 ) goto_true Foreign
+    goto Replay
+
+    ->NewFile
+        $base@Fd: dbPub64.Fd
+        $pTemp@Buffer: Magic
+        $work@Length: 8
+        $value@Place: 0
+        prepare $base, $temp, $work, $value call PWrite(=)
+        goto_flag not_carry FileError
+        $base@Fd: dbPub64.Fd
+        prepare $base call SyncFd(=)
+
+    ->Replay
+        $value@Pos: 8
+        dbPub64.FilePos: $value
+
+    ->Next->
+        // the length of the next record
+        $base@Fd: dbPub64.Fd
+        $pTemp@Buffer: Frame
+        $work@Length: 2
+        $value@Place: dbPub64.FilePos
+        prepare $base, $temp, $work, $value call PRead(=)
+        goto_flag not_carry End
+        compare ( $counter != 2 ) goto_true End
+
+        $pBase@Area: Frame
+        $temp@Bit: 0
+        $work@Width: 16
+        prepare $base, $temp, $work call GetBits(=)
+        dbPri.recLen: $counter
+        compare ( $counter < 12 ) goto_true End
+        compare ( $counter > 40000 ) goto_true End
+
+        // the record goes straight to its place in Rows (the checksum lands behind it)
+        $work@Used: dbPub64.RowEnd
+        compare ( $work > 15900000 ) goto_true NoRoom
+        $pBase@Row: Rows
+        $base +: $work
+        dbPri.rec: $base
+        $temp@Bit: 0
+        $work@Width: 16
+        $value@Number: dbPri.recLen
+        prepare $base, $temp, $work, $value call PutBits(=)
+
+        $base@Fd: dbPub64.Fd
+        $temp@Buffer: dbPri.rec
+        $temp +: 2
+        $work@Length: dbPri.recLen
+        $value@Place: dbPub64.FilePos
+        $value +: 2
+        prepare $base, $temp, $work, $value call PRead(=)
+        goto_flag not_carry End
+        $work@Length: dbPri.recLen
+        compare ( $counter != $work ) goto_true End
+
+        $base@Record: dbPri.rec
+        $temp@Length: dbPri.recLen
+        prepare $base, $temp call Sum16(=)
+        $value@Crc: $counter
+        $base@Record: dbPri.rec
+        $temp@Bit: dbPri.recLen
+        $temp *: 8
+        $work@Width: 16
+        prepare $base, $temp, $work call GetBits(=)
+        $value@Crc: $counter
+        dbPri.recId: $value
+
+        $base@Record: dbPri.rec
+        $temp@Length: dbPri.recLen
+        prepare $base, $temp call Sum16(=)
+        $value@Crc: dbPri.recId
+        compare ( $counter != $value ) goto_true End
+
+        call Apply(=)
+        goto_flag not_carry End
+
+        // ids already used (also by deleted rows) are never given out again
+        $value@Id: dbPri.recId
+        $work@Next: dbPub64.Next
+        compare ( $value < $work ) goto_true Counted
+        $value +: 1
+        dbPub64.Next: $value
+        ->Counted
+
+        $value@Pos: dbPub64.FilePos
+        $work@Length: dbPri.recLen
+        $value +: $work
+        $value +: 2
+        dbPub64.FilePos: $value
+        goto Next↑
+
+    ->End
+        // drop what follows the last good record (a half written one)
+        $base@Fd: dbPub64.Fd
+        $temp@Size: dbPub64.FilePos
+        prepare $base, $temp call Trunc(=)
+
+        // many old versions: write a clean file
+        $work@Dead: dbPub64.Dead
+        $work *: 2
+        $value@Used: dbPub64.RowEnd
+        compare ( $work <= $value ) goto_true Fine
+        compare ( $value < 65536 ) goto_true Fine
+        call Compact(=)
+        ->Fine
+        set_carry
+        return
+
+    ->NoRoom
+        dbPub64.Error: 1
+        unset_carry
+        return
+
+    ->Foreign
+        dbPub64.Error: 5
+        unset_carry
+        return
+
+    ->FileError
+        dbPub64.Error: 4
+        unset_carry
+}
+
+// Writes a new file with only what is alive (schema, then the newest version of every row) and lets it replace data.db. Afterwards Rows
+// is packed as well. A power failure leaves either the old or the new file. Carry = 0: file error (nothing changed).
+public methode Compact(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $unit@Fd: dbPub64.Fd
+    compare ( $unit = 0 ) goto_true Memory
+
+    $pBase@Path: NewName
+    $temp@Flags: 0x242
+    prepare $base, $temp call OpenPath(=)
+    goto_flag not_carry Failed
+    dbPri.fdOld: $unit
+    $unit@NewFd: $counter
+    dbPri.dst: $unit
+
+    // work on the new file for a while
+    $value@Sync: dbPub64.Sync
+    dbPri.syncOld: $value
+    $value@Zero: 0
+    dbPub64.Sync: $value
+    dbPub64.Fd: $unit
+    $value@Pos: 8
+    dbPub64.FilePos: $value
+
+    $base@Fd: dbPub64.Fd
+    $pTemp@Buffer: Magic
+    $work@Length: 8
+    $value@Place: 0
+    prepare $base, $temp, $work, $value call PWrite(=)
+    goto_flag not_carry Undo
+
+    // tables, then columns
+    $index@No: 0
+    ->Tab->
+        $value@Used: TabUsed[$index]
+        compare ( $value = 0 ) goto_true NextTab
+        dbPri.src: $index
+        $base@No: $index
+        prepare $base call LogTable(=)
+        goto_flag not_carry Undo
+        $index@No: dbPri.src
+        ->NextTab
+        $index +: 1
+        compare ( $index < TABMAX ) goto_true Tab↑
+
+    $index@G: 0
+    ->Col->
+        $value@Used: ColUsed[$index]
+        compare ( $value = 0 ) goto_true NextCol
+        dbPri.src: $index
+        $base@G: $index
+        prepare $base call LogCol(=)
+        goto_flag not_carry Undo
+        $index@G: dbPri.src
+        ->NextCol
+        $index +: 1
+        compare ( $index < 512 ) goto_true Col↑
+
+    // the live rows
+    $slot@Place: 0
+    ->Row->
+        $value@End: dbPub64.RowEnd
+        compare ( $slot >= $value ) goto_true RowsDone
+        dbPri.src: $slot
+        $pBase@Row: Rows
+        $base +: $slot
+        dbPri.rec: $base
+        $temp@Bit: 0
+        $work@Width: 16
+        prepare $base, $temp, $work call GetBits(=)
+        dbPri.recLen: $counter
+        $base@Record: dbPri.rec
+        $temp@Bit: 32
+        $work@Width: 32
+        prepare $base, $temp, $work call GetBits(=)
+        $value@Map: IdMap[$counter]
+        $slot@Place: dbPri.src
+        $slot +: 1
+        compare ( $value != $slot ) goto_true OldRow
+        $base@Record: dbPri.rec
+        prepare $base call Log(=)
+        goto_flag not_carry Undo
+        ->OldRow
+        $slot@Place: dbPri.src
+        $value@Len: dbPri.recLen
+        $slot +: $value
+        goto Row↑
+
+    ->RowsDone
+        $base@Fd: dbPub64.Fd
+        prepare $base call SyncFd(=)
+        goto_flag not_carry Undo
+        $pBase@Old: NewName
+        $pTemp@New: FileName
+        prepare $base, $temp call RenamePath(=)
+        goto_flag not_carry Undo
+
+        // the new file is the file now
+        $base@Fd: dbPri.fdOld
+        prepare $base call ClosePath(=)
+        $value@Sync: dbPri.syncOld
+        dbPub64.Sync: $value
+
+    ->Memory
+        // pack Rows: the newest versions move to the front
+        $slot@Place: 0
+        dbPri.dst: $slot
+        ->Move->
+            $value@End: dbPub64.RowEnd
+            compare ( $slot >= $value ) goto_true Packed
+            dbPri.src: $slot
+            $pBase@Row: Rows
+            $base +: $slot
+            dbPri.rec: $base
+            $temp@Bit: 0
+            $work@Width: 16
+            prepare $base, $temp, $work call GetBits(=)
+            dbPri.recLen: $counter
+            $base@Record: dbPri.rec
+            $temp@Bit: 32
+            $work@Width: 32
+            prepare $base, $temp, $work call GetBits(=)
+            $index@Id: $counter
+            $value@Map: IdMap[$index]
+            $slot@Place: dbPri.src
+            $slot +: 1
+            compare ( $value != $slot ) goto_true Gone
+
+            $slot@To: dbPri.dst
+            $slot +: 1
+            IdMap[$index]: $slot
+            $slot -: 1
+            $pBase@Row: Rows
+            $base +: $slot
+            $temp@From: dbPri.rec
+            $work@Length: dbPri.recLen
+            compare ( $base = $temp ) goto_true Stay
+            prepare $base, $temp, $work call Basic.CopyByteMini(=)
+            ->Stay
+            $slot@To: dbPri.dst
+            $work@Length: dbPri.recLen
+            $slot +: $work
+            dbPri.dst: $slot
+
+            ->Gone
+            $slot@Place: dbPri.src
+            $value@Len: dbPri.recLen
+            $slot +: $value
+            goto Move↑
+
+    ->Packed
+        $slot@To: dbPri.dst
+        dbPub64.RowEnd: $slot
+        $value@Zero: 0
+        dbPub64.Dead: $value
+        set_carry
+        return
+
+    ->Undo
+        // the new file did not work: back to the old one, nothing in memory has changed
+        $base@Fd: dbPub64.Fd
+        prepare $base call ClosePath(=)
+        $pBase@Path: NewName
+        prepare $base call UnlinkPath(=)
+        $value@Old: dbPri.fdOld
+        dbPub64.Fd: $value
+        $value@Sync: dbPri.syncOld
+        dbPub64.Sync: $value
+
+    ->Failed
+        dbPub64.Error: 4
+        unset_carry
+}
+
+// ---- changing the schema, also when rows exist -----------------------------------------------------------------
+// A change that alters the layout of the rows (new column, column removed, new type, table removed) works like this: the file is packed first,
+// the columns as they were are kept in the Old arrays, every row of the table is read with them and written again with the new columns (a changed
+// type converts the cell through its text), then the clean file replaces data.db. If that fails, the program reads the old file again (Reload):
+// nothing is half done.
+
+// Writes the number $base as text with $work decimals to $temp (for example 4800 with 2 decimals gives 48.00). $counter = length.
+prepare $base@Number, $temp@Dest, $work@Decimals
+private asm methode FmtScaled(_, keep base, keep temp, keep work, focus counter, item, admin){
+    push   rcx
+    push   rdx
+    push   rsi
+    push   rdi
+    push   r8
+    push   r9
+    push   r10
+    mov    rsi, r14
+    xor    r8d, r8d
+    test   rsi, rsi
+    jns    .Db_FmtScaled_pos
+    neg    rsi
+    mov    r8d, 1
+.Db_FmtScaled_pos:
+    sub    rsp, 32
+    xor    ecx, ecx
+    mov    rax, rsi
+    mov    r10d, 10
+.Db_FmtScaled_digit:
+    xor    edx, edx
+    div    r10
+    add    dl, '0'
+    mov    [rsp+rcx], dl
+    inc    ecx
+    test   rax, rax
+    jnz    .Db_FmtScaled_digit
+    lea    r9, [rbx+1]
+.Db_FmtScaled_pad:
+    cmp    rcx, r9
+    jae    .Db_FmtScaled_padded
+    mov    byte [rsp+rcx], '0'
+    inc    ecx
+    jmp    .Db_FmtScaled_pad
+.Db_FmtScaled_padded:
+    mov    rdi, r15
+    test   r8d, r8d
+    jz     .Db_FmtScaled_write
+    test   rsi, rsi
+    jz     .Db_FmtScaled_write
+    mov    byte [rdi], '-'
+    inc    rdi
+.Db_FmtScaled_write:
+    mov    rdx, rcx
+.Db_FmtScaled_out:
+    dec    rdx
+    mov    al, [rsp+rdx]
+    mov    [rdi], al
+    inc    rdi
+    test   rbx, rbx
+    jz     .Db_FmtScaled_nodot
+    cmp    rdx, rbx
+    jne    .Db_FmtScaled_nodot
+    mov    byte [rdi], '.'
+    inc    rdi
+.Db_FmtScaled_nodot:
+    test   rdx, rdx
+    jnz    .Db_FmtScaled_out
+    mov    byte [rdi], 0
+    sub    rdi, r15
+    mov    r12, rdi
+    add    rsp, 32
+    pop    r10
+    pop    r9
+    pop    r8
+    pop    rdi
+    pop    rsi
+    pop    rdx
+    pop    rcx
+    ret
+}
+
+// Reads a number text ("-12", "4.8", "4,85") as an integer with $work decimals (4.8 with 2 decimals gives 480; more decimals are rounded).
+// $base = text. Carry = 1: $counter = the number (64 bit, with sign). Carry = 0: not a number.
+prepare $base@Text, $work@Decimals
+private asm methode ParseScaled(_, keep base, keep work, focus counter, item, admin){
+    push   rcx
+    push   rdx
+    push   rsi
+    push   rdi
+    push   r8
+    push   r10
+    mov    rsi, r14
+    xor    r8d, r8d
+    cmp    byte [rsi], '-'
+    jne    .Db_ParseScaled_sign
+    inc    rsi
+    mov    r8d, 1
+.Db_ParseScaled_sign:
+    xor    edi, edi
+    xor    edx, edx
+    mov    r10, 900000000000000000
+.Db_ParseScaled_int:
+    movzx  eax, byte [rsi]
+    sub    eax, 48
+    cmp    eax, 9
+    ja     .Db_ParseScaled_intend
+    inc    edx
+    cmp    rdi, r10
+    ja     .Db_ParseScaled_fail
+    lea    rdi, [rdi+rdi*4]
+    add    rdi, rdi
+    add    rdi, rax
+    inc    rsi
+    jmp    .Db_ParseScaled_int
+.Db_ParseScaled_intend:
+    movzx  eax, byte [rsi]
+    cmp    al, '.'
+    je     .Db_ParseScaled_dot
+    cmp    al, ','
+    jne    .Db_ParseScaled_frac
+.Db_ParseScaled_dot:
+    inc    rsi
+.Db_ParseScaled_frac:
+    xor    ecx, ecx
+.Db_ParseScaled_fracloop:
+    cmp    rcx, rbx
+    jae    .Db_ParseScaled_round
+    movzx  eax, byte [rsi]
+    sub    eax, 48
+    cmp    eax, 9
+    ja     .Db_ParseScaled_zero
+    inc    edx
+    cmp    rdi, r10
+    ja     .Db_ParseScaled_fail
+    lea    rdi, [rdi+rdi*4]
+    add    rdi, rdi
+    add    rdi, rax
+    inc    rsi
+    inc    rcx
+    jmp    .Db_ParseScaled_fracloop
+.Db_ParseScaled_zero:
+    cmp    rcx, rbx
+    jae    .Db_ParseScaled_check
+    cmp    rdi, r10
+    ja     .Db_ParseScaled_fail
+    lea    rdi, [rdi+rdi*4]
+    add    rdi, rdi
+    inc    rcx
+    jmp    .Db_ParseScaled_zero
+.Db_ParseScaled_round:
+    movzx  eax, byte [rsi]
+    sub    eax, 48
+    cmp    eax, 9
+    ja     .Db_ParseScaled_check
+    cmp    eax, 5
+    jb     .Db_ParseScaled_skip
+    inc    rdi
+.Db_ParseScaled_skip:
+    inc    rsi
+    movzx  eax, byte [rsi]
+    sub    eax, 48
+    cmp    eax, 9
+    jbe    .Db_ParseScaled_skip
+.Db_ParseScaled_check:
+    test   edx, edx
+    jz     .Db_ParseScaled_fail
+    cmp    byte [rsi], 0
+    jne    .Db_ParseScaled_fail
+    test   r8d, r8d
+    jz     .Db_ParseScaled_ok
+    neg    rdi
+.Db_ParseScaled_ok:
+    mov    r12, rdi
+    mov    eax, 1
+    jmp    .Db_ParseScaled_exit
+.Db_ParseScaled_fail:
+    xor    eax, eax
+.Db_ParseScaled_exit:
+    pop    r10
+    pop    r8
+    pop    rdi
+    pop    rsi
+    pop    rdx
+    pop    rcx
+    neg    eax
+    ret
+}
+
+// Remembers the columns of the table $base (as they are now) in the Old arrays.
+prepare $base@Table
+private methode SaveOld(base, temp, work, index, value){
+    $work@First: $base
+    $work *: 32
+    $index@Col: 0
+
+    loop ( $index < COLMAX ){
+        $temp@G: $work + $index
+        $value@Used: ColUsed[$temp]
+        OldUsed[$index]: $value
+        $value@Type: ColType[$temp]
+        OldType[$index]: $value
+        $value@Dec: ColDec[$temp]
+        OldDec[$index]: $value
+        $value@Max: ColMax[$temp]
+        OldMax[$index]: $value
+        $index +: 1
+    }
+}
+
+// Carry = 1: the table $base has at least one row.
+prepare $base@Table
+private methode HasRows(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $temp@Owner: ANYOWNER
+    $work@From: 0
+    prepare $base, $temp, $work call Next(=)
+}
+
+// Packs the file and memory before a change of the layout, so that the new versions of a table fit. Carry = 0: no room or file error.
+private methode PackFirst(base, temp, work, index, counter, slot, value, unit, item, admin){
+    call Compact(=)
+    goto_flag not_carry Failed
+    $work@Used: dbPub64.RowEnd
+    $work *: 2
+    compare ( $work > 14000000 ) goto_true NoRoom
+    set_carry
+    return
+
+    ->NoRoom
+        dbPub64.Error: 1
+
+    ->Failed
+        unset_carry
+}
+
+// Forgets everything in memory and reads data.db again (after a change that could not be written).
+private methode Reload(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $base@Fd: dbPub64.Fd
+    compare ( $base = 0 ) goto_true Closed
+    prepare $base call ClosePath(=)
+
+    ->Closed
+        $pBase@Map: IdMap
+        $work@Size: 1048576
+        $value@Zero: 0
+        prepare $base, $work, $value call Basic.FillByte(=)
+
+        $index@No: 0
+        $value@Zero: 0
+        loop ( $index < TABMAX ){
+            TabUsed[$index]: $value
+            $index +: 1
+        }
+        $index@G: 0
+        loop ( $index < 512 ){
+            ColUsed[$index]: $value
+            $index +: 1
+        }
+        dbPub64.Fd: $value
+        dbPub64.FilePos: $value
+        dbPub64.RowEnd: $value
+        dbPub64.Live: $value
+        dbPub64.Dead: $value
+        dbPri.old: $value
+        $value@One: 1
+        dbPub64.Next: $value
+        call Open(=)
+}
+
+// Reads every row of the table dbPri.cvTab with the old columns and writes it again with the current ones. dbPri.cvOp: 0 = just rewrite,
+// 1 = convert the cell of the column dbPri.cvCol (type cvOld -> cvNew), 2 = drop the rows of the table. dbPri.dry = 1: only count the cells that
+// would not convert (dbPub64.Bad), change nothing. Afterwards the clean file replaces data.db. Carry = 0: no room or file error.
+private methode Rebuild(base, temp, work, index, counter, slot, value, unit, item, admin){
+    dbPub64.Bad: 0
+    $value@Dry: dbPri.dry
+    compare ( $value != 0 ) goto_true Start
+
+    // no file while the rows are written again: the new file is made at the end
+    $value@Fd: dbPub64.Fd
+    dbPri.fdOld: $value
+    $value@Zero: 0
+    dbPub64.Fd: $value
+
+    ->Start
+        $slot@Place: 0
+        $value@End: dbPub64.RowEnd
+        dbPri.rbEnd: $value
+
+    ->Row->
+        $value@End: dbPri.rbEnd
+        compare ( $slot >= $value ) goto_true RowsDone
+        dbPri.rbPos: $slot
+        $pBase@Row: Rows
+        $base +: $slot
+        dbPri.rbRec: $base
+        dbPri.row: $base
+        $temp@Bit: 0
+        $work@Width: 16
+        prepare $base, $temp, $work call GetBits(=)
+        dbPri.rbLen: $counter
+
+        $base@Record: dbPri.rbRec
+        $temp@Bit: 16
+        $work@Width: 8
+        prepare $base, $temp, $work call GetBits(=)
+        dbPri.recTab: $counter
+        $temp@Bit: 32
+        $work@Width: 32
+        prepare $base, $temp, $work call GetBits(=)
+        dbPri.recId: $counter
+        $value@Map: IdMap[$counter]
+        $slot@Place: dbPri.rbPos
+        $slot +: 1
+        compare ( $value != $slot ) goto_true Next
+
+        $value@Tab: dbPri.recTab
+        $unit@Want: dbPri.cvTab
+        compare ( $value != $unit ) goto_true Next
+
+        $value@Op: dbPri.cvOp
+        compare ( $value != 2 ) goto_true Decode
+
+        // the table is removed: its rows are gone
+        $index@Id: dbPri.recId
+        $value@Zero: 0
+        IdMap[$index]: $value
+        dbPub64.Live--
+        $base@Record: dbPri.rbRec
+        prepare $base call AddDead(=)
+        goto Next
+
+    ->Decode
+        $value@One: 1
+        dbPri.old: $value
+        call GetRow(=)
+        $value@Zero: 0
+        dbPri.old: $value
+
+        $value@Op: dbPri.cvOp
+        compare ( $value = 0 ) goto_true Write
+        call ConvertCell(=)
+
+    ->Write
+        $value@Dry: dbPri.dry
+        compare ( $value != 0 ) goto_true Next
+        call Place(=)
+        goto_flag not_carry Failed
+
+    ->Next
+        $slot@Place: dbPri.rbPos
+        $value@Len: dbPri.rbLen
+        $slot +: $value
+        goto Row↑
+
+    ->RowsDone
+        $value@Dry: dbPri.dry
+        compare ( $value != 0 ) goto_true Done
+        $value@Fd: dbPri.fdOld
+        dbPub64.Fd: $value
+        call Compact(=)
+        goto_flag not_carry Failed
+
+    ->Done
+        set_carry
+        return
+
+    ->Failed
+        $value@Zero: 0
+        dbPri.old: $value
+        $value@Dry: dbPri.dry
+        compare ( $value != 0 ) goto_true Quit
+        $value@Fd: dbPri.fdOld
+        dbPub64.Fd: $value
+
+    ->Quit
+        unset_carry
+}
+
+// Converts the cell of the column dbPri.cvCol from the type cvOld to cvNew (cvDec = decimals, cvMax = longest text of the new column), always through
+// its text. A cell that does not fit becomes 0 or empty and is counted in dbPub64.Bad.
+private methode ConvertCell(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $index@Col: dbPri.cvCol
+    $slot@Old: dbPri.cvOld
+    $pTemp@Dest: Conv
+    compare ( $slot = 0 ) goto_true ToTarget
+    compare ( $slot = 5 ) goto_true FromText
+    compare ( $slot = 1 ) goto_true FromFlag
+    compare ( $slot = 4 ) goto_true FromFloat
+    compare ( $slot = 3 ) goto_true FromTime
+
+    ->FromInt
+        $base@Number: CInt[$index]
+        $base <<: 32
+        signed $base >>: 32
+        $work@Dec: dbPri.cvOldDec
+        prepare $base, $temp, $work call FmtScaled(=)
+        goto ToTarget
+
+    ->FromTime
+        $base@Number: CInt[$index]
+        $work@Dec: 0
+        prepare $base, $temp, $work call FmtScaled(=)
+        goto ToTarget
+
+    ->FromFlag
+        $base@Number: CInt[$index]
+        $base &: 1
+        $base +: 48
+        $slot@Zero: 0
+        $pTemp[1]: $slot
+        $pTemp[0]: $base
+        goto ToTarget
+
+    ->FromFloat
+        $base@Bits: CInt[$index]
+        $work@Dec: dbPri.cvOldDec
+        prepare $base, $temp, $work call Float.ToText(=)
+        goto_flag carry ToTarget
+        $pTemp@Dest: Conv
+        $base@Zero: 48
+        $pTemp[0]: $base
+        $base@End: 0
+        $pTemp[1]: $base
+        goto ToTarget
+
+    ->FromText
+        $work@Offset: $index
+        $work *: CELLSIZE
+        $pTemp@Cells: CTxt
+        $temp +: $work
+        $pBase@Dest: Conv
+        prepare $base, $temp call String.StrCopy(=)
+
+    ->ToTarget
+        $index@Col: dbPri.cvCol
+        $slot@Op: dbPri.cvOp
+        compare ( $slot = 3 ) goto_true Out
+        $slot@New: dbPri.cvNew
+        compare ( $slot = 5 ) goto_true ToText
+        compare ( $slot = 1 ) goto_true ToFlag
+        compare ( $slot = 4 ) goto_true ToFloat
+        compare ( $slot = 3 ) goto_true ToTime
+
+    ->ToInt
+        $pBase@Text: Conv
+        $work@Dec: dbPri.cvDec
+        prepare $base, $work call ParseScaled(=)
+        goto_flag not_carry BadCell
+        $base@Number: $counter
+        $work@Limit: 2147483647
+        compare ( signed $base > $work ) goto_true BadCell
+        $work@Limit: -2147483648
+        compare ( signed $base < $work ) goto_true BadCell
+        CInt[$index]: $base
+        goto TextGone
+
+    ->ToTime
+        $pBase@Text: Conv
+        $work@Dec: 0
+        prepare $base, $work call ParseScaled(=)
+        goto_flag not_carry BadCell
+        $base@Number: $counter
+        $work@Limit: 0
+        compare ( signed $base < $work ) goto_true BadCell
+        $work@Max: 4294967295
+        compare ( $base > $work ) goto_true BadCell
+        CInt[$index]: $base
+        goto TextGone
+
+    ->ToFloat
+        $pBase@Text: Conv
+        prepare $base call Float.FromText(=)
+        goto_flag not_carry BadCell
+        $base@Bits: $counter
+        CInt[$index]: $base
+        goto TextGone
+
+    ->ToFlag
+        $pBase@Text: Conv
+        $work@Dec: 0
+        prepare $base, $work call ParseScaled(=)
+        goto_flag not_carry FlagWord
+        $base@Number: $counter
+        $work@Flag: 0
+        compare ( $base = 0 ) goto_true FlagSet
+        $work: 1
+        goto FlagSet
+
+    ->FlagWord
+        $pBase@Text: Conv
+        $work@Flag: 0
+        $base@Char: $pBase[0]
+        compare ( $base = 116 ) goto_true FlagYes
+        compare ( $base = 84 ) goto_true FlagYes
+        compare ( $base = 106 ) goto_true FlagYes
+        compare ( $base = 74 ) goto_true FlagYes
+        compare ( $base = 121 ) goto_true FlagYes
+        compare ( $base = 89 ) goto_true FlagYes
+        compare ( $base = 119 ) goto_true FlagYes
+        compare ( $base = 87 ) goto_true FlagYes
+        goto FlagSet
+
+    ->FlagYes
+        $work: 1
+
+    ->FlagSet
+        CInt[$index]: $work
+        goto TextGone
+
+    ->ToText
+        // the text goes into the cell, cut to the size of the new column
+        $temp@Offset: $index
+        $temp *: CELLSIZE
+        $pBase@Cells: CTxt
+        $base +: $temp
+        $pTemp@Source: Conv
+        $slot@Pos: 0
+        $work@Max: dbPri.cvMax
+
+        ->Copy->
+            compare ( $slot >= $work ) goto_true Trim
+            $unit@Char: $pTemp[$slot]
+            compare ( $unit = 0 ) goto_true Trim
+            $pBase[$slot]: $unit
+            $slot +: 1
+            goto Copy↑
+
+        // a cut must not end in the middle of a character (UTF-8: the next byte is 10xxxxxx)
+        ->Trim->
+            compare ( $slot = 0 ) goto_true Stop
+            $unit@Char: $pTemp[$slot]
+            $unit &: 0xC0
+            compare ( $unit != 0x80 ) goto_true Stop
+            $slot -: 1
+            goto Trim↑
+
+        ->Stop
+            $unit@Zero: 0
+            $pBase[$slot]: $unit
+            CLen[$index]: $slot
+            $unit@Old: dbPri.cvOld
+            compare ( $unit = 5 ) goto_true Finished
+            $unit@Zero: 0
+            CInt[$index]: $unit
+
+        ->Finished
+            return
+
+    ->Out
+        return
+
+    ->BadCell
+        dbPub64.Bad++
+        $unit@Zero: 0
+        CInt[$index]: $unit
+
+    ->TextGone
+        $unit@Zero: 0
+        CLen[$index]: $unit
+        $temp@Offset: $index
+        $temp *: CELLSIZE
+        CTxt[$temp]: $unit
+}
+
+// ---- public changes of the schema ----
+
+// Renames the table $base to the name $temp (at most 24 characters).
+prepare $base@Table, $temp@Name
+public methode TableRename(base, temp, work, index, counter, slot, value, unit, item, admin){
+    compare ( $base >= TABMAX ) goto_true Bad
+    $item@Used: TabUsed[$base]
+    compare ( $item = 0 ) goto_true Bad
+    dbPri.cvG: $base
+    $work@Offset: $base
+    $work *: 25
+    $pBase@Dest: TabName
+    $base +: $work
+    prepare $base, $temp call CopyName(=)
+    $base@Table: dbPri.cvG
+    prepare $base call LogTable(=)
+    goto_flag carry Done
+    call Reload(=)
+    unset_carry
+    return
+
+    ->Bad
+        dbPub64.Error: 3
+        unset_carry
+        return
+
+    ->Done
+        set_carry
+}
+
+// Renames the column $temp of the table $base to the name $work (at most 24 characters).
+prepare $base@Table, $temp@Col, $work@Name
+public methode ColRename(base, temp, work, index, counter, slot, value, unit, item, admin){
+    compare ( $base >= TABMAX ) goto_true Bad
+    compare ( $temp >= COLMAX ) goto_true Bad
+    $slot@G: $base
+    $slot *: 32
+    $slot +: $temp
+    $item@Used: ColUsed[$slot]
+    compare ( $item = 0 ) goto_true Bad
+    dbPri.cvG: $slot
+    $temp@Source: $work
+    $work@Offset: $slot
+    $work *: 25
+    $pBase@Dest: ColName
+    $base +: $work
+    prepare $base, $temp call CopyName(=)
+    $base@G: dbPri.cvG
+    prepare $base call LogCol(=)
+    goto_flag carry Done
+    call Reload(=)
+    unset_carry
+    return
+
+    ->Bad
+        dbPub64.Error: 3
+        unset_carry
+        return
+
+    ->Done
+        set_carry
+}
+
+// Removes the column $temp of the table $base and its data from every row.
+prepare $base@Table, $temp@Col
+public methode ColDrop(base, temp, work, index, counter, slot, value, unit, item, admin){
+    compare ( $base >= TABMAX ) goto_true Bad
+    compare ( $temp >= COLMAX ) goto_true Bad
+    $slot@G: $base
+    $slot *: 32
+    $slot +: $temp
+    $item@Used: ColUsed[$slot]
+    compare ( $item = 0 ) goto_true Bad
+    dbPri.cvTab: $base
+    dbPri.cvG: $slot
+    call PackFirst(=)
+    goto_flag not_carry Failed
+
+    $base@Table: dbPri.cvTab
+    prepare $base call SaveOld(=)
+    $slot@G: dbPri.cvG
+    $item@Zero: 0
+    ColUsed[$slot]: $item
+    dbPri.cvOp: 0
+    dbPri.dry: 0
+    call Rebuild(=)
+    goto_flag carry Done
+    call Reload(=)
+    unset_carry
+    return
+
+    ->Bad
+        dbPub64.Error: 3
+
+    ->Failed
+        unset_carry
+        return
+
+    ->Done
+        set_carry
+}
+
+// Changes the type of the column $temp of the table $base. $work = new type, $slot = size (text: longest text, int and float: decimals).
+// $value = 1: only try (nothing changes). Carry = 1: done, $counter = the number of cells that did not convert (they became 0 or empty).
+prepare $base@Table, $temp@Col, $work@Type, $slot@Size, $value@Try
+public methode ColChange(base, temp, work, index, counter, slot, value, unit, item, admin){
+    compare ( $base >= TABMAX ) goto_true Bad
+    compare ( $temp >= COLMAX ) goto_true Bad
+    compare ( $work < 1 ) goto_true Bad
+    compare ( $work > 5 ) goto_true Bad
+    $index@G: $base
+    $index *: 32
+    $index +: $temp
+    $item@Used: ColUsed[$index]
+    compare ( $item = 0 ) goto_true Bad
+
+    dbPri.cvTab: $base
+    dbPri.cvCol: $temp
+    dbPri.cvNew: $work
+    dbPri.dry: $value
+    dbPri.cvG: $index
+    $item@Old: ColType[$index]
+    dbPri.cvOld: $item
+    $item@OldDec: ColDec[$index]
+    dbPri.cvOldDec: $item
+
+    // new size
+    $unit@Dec: $slot
+    $item@Max: 0
+    compare ( $work != 5 ) goto_true Numeric
+    compare ( $slot > TEXTMAX ) goto_false MaxLow
+    $slot: TEXTMAX
+    ->MaxLow
+    compare ( $slot != 0 ) goto_true MaxSet
+    $slot: TEXTMAX
+    ->MaxSet
+    $item@Max: $slot
+    $unit@Dec: 0
+    goto Sizes
+
+    ->Numeric
+        compare ( $unit > 9 ) goto_false Sizes
+        $unit: 9
+
+    ->Sizes
+        dbPri.cvDec: $unit
+        dbPri.cvMax: $item
+        dbPri.cvOp: 1
+
+        compare ( $value != 0 ) goto_true Run
+
+        call PackFirst(=)
+        goto_flag not_carry Failed
+        $base@Table: dbPri.cvTab
+        prepare $base call SaveOld(=)
+        $index@G: dbPri.cvG
+        $work@Type: dbPri.cvNew
+        ColType[$index]: $work
+        $work@Dec: dbPri.cvDec
+        ColDec[$index]: $work
+        $work@Max: dbPri.cvMax
+        ColMax[$index]: $work
+
+    ->Run
+        call Rebuild(=)
+        goto_flag carry Done
+        $value@Try: dbPri.dry
+        compare ( $value != 0 ) goto_true Failed
+        call Reload(=)
+
+    ->Failed
+        unset_carry
+        return
+
+    ->Bad
+        dbPub64.Error: 3
+        unset_carry
+        return
+
+    ->Done
+        $counter: dbPub64.Bad
+        set_carry
+}
+
+// Removes the table $base with all its rows and columns.
+prepare $base@Table
+public methode TableDrop(base, temp, work, index, counter, slot, value, unit, item, admin){
+    compare ( $base >= TABMAX ) goto_true Bad
+    $item@Used: TabUsed[$base]
+    compare ( $item = 0 ) goto_true Bad
+    dbPri.cvTab: $base
+    call PackFirst(=)
+    goto_flag not_carry Failed
+
+    $slot@First: dbPri.cvTab
+    $item@Zero: 0
+    TabUsed[$slot]: $item
+    $slot *: 32
+    $index@Col: 0
+    loop ( $index < COLMAX ){
+        $temp@G: $slot + $index
+        ColUsed[$temp]: $item
+        $index +: 1
+    }
+    dbPri.cvOp: 2
+    dbPri.dry: 0
+    call Rebuild(=)
+    goto_flag carry Done
+    call Reload(=)
+    unset_carry
+    return
+
+    ->Bad
+        dbPub64.Error: 3
+
+    ->Failed
+        unset_carry
+        return
+
+    ->Done
+        set_carry
+}
+
+// ---- rows -----------------------------------------------------------------------------------------------------
+
+// Appends the cells as the newest version of the row dbPub64.Id: first to the file, then in memory. Carry = 0: no room or file error.
+private methode Place(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $work@Used: dbPub64.RowEnd
+    compare ( $work <= 15900000 ) goto_true Room
+    call Compact(=)
+    goto_flag not_carry Full
+    $work@Used: dbPub64.RowEnd
+    compare ( $work > 15900000 ) goto_true Full
+
+    ->Room
+        call PutRow(=)
+        dbPri.recLen: $counter
+
+        $pBase@Row: Rows
+        $work@Offset: dbPub64.RowEnd
+        $base +: $work
+        prepare $base call Log(=)
+        goto_flag not_carry Failed
+
+        $slot@Id: dbPub64.Id
+        $value@Old: IdMap[$slot]
+        $work@Place: dbPub64.RowEnd
+        $work +: 1
+        IdMap[$slot]: $work
+        $work -: 1
+        $unit@Len: dbPri.recLen
+        $work +: $unit
+        dbPub64.RowEnd: $work
+
+        compare ( $value = 0 ) goto_true Fresh
+        $value -: 1
+        $pBase@Row: Rows
+        $base +: $value
+        prepare $base call AddDead(=)
+        goto Done
+
+    ->Fresh
+        dbPub64.Live++
+
+    ->Done
+        set_carry
+        return
+
+    ->Failed
+        dbPub64.Error: 4
+        unset_carry
+        return
+
+    ->Full
+        dbPub64.Error: 1
+        unset_carry
+}
+
+// The cells become a new row of the table $base for the owner $temp. Carry = 1: $counter = the new id.
+prepare $base@Table, $temp@Owner
+public methode Save(base, temp, work, index, focus counter, slot, value, unit, item, admin){
+    $work@Id: dbPub64.Next
+    compare ( $work >= IDMAX ) goto_true Full
+    dbPub64.Tab: $base
+    dbPub64.Owner: $temp
+    dbPub64.Id: $work
+    $work +: 1
+    dbPub64.Next: $work
+
+    call Place(=)
+    goto_flag not_carry Failed
+    $counter: dbPub64.Id
+    set_carry
+    return
+
+    ->Full
+        dbPub64.Error: 1
+
+    ->Failed
+        unset_carry
+}
+
+// The cells replace the row $base (its table and owner are the ones in dbPub64, as after Load). Carry = 1: done.
+prepare $base@Id
+public methode Replace(base, temp, work, index, counter, slot, value, unit, item, admin){
+    compare ( $base >= IDMAX ) goto_true Missing
+    $value@Old: IdMap[$base]
+    compare ( $value = 0 ) goto_true Missing
+    dbPub64.Id: $base
+    call Place(=)
+    return
+
+    ->Missing
+        dbPub64.Error: 2
+        unset_carry
+}
+
+// Removes the row $base. Carry = 1: done.
+prepare $base@Id
+public methode Delete(base, temp, work, index, counter, slot, value, unit, item, admin){
+    compare ( $base >= IDMAX ) goto_true Missing
+    $value@Old: IdMap[$base]
+    compare ( $value = 0 ) goto_true Missing
+    dbPri.recId: $base
+
+    dbPri.hLen: 12
+    dbPri.hTab: 0
+    dbPri.hOp: 1
+    dbPri.hId: $base
+    dbPri.hOwn: 0
+    $pBase@Record: Tmp
+    prepare $base call PutHead(=)
+    $pBase@Record: Tmp
+    prepare $base call Log(=)
+    goto_flag not_carry Failed
+
+    $slot@Id: dbPri.recId
+    $value@Old: IdMap[$slot]
+    $value -: 1
+    $pBase@Row: Rows
+    $base +: $value
+    prepare $base call AddDead(=)
+    $slot@Id: dbPri.recId
+    $value@Zero: 0
+    IdMap[$slot]: $value
+    dbPub64.Live--
+    set_carry
+    return
+
+    ->Failed
+        dbPub64.Error: 4
+        unset_carry
+        return
+
+    ->Missing
+        dbPub64.Error: 2
+        unset_carry
+}
+
+// Loads the row $base into the cells. Carry = 1: found.
+prepare $base@Id
+public methode Load(base, temp, work, index, counter, slot, value, unit, item, admin){
+    compare ( $base >= IDMAX ) goto_true Missing
+    $value@Old: IdMap[$base]
+    compare ( $value = 0 ) goto_true Missing
+    $value -: 1
+    $pBase@Row: Rows
+    $base +: $value
+    dbPri.row: $base
+    call GetRow(=)
+    set_carry
+    return
+
+    ->Missing
+        dbPub64.Error: 2
+        unset_carry
+}
+
+// The next row of the table $base and the owner $temp (ANYOWNER: every owner), starting at the place $work (the first time 0).
+// Carry = 1: $counter = id, the row is in the cells, dbPub64.Cursor = the place to continue with.
+prepare $base@Table, $temp@Owner, $work@From
+public methode Next(base, temp, work, index, focus counter, slot, value, unit, item, admin){
+    dbPri.wantTab: $base
+    dbPri.wantOwner: $temp
+    $slot@Place: $work
+
+    ->Scan->
+        $value@End: dbPub64.RowEnd
+        compare ( $slot >= $value ) goto_true Done
+
+        $pBase@Row: Rows
+        $base +: $slot
+        dbPri.row: $base
+        $temp@Bit: 0
+        $work@Width: 16
+        prepare $base, $temp, $work call GetBits(=)
+        dbPri.recLen: $counter
+
+        $temp@Bit: 16
+        $work@Width: 8
+        prepare $base, $temp, $work call GetBits(=)
+        dbPri.recTab: $counter
+
+        $temp@Bit: 32
+        $work@Width: 32
+        prepare $base, $temp, $work call GetBits(=)
+        dbPri.recId: $counter
+
+        $temp@Bit: 64
+        prepare $base, $temp, $work call GetBits(=)
+        dbPri.recOwner: $counter
+
+        // is this record still the newest version of its row?
+        $value@Id: dbPri.recId
+        $index@Map: IdMap[$value]
+        $unit@Mine: $slot
+        $unit +: 1
+        compare ( $index != $unit ) goto_true Skip
+
+        $value@Tab: dbPri.recTab
+        $unit@Want: dbPri.wantTab
+        compare ( $value != $unit ) goto_true Skip
+
+        $value@Owner: dbPri.recOwner
+        $unit@Want: dbPri.wantOwner
+        compare ( $unit = ANYOWNER ) goto_true Found
+        compare ( $value != $unit ) goto_true Skip
+
+    ->Found
+        $unit@Len: dbPri.recLen
+        $unit +: $slot
+        dbPub64.Cursor: $unit
+        call GetRow(=)
+        $counter: dbPub64.Id
+        set_carry
+        return
+
+    ->Skip
+        $unit@Len: dbPri.recLen
+        $slot +: $unit
+        goto Scan↑
+
+    ->Done
+        unset_carry
+}
+
+// ---- CSV export and import ---------------------------------------------------------------------------------------
+// Format: UTF-8, fields separated by ; (as Excel in Germany reads it), a line ends with a line feed. The first line holds the column names.
+// Text is always in quotes, a quote inside is doubled. Numbers have the decimals of their column (4.80), a flag is 0 or 1.
+
+
+// Writes the buffer to the file.
+private methode CsvFlush(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $base@Fd: dbCsv.Fd
+    $pTemp@Buffer: CsvOut
+    $work@Length: dbCsv.Len
+    $value@Place: dbCsv.Pos
+    prepare $base, $temp, $work, $value call PWrite(=)
+    goto_flag not_carry Failed
+    $work@Length: dbCsv.Len
+    compare ( $counter != $work ) goto_true Failed
+    $value@Place: dbCsv.Pos
+    $value +: $work
+    dbCsv.Pos: $value
+    goto Clear
+
+    ->Failed
+        $value@One: 1
+        dbCsv.Bad: $value
+
+    ->Clear
+        $value@Zero: 0
+        dbCsv.Len: $value
+}
+
+// Appends the byte $base to the output.
+prepare $base@Char
+private methode CsvByte(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $index@Len: dbCsv.Len
+    $pTemp@Out: CsvOut
+    $pTemp[$index]: $base
+    $index +: 1
+    dbCsv.Len: $index
+    compare ( $index < 8000 ) goto_true Done
+    call CsvFlush(=)
+
+    ->Done
+}
+
+// Appends the 0-terminated text at dbCsv.Src. $base = 1: in quotes, a quote inside is doubled (text); 0: as it is (numbers).
+prepare $base@Quoted
+private methode CsvPut(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $slot@I: 0
+    dbCsv.I: $slot
+    dbCsv.Q: $base
+    compare ( $base = 0 ) goto_true Next
+    $base@Char: 34
+    prepare $base call CsvByte(=)
+
+    ->Next->
+        $index@I: dbCsv.I
+        $base@Src: dbCsv.Src
+        $work@Char: $pBase[$index]
+        compare ( $work = 0 ) goto_true End
+        $index +: 1
+        dbCsv.I: $index
+        $base@Char: $work
+        $slot@Q: dbCsv.Q
+        compare ( $slot = 0 ) goto_true Plain
+        compare ( $work != 34 ) goto_true Plain
+        prepare $base call CsvByte(=)
+        $base@Char: 34
+
+        ->Plain
+        prepare $base call CsvByte(=)
+        goto Next↑
+
+    ->End
+        $slot@Q: dbCsv.Q
+        compare ( $slot = 0 ) goto_true Done
+        $base@Char: 34
+        prepare $base call CsvByte(=)
+
+    ->Done
+}
+
+// Writes the cell of the column $base of the row in the cells.
+prepare $base@Col
+private methode CsvCell(base, temp, work, index, counter, slot, value, unit, item, admin){
+    dbCsv.Col: $base
+    prepare $base call ColKind(=)
+    $slot@Kind: $counter
+    $index@Col: dbCsv.Col
+    $work@G: dbCsv.Tab
+    $work *: 32
+    $work +: $index
+    $unit@Dec: ColDec[$work]
+    $pTemp@Dest: Conv
+    compare ( $slot = 5 ) goto_true IsText
+    compare ( $slot = 1 ) goto_true IsFlag
+    compare ( $slot = 4 ) goto_true IsFloat
+    compare ( $slot = 3 ) goto_true IsTime
+
+    $base@Number: CInt[$index]
+    $base <<: 32
+    signed $base >>: 32
+    $work: $unit
+    prepare $base, $temp, $work call FmtScaled(=)
+    goto Number
+
+    ->IsTime
+        $base@Number: CInt[$index]
+        $work@Dec: 0
+        prepare $base, $temp, $work call FmtScaled(=)
+        goto Number
+
+    ->IsFloat
+        $base@Bits: CInt[$index]
+        $work: $unit
+        prepare $base, $temp, $work call Float.ToText(=)
+        goto_flag carry Number
+        $pTemp@Dest: Conv
+        $work@Zero: 48
+        $pTemp[0]: $work
+        $work@End: 0
+        $pTemp[1]: $work
+
+    ->Number
+        $pBase@Src: Conv
+        dbCsv.Src: $base
+        $base@Quoted: 0
+        prepare $base call CsvPut(=)
+        return
+
+    ->IsFlag
+        $base@Char: CInt[$index]
+        $base &: 1
+        $base +: 48
+        prepare $base call CsvByte(=)
+        return
+
+    ->IsText
+        $work@Offset: $index
+        $work *: CELLSIZE
+        $pBase@Cells: CTxt
+        $base +: $work
+        dbCsv.Src: $base
+        $base@Quoted: 1
+        prepare $base call CsvPut(=)
+}
+
+// Writes the table $base as a CSV file with the name $temp (it is replaced). Carry = 1: done.
+prepare $base@Table, $pTemp@Path
+public methode CsvExport(base, temp, work, index, counter, slot, value, unit, item, admin){
+    compare ( $base >= TABMAX ) goto_true Bad
+    $item@Used: TabUsed[$base]
+    compare ( $item = 0 ) goto_true Bad
+    dbCsv.Tab: $base
+    $value@Zero: 0
+    dbCsv.Pos: $value
+    dbCsv.Len: $value
+    dbCsv.Bad: $value
+
+    $base: $temp
+    $temp@Flags: 0x242
+    prepare $base, $temp call OpenPath(=)
+    goto_flag not_carry FileError
+    dbCsv.Fd: $counter
+
+    // a byte order mark at the start (Excel then reads the umlauts right)
+    $value@Bom: dbPub64.Bom
+    compare ( $value = 0 ) goto_true NoBom
+    $base@Char: 0xEF
+    prepare $base call CsvByte(=)
+    $base@Char: 0xBB
+    prepare $base call CsvByte(=)
+    $base@Char: 0xBF
+    prepare $base call CsvByte(=)
+
+    ->NoBom
+    // the first line: the names of the columns
+    $value@Zero: 0
+    dbCsv.First: $value
+    dbCsv.Col: $value
+
+    ->Head->
+        $index@Col: dbCsv.Col
+        compare ( $index >= COLMAX ) goto_true HeadEnd
+        $work@G: dbCsv.Tab
+        $work *: 32
+        $work +: $index
+        $item@Used: ColUsed[$work]
+        compare ( $item = 0 ) goto_true HeadNext
+        $item@First: dbCsv.First
+        compare ( $item = 0 ) goto_true NoSep
+        $base@Char: 59
+        prepare $base call CsvByte(=)
+        $index@Col: dbCsv.Col
+        $work@G: dbCsv.Tab
+        $work *: 32
+        $work +: $index
+
+        ->NoSep
+        $work *: 25
+        $pBase@Names: ColName
+        $base +: $work
+        dbCsv.Src: $base
+        $value@One: 1
+        dbCsv.First: $value
+        $base@Quoted: 1
+        prepare $base call CsvPut(=)
+
+        ->HeadNext
+        $index@Col: dbCsv.Col
+        $index +: 1
+        dbCsv.Col: $index
+        goto Head↑
+
+    ->HeadEnd
+        $base@Char: 10
+        prepare $base call CsvByte(=)
+        $value@Zero: 0
+        dbCsv.Cur: $value
+
+    // one line for every row
+    ->Row->
+        $base@Table: dbCsv.Tab
+        $temp@Owner: ANYOWNER
+        $work@From: dbCsv.Cur
+        prepare $base, $temp, $work call Next(=)
+        goto_flag not_carry Finish
+        $value@Cur: dbPub64.Cursor
+        dbCsv.Cur: $value
+        $value@Zero: 0
+        dbCsv.First: $value
+        dbCsv.Col: $value
+
+        ->Cell->
+            $index@Col: dbCsv.Col
+            compare ( $index >= COLMAX ) goto_true RowEnd
+            $work@G: dbCsv.Tab
+            $work *: 32
+            $work +: $index
+            $item@Used: ColUsed[$work]
+            compare ( $item = 0 ) goto_true CellNext
+            $item@First: dbCsv.First
+            compare ( $item = 0 ) goto_true NoSep2
+            $base@Char: 59
+            prepare $base call CsvByte(=)
+
+            ->NoSep2
+            $value@One: 1
+            dbCsv.First: $value
+            $base@Col: dbCsv.Col
+            prepare $base call CsvCell(=)
+
+            ->CellNext
+            $index@Col: dbCsv.Col
+            $index +: 1
+            dbCsv.Col: $index
+            goto Cell↑
+
+        ->RowEnd
+            $base@Char: 10
+            prepare $base call CsvByte(=)
+            goto Row↑
+
+    ->Finish
+        call CsvFlush(=)
+        $base@Fd: dbCsv.Fd
+        prepare $base call SyncFd(=)
+        $base@Fd: dbCsv.Fd
+        prepare $base call ClosePath(=)
+        $value@Bad: dbCsv.Bad
+        compare ( $value != 0 ) goto_true FileError
+        set_carry
+        return
+
+    ->Bad
+        dbPub64.Error: 3
+        unset_carry
+        return
+
+    ->FileError
+        dbPub64.Error: 4
+        unset_carry
+}
+
+// Reads the next field of CsvIn (from dbCsv.P) as text into Conv. dbCsv.T = how it ended: 1 separator, 2 end of the line, 3 end of the file.
+private methode CsvField(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $slot@Zero: 0
+    dbCsv.N: $slot
+    dbCsv.Q: $slot
+
+    ->Char->
+        $index@P: dbCsv.P
+        $pBase@In: CsvIn
+        $work@C: $pBase[$index]
+        compare ( $work = 0 ) goto_true Eof
+        $index +: 1
+        dbCsv.P: $index
+        $slot@Q: dbCsv.Q
+        compare ( $slot != 0 ) goto_true Quoted
+        compare ( $work = 34 ) goto_true OpenQ
+        compare ( $work = 13 ) goto_true Char↑
+        compare ( $work = 10 ) goto_true Eol
+        $slot@Sep: dbCsv.Sep
+        compare ( $work = $slot ) goto_true Sep
+        goto Put
+
+    ->OpenQ
+        $slot@One: 1
+        dbCsv.Q: $slot
+        goto Char↑
+
+    ->Quoted
+        compare ( $work != 34 ) goto_true Put
+        $temp@Next: $pBase[$index]
+        compare ( $temp != 34 ) goto_true CloseQ
+        $index +: 1
+        dbCsv.P: $index
+        goto Put
+
+        ->CloseQ
+        $slot@Zero: 0
+        dbCsv.Q: $slot
+        goto Char↑
+
+    ->Put
+        $index@N: dbCsv.N
+        compare ( $index >= 600 ) goto_true Char↑
+        $pTemp@O: Conv
+        $pTemp[$index]: $work
+        $index +: 1
+        dbCsv.N: $index
+        goto Char↑
+
+    ->Sep
+        $slot@T: 1
+        goto Stop
+
+    ->Eol
+        $slot@T: 2
+        goto Stop
+
+    ->Eof
+        $slot@T: 3
+
+    ->Stop
+        dbCsv.T: $slot
+        $index@N: dbCsv.N
+        $pTemp@O: Conv
+        $work@Zero: 0
+        $pTemp[$index]: $work
+}
+
+// Which column of the table dbCsv.Tab has the name in Conv? $counter = the column, 255 = none.
+private methode CsvFind(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $index@Col: 0
+
+    ->Next->
+        $work@G: dbCsv.Tab
+        $work *: 32
+        $work +: $index
+        $item@Used: ColUsed[$work]
+        compare ( $item = 0 ) goto_true Skip
+        $work *: 25
+        $pBase@Names: ColName
+        $base +: $work
+        $pTemp@Want: Conv
+        dbCsv.I: $index
+        prepare $base, $temp call String.StrEqual(=)
+        $index@Col: dbCsv.I
+        goto_flag carry Found
+
+        ->Skip
+        $index +: 1
+        compare ( $index < COLMAX ) goto_true Next↑
+        $counter: 255
+        return
+
+    ->Found
+        $counter: $index
+}
+
+// Reads the CSV file $temp into the table $base for the owner $work. The first line holds the column names (a column that is not in the table is
+// skipped, a column that is not in the file stays empty); ; or , separates the fields. Cells that do not fit their column become 0 or empty and are
+// counted in dbPub64.Bad. Carry = 1: dbPub64.Imported = the number of rows added.
+prepare $base@Table, $pTemp@Path, $work@Owner
+public methode CsvImport(base, temp, work, index, counter, slot, value, unit, item, admin){
+    compare ( $base >= TABMAX ) goto_true Bad
+    $item@Used: TabUsed[$base]
+    compare ( $item = 0 ) goto_true Bad
+    dbCsv.Tab: $base
+    dbCsv.G: $work
+    $value@Zero: 0
+    dbCsv.Rows: $value
+    dbCsv.Bad: $value
+    dbPub64.Bad: $value
+
+    $base: $temp
+    $temp@Flags: 0
+    prepare $base, $temp call OpenPath(=)
+    goto_flag not_carry FileError
+    dbCsv.Fd: $counter
+
+    // the whole file (at most 4 MB) goes to CsvIn
+    $value@Zero: 0
+    dbCsv.Pos: $value
+    ->Read->
+        $base@Fd: dbCsv.Fd
+        $pTemp@Buffer: CsvIn
+        $work@Pos: dbCsv.Pos
+        $temp +: $work
+        $work@Length: 4194200
+        $work -: $work
+        $value@Room: dbCsv.Pos
+        $work@Length: 4194200
+        $work -: $value
+        $value@Place: dbCsv.Pos
+        prepare $base, $temp, $work, $value call PRead(=)
+        goto_flag not_carry ReadBad
+        compare ( $counter = 0 ) goto_true Read0
+        $value@Pos: dbCsv.Pos
+        $value +: $counter
+        dbCsv.Pos: $value
+        $work@Limit: 4194000
+        compare ( $value < $work ) goto_true Read↑
+
+    ->Read0
+        $base@Fd: dbCsv.Fd
+        prepare $base call ClosePath(=)
+        $index@End: dbCsv.Pos
+        $pBase@In: CsvIn
+        $work@Zero: 0
+        $pBase[$index]: $work
+
+        // a byte order mark at the start is skipped
+        $index@Zero: 0
+        $value@B0: $pBase[$index]
+        $work@Start: 0
+        compare ( $value != 0xEF ) goto_true NoMark
+        $work@Start: 3
+
+        ->NoMark
+        dbCsv.P: $work
+        dbCsv.Fields: $work
+
+        // the separator: the one that comes first in the first line
+        $slot@Sep: 59
+        ->Look->
+            $index@P: dbCsv.P
+            $pBase@In: CsvIn
+            $work@C: $pBase[$index]
+            compare ( $work = 0 ) goto_true Looked
+            compare ( $work = 10 ) goto_true Looked
+            $index +: 1
+            dbCsv.P: $index
+            compare ( $work != 44 ) goto_true Look↑
+            $slot@Sep: 44
+
+        ->Looked
+        dbCsv.Sep: $slot
+        $work@Start: dbCsv.Fields
+        dbCsv.P: $work
+
+        // the first line: which field goes to which column
+        $work@Zero: 0
+        dbCsv.Fields: $work
+        ->Head->
+            call CsvField(=)
+            call CsvFind(=)
+            $index@F: dbCsv.Fields
+            $pBase@Map: CsvMap
+            $pBase[$index]: $counter
+            $index +: 1
+            dbCsv.Fields: $index
+            $work@T: dbCsv.T
+            compare ( $work != 1 ) goto_true HeadEnd
+            compare ( $index < 64 ) goto_true Head↑
+
+        ->HeadEnd
+        $work@T: dbCsv.T
+        compare ( $work = 3 ) goto_true Finish
+        $value@Sync: dbPub64.Sync
+        dbPri.syncOld: $value
+        $value@Zero: 0
+        dbPub64.Sync: $value
+
+    // the rows
+    ->Row->
+        $base@Table: dbCsv.Tab
+        prepare $base call Clear(=)
+        $work@Zero: 0
+        dbCsv.I: $work
+        $value@Zero: 0
+        dbCsv.First: $value
+
+        ->Field->
+            call CsvField(=)
+            $index@F: dbCsv.I
+            compare ( $index >= 64 ) goto_true NextField
+            $pBase@Map: CsvMap
+            $slot@Col: $pBase[$index]
+            compare ( $slot = 255 ) goto_true NextField
+            $work@Len: dbCsv.N
+            compare ( $work = 0 ) goto_true NextField
+
+            // the text in Conv goes to the cell (type, decimals and size of the column)
+            $work@G: dbCsv.Tab
+            $work *: 32
+            $work +: $slot
+            dbPri.cvCol: $slot
+            $item@Type: ColType[$work]
+            dbPri.cvNew: $item
+            $item@Dec: ColDec[$work]
+            dbPri.cvDec: $item
+            $item@Max: ColMax[$work]
+            dbPri.cvMax: $item
+            $item@Zero: 0
+            dbPri.cvOld: $item
+            call ConvertCell(=)
+            $value@One: 1
+            dbCsv.First: $value
+
+            ->NextField
+            $work@T: dbCsv.T
+            compare ( $work != 1 ) goto_true FieldsEnd
+            $index@F: dbCsv.I
+            $index +: 1
+            dbCsv.I: $index
+            goto Field↑
+
+        ->FieldsEnd
+            // an empty line is no row
+            $work@Seen: dbCsv.First
+            compare ( $work = 0 ) goto_true NoRow
+            $base@Table: dbCsv.Tab
+            $temp@Owner: dbCsv.G
+            prepare $base, $temp call Save(=)
+            goto_flag not_carry SaveBad
+            $value@Rows: dbCsv.Rows
+            $value +: 1
+            dbCsv.Rows: $value
+
+            ->NoRow
+            $work@T: dbCsv.T
+            compare ( $work != 3 ) goto_true Row↑
+
+    ->Finish
+        $value@Sync: dbPri.syncOld
+        dbPub64.Sync: $value
+        $base@Fd: dbPub64.Fd
+        compare ( $base = 0 ) goto_true NoSync
+        prepare $base call SyncFd(=)
+
+        ->NoSync
+        $value@Rows: dbCsv.Rows
+        dbPub64.Imported: $value
+        set_carry
+        return
+
+    ->SaveBad
+        $value@Sync: dbPri.syncOld
+        dbPub64.Sync: $value
+        $base@Fd: dbPub64.Fd
+        prepare $base call SyncFd(=)
+        $value@Rows: dbCsv.Rows
+        dbPub64.Imported: $value
+        unset_carry
+        return
+
+    ->ReadBad
+        $base@Fd: dbCsv.Fd
+        prepare $base call ClosePath(=)
+
+    ->FileError
+        dbPub64.Error: 4
+        unset_carry
+        return
+
+    ->Bad
+        dbPub64.Error: 3
+        unset_carry
+}
+
+// ---- looking at the schema and the cells (for the pages of a program) ----------------------------------------------
+
+// Is the table $base in use? Carry = 1: $counter = the address of its name (0 terminated).
+prepare $base@Table
+public methode TableInfo(base, temp, work, index, focus counter, slot, value, unit, item, admin){
+    compare ( $base >= TABMAX ) goto_true No
+    $item@Used: TabUsed[$base]
+    compare ( $item = 0 ) goto_true No
+    $work@Offset: $base
+    $work *: 25
+    $pBase@Names: TabName
+    $base +: $work
+    $counter: $base
+    set_carry
+    return
+
+    ->No
+        unset_carry
+}
+
+// Is column $temp of the table $base in use? Carry = 1: $counter = its type, dbPub64.Dec = decimals, dbPub64.Max = longest text.
+prepare $base@Table, $temp@Col
+public methode ColInfo(base, temp, work, index, focus counter, slot, value, unit, item, admin){
+    compare ( $base >= TABMAX ) goto_true No
+    compare ( $temp >= COLMAX ) goto_true No
+    $index@G: $base
+    $index *: 32
+    $index +: $temp
+    $item@Used: ColUsed[$index]
+    compare ( $item = 0 ) goto_true No
+    $value@Dec: ColDec[$index]
+    dbPub64.Dec: $value
+    $value@Max: ColMax[$index]
+    dbPub64.Max: $value
+    $counter: ColType[$index]
+    set_carry
+    return
+
+    ->No
+        unset_carry
+}
+
+// The address of the name of column $temp of the table $base. $counter = the address (0 terminated).
+prepare $base@Table, $temp@Col
+public methode ColNamePtr(base, temp, work, index, focus counter, slot, value, unit, item, admin){
+    $work@G: $base
+    $work *: 32
+    $work +: $temp
+    $work *: 25
+    $pBase@Names: ColName
+    $base +: $work
+    $counter: $base
+}
+
+// The cell of column $base as text, copied to $temp (an int with its decimals, a flag 0 or 1, a float as text, a text as it is).
+prepare $base@Col, $temp@Dest
+public methode CellText(base, temp, work, index, counter, slot, value, unit, item, admin){
+    dbPri.src: $temp
+    dbPri.cvCol: $base
+    prepare $base call ColKind(=)
+    dbPri.cvOld: $counter
+    $index@Col: dbPri.cvCol
+    $work@G: dbPub64.Tab
+    $work *: 32
+    $work +: $index
+    $item@Dec: ColDec[$work]
+    dbPri.cvOldDec: $item
+    $item@Three: 3
+    dbPri.cvOp: $item
+    call ConvertCell(=)
+    $item@Zero: 0
+    dbPri.cvOp: $item
+    $base@Dest: dbPri.src
+    $pTemp@Text: Conv
+    prepare $base, $temp call String.StrCopy(=)
+}
+
+// Puts the text $temp into column $base of the cells (as an import does: an int with its decimals, a flag from 0/1/yes/no, a text cut to its size).
+// Carry = 1: it fitted. Carry = 0: the cell stays 0 or empty (counted in dbPub64.Bad).
+prepare $base@Col, $temp@Text
+public methode SetField(base, temp, work, index, counter, slot, value, unit, item, admin){
+    dbPri.cvCol: $base
+    $pBase@Dest: Conv
+    prepare $base, $temp call String.StrCopy(=)
+
+    $index@Col: dbPri.cvCol
+    $work@G: dbPub64.Tab
+    $work *: 32
+    $work +: $index
+    $item@Used: ColUsed[$work]
+    compare ( $item = 0 ) goto_true Missing
+    $item@Type: ColType[$work]
+    dbPri.cvNew: $item
+    $item@Dec: ColDec[$work]
+    dbPri.cvDec: $item
+    $item@Max: ColMax[$work]
+    dbPri.cvMax: $item
+    $item@Zero: 0
+    dbPri.cvOld: $item
+    dbPri.cvOp: $item
+    $slot@Before: dbPub64.Bad
+    dbPri.src: $slot
+    call ConvertCell(=)
+    $slot@Before: dbPri.src
+    $value@Now: dbPub64.Bad
+    compare ( $value != $slot ) goto_true Misfit
+    set_carry
+    return
+
+    ->Misfit
+    ->Missing
+        unset_carry
+}

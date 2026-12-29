@@ -1,0 +1,805 @@
+// Play — game management for BareMetal games: key steering, game tick, smooth movement, drawing a tile map (changes only).
+//
+// Purpose:    Takes everything off the game (Main.ibyt) that is the same in every tile game: a playing field made of tiles is redrawn
+//             only where something changes. Figures that move from field to field in one tick glide smoothly in the time between
+//             the ticks (intermediate positions with Lerp). Held keys start running only after a short delay, a tap
+//             moves exactly one field; stuck keys (lost release) lose their effect after a short time.
+// Usage:      import <Basic.ibyt> <Keyboard.ibyt> <Bios.ibyt> <Paging.ibyt> <Vbe.ibyt> <Gfx.ibyt> <Clock.ibyt> <Game.ibyt> <Play.ibyt>
+//             Once:       prepare $base: map, $work: columns, $temp: rows call Play.Setup(...)     map = bytes, one byte per field
+//                         prepare $base: x, $work: y, $temp: tile size call Play.Origin(...)     top left corner of the map
+//                         (tiles come from Game.Sheet; tile no. n-1 belongs to map value n, value 0 = empty)
+//             Per frame:  prepare $base: keys, $work: held call Play.Begin(...)                  (Game.Poll and Game.Held deliver both)
+//                         prepare $base: 130 call Play.TickDue(...)  → $counter = 1: a new game tick begins
+//                         One tick:   call Play.MoveEnd(...)          finish the movements of the last tick
+//                                     call Play.Dir(...)              → $base = chosen direction (GK_LEFT..GK_DOWN) + GK_FIRE
+//                                     ... game rules; report each movement with prepare $base: from, $work: to, $temp: tile call Play.MoveAdd(...)
+//                                     call Play.MoveMark(...)
+//                         call Play.Draw(...)                         draw changed fields (after the display, before Game.Frame)
+//                         call Play.MoveDraw(...)                     draw moving figures smoothly (every frame)
+// Sprites:    Draw tiles as text (pixel image in letters, scaled to the tile size):
+//                         prepare $pBase: sheet, $work: tile size, $temp: count call Play.SheetBegin(...)     clear the sheet (room: count * size * size pixels)
+//                         prepare $base: character, $work: 0xRRGGBB call Play.Pal(...)                          color of a letter ('.' = transparent)
+//                         call Play.SpriteBegin(...)
+//                         prepare $pTemp: "...." call Play.SpriteRow(...)      one image row (as many rows as columns, at most 32 x 32)
+//                         prepare $base: tile call Play.SpriteEnd(...)       image onto the tile
+//                         prepare $base: from, $work: to call Play.SpriteCopy(...) / Play.SpriteFlip(...)    copy / mirror a tile
+//             Then Game.Sheet with the sheet (width = count * size).
+// Panels:     prepare $base: y, $work: height call Play.Panel(...)                                             dark panel with frame, centered
+//             prepare $base: y, $work: size, $pTemp: "text", $value: 0xRRGGBB call Play.TextCenter(...)      text centered
+// Notes:      Fields are given with index = row * columns + column. At most 64 x 32 fields, 256 movements per tick.
+//             If the game changes a field outside of MoveAdd, it is noticed by the next Draw itself (comparison with what was drawn last).
+//             Play.Skin shows a map value as a different tile (figure blinks); Play.Dirty/DirtyAll force redrawing.
+
+needs ibyt_bare
+
+private int64 playPri64{ PMap: 0, Cols: 0, Rows: 0, TSz: 24, OrgX: 0, OrgY: 0, MvN: 0, NowMs: 0, NextTick: 0, TickStart: 0, TickLen: 130, AnimT: 0, FirstT: 0, FreshIn: 0, FreshOut: 0, LastDir: 0, StL: 0, StR: 0, StU: 0, StD: 0, HeldEff: 0, HeldCnt: 0, WantK: 0, MaskAll, PressK: 0, HeldK: 0, MaskOut: 0, WDir: 0, TX: 0, TY: 0, TIdx: 0, FX: 0, FY: 0, SlotK: 0, TileJ: 0, SheetPtr: 0, SheetTS: 24, SheetN: 1, PatN: 0, PatRows: 0, PatTile: 0, PX: 0, PY: 0, SX: 0, SY: 0, TxtPtr: 0, TxtLen: 0, TxtX: 0, PanY: 0, PanH: 0, FlipF: 0 }
+private byte Prev[2048]
+private byte Anim[2048]
+private byte Skins[256]
+private int32 MvFrom[256]
+private int32 MvTo[256]
+private int32 MvTile[256]
+private byte Pat[1024]
+private int32 PalTab[256]
+
+// ───────────── Map ─────────────
+
+// Setup: $base = map, $work = columns, $temp = rows. Everything counts as not drawn yet.
+prepare $base@Map, $work@Cols, $temp@Rows
+public asm methode Setup(_, base, temp, work, index, counter, slot, value, unit, admin){
+    mov  [Play_playPri64+0], r14
+    mov  [Play_playPri64+8], rbx
+    mov  [Play_playPri64+16], r15
+    cld
+    lea  rdi, [Play_Anim]
+    xor  eax, eax
+    mov  ecx, 2048
+    rep  stosb
+    lea  rdi, [Play_Skins]
+    mov  ecx, 256
+    rep  stosb
+    lea  rdi, [Play_Prev]
+    mov  eax, 255
+    mov  ecx, 2048
+    rep  stosb
+    mov  qword [Play_playPri64+48], 0
+    mov  qword [Play_playPri64+64], 0
+    ret
+}
+
+// MapGet: $base = field index → $counter = map value
+private asm methode MapGet(_, base, temp, work, index, counter, slot, value, unit){
+    mov  rax, [Play_playPri64+0]
+    movzx r12d, byte [rax + r14]
+    ret
+}
+
+// Origin: $base = x, $work = y (top left corner of the map on the screen), $temp = tile size in pixels.
+prepare $base@X, $work@Y, $temp@TileSize
+public methode Origin(_, base, temp, work, index, counter, slot, value, unit){
+    playPri64.OrgX: $base
+    playPri64.OrgY: $work
+    playPri64.TSz: $temp
+}
+
+// Skin: $base = map value, $work = tile number that is drawn instead (default is value - 1). Have the affected fields redrawn afterwards with Dirty.
+prepare $base@Value, $work@Tile
+public methode Skin(_, base, temp, work, index, counter, slot, value, unit){
+    $index: $base
+    $work +: 1
+    Skins[$index]: $work
+}
+
+// Dirty: $base = field index: is redrawn at the next Draw.
+prepare $base@Cell
+public methode Dirty(_, base, temp, work, index, counter, slot, value, unit){
+    $index: $base
+    $value: 255
+    Prev[$index]: $value
+}
+
+// DirtyAll: the whole map is redrawn at the next Draw (after panels, level change).
+public methode DirtyAll(_, base, temp, work, index, counter, slot, value, unit){
+    $index: 0
+    $value: 255
+    ->Each->
+        Prev[$index]: $value
+        $index +: 1
+        compare($index < 2048) goto_true Each↑
+}
+
+// ───────────── Drawing ─────────────
+
+// CellXY: TIdx = field index → TX, TY = screen position
+private methode CellXY(_, base, temp, work, index, counter, slot, value, unit){
+    $base: playPri64.TIdx
+    $work: $base
+    $temp: playPri64.Cols
+    $work /: $temp
+    $temp: $work
+    $temp *: playPri64.Cols
+    $base -: $temp
+    $base *: playPri64.TSz
+    $base +: playPri64.OrgX
+    playPri64.TX: $base
+    $work *: playPri64.TSz
+    $work +: playPri64.OrgY
+    playPri64.TY: $work
+}
+
+// Draw: redraws every field that has changed since the last time (it skips moving fields).
+public methode Draw(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $index: 0
+    ->Each->
+        playPri64.TIdx: $index
+        $base: playPri64.Cols
+        $work: playPri64.Rows
+        $base *: $work
+        compare($index >= $base) goto_true Done
+        $value: Anim[$index]
+        compare($value != 0) goto_true Next
+        $base: $index
+        call MapGet(_, base, temp, work, index, counter, slot, value, unit)
+        $value: $counter
+        $index: playPri64.TIdx
+        $work: Prev[$index]
+        compare($value = $work) goto_true Next
+        Prev[$index]: $value
+        playPri64.TileJ: $value
+        call CellXY(_, base, temp, work, index, counter, slot, value, unit)
+        prepare $base: 0 call Gfx.Color(keep counter)
+        prepare $base: playPri64.TX, $work: playPri64.TY, $temp: playPri64.TSz, $value: playPri64.TSz call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
+        $value: playPri64.TileJ
+        compare($value = 0) goto_true Next
+        $index: $value
+        $value: Skins[$index]
+        compare($value != 0) goto_true Skinned
+        $value: playPri64.TileJ
+        ->Skinned
+        $value -: 1
+        playPri64.TileJ: $value
+        prepare $base: playPri64.TX, $work: playPri64.TY, $temp: playPri64.TileJ call Game.Tile(keep base, keep work, keep temp)
+        ->Next
+        $index: playPri64.TIdx
+        $index +: 1
+        goto Each↑
+    ->Done
+}
+
+// ───────────── Movements ─────────────
+
+// MoveAdd: $base = from field, $work = to field, $temp = tile that is drawn on the way. The game has already changed the map.
+prepare $base@From, $work@To, $temp@Tile
+public methode MoveAdd(_, base, temp, work, index, counter, slot, value, unit){
+    $index: playPri64.MvN
+    compare($index >= 256) goto_true Done
+    MvFrom[$index]: $base
+    MvTo[$index]: $work
+    MvTile[$index]: $temp
+    $index +: 1
+    playPri64.MvN: $index
+    ->Done
+}
+
+// MoveEnd: at the start of a tick: the fields of the movements of the last tick are drawn as fixed again.
+public methode MoveEnd(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: 0
+    ->Each->
+        $base: playPri64.MvN
+        compare($slot >= $base) goto_true Done
+        $index: $slot
+        $value: MvFrom[$index]
+        $index: $value
+        $value: 0
+        Anim[$index]: $value
+        $value: 255
+        Prev[$index]: $value
+        $index: $slot
+        $value: MvTo[$index]
+        $index: $value
+        $value: 0
+        Anim[$index]: $value
+        $value: 255
+        Prev[$index]: $value
+        $slot +: 1
+        goto Each↑
+    ->Done
+    playPri64.MvN: 0
+}
+
+// MoveClear: discard all reported movements (level change).
+public methode MoveClear(_, base, temp, work, index, counter, slot, value, unit){
+    playPri64.MvN: 0
+    $index: 0
+    $value: 0
+    ->Each->
+        Anim[$index]: $value
+        $index +: 1
+        compare($index < 2048) goto_true Each↑
+}
+
+// MoveMark: at the end of a tick: the reported fields are no longer drawn as fixed, MoveDraw takes over.
+public methode MoveMark(_, base, temp, work, index, counter, slot, value, unit){
+    $slot: 0
+    ->Each->
+        $base: playPri64.MvN
+        compare($slot >= $base) goto_true Done
+        $index: $slot
+        $value: MvFrom[$index]
+        $index: $value
+        $value: 1
+        Anim[$index]: $value
+        $index: $slot
+        $value: MvTo[$index]
+        $index: $value
+        $value: 1
+        Anim[$index]: $value
+        $slot +: 1
+        goto Each↑
+    ->Done
+}
+
+// Lerp: $base = a, $work = b, $temp = t (0..256) → $counter = a + (b - a) * t / 256
+prepare $base@A, $work@B, $temp@T
+private asm methode Lerp(keep base, keep work, keep temp, focus counter){
+    mov  rax, rbx
+    sub  rax, r14
+    imul rax, r15
+    sar  rax, 8                         ; signed: also to the left/up
+    add  rax, r14
+    mov  r12, rax
+    ret
+}
+
+// MoveDraw: every frame: draw the moving figures between the from and to field (depending on the time since the start of the tick).
+public methode MoveDraw(base, temp, work, index, counter, slot, value, unit, item, admin){
+    $base: playPri64.MvN
+    compare($base = 0) goto_true Done
+    $base: playPri64.NowMs
+    $base -: playPri64.TickStart
+    $work: playPri64.TickLen
+    compare($base < $work) goto_true TOk
+    $base: $work
+    ->TOk
+    $base *: 256
+    $base /: $work
+    playPri64.AnimT: $base
+    prepare $base: 0 call Gfx.Color(keep counter)
+    playPri64.SlotK: 0
+    ->Erase->
+        $base: playPri64.MvN
+        $work: playPri64.SlotK
+        compare($work >= $base) goto_true Draw
+        $index: $work
+        $value: MvFrom[$index]
+        playPri64.TIdx: $value
+        call CellXY(_, base, temp, work, index, counter, slot, value, unit)
+        prepare $base: playPri64.TX, $work: playPri64.TY, $temp: playPri64.TSz, $value: playPri64.TSz call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
+        $index: playPri64.SlotK
+        $value: MvTo[$index]
+        playPri64.TIdx: $value
+        call CellXY(_, base, temp, work, index, counter, slot, value, unit)
+        prepare $base: playPri64.TX, $work: playPri64.TY, $temp: playPri64.TSz, $value: playPri64.TSz call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
+        $base: playPri64.SlotK
+        $base +: 1
+        playPri64.SlotK: $base
+        goto Erase↑
+    ->Draw
+    playPri64.SlotK: 0
+    ->Each->
+        $base: playPri64.MvN
+        $work: playPri64.SlotK
+        compare($work >= $base) goto_true Done
+        $index: $work
+        $value: MvFrom[$index]
+        playPri64.TIdx: $value
+        call CellXY(_, base, temp, work, index, counter, slot, value, unit)
+        $base: playPri64.TX
+        playPri64.FX: $base
+        $base: playPri64.TY
+        playPri64.FY: $base
+        $index: playPri64.SlotK
+        $value: MvTo[$index]
+        playPri64.TIdx: $value
+        call CellXY(_, base, temp, work, index, counter, slot, value, unit)
+        prepare $base: playPri64.FX, $work: playPri64.TX, $temp: playPri64.AnimT call Lerp(keep base, keep work, keep temp, focus counter)
+        playPri64.FX: $counter
+        prepare $base: playPri64.FY, $work: playPri64.TY, $temp: playPri64.AnimT call Lerp(keep base, keep work, keep temp, focus counter)
+        playPri64.FY: $counter
+        $index: playPri64.SlotK
+        $value: MvTile[$index]
+        playPri64.TileJ: $value
+        prepare $base: playPri64.FX, $work: playPri64.FY, $temp: playPri64.TileJ call Game.Tile(keep base, keep work, keep temp)
+        $base: playPri64.SlotK
+        $base +: 1
+        playPri64.SlotK: $base
+        goto Each↑
+    ->Done
+}
+
+// ───────────── Keys and tick ─────────────
+
+// Begin: first in every frame. $base = keys since the last frame (Game.Poll), $work = keys held right now (Game.Held).
+prepare $base@Pressed, $work@Held
+public methode Begin(_, base, temp, work, index, counter, slot, value, unit){
+    playPri64.PressK: $base
+    playPri64.HeldK: $work
+    $base: playPri64.WantK
+    $base |: playPri64.PressK
+    playPri64.WantK: $base
+    call Clock.Ms(_)
+    playPri64.NowMs: _
+    $base: playPri64.PressK
+    $work: $base
+    $work &: 1
+    compare($work = 0) goto_true NoL
+    $temp: playPri64.NowMs
+    $temp -: playPri64.StL
+    compare($temp < 200) goto_true KL
+    $temp: playPri64.NowMs
+    playPri64.FirstT: $temp
+    ->KL
+    $temp: playPri64.NowMs
+    playPri64.StL: $temp
+    playPri64.LastDir: 1
+    ->NoL
+    $work: $base
+    $work &: 2
+    compare($work = 0) goto_true NoR
+    $temp: playPri64.NowMs
+    $temp -: playPri64.StR
+    compare($temp < 200) goto_true KR
+    $temp: playPri64.NowMs
+    playPri64.FirstT: $temp
+    ->KR
+    $temp: playPri64.NowMs
+    playPri64.StR: $temp
+    playPri64.LastDir: 2
+    ->NoR
+    $work: $base
+    $work &: 4
+    compare($work = 0) goto_true NoU
+    $temp: playPri64.NowMs
+    $temp -: playPri64.StU
+    compare($temp < 200) goto_true KU
+    $temp: playPri64.NowMs
+    playPri64.FirstT: $temp
+    ->KU
+    $temp: playPri64.NowMs
+    playPri64.StU: $temp
+    playPri64.LastDir: 4
+    ->NoU
+    $work: $base
+    $work &: 8
+    compare($work = 0) goto_true NoD
+    $temp: playPri64.NowMs
+    $temp -: playPri64.StD
+    compare($temp < 200) goto_true KD
+    $temp: playPri64.NowMs
+    playPri64.FirstT: $temp
+    ->KD
+    $temp: playPri64.NowMs
+    playPri64.StD: $temp
+    playPri64.LastDir: 8
+    ->NoD
+}
+
+// Fresh: FreshIn = time of the last key signal → FreshOut = 1 if the key still counts as held.
+// Shortly after the first press (waiting time of the keyboard before repeating) 600 ms tolerance, afterwards only 160 ms.
+private methode Fresh(_, base, temp, work, index, counter, slot, value, unit){
+    $base: playPri64.NowMs
+    $base -: playPri64.FreshIn
+    $work: playPri64.FreshIn
+    $work -: playPri64.FirstT
+    playPri64.FreshOut: 0
+    $temp: 160
+    compare($work >= 50) goto_true Lim
+    $temp: 600
+    ->Lim
+    compare($base >= $temp) goto_true Done
+    playPri64.FreshOut: 1
+    ->Done
+}
+
+// Steer: chooses the direction for this tick (the one pressed last wins) → MaskOut.
+private methode Steer(_, base, temp, work, index, counter, slot, value, unit){
+    playPri64.HeldEff: 0
+    $work: playPri64.HeldK
+    $work &: 1
+    compare($work = 0) goto_true FL
+    $work: playPri64.StL
+    playPri64.FreshIn: $work
+    call Fresh(_, base, temp, work, index, counter, slot, value, unit)
+    $work: playPri64.FreshOut
+    compare($work = 0) goto_true FL
+    $base: playPri64.HeldEff
+    $base |: 1
+    playPri64.HeldEff: $base
+    ->FL
+    $work: playPri64.HeldK
+    $work &: 2
+    compare($work = 0) goto_true FR
+    $work: playPri64.StR
+    playPri64.FreshIn: $work
+    call Fresh(_, base, temp, work, index, counter, slot, value, unit)
+    $work: playPri64.FreshOut
+    compare($work = 0) goto_true FR
+    $base: playPri64.HeldEff
+    $base |: 2
+    playPri64.HeldEff: $base
+    ->FR
+    $work: playPri64.HeldK
+    $work &: 4
+    compare($work = 0) goto_true FU
+    $work: playPri64.StU
+    playPri64.FreshIn: $work
+    call Fresh(_, base, temp, work, index, counter, slot, value, unit)
+    $work: playPri64.FreshOut
+    compare($work = 0) goto_true FU
+    $base: playPri64.HeldEff
+    $base |: 4
+    playPri64.HeldEff: $base
+    ->FU
+    $work: playPri64.HeldK
+    $work &: 8
+    compare($work = 0) goto_true FD
+    $work: playPri64.StD
+    playPri64.FreshIn: $work
+    call Fresh(_, base, temp, work, index, counter, slot, value, unit)
+    $work: playPri64.FreshOut
+    compare($work = 0) goto_true FD
+    $base: playPri64.HeldEff
+    $base |: 8
+    playPri64.HeldEff: $base
+    ->FD
+    $base: playPri64.HeldEff
+    compare($base != 0) goto_true Holding
+    playPri64.HeldCnt: 0
+    goto Mixed
+    ->Holding
+    $work: playPri64.HeldCnt
+    $work +: 1
+    playPri64.HeldCnt: $work
+    ->Mixed
+    $base: playPri64.WantK
+    $base &: 15
+    $work: playPri64.HeldCnt
+    compare($work < 3) goto_true NoHold
+    $work: playPri64.HeldEff
+    $base |: $work
+    ->NoHold
+    playPri64.MaskAll: $base
+    playPri64.WDir: 0
+    compare($base = 0) goto_true Fire
+    $temp: playPri64.LastDir
+    $temp &: $base
+    compare($temp = 0) goto_true First
+    playPri64.WDir: $temp
+    goto Fire
+    ->First
+    $temp: $base
+    $temp &: 1
+    compare($temp = 0) goto_true F2
+    playPri64.WDir: 1
+    goto Fire
+    ->F2
+    $temp: $base
+    $temp &: 2
+    compare($temp = 0) goto_true F3
+    playPri64.WDir: 2
+    goto Fire
+    ->F3
+    $temp: $base
+    $temp &: 4
+    compare($temp = 0) goto_true F4
+    playPri64.WDir: 4
+    goto Fire
+    ->F4
+    playPri64.WDir: 8
+    ->Fire
+    $base: playPri64.HeldK
+    $work: playPri64.WantK
+    $base |: $work
+    $base &: 16
+    $work: playPri64.WDir
+    $base |: $work
+    playPri64.MaskOut: $base
+    playPri64.WantK: 0
+}
+
+// TickDue: $base = duration of a tick in ms → $counter = 1 if a new tick begins now (direction is chosen, Play.Dir asks for it).
+prepare $base@Ms
+public methode TickDue(_, base, temp, work, index, focus counter, slot, value, unit){
+    playPri64.TickLen: $base
+    $counter: 0
+    $work: playPri64.NextTick
+    $base: playPri64.NowMs
+    compare($base < $work) goto_true Done
+    playPri64.TickStart: $base
+    $base +: playPri64.TickLen
+    playPri64.NextTick: $base
+    call Steer(_, base, temp, work, index, counter, slot, value, unit)
+    $counter: 1
+    ->Done
+}
+
+// Dir: → $base = direction of this tick (GK_LEFT 1, GK_RIGHT 2, GK_UP 4, GK_DOWN 8, only one) plus GK_FIRE 16 if the fire key was held or tapped.
+public methode Dir(_, focus base, temp, work, index, counter, slot, value, unit){
+    $base: playPri64.MaskOut
+}
+
+// Keys: → $base = all directions that apply in this tick (several at once, diagonals), with protection against stuck keys.
+public methode Keys(_, focus base, temp, work, index, counter, slot, value, unit){
+    $base: playPri64.MaskAll
+}
+
+// Now: → $base = milliseconds since program start (as read at Play.Begin).
+public methode Now(_, base, temp, work, index, counter, slot, value, unit){
+    $base: playPri64.NowMs
+}
+
+// ───────────── Sprites from text ─────────────
+
+// SheetBegin: $base = sheet (int32 per pixel, tiles side by side), $work = tile size, $temp = number of tiles. Clears the sheet and the color table.
+prepare $base@Sheet, $work@TileSize, $temp@Tiles
+public asm methode SheetBegin(_, base, temp, work, index, counter, slot, value, unit, admin){
+    mov  [Play_playPri64+280], r14
+    mov  [Play_playPri64+288], rbx
+    mov  [Play_playPri64+296], r15
+    mov  rax, rbx
+    imul rax, rbx
+    imul rax, r15                       ; Pixel
+    mov  rdi, r14
+    mov  rcx, rax
+    xor  eax, eax
+    cld
+    rep  stosd
+    lea  rdi, [Play_PalTab]
+    mov  ecx, 256
+    rep  stosd
+    ret
+}
+
+// Pal: $base = letter (ASCII), $work = color 0xRRGGBB. A letter without a color is transparent.
+prepare $base@Char, $work@Rgb
+public methode Pal(_, base, temp, work, index, counter, slot, value, unit){
+    $index: $base
+    PalTab[$index]: $work
+}
+
+// SpriteBegin: begins a new pixel image.
+public methode SpriteBegin(_, base, temp, work, index, counter, slot, value, unit){
+    playPri64.PatRows: 0
+    playPri64.PatN: 0
+}
+
+// SpriteRow: $temp = text (row of the pixel image, at most 32 characters). The length of the first row applies to all.
+prepare $temp@Row
+public asm methode SpriteRow(_, base, temp, work, index, counter, slot, value, unit, admin){
+    mov  rax, [Play_playPri64+312]
+    cmp  rax, 32
+    jae  .Play_SpriteRow_end
+    shl  rax, 5
+    lea  rdi, [Play_Pat]
+    add  rdi, rax
+    xor  ecx, ecx
+.Play_SpriteRow_c:
+    cmp  ecx, 32
+    jae  .Play_SpriteRow_done
+    movzx eax, byte [r15 + rcx]
+    test eax, eax
+    jz   .Play_SpriteRow_done
+    mov  [rdi + rcx], al
+    inc  ecx
+    jmp  .Play_SpriteRow_c
+.Play_SpriteRow_done:
+    cmp  qword [Play_playPri64+312], 0
+    jne  .Play_SpriteRow_n
+    mov  [Play_playPri64+304], rcx
+.Play_SpriteRow_n:
+    inc  qword [Play_playPri64+312]
+.Play_SpriteRow_end:
+    ret
+}
+
+// PutPx: $base = pixel number in the sheet, $work = color
+private asm methode PutPx(_, base, temp, work, index, counter, slot, value, unit){
+    mov  rax, [Play_playPri64+280]
+    mov  [rax + r14*4], ebx
+    ret
+}
+
+// GetPx: $base = pixel number in the sheet → $counter = color
+private asm methode GetPx(_, base, temp, work, index, counter, slot, value, unit){
+    mov  rax, [Play_playPri64+280]
+    mov  r12d, [rax + r14*4]
+    ret
+}
+
+// SpriteEnd: $base = tile number. The pixel image is brought to the tile size (pixels repeated) and written into the sheet.
+prepare $base@Tile
+public methode SpriteEnd(_, base, temp, work, index, counter, slot, value, unit){
+    playPri64.PatTile: $base
+    playPri64.PY: 0
+    ->RowLoop->
+        $base: playPri64.PY
+        $work: playPri64.SheetTS
+        compare($base >= $work) goto_true Done
+        $base: playPri64.PY
+        $base *: playPri64.PatRows
+        $base /: $work
+        playPri64.SY: $base
+        playPri64.PX: 0
+        ->ColLoop->
+            $base: playPri64.PX
+            $work: playPri64.SheetTS
+            compare($base >= $work) goto_true NextRow
+            $base *: playPri64.PatN
+            $base /: $work
+            $work: playPri64.SY
+            $work *: 32
+            $work +: $base
+            $index: $work
+            $value: Pat[$index]
+            $index: $value
+            $work: PalTab[$index]
+            $base: playPri64.PY
+            $unit: playPri64.SheetN
+            $unit *: playPri64.SheetTS
+            $base *: $unit
+            $unit: playPri64.PatTile
+            $unit *: playPri64.SheetTS
+            $base +: $unit
+            $unit: playPri64.PX
+            $base +: $unit
+            call PutPx(_, base, temp, work, index, counter, slot, value, unit)
+            $base: playPri64.PX
+            $base +: 1
+            playPri64.PX: $base
+            goto ColLoop↑
+        ->NextRow
+        $base: playPri64.PY
+        $base +: 1
+        playPri64.PY: $base
+        goto RowLoop↑
+    ->Done
+}
+
+// CopyTile: SX = from tile, SY = to tile, FlipF = 1: mirrored.
+private methode CopyTile(_, base, temp, work, index, counter, slot, value, unit){
+    playPri64.PY: 0
+    ->RowLoop->
+        $base: playPri64.PY
+        $work: playPri64.SheetTS
+        compare($base >= $work) goto_true Done
+        playPri64.PX: 0
+        ->ColLoop->
+            $base: playPri64.PX
+            $work: playPri64.SheetTS
+            compare($base >= $work) goto_true NextRow
+            $index: playPri64.FlipF
+            compare($index = 0) goto_true NoF
+            $base: playPri64.SheetTS
+            $base -: 1
+            $unit: playPri64.PX
+            $base -: $unit
+            ->NoF
+            $unit: playPri64.SX
+            $unit *: playPri64.SheetTS
+            $base +: $unit
+            $unit: playPri64.PY
+            $work: playPri64.SheetN
+            $work *: playPri64.SheetTS
+            $unit *: $work
+            $base +: $unit
+            call GetPx(_, base, temp, work, index, counter, slot, value, unit)
+            playPri64.TxtLen: $counter
+            $base: playPri64.PY
+            $work: playPri64.SheetN
+            $work *: playPri64.SheetTS
+            $base *: $work
+            $unit: playPri64.SY
+            $unit *: playPri64.SheetTS
+            $base +: $unit
+            $unit: playPri64.PX
+            $base +: $unit
+            $work: playPri64.TxtLen
+            call PutPx(_, base, temp, work, index, counter, slot, value, unit)
+            $base: playPri64.PX
+            $base +: 1
+            playPri64.PX: $base
+            goto ColLoop↑
+        ->NextRow
+        $base: playPri64.PY
+        $base +: 1
+        playPri64.PY: $base
+        goto RowLoop↑
+    ->Done
+}
+
+// SpriteCopy: $base = from tile, $work = to tile.
+prepare $base@From, $work@To
+public methode SpriteCopy(_, base, temp, work, index, counter, slot, value, unit){
+    playPri64.SX: $base
+    playPri64.SY: $work
+    playPri64.FlipF: 0
+    call CopyTile(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// SpriteFlip: $base = from tile, $work = to tile, left and right swapped.
+prepare $base@From, $work@To
+public methode SpriteFlip(_, base, temp, work, index, counter, slot, value, unit){
+    playPri64.SX: $base
+    playPri64.SY: $work
+    playPri64.FlipF: 1
+    call CopyTile(_, base, temp, work, index, counter, slot, value, unit)
+}
+
+// ───────────── Panels and text ─────────────
+
+// ScreenW: → $counter = width of the screen
+private asm methode ScreenW(_, base, temp, work, index, counter, slot, value, unit){
+    mov  r12, [Gfx_gfxPri64+16]
+    ret
+}
+
+// StrLen: $temp = text → $counter = length
+private asm methode StrLen(_, base, temp, work, index, counter, slot, value, unit){
+    xor  r12d, r12d
+.Play_StrLen_c:
+    cmp  byte [r15 + r12], 0
+    je   .Play_StrLen_e
+    inc  r12
+    jmp  .Play_StrLen_c
+.Play_StrLen_e:
+    ret
+}
+
+// Panel: $base = y, $work = height. Dark panel with a light frame, centered (600 pixels wide, narrower on small screens).
+prepare $base@Y, $work@Height
+public methode Panel(keep base, temp, work, index, counter, slot, value, unit, item, admin){
+    playPri64.PanY: $base
+    playPri64.PanH: $work
+    call ScreenW(_, base, temp, work, index, counter, slot, value, unit)
+    $base: $counter
+    $base -: 16
+    $work: 600
+    compare($base >= $work) goto_true WOk
+    $work: $base
+    ->WOk
+    playPri64.TxtLen: $work
+    $base: $counter
+    $base -: $work
+    $base /: 2
+    playPri64.TxtX: $base
+    prepare $base: 0 call Gfx.Color(keep counter)
+    prepare $base: playPri64.TxtX, $work: playPri64.PanY, $temp: playPri64.TxtLen, $value: playPri64.PanH call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
+    prepare $base: 0x8090C0 call Gfx.Color(keep counter)
+    prepare $base: playPri64.TxtX, $work: playPri64.PanY, $temp: playPri64.TxtLen, $value: playPri64.PanH call Gfx.Rect(keep base, keep work, keep temp, keep value, keep unit, keep counter)
+}
+
+// TextCenter: $base = y, $work = magnification (1..16), $temp = text, $value = color 0xRRGGBB. Draws the text centered.
+prepare $base@Y, $work@Scale, $temp@Text, $value@Rgb
+public methode TextCenter(_, base, temp, work, index, counter, slot, value, unit){
+    playPri64.PanY: $base
+    playPri64.SX: $work
+    playPri64.TxtPtr: $temp
+    playPri64.SY: $value
+    call StrLen(_, base, temp, work, index, counter, slot, value, unit)
+    $base: $counter
+    $base *: playPri64.SX
+    $base *: 8
+    playPri64.TxtLen: $base
+    call ScreenW(_, base, temp, work, index, counter, slot, value, unit)
+    $base: $counter
+    $base -: playPri64.TxtLen
+    compare(signed $base >= 0) goto_true XOk
+    $base: 0
+    ->XOk
+    $base /: 2
+    playPri64.TxtX: $base
+    prepare $base: playPri64.SX call Gfx.TextScale(keep base)
+    prepare $base: playPri64.SY call Gfx.Color(keep counter)
+    $temp: playPri64.TxtPtr
+    prepare $base: playPri64.TxtX, $work: playPri64.PanY, $temp call Gfx.Text(keep base, keep work, keep temp, keep value, keep unit)
+}

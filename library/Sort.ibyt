@@ -1,14 +1,14 @@
-// Sort — Sortieren und Suchen (Heapsort: immer O(n log n), braucht keinen Zusatzspeicher).
+// Sort — sorting and searching (heapsort: always O(n log n), needs no extra memory).
 //
-// Zahlen:   int64-Felder, vorzeichenbehaftet, aufsteigend.      $base = Feld, $work = Anzahl
-// Texte:    Felder fester Satzlänge, jeder Satz ein 0-terminierter String (zum Beispiel 32 Byte pro Name).
-//           $base = Feld, $work = Anzahl, $value = Satzlänge in Byte. Sortiert nach Bytewerten (wie String.StrCompare).
-// Suchen:   nur in schon sortierten Feldern (binäre Suche). carry = 1: gefunden, $counter = Index.
-//           carry = 0: nicht gefunden, $counter = Stelle, an der der Wert einzusortieren wäre.
-// Alle Methoden lassen die Registerwerte außer den gelisteten (und den Scratch-Registern) unverändert.
+// Numbers:  int64 arrays, signed, ascending.      $base = array, $work = count
+// Texts:    arrays of fixed record length, each record a 0-terminated string (for example 32 bytes per name).
+//           $base = array, $work = count, $value = record length in bytes. Sorted by byte values (like String.StrCompare).
+// Search:   only in arrays that are already sorted (binary search). carry = 1: found, $counter = index.
+//           carry = 0: not found, $counter = position where the value would have to be inserted.
+// All methods leave the register values unchanged except the listed ones (and the scratch registers).
 
-// Sort64: sortiert $work Zahlen ab $base aufsteigend (vorzeichenbehaftet).
-// Beispiel:  prepare $pBase: Zahlen, $work: 100 call Sort.Sort64(keep base, keep work, focus _, item, admin)
+// Sort64: sorts $work numbers from $base in ascending order (signed).
+// Example:  prepare $pBase: Numbers, $work: 100 call Sort.Sort64(keep base, keep work, focus _, item, admin)
 prepare $base@Numbers, $work@Count
 public asm methode Sort64(keep base, keep work, focus _, item, admin){
     cmp    rbx, 2
@@ -17,9 +17,9 @@ public asm methode Sort64(keep base, keep work, focus _, item, admin){
     push   r9
     push   r10
     mov    rsi, r14
-    mov    r9, rbx                  ; r9 = Größe des Heaps
+    mov    r9, rbx                  ; r9 = size of the heap
     mov    rdi, rbx
-    shr    rdi, 1                   ; rdi = n/2: Heap von der Mitte nach vorn aufbauen
+    shr    rdi, 1                   ; rdi = n/2: build the heap from the middle towards the front
 .Sort_Sort64_build:
     test   rdi, rdi
     jz     .Sort_Sort64_extract
@@ -28,7 +28,7 @@ public asm methode Sort64(keep base, keep work, focus _, item, admin){
     call   .Sort_Sort64_sift
     jmp    .Sort_Sort64_build
 .Sort_Sort64_extract:
-    dec    r9                       ; Wurzel (Größtes) ans Ende, Heap um 1 kleiner
+    dec    r9                       ; root (largest) to the end, heap smaller by 1
     jz     .Sort_Sort64_end
     mov    rax, [rsi]
     mov    rdx, [rsi + r9*8]
@@ -43,7 +43,7 @@ public asm methode Sort64(keep base, keep work, focus _, item, admin){
     pop    r8
 .Sort_Sort64_ret:
     ret
-.Sort_Sort64_sift:                  ; r8 = Wurzel, r9 = Heapgröße, rsi = Feld
+.Sort_Sort64_sift:                  ; r8 = root, r9 = heap size, rsi = array
     lea    r10, [r8*2 + 1]
     cmp    r10, r9
     jge    .Sort_Sort64_siftdone
@@ -67,7 +67,7 @@ public asm methode Sort64(keep base, keep work, focus _, item, admin){
     ret
 }
 
-// Reverse64: dreht die Reihenfolge von $work Zahlen ab $base um (zusammen mit Sort64 ergibt das absteigend).
+// Reverse64: reverses the order of $work numbers from $base (together with Sort64 this gives descending).
 prepare $base@Numbers, $work@Count
 public asm methode Reverse64(keep base, keep work, focus _, item){
     cmp    rbx, 2
@@ -88,12 +88,12 @@ public asm methode Reverse64(keep base, keep work, focus _, item){
     ret
 }
 
-// Search64: binäre Suche nach der Zahl $value in $work sortierten Zahlen ab $base.
-// carry = 1: gefunden, $counter = Index. carry = 0: nicht da, $counter = Index, an dem sie einzusortieren wäre (0 bis $work).
+// Search64: binary search for the number $value in $work sorted numbers from $base.
+// carry = 1: found, $counter = index. carry = 0: not there, $counter = index where it would have to be inserted (0 to $work).
 prepare $base@Numbers, $work@Count, $value@Key
 public asm methode Search64(keep base, keep work, keep value, focus counter, focus _, item){
-    xor    ecx, ecx                 ; unten (inklusive)
-    mov    rdx, rbx                 ; oben (exklusive)
+    xor    ecx, ecx                 ; bottom (inclusive)
+    mov    rdx, rbx                 ; top (exclusive)
 .Sort_Search64_loop:
     cmp    rcx, rdx
     jae    .Sort_Search64_no
@@ -118,9 +118,9 @@ public asm methode Search64(keep base, keep work, keep value, focus counter, foc
     ret
 }
 
-// SortRecords: sortiert $work Sätze zu je $value Byte ab $base nach dem Text am Satzanfang (0-terminiert, nach Bytewerten).
-// Der Satz darf hinter dem Text beliebige Daten tragen; sie wandern mit. Der Text muss in die Satzlänge passen (samt 0-Byte).
-// Beispiel:  prepare $pBase: Namen, $work: 12, $value: 32 call Sort.SortRecords(keep base, keep work, keep value, focus _, item, keep admin)
+// SortRecords: sorts $work records of $value bytes each from $base by the text at the start of the record (0-terminated, by byte values).
+// The record may carry any data behind the text; it moves along. The text must fit in the record length (including the 0 byte).
+// Example:  prepare $pBase: Names, $work: 12, $value: 32 call Sort.SortRecords(keep base, keep work, keep value, focus _, item, keep admin)
 prepare $base@Records, $work@Count, $value@Size
 public asm methode SortRecords(keep base, keep work, keep value, focus _, item, keep admin){
     cmp    rbx, 2
@@ -132,8 +132,8 @@ public asm methode SortRecords(keep base, keep work, keep value, focus _, item, 
     push   r13
     push   r15
     mov    rsi, r14
-    mov    r13, r8                  ; r13 = Satzlänge
-    mov    r9, rbx                  ; r9 = Größe des Heaps
+    mov    r13, r8                  ; r13 = record length
+    mov    r9, rbx                  ; r9 = size of the heap
     mov    r15, rbx
     shr    r15, 1
 .Sort_SortRecords_build:
@@ -163,7 +163,7 @@ public asm methode SortRecords(keep base, keep work, keep value, focus _, item, 
     pop    r8
 .Sort_SortRecords_ret:
     ret
-.Sort_SortRecords_sift:             ; r8 = Wurzel, r9 = Heapgröße
+.Sort_SortRecords_sift:             ; r8 = root, r9 = heap size
     lea    r10, [r8*2 + 1]
     cmp    r10, r9
     jae    .Sort_SortRecords_siftdone
@@ -177,7 +177,7 @@ public asm methode SortRecords(keep base, keep work, keep value, focus _, item, 
     imul   rdx, r13
     add    rdx, rsi
     call   .Sort_SortRecords_cmp
-    jae    .Sort_SortRecords_one    ; links >= rechts: links bleibt
+    jae    .Sort_SortRecords_one    ; left >= right: left stays
     mov    r10, r12
 .Sort_SortRecords_one:
     mov    rdi, r8
@@ -193,7 +193,7 @@ public asm methode SortRecords(keep base, keep work, keep value, focus _, item, 
     jmp    .Sort_SortRecords_sift
 .Sort_SortRecords_siftdone:
     ret
-.Sort_SortRecords_cmp:              ; vergleicht Text bei rdi mit Text bei rdx; Flags wie cmp (ohne Vorzeichen), gleich: ZF=1, CF=0
+.Sort_SortRecords_cmp:              ; compares the text at rdi with the text at rdx; flags like cmp (unsigned), equal: ZF=1, CF=0
     push   rdi
     push   rdx
 .Sort_SortRecords_cmploop:
@@ -210,7 +210,7 @@ public asm methode SortRecords(keep base, keep work, keep value, focus _, item, 
     pop    rdx
     pop    rdi
     ret
-.Sort_SortRecords_swap:             ; vertauscht die Sätze bei rdi und rdx (r13 Byte); Flags gehen verloren
+.Sort_SortRecords_swap:             ; swaps the records at rdi and rdx (r13 bytes); flags are lost
     mov    r11, r13
 .Sort_SortRecords_swaploop:
     mov    al, [rdi]
@@ -226,17 +226,17 @@ public asm methode SortRecords(keep base, keep work, keep value, focus _, item, 
     ret
 }
 
-// SearchRecords: binäre Suche nach dem Text $temp in $work nach SortRecords sortierten Sätzen zu je $value Byte ab $base.
-// carry = 1: gefunden, $counter = Index des Satzes. carry = 0: nicht da, $counter = Stelle zum Einsortieren.
+// SearchRecords: binary search for the text $temp in $work records of $value bytes each from $base, sorted by SortRecords.
+// carry = 1: found, $counter = index of the record. carry = 0: not there, $counter = position for insertion.
 prepare $base@Records, $temp@Key, $work@Count, $value@Size
 public asm methode SearchRecords(keep base, keep temp, keep work, keep value, focus counter, focus _, admin){
     push   r8
     push   r9
     push   r10
     push   r13
-    mov    r13, r8                  ; r13 = Satzlänge
-    xor    r8d, r8d                 ; unten
-    mov    r9, rbx                  ; oben (exklusive)
+    mov    r13, r8                  ; r13 = record length
+    xor    r8d, r8d                 ; bottom
+    mov    r9, rbx                  ; top (exclusive)
 .Sort_SearchRecords_loop:
     cmp    r8, r9
     jae    .Sort_SearchRecords_no

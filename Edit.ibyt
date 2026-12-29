@@ -1,0 +1,581 @@
+// Edit.ibyt — command line edit: ./ibytCompiler --edit replace|insert|delete Module.Methode N ["text"]
+//
+// Task:    Changes ONE line of a methode, addressed by the methode and the line inside it (not by a text that must be found).
+//          N counts from the declaration line of the methode: 1 = the line with `methode`, 2 = the next line ...
+//   replace Name N "text"   the line N becomes text (the line you give is written as it is, with its own indentation)
+//   insert  Name N "text"   a new line with text is put behind the line N (N = 1 .. last line before the closing brace)
+//   delete  Name N          the line N is removed (not the declaration line and not the closing brace)
+//          The text can hold line breaks (several lines).
+// Safety:  - library modules are never changed (copy the module into your program first)
+//          - before the change the module is saved as Debug/Backup/<Module>.ibyt.edit
+//          - afterwards the compiler checks the whole program (--check --no-fix in a new process); if that fails the module
+//            is put back as it was, the messages of the check are shown, exit code 1. A check that passes does not change anything else.
+//          - the methode must be unique (write Module.Name if the name exists in several modules)
+//          - the program must be readable by the compiler (a broken program cannot be edited this way)
+// Output:  edit|op|Module.Name|N|path|line      then   old|text of the line (replace, delete)   new|text (replace, insert)
+//          check|passed     or    check|failed  and the messages of the check, rollback|done, note|...     error|... (exit code 1)
+
+public byte EditPub8{ Kind: 0 }                   // 1 = replace, 2 = insert, 3 = delete, 0 = no edit
+public int64 EditPub64{ N: 0, TextAdr: 0 }
+private int32 EditPri32{ Mod: 0, Line: 0, Decl: 0, Target: 0, TStart: 0, TEnd: 0, TFound: 0, Depth: 0, Started: 0, EndLine: 0, OrigLen: 0, TextLen: 0, Cur: 0, Pos: 0 }
+private int64 EditPri64{ Fd: 0, Msg: 0 }
+private int64 EditArgv[5]
+private byte EditPath[300]
+private byte EditLog[65536]
+
+
+// SetKind: the text in $base (replace, insert or delete) sets EditPub8.Kind (0 if unknown)
+prepare $base@Text
+public methode SetKind(_, keep base, temp, work, admin){
+    EditPub8.Kind: 0
+    $pTemp: "replace"
+    $work: 8
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{
+        EditPub8.Kind: 1
+        return
+    }
+    $pTemp: "insert"
+    $work: 7
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{
+        EditPub8.Kind: 2
+        return
+    }
+    $pTemp: "delete"
+    $work: 7
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{
+        EditPub8.Kind: 3
+    }
+}
+
+
+// SetNumber: the decimal number in $base becomes EditPub64.N. carry = 1: ok (at least one digit, nothing else)
+prepare $base@Text
+public methode SetNumber(_, keep base, temp, work){
+    $work: 0
+    $temp: 0
+    _: $pBase[$temp]
+    compare (_ = 0) goto_true Bad
+    loop (_ != 0){
+        if (_ < 48 or _ > 57){
+            goto Bad
+        }
+        $work *: 10
+        $work +: _
+        $work -: 48
+        $temp++
+        _: $pBase[$temp]
+    }
+    EditPub64.N: $work
+    set_carry
+    return
+
+    ->Bad
+        unset_carry
+}
+
+
+// Usage: wrong command line
+public methode Usage(base, item, admin){
+    prepare $pBase: "error|usage|ibytCompiler --edit replace|insert|delete Module.Name N [text]\n" call Basic.Print(keep base, item, admin)
+    $base: 1
+    prepare $base call Sys.Exit(keep base, admin)
+}
+
+
+// Fail: error|message|detail and exit code 1
+prepare $base@Message
+private methode Fail(admin, base, item){
+    EditPri64.Msg: $base
+    prepare $pBase: "error|" call Basic.Print(keep base, item, admin)
+    $base: EditPri64.Msg
+    prepare $base call Basic.Print(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    $base: 1
+    prepare $base call Sys.Exit(keep base, admin)
+}
+
+
+// Run: the tables are built. HelpName holds the name of the methode. Does the edit and ends the compiler.
+public methode Run(admin, base, counter, index, item, slot, temp, unit, value, work){
+
+    // the methode: it must exist and be unique
+    Help.HelpPub16.Modul: 0
+    call Help.CallLookup(=)
+    $work: Help.HelpPub16.Found
+    if ($work = 0){
+        prepare $pBase: "not found" call Fail(admin, base, item)
+    }
+    $temp: Help.HelpPub16.Local
+    if ($work > 1 and $temp = 0){
+        prepare $pBase: "ambiguous, write Module.Name" call Fail(admin, base, item)
+    }
+    $index: Help.HelpPub16.Cur
+    EditPri32.Cur: $index
+    $slot: Data.MethodeIModulID[ $index ]
+    EditPri32.Mod: $slot
+    $work: Data.MethodeLine[ $index ]
+    EditPri32.Decl: $work
+
+    // never a library module
+    _: Data.ImportModulTyp[ $slot ]
+    if (_ = Data.ModulTyp.Library){
+        prepare $pBase: "library modules are not edited" call Fail(admin, base, item)
+    }
+
+    // the line to change: N counted from the declaration line
+    $temp: EditPub64.N
+    if ($temp = 0){
+        prepare $pBase: "N counts from 1 (1 = the declaration line)" call Fail(admin, base, item)
+    }
+    $work: EditPri32.Decl
+    $work +: $temp
+    $work--
+    EditPri32.Target: $work
+
+    // the text of the module
+    prepare $slot call Watch.ModulPath(_, focus base, keep slot, temp)
+    IO.ioPub64.FilePathAdr: $base
+    IO.ioPub32.Flag: 0
+    IO.ioPub32.Mode: 0
+    call IO.Open(_, item, admin)
+    if_flag carry{
+        prepare $pBase: "cannot open the module" call Fail(admin, base, item)
+    }
+    call IO.Read(_, item, admin)
+    if_flag carry{
+        prepare $pBase: "cannot read the module" call Fail(admin, base, item)
+    }
+    _: IO.ioPub32.I32r
+    EditPri32.OrigLen: _
+    call IO.Close(_, admin)
+
+    call Locate(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+    // the text that is written (0-terminated, in the argument)
+    $base: EditPub64.TextAdr
+    EditPri32.TextLen: 0
+    $work: EditPub64.TextAdr
+    if ($work != 0){
+        $base: EditPub64.TextAdr
+        $index: 0
+        _: $pBase[$index]
+        loop (_ != 0){
+            $index++
+            _: $pBase[$index]
+        }
+        EditPri32.TextLen: $index
+    }
+    _: EditPub8.Kind
+    if (_ != 3){
+        $work: EditPub64.TextAdr
+        if ($work = 0){
+            prepare $pBase: "replace and insert need a text" call Fail(admin, base, item)
+        }
+    }
+
+    call Check(admin, base, counter, index, item, slot, temp, unit, value, work)
+    call Backup(admin, base, counter, index, item, slot, temp, unit, value, work)
+    call Report(admin, base, counter, index, item, slot, temp, unit, value, work)
+    call Write(admin, base, counter, index, item, slot, temp, unit, value, work)
+    call Verify(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+    $base: 0
+    prepare $base call Sys.Exit(keep base, admin)
+}
+
+
+// Locate: finds the offsets of the line EditPri32.Target and the closing brace of the methode (EditPri32.EndLine)
+private methode Locate(admin, base, counter, index, item, slot, temp, unit, value, work){
+    EditPri32.Line: 1
+    EditPri32.TFound: 0
+    EditPri32.TStart: 0
+    EditPri32.TEnd: 0
+    EditPri32.Depth: 0
+    EditPri32.Started: 0
+    EditPri32.EndLine: 0
+    $work: EditPri32.Target
+    if ($work = 1){
+        EditPri32.TFound: 1
+    }
+    $index: 0
+
+    ->Next->
+        $pBase: IO.Source
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Finish
+
+        if (_ = NEWLINE){
+            // the end of the line
+            $work: EditPri32.Line
+            $temp: EditPri32.Target
+            if ($work = $temp){
+                EditPri32.TEnd: $index
+            }
+            $work++
+            EditPri32.Line: $work
+            if ($work = $temp){
+                $slot: $index + 1
+                EditPri32.TStart: $slot
+                EditPri32.TFound: 1
+            }
+            $index++
+            goto Next↑
+        }
+
+        // braces only from the declaration line on
+        $work: EditPri32.Line
+        $temp: EditPri32.Decl
+        if ($work < $temp){
+            $index++
+            goto Next↑
+        }
+
+        // a text in quotes
+        if (_ = 34){
+            $index++
+            _: $pBase[$index]
+            loop (_ != 34 and _ != 0 and _ != NEWLINE){
+                $index++
+                _: $pBase[$index]
+            }
+            if (_ = 34){
+                $index++
+            }
+            goto Next↑
+        }
+
+        // a comment: the rest of the line
+        if (_ = 47){
+            $work: $index + 1
+            $work: $pBase[$work]
+            if ($work = 47){
+                loop (_ != 0 and _ != NEWLINE){
+                    $index++
+                    _: $pBase[$index]
+                }
+                goto Next↑
+            }
+        }
+
+        if (_ = CURLY_BRACKET_L){
+            EditPri32.Depth++
+            EditPri32.Started: 1
+        }
+        if (_ = CURLY_BRACKET_R){
+            EditPri32.Depth--
+            $work: EditPri32.Started
+            $temp: EditPri32.Depth
+            if ($work = 1 and $temp = 0){
+                $work: EditPri32.Line
+                EditPri32.EndLine: $work
+                goto Finish
+            }
+        }
+        $index++
+        goto Next↑
+
+    ->Finish
+    // the target line ended by the end of the text
+    $work: EditPri32.Line
+    $temp: EditPri32.Target
+    if ($work = $temp){
+        $pBase: IO.Source
+        $slot: EditPri32.TEnd
+        _: $pBase[$index]
+        if (_ = 0){
+            EditPri32.TEnd: $index
+        }
+    }
+}
+
+
+// Check: is the line inside the methode, and is the change allowed there?
+private methode Check(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $work: EditPri32.EndLine
+    if ($work = 0){
+        prepare $pBase: "the end of the methode was not found" call Fail(admin, base, item)
+    }
+    $temp: EditPri32.Target
+    if ($temp > $work){
+        prepare $pBase: "N is behind the closing brace of the methode" call Fail(admin, base, item)
+    }
+    $slot: EditPri32.TFound
+    if ($slot = 0){
+        prepare $pBase: "the line was not found" call Fail(admin, base, item)
+    }
+    _: EditPub8.Kind
+    if (_ = 2){
+        if ($temp >= $work){
+            prepare $pBase: "insert goes behind a line before the closing brace" call Fail(admin, base, item)
+        }
+    }
+    if (_ = 3){
+        $slot: EditPri32.Decl
+        if ($temp <= $slot){
+            prepare $pBase: "the declaration line is not deleted" call Fail(admin, base, item)
+        }
+        if ($temp >= $work){
+            prepare $pBase: "the closing brace is not deleted" call Fail(admin, base, item)
+        }
+    }
+}
+
+
+// Backup: the module as it is now goes to Debug/Backup/<Module>.ibyt.edit
+private methode Backup(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $pBase: "Debug"
+    prepare 493, $base call Sys.Mkdir(_, focus counter)
+    $pBase: "Debug/Backup"
+    prepare 493, $base call Sys.Mkdir(_, focus counter)
+
+    // the path: Debug/Backup/ + module name + .ibyt.edit
+    $pTemp: EditPath
+    $pBase: "Debug/Backup/"
+    $index: 0
+    _: $pBase[$index]
+    loop (_ != 0){
+        $pTemp[$index]: _
+        $index++
+        _: $pBase[$index]
+    }
+    $slot: EditPri32.Mod
+    $slot <<: 5
+    $pBase: Data.ImportModulName_Pool[ $slot ]
+    $work: 0
+    _: $pBase[$work]
+    loop (_ != 0){
+        $pTemp[$index]: _
+        $index++
+        $work++
+        _: $pBase[$work]
+    }
+    $pBase: ".ibyt.edit"
+    $work: 0
+    _: $pBase[$work]
+    loop (_ != 0){
+        $pTemp[$index]: _
+        $index++
+        $work++
+        _: $pBase[$work]
+    }
+    $pTemp[$index]: 0
+
+    $pBase: EditPath
+    prepare 577, 420, $base call Sys.Open(_, focus counter)
+    if_flag not_carry{
+        prepare $pBase: "cannot write the backup" call Fail(admin, base, item)
+    }
+    EditPri64.Fd: $counter
+    $base: $counter
+    $pTemp: IO.Source
+    $work: EditPri32.OrigLen
+    prepare $base, $temp, $work call Sys.WriteFull(_, base, temp, work, index, counter)
+    $base: EditPri64.Fd
+    prepare $base call Sys.Close(_, focus counter)
+}
+
+
+// Report: edit|op|Module.Name|N|path|line   old|...   new|...
+private methode Report(admin, base, counter, index, item, slot, temp, unit, value, work){
+    prepare $pBase: "edit|" call Basic.Print(keep base, item, admin)
+    _: EditPub8.Kind
+    if (_ = 1){ prepare $pBase: "replace" call Basic.Print(keep base, item, admin) }
+    if (_ = 2){ prepare $pBase: "insert" call Basic.Print(keep base, item, admin) }
+    if (_ = 3){ prepare $pBase: "delete" call Basic.Print(keep base, item, admin) }
+    prepare $pBase: "|" call Basic.Print(keep base, item, admin)
+    $index: EditPri32.Cur
+    $slot: Data.MethodeIModulID[ $index ]
+    $temp: $slot << 5
+    prepare $pBase: Data.ImportModulName_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+    prepare $pBase: "." call Basic.Print(keep base, item, admin)
+    $temp: $index << 5
+    prepare $pBase: Data.MethodeName_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+    prepare $pBase: "|" call Basic.Print(keep base, item, admin)
+    prepare $base: EditPub64.N call Basic.PrintInt(keep base, item, admin)
+    prepare $pBase: "|" call Basic.Print(keep base, item, admin)
+    $slot: EditPri32.Mod
+    prepare $slot call Watch.ModulPath(_, focus base, keep slot, temp)
+    prepare $base call Basic.Print(keep base, item, admin)
+    prepare $pBase: "|" call Basic.Print(keep base, item, admin)
+    prepare $base: EditPri32.Target call Basic.PrintInt(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    // the old line
+    _: EditPub8.Kind
+    if (_ != 2){
+        prepare $pBase: "old|" call Basic.Print(keep base, item, admin)
+        $index: EditPri32.TStart
+        $work: EditPri32.TEnd
+        $pBase: IO.Source
+        ->Old->
+            compare ($index >= $work) goto_true OldEnd
+            _: $pBase[$index]
+            EditPri32.Pos: $index
+            prepare $base: _ call Basic.PrintChar(keep base, item, admin)
+            $index: EditPri32.Pos
+            $work: EditPri32.TEnd
+            $pBase: IO.Source
+            $index++
+            goto Old↑
+        ->OldEnd
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    }
+
+    // the new text
+    _: EditPub8.Kind
+    if (_ != 3){
+        prepare $pBase: "new|" call Basic.Print(keep base, item, admin)
+        $base: EditPub64.TextAdr
+        prepare $base call Basic.Print(keep base, item, admin)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    }
+}
+
+
+// Write: the module with the change goes to its file
+private methode Write(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $slot: EditPri32.Mod
+    prepare $slot call Watch.ModulPath(_, focus base, keep slot, temp)
+    prepare 577, 420, $base call Sys.Open(_, focus counter)
+    if_flag not_carry{
+        prepare $pBase: "cannot write the module" call Fail(admin, base, item)
+    }
+    EditPri64.Fd: $counter
+
+    // part 1: up to the change
+    _: EditPub8.Kind
+    $work: EditPri32.TStart                              // replace and delete: up to the start of the line
+    if (_ = 2){
+        $work: EditPri32.TEnd                            // insert: up to the end of the line
+    }
+    $base: EditPri64.Fd
+    $pTemp: IO.Source
+    prepare $base, $temp, $work call Sys.WriteFull(_, base, temp, work, index, counter)
+
+    // part 2: the text
+    _: EditPub8.Kind
+    if (_ = 2){
+        $base: EditPri64.Fd
+        $pTemp: "\n"
+        $work: 1
+        prepare $base, $temp, $work call Sys.WriteFull(_, base, temp, work, index, counter)
+    }
+    _: EditPub8.Kind
+    if (_ != 3){
+        $base: EditPri64.Fd
+        $temp: EditPub64.TextAdr
+        $work: EditPri32.TextLen
+        prepare $base, $temp, $work call Sys.WriteFull(_, base, temp, work, index, counter)
+    }
+
+    // part 3: the rest. Delete takes the line break of the line with it.
+    $index: EditPri32.TEnd
+    _: EditPub8.Kind
+    if (_ = 3){
+        $pBase: IO.Source
+        $slot: $pBase[$index]
+        if ($slot = NEWLINE){
+            $index++
+        }
+    }
+    $work: EditPri32.OrigLen
+    $work -: $index
+    $pTemp: IO.Source
+    $pTemp +: $index
+    $base: EditPri64.Fd
+    prepare $base, $temp, $work call Sys.WriteFull(_, base, temp, work, index, counter)
+    $base: EditPri64.Fd
+    prepare $base call Sys.Close(_, focus counter)
+}
+
+
+// Verify: --check --no-fix in a new process (its messages go to Debug/Edit.log). If it fails the old module is put back.
+private methode Verify(admin, base, counter, index, item, slot, temp, unit, value, work){
+
+    // empty log files
+    $pBase: "Debug/Edit.log"
+    prepare 577, 420, $base call Sys.Open(_, focus counter)
+    if_flag carry{
+        $base: $counter
+        prepare $base call Sys.Close(_, focus counter)
+    }
+    $pBase: "Debug/Edit.err"
+    prepare 577, 420, $base call Sys.Open(_, focus counter)
+    if_flag carry{
+        $base: $counter
+        prepare $base call Sys.Close(_, focus counter)
+    }
+
+    $pBase: "/proc/self/exe"
+    Watch.WatchPub64.ExePath: $base
+    $pBase: "Debug/Edit.log"
+    Watch.WatchPub64.OutPath: $base
+    $pBase: "Debug/Edit.err"
+    Watch.WatchPub64.ErrPath: $base
+    $pTemp: EditArgv
+    Watch.WatchPub64.ArgvAdr: $temp
+    $pBase: "ibytCompiler"
+    $index: 0
+    EditArgv[$index]: $base
+    $index: 1
+
+    // the program was given as a folder: the check runs inside it and gets "." so that it uses the same library
+    $work: Folder.folderPub64.Active
+    compare ($work = 0) goto_true NoFolderArg
+    $pBase: "."
+    EditArgv[$index]: $base
+    $index++
+
+    ->NoFolderArg
+    $pBase: "--check"
+    EditArgv[$index]: $base
+    $index++
+    $pBase: "--no-fix"
+    EditArgv[$index]: $base
+    $index++
+    $base: 0
+    EditArgv[$index]: $base
+
+    call Watch.Spawn(_, admin, focus counter, item)
+    if_flag not_carry{
+        prepare $pBase: "the check could not be started, the module is changed" call Fail(admin, base, item)
+    }
+    compare ($counter = 0) goto_true Passed
+
+    // failed: put the old module back and show the messages
+    prepare $pBase: "check|failed\n" call Basic.Print(keep base, item, admin)
+    $pBase: "Debug/Edit.log"
+    $pTemp: EditLog
+    $work: 65000
+    prepare $base, $temp, $work call Sys.ReadFile(_, base, temp, work, focus counter)
+    if_flag carry{
+        $pTemp: EditLog
+        $pTemp[$counter]: 0
+        prepare $pBase: EditLog call Basic.Print(keep base, item, admin)
+    }
+
+    $slot: EditPri32.Mod
+    prepare $slot call Watch.ModulPath(_, focus base, keep slot, temp)
+    prepare 577, 420, $base call Sys.Open(_, focus counter)
+    if_flag carry{
+        EditPri64.Fd: $counter
+        $base: $counter
+        $pTemp: IO.Source
+        $work: EditPri32.OrigLen
+        prepare $base, $temp, $work call Sys.WriteFull(_, base, temp, work, index, counter)
+        $base: EditPri64.Fd
+        prepare $base call Sys.Close(_, focus counter)
+        prepare $pBase: "rollback|done\n" call Basic.Print(keep base, item, admin)
+        prepare $pBase: "note|the check compiles the whole program: the error above may be outside the changed line. Fix that one first, then repeat the edit.\n" call Basic.Print(keep base, item, admin)
+    } else{
+        prepare $pBase: "rollback|failed, the backup is in Debug/Backup\n" call Basic.Print(keep base, item, admin)
+    }
+    $base: 1
+    prepare $base call Sys.Exit(keep base, admin)
+
+    ->Passed
+    prepare $pBase: "check|passed\n" call Basic.Print(keep base, item, admin)
+}

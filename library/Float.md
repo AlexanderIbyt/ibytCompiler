@@ -1,76 +1,76 @@
 # Float
 
-**Gleitkommazahlen: Text prüfen, normalisieren und von/nach float32 wandeln**
+**Floating-point numbers: check text, normalize and convert from/to float32**
 
-## Einbinden
+## Include
 
 ```
 import <Float.ibyt>
 ```
 
-Aufruf: `call Float.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Float.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Aufgabe:    Normalize prüft einen Zahlentext und hängt ".0" an, wenn kein Punkt dabei ist.
-            FromText liest einen Zahlentext als float32, ToText schreibt einen float32 mit fester Stellenzahl.
+Purpose:    Normalize checks a number text and appends ".0" if there is no dot.
+            FromText reads a number text as float32, ToText writes a float32 with a fixed number of decimal places.
 ```
 
-## Methoden
+## Methods
 
 ### `Float.Normalize(keep base, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Float.Normalize: prüft einen Zahlentext und hängt ".0" an, wenn kein Punkt dabei ist. $base = 0-terminierter Text (nach der 0 müssen 2 Bytes frei sein).
-Carry = 1: gültig. Carry = 0: ungültig, Text unverändert. $base bleibt erhalten.
+Float.Normalize: checks a number text and appends ".0" if there is no point. $base = 0-terminated text (after the 0, 2 bytes must be free).
+Carry = 1: valid. Carry = 0: invalid, text unchanged. $base is preserved.
 ```
 
 ### `Float.FromText(_, keep base, focus counter, item, admin)`
 
-*asm-Methode* · Vorbereitung: `prepare $base@Text`
+*asm method* · Preparation: `prepare $base@Text`
 
 ```text
-$base = 0-terminierter Text: optional "-", Ziffern, ein "." oder ",", Ziffern. Kein Exponent, keine Leerzeichen.
-Höchstens 18 Ziffern werden benutzt (weitere Nachkommastellen werden ignoriert).
-Carry = 1: $counter = die float32-Bits (untere 32 Bit). Carry = 0: keine Zahl oder zu groß.
+$base = 0-terminated text: optional "-", digits, one "." or ",", digits. No exponent, no blanks.
+At most 18 digits are used (further decimal places are ignored).
+Carry = 1: $counter = the float32 bits (lower 32 bits). Carry = 0: not a number or too large.
 ```
 
 ### `Float.ToText(_, keep base, keep temp, keep work, focus counter, item, admin)`
 
-*asm-Methode* · Vorbereitung: `prepare $base@Bits, $temp@Dest, $work@Decimals`
+*asm method* · Preparation: `prepare $base@Bits, $temp@Dest, $work@Decimals`
 
 ```text
-Schreibt einen float32 mit fester Stellenzahl (gerundet, mit Punkt) nach $temp (mindestens 32 Byte). $base = float32-Bits,
-$work = Nachkommastellen 0..9. Carry = 1: $counter = Länge. Carry = 0: NaN, unendlich, zu groß oder mehr als 9 Stellen.
-Größter Wert: etwa 9e18 geteilt durch 10 hoch Stellenzahl.
+Writes a float32 with a fixed number of decimal places (rounded, with a point) to $temp (at least 32 bytes). $base = float32 bits,
+$work = decimal places 0..9. Carry = 1: $counter = length. Carry = 0: NaN, infinite, too large or more than 9 places.
+Largest value: about 9e18 divided by 10 to the power of the number of places.
 ```
 
-Ein float32 hat nur etwa sieben gültige Ziffern: 16777217 wird zu 16777216, und 4.85 wird mit einer Stelle als 4.8 ausgegeben,
-weil 4.85 binär etwas darunter liegt. Für Geld und Zähler ist ein Ganzzahlfeld mit festen Nachkommastellen besser.
+A float32 has only about seven valid digits: 16777217 becomes 16777216, and 4.85 is printed with one place as 4.8,
+because 4.85 in binary is slightly below. For money and counters an integer field with fixed decimal places is better.
 
-## Beispiel
+## Example
 
 ```
 import <Basic.ibyt>
 import <Float.ibyt>
 
-byte Zahl[16]: "42"
+byte Number[16]: "42"
 
 Start{
-    // "42" wird zu "42.0" (nach der 0 müssen 2 Byte frei sein)
-    $pBase@Value: Zahl
+    // "42" becomes "42.0" (after the 0, 2 bytes must be free)
+    $pBase@Value: Number
     prepare $base@Value
     call Float.Normalize(keep base, item, admin)
-    goto_flag not_carry Fehler
+    goto_flag not_carry Failed
     prepare $base@Value
     call Basic.Print(keep base, item, admin)           // 42.0
     exit
 
-    ->Fehler->
-        $pBase@Text: "keine Zahl\n"
+    ->Failed->
+        $pBase@Text: "not a number\n"
         prepare $base@Text
         call Basic.Print(keep base, item, admin)
 }

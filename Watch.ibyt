@@ -1,0 +1,1476 @@
+// Watch.ibyt — monitoring mode of the compiler (directive ibyt_watch in Main.ibyt)
+//
+// Purpose:    The compiler watches the source files while you write. Nothing is assembled or linked, nothing is written into the
+//             modules (no register lists are completed). For every `call` in the lines you just changed it shows, in one line,
+//             the declared register list and the prepare names of the callee. A callee that does not exist is reported
+//             with the closest name ("NOT FOUND ... did you mean"). Since 1.45 it also shows, for the lines you changed,
+//             the assembler that the compiler makes of them (see Asm view).
+// Switch:     ibyt_watch at the top of Main.ibyt = on. Remove it (or write // in front of it) = off: the monitor ends itself.
+// How:        Run is called by Main.ibyt when the tables are built.
+//             The monitor itself (Loop) looks every 250 ms at the date and size of all user modules (not the library).
+//             When something changed it waits until the editor has finished and starts ONE check run: the compiler starts
+//             itself again with the argument --watch-pass (Spawn: fork, execve, wait). The check run (Pass) reads all modules
+//             anew, builds the tables like --help does and prints the report. Half-written code that stops the compiler does
+//             no harm: the check run ends, the monitor shows the first lines of the message and waits for the next save.
+// Files:      Debug/Watch.log    all reports of this session (the check run writes it, the monitor shows the new part)
+//             Debug/Watch.err    messages of the check run that ended with an error (replaced every run)
+//             Debug/Watch.files  the user modules of the last good run (one path per line)
+//             Debug/Watch.N.src  the text of module N at the last good run (to find the lines you changed)
+//             Debug/Show.asm     the assembler of the whole program with line marks (the asm view reads it)
+// Report:     path:line: call Name  ->  Module.Name (list)   prepare names
+//             Only the calls in the changed lines are shown. The first run of a module shows only the unknown callees.
+// Asm view:   path:line    source line
+//                 asm lines of this source line
+//             After the call report the check run lets the code generator run once over the whole program (as in a normal compilation, but
+//             into Debug/Show.asm, with a mark ";@L module line" in front of every new source line; MyProgram.asm is not touched).
+//             Then it prints the assembler of the changed lines (first to last changed line of every module). No asm is shown for the first
+//             run of a module and for lines without code (comments, declarations). The lines of an asm methode body are mapped one by one.
+//             If the code is not complete, the generator stops with its message (like the call report: "cannot check yet").
+// Registers:  below the asm of a line: "registers with a value: ..." (written or declared in this methode and not changed by a call since)
+//             and "undefined after a call: ..." (a call changed them: reading them without loading them again is a warning). It is the
+//             model of LabelCheck (Replay runs in the check run with LabelCheck.LabelCheckPub8.Snap = 1; Snapshot gives the state after the
+//             last event of the line). Then the warnings of the compiler for the changed lines: "path:line  warning: message  (statement)".
+// Bytes:      "= N bytes" below the asm of a line: the machine code size of the line. The monitor lets the own assembler (TinyLink.Probe)
+//             build the whole program first; Asm2 notes the item number at every line mark (Asm2.MarkBytes sums the sizes between two marks,
+//             jumps and calls with the final short/long size). No bytes are shown if the own assembler cannot encode the program.
+// Marks:      "^ this line makes N instructions": a source line with WATCH_MANY or more asm lines (labels not counted).
+//             "the own assembler cannot encode this program, nasm would take over: <instruction>  at path:line": after the asm view the
+//             monitor lets the own assembler (TinyLink.Probe) try the whole program; if it cannot encode an instruction, nasm would
+//             have to take over silently. The line is the last mark in front of the instruction (also inside an asm methode body).
+// Notes:      The monitor stops with Ctrl+C. Exit codes of the check run: 0 = ok, 3 = ibyt_watch is not set any more.
+
+needs not ibyt_bare
+
+public define WATCH_BUF: 4000000
+public define WATCH_LIST: 262144
+public define WATCH_MANY: 7                // a source line with at least this many asm lines (without labels) is marked
+
+// Interface to Spawn (asm): paths and argument list as pointers
+public int64 WatchPub64{ OutPath: 0, ErrPath: 0, ArgvAdr: 0, ExePath: 0 }
+
+private int64 WatchPri64{ Cur: 0, Last: 0, Prev: 0, LogPos: 0, Fd: 0, Code: 0 }
+private int32 WatchPri32{ RegState: 0, NasmKind: 0, AsmCount: 0, AsmPos: 0, AsmLen: 0, AsmShow: 0, Mod: 0, Pos: 0, Line: 0, RangeA: 0, RangeB: 0, OnlyBad: 0, Checked: 0, Bad: 0, PrevLen: 0, NewLen: 0, LineStart: 0, Printed: 0, NameAt: 0, InString: 0, MarkNo: 0, MarkCur: 0, BytesOk: 0 }
+
+// The changed lines per module (from the call scan): the asm view shows them after the generator has run
+private byte WatchRegNames[]: "base temp work index counter slot value unit item admin peta "
+private byte WatchRegOffset[]: {0, 5, 10, 15, 21, 29, 34, 40, 45, 50, 56}
+private int32 WatchShowFirst[256]
+private int32 WatchShowLast[256]
+private int64 WatchArgv[5]
+private int64 WatchStat[18]
+private byte WatchPrev[4000002]
+private byte WatchBuf[WATCH_LIST]
+private byte WatchName[64]
+private byte WatchNum[16]
+private byte WatchSrcPath[40]
+
+
+// Run: Main.ibyt calls it when the tables are built. A check run ends here; the monitor does not return.
+public methode Run(admin, base, counter, index, item, peta, slot, temp, unit, value, work, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm15){
+    if (Data.Modus2.isWatchPass = true){
+        call Pass(=)
+    }
+    call Loop(admin, base, counter, index, item, slot, temp, unit, value, work)
+}
+
+
+// ══ The assembler of the changed lines ══════════════════════════════════════════════════
+
+// ShowModule: the asm view of the module WatchPri32.Mod: reads its text (for the source lines) and shows the assembler of its changed lines
+private methode ShowModule(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $slot: WatchPri32.Mod
+    $temp: WatchShowFirst[$slot]
+    $work: WatchShowLast[$slot]
+    compare ($work < $temp) goto_true Done
+    compare ($temp = 0) goto_true Done
+    WatchPri32.RangeA: $temp
+    WatchPri32.RangeB: $work
+
+    prepare $slot call ModulPath(_, focus base, keep slot, temp)
+    IO.ioPub64.FilePathAdr: $base
+    IO.ioPub32.Flag: 0
+    IO.ioPub32.Mode: 0
+    call IO.Open(_, item, admin)
+    goto_flag carry Done
+    call IO.Read(_, item, admin)
+    goto_flag carry CloseIt
+    call ShowAsm(admin, base, counter, index, item, slot, temp, unit, value, work)
+    call ShowWarnings(admin, base, counter, index, item, slot, temp, unit, value, work)
+    call ShowEnsure(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+    ->CloseIt
+    call IO.Close(_, admin)
+    ->Done
+}
+
+
+// ShowWarnings: the warnings of the compiler for the changed lines of the module WatchPri32.Mod (the text of the module is not needed)
+private methode ShowWarnings(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $index: 0
+    $counter: Warn.WarnPub32.Count
+    if ($counter > WARN_MAX){
+        $counter: WARN_MAX
+    }
+    WatchPri32.AsmLen: $counter
+
+    loop ($index < $counter){
+        WatchPri32.Pos: $index
+        $slot: Warn.WarnModul[$index]
+        $work: WatchPri32.Mod
+        if ($slot = $work){
+            $value: Warn.WarnLine[$index]
+            $unit: WatchPri32.RangeA
+            $temp: WatchPri32.RangeB
+            if ($value >= $unit and $value <= $temp){
+                WatchPri32.Pos: $index
+                $slot: WatchPri32.Mod
+                prepare $slot call ModulPath(_, focus base, keep slot, temp)
+                prepare $base call Basic.Print(keep base, item, admin)
+                prepare $base: 58 call Basic.PrintChar(keep base, item, admin)
+                $index: WatchPri32.Pos
+                prepare $base: Warn.WarnLine[$index] call Basic.PrintInt(keep base, item, admin)
+                prepare $pBase: "  warning: " call Basic.Print(keep base, item, admin)
+                $index: WatchPri32.Pos
+                $base: Warn.WarnMessage[$index]
+                prepare $base call Basic.Print(keep base, item, admin)
+
+                // the statement of the warning (for example "$work after call Ping"), if there is one
+                $index: WatchPri32.Pos
+                $work: $index * 48
+                $pBase: Warn.WarnStmt
+                $base +: $work
+                _: $pBase[0]
+                if (_ != 0){
+                    prepare $pBase: "  (" call Basic.Print(keep base, item, admin)
+                    $index: WatchPri32.Pos
+                    $work: $index * 48
+                    $pBase: Warn.WarnStmt
+                    $base +: $work
+                    prepare $base call Basic.Print(keep base, item, admin)
+                    prepare $pBase: ")" call Basic.Print(keep base, item, admin)
+                }
+                prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+            }
+        }
+        $index: WatchPri32.Pos
+        $index++
+        $counter: WatchPri32.AsmLen
+    }
+}
+
+
+// ShowAsm: for the changed lines (RangeA..RangeB) of the module WatchPri32.Mod: the source line and below it the assembler
+// that the generator wrote for it (Debug/Show.asm, the line marks ";@L module line" tell which line it belongs to).
+// Lines of asm methods and lines without code (comments, declarations) have no mark: nothing is shown for them.
+private methode ShowAsm(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $pBase: "Debug/Show.asm"
+    $pTemp: WatchPrev
+    $work: WATCH_BUF
+    prepare $base, $temp, $work call Sys.ReadFile(_, base, temp, work, focus counter)
+    goto_flag not_carry Done
+    $pTemp: WatchPrev
+    $pTemp[$counter]: 0
+    WatchPri32.AsmLen: $counter
+    WatchPri32.AsmPos: 0
+    WatchPri32.AsmShow: 0
+    WatchPri32.MarkNo: 0
+
+    ->NextLine->
+        $pTemp: WatchPrev
+        $index: WatchPri32.AsmPos
+        _: $pTemp[$index]
+        compare (_ = 0) goto_true Done
+
+        // a line mark: ";@L module line"
+        if (_ = 59){
+            $work: $index + 1
+            $work: $pTemp[$work]
+            if ($work = 64){
+                $work: $index + 2
+                $work: $pTemp[$work]
+                if ($work = 76){
+                    call TakeMark(admin, base, counter, index, item, slot, temp, unit, value, work)
+                    goto NextLine↑
+                }
+            }
+        }
+
+        // an ordinary asm line: shown when it belongs to a changed line
+        call TakeAsmLine(admin, base, counter, index, item, slot, temp, unit, value, work)
+        goto NextLine↑
+
+    ->Done
+    call FlushMany(admin, base, counter, index, item, slot, temp, unit, value, work)
+}
+
+
+// ShowEnsure: the contracts (ensure) in the changed lines of the module WatchPri32.Mod: line and result of the proof
+private methode ShowEnsure(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $index: 0
+    loop ($index < Ensure.EnsurePub32.ResN){
+        $slot: Ensure.EnsureResMod[ $index ]
+        $temp: WatchPri32.Mod
+        $unit: Ensure.EnsureResLine[ $index ]
+        $work: WatchPri32.RangeA
+        if ($slot = $temp and $unit >= $work){
+            $work: WatchPri32.RangeB
+            if ($unit <= $work){
+                $value: Ensure.EnsureResState[ $index ]
+                prepare $pBase: "ensure, line " call Basic.Print(keep base, item, admin)
+                prepare $base: $unit call Basic.PrintInt(keep base, item, admin)
+                if ($value = 1){
+                    prepare $pBase: ": proven\n" call Basic.Print(keep base, item, admin)
+                }
+                if ($value = 2){
+                    prepare $pBase: ": not proven (the compiler cannot decide it here)\n" call Basic.Print(keep base, item, admin)
+                }
+                if ($value = 3){
+                    prepare $pBase: ": VIOLATED (it cannot hold here)\n" call Basic.Print(keep base, item, admin)
+                }
+            }
+        }
+        $index++
+    }
+}
+
+
+
+// FlushMany: the source line shown last is complete: mark it when it had WATCH_MANY or more asm lines, and show the registers after it
+private methode FlushMany(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $work: WatchPri32.AsmShow
+    if ($work = 0){
+        return
+    }
+    $value: WatchPri32.AsmCount
+    WatchPri32.AsmCount: 0
+    if ($value >= WATCH_MANY){
+        prepare $pBase: "        ^ this line makes " call Basic.Print(keep base, item, admin)
+        prepare $base: $value call Basic.PrintInt(keep base, item, admin)
+        prepare $pBase: " instructions\n" call Basic.Print(keep base, item, admin)
+    }
+
+    // the bytes of the line (from the run of the own assembler); only when its marks are the ones of this file
+    $work: WatchPri32.BytesOk
+    if ($work = 1){
+        $base: WatchPri32.MarkCur
+        prepare $base call Asm2.MarkBytes(=)
+        goto_flag not_carry NoBytes
+        $value: $counter
+        if ($value > 0){
+            prepare $pBase: "        = " call Basic.Print(keep base, item, admin)
+            prepare $base: $value call Basic.PrintInt(keep base, item, admin)
+            prepare $pBase: " bytes\n" call Basic.Print(keep base, item, admin)
+        }
+        ->NoBytes
+    }
+
+    // the registers after the line (LabelCheck): which hold a value, which a call left undefined
+    $base: WatchPri32.Line
+    $temp: WatchPri32.Mod
+    prepare $base, $temp call LabelCheck.Snapshot(=)
+    goto_flag not_carry Done
+    WatchPri32.RegState: $counter
+
+    $work: $counter
+    $work &: 2047
+    $value: WatchPri32.RegState
+    $value >>: 11
+    $value &: 2047
+    $work: $work | $value
+    $work ^: $value                                    // written, and not undefined now
+    if ($work != 0){
+        prepare $pBase: "        registers with a value: " call Basic.Print(keep base, item, admin)
+        prepare $work call PrintRegs(=)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    }
+    $work: WatchPri32.RegState
+    $work >>: 11
+    $work &: 2047
+    if ($work != 0){
+        prepare $pBase: "        undefined after a call: " call Basic.Print(keep base, item, admin)
+        prepare $work call PrintRegs(=)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    }
+
+    ->Done
+}
+
+
+// PrintRegs: the names of the registers in the bit mask $work (bit 0 = base ... bit 10 = peta), each followed by a blank
+prepare $work@Mask
+private methode PrintRegs(admin, base, index, item, slot, temp, unit, value, work){
+    $unit: 0
+    loop ($unit < 11){
+        $value: $work
+        $value >>: $unit
+        $value &: 1
+        if ($value = 1){
+            $slot: WatchRegOffset[$unit]
+            $pTemp: WatchRegNames
+            _: $pTemp[$slot]
+            loop (_ != 32){
+                prepare $base: _ call Basic.PrintChar(keep base, item, admin)
+                $slot++
+                _: $pTemp[$slot]
+            }
+            // the label of the register, if the source gave one: work@Total
+            prepare $base: $unit call LabelCheck.SnapLabel(focus base, temp)
+            if ($base != 0){
+                $pTemp: $base
+                prepare $base: 64 call Basic.PrintChar(keep base, item, admin)
+                $slot: 0
+                _: $pTemp[$slot]
+                loop (_ != 0){
+                    prepare $base: _ call Basic.PrintChar(keep base, item, admin)
+                    $slot++
+                    _: $pTemp[$slot]
+                }
+            }
+            prepare $base: 32 call Basic.PrintChar(keep base, item, admin)
+        }
+        $unit++
+    }
+}
+
+
+// ReportNasm: the own assembler cannot encode the program (WatchPri32.NasmKind: 1 = an instruction, Asm2.ErrBuf; 2 = another reason).
+// Prints the instruction and the source line it comes from (the last line mark in front of it in Debug/Show.asm).
+private methode ReportNasm(admin, base, counter, index, item, slot, temp, unit, value, work){
+    prepare $pBase: "ibyt watch: the own assembler cannot encode this program, nasm would take over" call Basic.Print(keep base, item, admin)
+    $work: WatchPri32.NasmKind
+    if ($work = 2){
+        prepare $pBase: ": " call Basic.Print(keep base, item, admin)
+        $base: TinyLink.TinyLinkPub64.Reason
+        prepare $base call Basic.Print(keep base, item, admin)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+        return
+    }
+    prepare $pBase: ": " call Basic.Print(keep base, item, admin)
+    prepare $pBase: Asm2.ErrBuf call Basic.Print(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    // find the instruction in Show.asm: the last mark in front of it names the source line
+    $pBase: "Debug/Show.asm"
+    $pTemp: WatchPrev
+    $work: WATCH_BUF
+    prepare $base, $temp, $work call Sys.ReadFile(_, base, temp, work, focus counter)
+    goto_flag not_carry Done
+    $pTemp: WatchPrev
+    $pTemp[$counter]: 0
+    WatchPri32.AsmPos: 0
+    WatchPri32.Line: 0
+    WatchPri32.Mod: 0
+
+    ->NextLine->
+        $pTemp: WatchPrev
+        $index: WatchPri32.AsmPos
+        _: $pTemp[$index]
+        compare (_ = 0) goto_true Done
+
+        // a line mark: remember module and line
+        if (_ = 59){
+            $work: $index + 2
+            $work: $pTemp[$work]
+            if ($work = 76){
+                $index +: 4
+                $slot: 0
+                _: $pTemp[$index]
+                loop (_ >= 48 and _ <= 57){
+                    $slot *: 10
+                    $slot +: _
+                    $slot -: 48
+                    $index++
+                    _: $pTemp[$index]
+                }
+                $index++
+                $value: 0
+                _: $pTemp[$index]
+                loop (_ >= 48 and _ <= 57){
+                    $value *: 10
+                    $value +: _
+                    $value -: 48
+                    $index++
+                    _: $pTemp[$index]
+                }
+                WatchPri32.Mod: $slot
+                WatchPri32.Line: $value
+            }
+        }
+
+        // an asm line: is it the instruction? (the blanks in front are skipped, the text must match up to its end)
+        $slot: $index
+        _: $pTemp[$slot]
+        loop (_ = 32 or _ = 9){
+            $slot++
+            _: $pTemp[$slot]
+        }
+        $unit: 0
+        $pItem: Asm2.ErrBuf
+        $value: $pItem[0]
+        compare ($value = 0) goto_true Skip
+        ->Same->
+            $value: $pItem[$unit]
+            compare ($value = 0) goto_true Found
+            _: $pTemp[$slot]
+            compare (_ != $value) goto_true Skip
+            $slot++
+            $unit++
+            goto Same↑
+
+        ->Skip
+        // to the next line
+        $index: WatchPri32.AsmPos
+        _: $pTemp[$index]
+        loop (_ != 0 and _ != NEWLINE){
+            $index++
+            _: $pTemp[$index]
+        }
+        compare (_ = 0) goto_true Done
+        $index++
+        WatchPri32.AsmPos: $index
+        goto NextLine↑
+
+    ->Found
+    $work: WatchPri32.Line
+    if ($work = 0){
+        return
+    }
+    prepare $pBase: "            at " call Basic.Print(keep base, item, admin)
+    $slot: WatchPri32.Mod
+    prepare $slot call ModulPath(_, focus base, keep slot, temp)
+    prepare $base call Basic.Print(keep base, item, admin)
+    prepare $base: 58 call Basic.PrintChar(keep base, item, admin)
+    prepare $base: WatchPri32.Line call Basic.PrintInt(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    ->Done
+}
+
+
+// TakeMark: the mark at WatchPri32.AsmPos. When it names a changed line of the module, the source line is printed
+// and the asm lines that follow are shown, otherwise they are skipped. AsmPos moves to the next line.
+private methode TakeMark(admin, base, counter, index, item, slot, temp, unit, value, work){
+    call FlushMany(admin, base, counter, index, item, slot, temp, unit, value, work)
+    $pTemp: WatchPrev
+    $index: WatchPri32.AsmPos
+    $index +: 4
+
+    // module number
+    $slot: 0
+    _: $pTemp[$index]
+    loop (_ >= 48 and _ <= 57){
+        $slot *: 10
+        $slot +: _
+        $slot -: 48
+        $index++
+        _: $pTemp[$index]
+    }
+    $index++
+
+    // line number
+    $value: 0
+    _: $pTemp[$index]
+    loop (_ >= 48 and _ <= 57){
+        $value *: 10
+        $value +: _
+        $value -: 48
+        $index++
+        _: $pTemp[$index]
+    }
+
+    // to the start of the next line
+    loop (_ != 0 and _ != NEWLINE){
+        $index++
+        _: $pTemp[$index]
+    }
+    if (_ = NEWLINE){
+        $index++
+    }
+    WatchPri32.AsmPos: $index
+    $work: WatchPri32.MarkNo
+    WatchPri32.MarkCur: $work
+    $work++
+    WatchPri32.MarkNo: $work
+
+    // is it a changed line of this module?
+    WatchPri32.AsmShow: 0
+    $work: WatchPri32.Mod
+    if ($slot = $work){
+        $unit: WatchPri32.RangeA
+        $item: WatchPri32.RangeB
+        if ($value >= $unit and $value <= $item){
+            WatchPri32.AsmShow: 1
+            WatchPri32.Line: $value
+            call PrintHeader(admin, base, counter, index, item, slot, temp, unit, value, work)
+        }
+    }
+}
+
+
+// PrintHeader: "path:line   source line" for the line WatchPri32.Line of the module WatchPri32.Mod (its text is in IO.Source)
+private methode PrintHeader(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $slot: WatchPri32.Mod
+    prepare $slot call ModulPath(_, focus base, keep slot, temp)
+    prepare $base call Basic.Print(keep base, item, admin)
+    prepare $base: 58 call Basic.PrintChar(keep base, item, admin)
+    prepare $base: WatchPri32.Line call Basic.PrintInt(keep base, item, admin)
+    prepare $pBase: "    " call Basic.Print(keep base, item, admin)
+
+    // the source line: count the line breaks, skip the blanks in front, print up to the end of the line
+    $pBase: IO.Source
+    $index: 0
+    $work: 1
+    $value: WatchPri32.Line
+    loop ($work < $value){
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Ended
+        if (_ = NEWLINE){
+            $work++
+        }
+        $index++
+    }
+    _: $pBase[$index]
+    loop (_ = 32 or _ = 9){
+        $index++
+        _: $pBase[$index]
+    }
+    loop (_ != 0 and _ != NEWLINE){
+        $work: $index
+        WatchPri32.Pos: $work
+        prepare $base: _ call Basic.PrintChar(keep base, item, admin)
+        $pBase: IO.Source
+        $index: WatchPri32.Pos
+        $index++
+        _: $pBase[$index]
+    }
+    ->Ended
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+}
+
+
+// TakeAsmLine: the asm line at WatchPri32.AsmPos. It is printed (indented) when the lines belong to a changed line;
+// blank lines and comments are left out. AsmPos moves to the next line.
+private methode TakeAsmLine(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $pTemp: WatchPrev
+    $index: WatchPri32.AsmPos
+    $slot: $index                                       // start of the line
+
+    // the first character that is not a blank
+    _: $pTemp[$index]
+    loop (_ = 32 or _ = 9){
+        $index++
+        _: $pTemp[$index]
+    }
+    $value: 0                                           // 1 = something to show
+    if (_ != 0 and _ != NEWLINE and _ != 59){
+        $value: 1
+    }
+
+    // to the end of the line
+    $work: $index
+    loop (_ != 0 and _ != NEWLINE){
+        $index++
+        _: $pTemp[$index]
+    }
+    $unit: $index
+    if (_ = NEWLINE){
+        $unit++
+    }
+    WatchPri32.AsmPos: $unit
+    $unit: WatchPri32.AsmShow
+    if ($unit = 0){
+        return
+    }
+    if ($value = 0){
+        return
+    }
+
+    // count the instructions of this source line (a label line ends with a colon)
+    $unit: $index - 1
+    $unit: $pTemp[$unit]
+    if ($unit != 58){
+        WatchPri32.AsmCount++
+    }
+
+    // print: four blanks, then the line as it is (it is indented already)
+    WatchPri32.NameAt: $slot
+    WatchPri32.Printed: $index
+    prepare $pBase: "    " call Basic.Print(keep base, item, admin)
+    $index: WatchPri32.NameAt
+    $pTemp: WatchPrev
+    $work: WatchPri32.Printed
+    loop ($index < $work){
+        _: $pTemp[$index]
+        WatchPri32.NameAt: $index
+        prepare $base: _ call Basic.PrintChar(keep base, item, admin)
+        $pTemp: WatchPrev
+        $index: WatchPri32.NameAt
+        $work: WatchPri32.Printed
+        $index++
+    }
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+}
+
+
+// ══ The check run ═══════════════════════════════════════════════════════════════════════
+
+// Pass: report for all user modules, then the process ends
+private methode Pass(admin, base, counter, index, item, peta, slot, temp, unit, value, work, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm15){
+
+    // The directive was taken away: tell the monitor
+    if (Data.Modus2.isWatch = false){
+        $base: 3
+        prepare $base call Sys.Exit(keep base, admin)
+    }
+
+    call MakeDebug(base, counter)
+    call WriteFileList(base, counter, index, slot, temp, value, work)
+
+    $slot: 0
+    $value: Data.DataPub8.ImportModulIndex
+    loop ($slot < $value){
+        _: Data.ImportModulTyp[ $slot ]
+        if (_ != Data.ModulTyp.Library){
+            WatchPri32.Mod: $slot
+            call ScanModule(admin, base, counter, index, item, slot, temp, unit, value, work)
+            $slot: WatchPri32.Mod
+            $value: Data.DataPub8.ImportModulIndex
+        }
+        $slot++
+    }
+
+    // one summary line per run
+    prepare $pBase: "ibyt watch: " call Basic.Print(keep base, item, admin)
+    $value: WatchPri32.Checked
+    if ($value = 0){
+        prepare $pBase: "no call in the changed lines" call Basic.Print(keep base, item, admin)
+    } else{
+        prepare $base: $value call Basic.PrintInt(keep base, item, admin)
+        prepare $pBase: " call(s) checked, " call Basic.Print(keep base, item, admin)
+        prepare $base: WatchPri32.Bad call Basic.PrintInt(keep base, item, admin)
+        prepare $pBase: " not found" call Basic.Print(keep base, item, admin)
+    }
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    // The assembler of the changed lines. The generator runs as in a normal compilation, but writes Debug/Show.asm with line marks;
+    // MyProgram.asm stays as it is and nothing is assembled or linked. If the code is not complete the generator stops here with its message.
+    // The register state per line (LabelCheck knows what a call leaves undefined) and its warnings, for the asm view
+    LabelCheck.LabelCheckPub8.Snap: 1
+    call LabelCheck.Replay(=)
+
+    // the contracts (ensure): proven / unproven / violated per line, no error box
+    Ensure.EnsurePub8.Quiet: 1
+    call Ensure.Run(admin, base, counter, index, item, peta, slot, temp, unit, value, keep work)
+    Ensure.EnsurePub8.Quiet: 0
+
+    Data.Modus2.isAsmLines: true
+    call Compiler.CompileDataStream(=)
+
+    // Can the own assembler (Tiny) encode every instruction? If not, nasm would have to take over: name the instruction and its source line.
+    // The same run gives the bytes of every source line (Asm2.MarkBytes).
+    WatchPri32.NasmKind: 0
+    WatchPri32.BytesOk: 0
+    $pBase: "Debug/Show.asm"
+    prepare $base call TinyLink.Probe(=)
+    goto_flag carry ProbeFine
+    WatchPri32.NasmKind: $counter
+    goto ProbeDone
+    ->ProbeFine
+    WatchPri32.BytesOk: 1
+    ->ProbeDone
+
+    $slot: 0
+    $value: Data.DataPub8.ImportModulIndex
+    loop ($slot < $value){
+        _: Data.ImportModulTyp[ $slot ]
+        if (_ != Data.ModulTyp.Library){
+            WatchPri32.Mod: $slot
+            call ShowModule(admin, base, counter, index, item, slot, temp, unit, value, work)
+            $slot: WatchPri32.Mod
+            $value: Data.DataPub8.ImportModulIndex
+        }
+        $slot++
+    }
+
+    $work: WatchPri32.NasmKind
+    if ($work != 0){
+        call ReportNasm(admin, base, counter, index, item, slot, temp, unit, value, work)
+    }
+
+    $base: 0
+    prepare $base call Sys.Exit(keep base, admin)
+}
+
+
+// The folder Debug (an error is ignored: it exists already)
+private methode MakeDebug(base, counter){
+    $pBase: "Debug"
+    prepare 493, $base call Sys.Mkdir(_, focus counter)
+}
+
+
+// The path of the module $slot (0-terminated) in $base; module 0 is Main.ibyt
+prepare $slot@Module
+public methode ModulPath(_, focus base, temp, keep slot){
+    $temp: $slot << 7
+    _: Data.ImportModulPath_Pool[ $temp ]
+    if (_ = 0){
+        $pBase: "./Main.ibyt"
+    } else{
+        $pBase: Data.ImportModulPath_Pool[ $temp ]
+    }
+}
+
+
+// Appends the 0-terminated text in $base to WatchBuf (position WatchPri32.Pos)
+prepare $base@Text
+private methode AppendText(_, keep base, temp, work, index){
+    $pTemp: WatchBuf
+    $work: WatchPri32.Pos
+    $temp +: $work
+    _: $pBase[0]
+    $index: 0
+    loop (_ != 0){
+        $pTemp[$index]: _
+        $index++
+        _: $pBase[$index]
+    }
+    $work +: $index
+    WatchPri32.Pos: $work
+}
+
+
+// Debug/Watch.files: the paths of all user modules, one per line
+private methode WriteFileList(base, counter, index, slot, temp, value, work){
+    WatchPri32.Pos: 0
+    $slot: 0
+    $value: Data.DataPub8.ImportModulIndex
+    loop ($slot < $value){
+        _: Data.ImportModulTyp[ $slot ]
+        if (_ != Data.ModulTyp.Library){
+            prepare $slot call ModulPath(_, focus base, keep slot, temp)
+            prepare $base call AppendText(_, keep base, index, temp, work)
+            call AppendNewline(temp, work)
+        }
+        $slot++
+    }
+    $pBase: "Debug/Watch.files"
+    call WriteBuffer(base, counter, index, temp, work)
+}
+
+
+// The line break at the end of WatchBuf
+private methode AppendNewline(temp, work){
+    $pTemp: WatchBuf
+    $work: WatchPri32.Pos
+    $pTemp[$work]: NEWLINE
+    $work++
+    WatchPri32.Pos: $work
+}
+
+
+// Writes WatchBuf (WatchPri32.Pos bytes) into the file whose path is in $base
+private methode WriteBuffer(base, counter, index, temp, work){
+    prepare 577, 420, $base call Sys.Open(_, focus counter)
+    goto_flag not_carry Failed
+    WatchPri64.Fd: $counter
+    $base: $counter
+    $pTemp: WatchBuf
+    $work: WatchPri32.Pos
+    prepare $base, $temp, $work call Sys.WriteFull(_, base, temp, work, index, counter)
+    $base: WatchPri64.Fd
+    prepare $base call Sys.Close(_, focus counter)
+    ->Failed
+}
+
+
+// Reads the module WatchPri32.Mod, finds the lines you changed (compared with the text of the last run)
+// and reports the calls in these lines
+private methode ScanModule(admin, base, counter, index, item, slot, temp, unit, value, work){
+
+    // read the module (the text is in IO.Source, 0-terminated)
+    $slot: WatchPri32.Mod
+    prepare $slot call ModulPath(_, focus base, keep slot, temp)
+    IO.ioPub64.FilePathAdr: $base
+    IO.ioPub32.Flag: 0
+    IO.ioPub32.Mode: 0
+    call IO.Open(_, item, admin)
+    goto_flag carry Done
+    call IO.Read(_, item, admin)
+    goto_flag carry CloseIt
+    _: IO.ioPub32.I32r
+    WatchPri32.NewLen: _
+
+    // the text of the last run
+    call BuildSrcPath(base, counter, index, slot, temp, unit, value, work)
+    $pBase: WatchSrcPath
+    $pTemp: WatchPrev
+    $work: WATCH_BUF
+    $work++
+    prepare $base, $temp, $work call Sys.ReadFile(_, base, temp, work, focus counter)
+    goto_flag not_carry NoPrev
+    WatchPri32.PrevLen: $counter
+    WatchPri32.OnlyBad: 0
+    call ChangedRange(base, counter, index, slot, temp, unit, value, work)
+    goto Report
+
+    ->NoPrev
+        // first run of this module: only the callees that do not exist
+        WatchPri32.PrevLen: 0
+        WatchPri32.OnlyBad: 1
+        WatchPri32.RangeA: 1
+        WatchPri32.RangeB: 0x7FFFFFFF
+
+    ->Report
+        $temp: WatchPri32.RangeA
+        $work: WatchPri32.RangeB
+        compare ($work < $temp) goto_true Saved
+        call ScanCalls(admin, base, keep counter, index, item, slot, temp, unit, value, work)
+
+        // remember the changed lines for the asm view (not on the first run of a module: that would be the whole module)
+        $work: WatchPri32.OnlyBad
+        if ($work = 0){
+            $slot: WatchPri32.Mod
+            $temp: WatchPri32.RangeA
+            WatchShowFirst[$slot]: $temp
+            $temp: WatchPri32.RangeB
+            WatchShowLast[$slot]: $temp
+        }
+
+    ->Saved
+        // keep this text for the next run
+        call BuildSrcPath(base, counter, index, slot, temp, unit, value, work)
+        $pBase: WatchSrcPath
+        prepare 577, 420, $base call Sys.Open(_, focus counter)
+        goto_flag not_carry CloseIt
+        WatchPri64.Fd: $counter
+        $base: $counter
+        $pTemp: IO.Source
+        $work: WatchPri32.NewLen
+        prepare $base, $temp, $work call Sys.WriteFull(_, base, temp, work, index, counter)
+        $base: WatchPri64.Fd
+        prepare $base call Sys.Close(_, focus counter)
+
+    ->CloseIt
+    call IO.Close(_, admin)
+    ->Done
+}
+
+
+// WatchSrcPath = "Debug/Watch.N.src" with N = WatchPri32.Mod
+private methode BuildSrcPath(base, counter, index, slot, temp, unit, value, work){
+    $pBase: "Debug/Watch."
+    $pTemp: WatchSrcPath
+    $index: 0
+    _: $pBase[$index]
+    loop (_ != 0){
+        $pTemp[$index]: _
+        $index++
+        _: $pBase[$index]
+    }
+    // the number (up to 3 digits)
+    $work: WatchPri32.Mod
+    $slot: 100
+    $counter: 0                                         // 1 = a digit was written
+    loop ($slot > 0){
+        $unit: 0
+        loop ($work >= $slot){
+            $work -: $slot
+            $unit++
+        }
+        $value: 0
+        if ($unit != 0){ $value: 1 }
+        if ($counter = 1){ $value: 1 }
+        if ($slot = 1){ $value: 1 }
+        if ($value = 1){
+            $unit +: 48
+            $pTemp[$index]: $unit
+            $index++
+            $counter: 1
+        }
+        if ($slot = 100){
+            $slot: 10
+        } else{
+            if ($slot = 10){
+                $slot: 1
+            } else{
+                $slot: 0
+            }
+        }
+    }
+    $pBase: ".src"
+    $slot: 0
+    _: $pBase[$slot]
+    loop (_ != 0){
+        $pTemp[$index]: _
+        $index++
+        $slot++
+        _: $pBase[$slot]
+    }
+    $pTemp[$index]: 0
+}
+
+
+// Compares the new text (IO.Source) with the old one (WatchPrev): the first and the last changed line of the new text
+// (RangeA, RangeB; RangeB < RangeA = nothing changed)
+private methode ChangedRange(base, counter, index, slot, temp, unit, value, work){
+    $value: WatchPri32.NewLen
+    $unit: WatchPri32.PrevLen
+    $counter: $value
+    if ($unit < $counter){
+        $counter: $unit
+    }
+    // common beginning
+    $pBase: IO.Source
+    $pTemp: WatchPrev
+    $index: 0
+    loop ($index < $counter){
+        _: $pBase[$index]
+        $work: $pTemp[$index]
+        compare (_ != $work) goto_true BeginDone
+        $index++
+    }
+    ->BeginDone
+    $slot: $index                                       // length of the common beginning
+
+    // identical texts: nothing changed
+    if ($slot = $value and $slot = $unit){
+        WatchPri32.RangeA: 1
+        WatchPri32.RangeB: 0
+        return
+    }
+
+    // common end (may overlap the common beginning: the lines are cut afterwards)
+    $index: 0
+    loop ($index < $counter){
+        $work: $value - 1
+        $work -: $index
+        _: $pBase[$work]
+        $work: $unit - 1
+        $work -: $index
+        $work: $pTemp[$work]
+        compare (_ != $work) goto_true EndDone
+        $index++
+    }
+    ->EndDone
+    // $index = length of the common end, $slot = length of the common beginning
+
+    // first changed line = lines in front of the common beginning + 1
+    $counter: 0
+    $work: 0
+    loop ($work < $slot){
+        _: $pBase[$work]
+        if (_ = NEWLINE){
+            $counter++
+        }
+        $work++
+    }
+    $counter++
+    WatchPri32.RangeA: $counter
+
+    // last changed line. The common end begins at a line start: a shared piece of a line does not count
+    $slot: $value - $index                               // position of the first byte of the common end
+    ->ToLineStart->
+        compare ($slot = 0) goto_true AtStart
+        compare ($slot >= $value) goto_true AtStart
+        $work: $slot - 1
+        _: $pBase[$work]
+        compare (_ = NEWLINE) goto_true AtStart
+        $slot++
+        goto ToLineStart↑
+    ->AtStart
+    $counter: 0
+    $work: 0
+    loop ($work < $slot){
+        _: $pBase[$work]
+        if (_ = NEWLINE){
+            $counter++
+        }
+        $work++
+    }
+    // the last line has no line break: it is the last changed line
+    if ($slot > 0){
+        $work: $slot - 1
+        _: $pBase[$work]
+        if (_ != NEWLINE){
+            $counter++
+        }
+    }
+    // a line was added that equals its neighbours: the first line after the common beginning is the new one
+    $work: WatchPri32.RangeA
+    if ($counter < $work){
+        $temp: WatchPri32.NewLen
+        $unit: WatchPri32.PrevLen
+        if ($temp >= $unit){
+            $counter: $work
+        }
+    }
+    WatchPri32.RangeB: $counter
+}
+
+
+// Goes through IO.Source line by line and reports the calls in the lines RangeA..RangeB
+private methode ScanCalls(admin, base, keep counter, index, item, slot, temp, unit, value, work){
+    WatchPri32.Line: 1
+    WatchPri32.Pos: 0                                   // position of the line in the text
+
+    ->NextLine->
+        $index: WatchPri32.Pos
+        $pBase: IO.Source
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Finished
+
+        // is the line in the range?
+        $slot: WatchPri32.Line
+        $value: WatchPri32.RangeA
+        $unit: WatchPri32.RangeB
+        if ($slot >= $value and $slot <= $unit){
+            WatchPri32.LineStart: $index
+            call ScanLine(admin, base, keep counter, index, item, slot, temp, unit, value, work)
+        }
+
+        // to the end of the line
+        $pBase: IO.Source
+        $index: WatchPri32.Pos
+        _: $pBase[$index]
+        loop (_ != 0 and _ != NEWLINE){
+            $index++
+            _: $pBase[$index]
+        }
+        compare (_ = 0) goto_true Finished
+        $index++
+        WatchPri32.Pos: $index
+        WatchPri32.Line++
+        goto NextLine↑
+
+    ->Finished
+}
+
+
+// One line of the text (from WatchPri32.LineStart): every `call Name` is reported
+private methode ScanLine(admin, base, keep counter, index, item, slot, temp, unit, value, work){
+    $index: WatchPri32.LineStart
+    $pBase: IO.Source
+    $counter: 0                                         // 1 = inside a string
+
+    ->Next->
+        _: $pBase[$index]
+        compare (_ = 0) goto_true LineEnd
+        compare (_ = NEWLINE) goto_true LineEnd
+        if (_ = 34){
+            if ($counter = 0){
+                $counter: 1
+            } else{
+                $counter: 0
+            }
+            $index++
+            goto Next↑
+        }
+        if ($counter = 1){
+            $index++
+            goto Next↑
+        }
+        // a comment: the rest of the line is ignored
+        if (_ = 47){
+            $work: $index + 1
+            $work: $pBase[$work]
+            compare ($work = 47) goto_true LineEnd
+        }
+        // the word call (not the end of a longer word)
+        if (_ = 99){
+            $work: 1
+            if ($index > 0){
+                $work: $index - 1
+                $work: $pBase[$work]
+                $temp: 1
+                if ($work >= 48 and $work <= 57){ $temp: 0 }
+                if ($work >= 65 and $work <= 90){ $temp: 0 }
+                if ($work >= 97 and $work <= 122){ $temp: 0 }
+                if ($work = 95){ $temp: 0 }
+                $work: $temp
+            }
+            if ($work = 1){
+                $unit: $index + 1
+                $slot: 0
+                _: $pBase[$unit]
+                if (_ = 97){ $slot++ }
+                $unit++
+                _: $pBase[$unit]
+                if (_ = 108){ $slot++ }
+                $unit++
+                _: $pBase[$unit]
+                if (_ = 108){ $slot++ }
+                $unit++
+                _: $pBase[$unit]
+                $work: 0
+                if (_ = SPACE_SIGN){ $work: 1 }
+                if (_ = 9){ $work: 1 }
+                if ($slot = 3 and $work = 1){
+                    // the name behind call: begins at $unit + 1
+                    $unit++
+                    WatchPri32.NameAt: $unit
+                    WatchPri32.LineStart: $index
+                    WatchPri32.InString: $counter
+                    call ReportCall(admin, base, counter, index, item, slot, temp, unit, value, work)
+                    $index: WatchPri32.LineStart
+                    $index +: 4
+                    $pBase: IO.Source
+                    $counter: WatchPri32.InString
+                    goto Next↑
+                }
+            }
+        }
+        $index++
+        goto Next↑
+
+    ->LineEnd
+}
+
+
+// The call whose name begins at WatchPri32.NameAt: one line of the report
+private methode ReportCall(admin, base, counter, index, item, slot, temp, unit, value, work){
+
+    // the name: blanks skipped, then letters, digits, _ and .
+    $pBase: IO.Source
+    $index: WatchPri32.NameAt
+    _: $pBase[$index]
+    loop (_ = SPACE_SIGN or _ = 9){
+        $index++
+        _: $pBase[$index]
+    }
+    $pTemp: WatchName
+    $work: 0
+    ->NameLoop->
+        compare ($work >= 63) goto_true NameDone
+        $counter: 0
+        if (_ >= 48 and _ <= 57){ $counter: 1 }
+        if (_ >= 65 and _ <= 90){ $counter: 1 }
+        if (_ >= 97 and _ <= 122){ $counter: 1 }
+        if (_ = 95 or _ = 46){ $counter: 1 }
+        compare ($counter = 0) goto_true NameDone
+        $pTemp[$work]: _
+        $work++
+        $index++
+        _: $pBase[$index]
+        goto NameLoop↑
+    ->NameDone
+    $pTemp[$work]: 0
+    // no name (call in front of a bracket or at the end of the line): nothing to report
+    compare ($work = 0) goto_true Done
+
+    // is the callee there?
+    $slot: WatchPri32.Mod
+    Help.HelpPub16.Modul: $slot
+    $pBase: WatchName
+    prepare $base call Help.SetName(_, keep base, temp, work)
+    call Help.CallLookup(_, base, temp, work, index, counter, slot, value, unit, admin)
+    $work: 0
+    goto_flag carry Found
+    $work: 1
+    ->Found
+    WatchPri32.Checked++
+    if ($work = 1){
+        WatchPri32.Bad++
+    }
+
+    // the first run of a module reports only the missing ones
+    _: WatchPri32.OnlyBad
+    if (_ = 1){
+        compare ($work = 0) goto_true Done
+    }
+
+    // path:line: call Name  ->  facts
+    $slot: WatchPri32.Mod
+    prepare $slot call ModulPath(_, focus base, keep slot, temp)
+    prepare $base call Basic.Print(keep base, item, admin)
+    prepare $pBase: ":" call Basic.Print(keep base, item, admin)
+    prepare $base: WatchPri32.Line call Basic.PrintInt(keep base, item, admin)
+    prepare $pBase: ": call " call Basic.Print(keep base, item, admin)
+    prepare $pBase: WatchName call Basic.Print(keep base, item, admin)
+    prepare $pBase: "  ->  " call Basic.Print(keep base, item, admin)
+    call Help.CallPrint(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    WatchPri32.Printed++
+
+    ->Done
+}
+
+
+// ══ The monitor ══════════════════════════════════════════════════════════════════════════
+
+// Spawn: fork; the child writes its output into Debug/Watch.log (appended) and its messages into Debug/Watch.err,
+// then starts the compiler again (/proc/self/exe) with the argument list in WatchPub64.ArgvAdr. The parent waits.
+// Result: carry = 1: $counter = exit code of the check run (200 = ended by a signal). carry = 0: fork failed, $counter = errno.
+public asm methode Spawn(_, focus counter, item, admin){
+    mov     eax, 57
+    syscall
+    test    rax, rax
+    js      .Watch_Spawn_err
+    jnz     .Watch_Spawn_parent
+    ; child: standard output and standard error into the files
+    mov     rdi, [Watch_WatchPub64+0]
+    mov     esi, 1089
+    mov     edx, 420
+    mov     eax, 2
+    syscall
+    test    rax, rax
+    js      .Watch_Spawn_fail
+    mov     edi, eax
+    mov     esi, 1
+    mov     eax, 33
+    syscall
+    mov     rdi, [Watch_WatchPub64+8]
+    mov     esi, 577
+    mov     edx, 420
+    mov     eax, 2
+    syscall
+    test    rax, rax
+    js      .Watch_Spawn_fail
+    mov     edi, eax
+    mov     esi, 2
+    mov     eax, 33
+    syscall
+    mov     rdi, [Watch_WatchPub64+24]
+    mov     rsi, [Watch_WatchPub64+16]
+    xor     edx, edx
+    mov     eax, 59
+    syscall
+.Watch_Spawn_fail:
+    mov     edi, 127
+    mov     eax, 231
+    syscall
+.Watch_Spawn_parent:
+    push    r10
+    sub     rsp, 16
+    mov     qword [rsp], 0
+    mov     rdi, rax
+    mov     rsi, rsp
+    xor     edx, edx
+    xor     r10d, r10d
+    mov     eax, 61
+    syscall
+    test    rax, rax
+    js      .Watch_Spawn_err2
+    mov     eax, [rsp]
+    add     rsp, 16
+    pop     r10
+    test    al, 0x7f
+    jnz     .Watch_Spawn_sig
+    shr     eax, 8
+    and     eax, 255
+    mov     r12, rax
+    stc
+    ret
+.Watch_Spawn_sig:
+    mov     r12d, 200
+    stc
+    ret
+.Watch_Spawn_err2:
+    add     rsp, 16
+    pop     r10
+.Watch_Spawn_err:
+    neg     rax
+    mov     r12, rax
+    clc
+    ret
+}
+
+
+// Loop: the monitor. Does not return (Ctrl+C, or the directive is taken away)
+private methode Loop(admin, base, counter, index, item, slot, temp, unit, value, work){
+    call MakeDebug(base, counter)
+
+    // the session log begins empty
+    $pBase: "Debug/Watch.log"
+    prepare 577, 420, $base call Sys.Open(_, focus counter)
+    goto_flag not_carry NoLog
+    $base: $counter
+    prepare $base call Sys.Close(_, focus counter)
+    ->NoLog
+    WatchPri64.LogPos: 0
+
+    // what Spawn needs
+    $pBase: "/proc/self/exe"
+    WatchPub64.ExePath: $base
+    $pBase: "Debug/Watch.log"
+    WatchPub64.OutPath: $base
+    $pBase: "Debug/Watch.err"
+    WatchPub64.ErrPath: $base
+    $pTemp: WatchArgv
+    WatchPub64.ArgvAdr: $temp
+    $pBase: "ibytCompiler"
+    $index: 0
+    WatchArgv[$index]: $base
+    $index: 1
+
+    // the program was given as a folder: the child runs inside it and gets "." so that it uses the same library
+    $work: Folder.folderPub64.Active
+    compare ($work = 0) goto_true NoFolderArg
+    $pBase: "."
+    WatchArgv[$index]: $base
+    $index++
+
+    ->NoFolderArg
+    $pBase: "--watch-pass"
+    WatchArgv[$index]: $base
+    $index++
+    $base: 0
+    WatchArgv[$index]: $base
+
+    prepare $pBase: "ibyt watch: the compiler watches the modules of this program and writes nothing into them.\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "            Stop: Ctrl+C.  Switch off: take ibyt_watch out of Main.ibyt.  All reports: Debug/Watch.log\n" call Basic.Print(keep base, item, admin)
+
+    // the first run
+    call CheckRun(admin, base, keep counter, index, item, temp, work)
+    call Stamp(base, counter, index, slot, temp, unit, value, work)
+    $base: WatchPri64.Cur
+    WatchPri64.Last: $base
+
+    ->Wait->
+        prepare $value: 250 call Time.SleepMs(_, keep value, item, admin)
+        call Stamp(base, counter, index, slot, temp, unit, value, work)
+        $base: WatchPri64.Cur
+        $temp: WatchPri64.Last
+        compare ($base = $temp) goto_true Wait↑
+
+        // something changed: wait until it stops changing (the editor is still writing)
+        ->Settle->
+            WatchPri64.Prev: $base
+            prepare $value: 150 call Time.SleepMs(_, keep value, item, admin)
+            call Stamp(base, counter, index, slot, temp, unit, value, work)
+            $base: WatchPri64.Cur
+            $temp: WatchPri64.Prev
+            compare ($base != $temp) goto_true Settle↑
+
+        WatchPri64.Last: $base
+        call CheckRun(admin, base, keep counter, index, item, temp, work)
+        // the module list may have changed in the run
+        call Stamp(base, counter, index, slot, temp, unit, value, work)
+        $base: WatchPri64.Cur
+        WatchPri64.Last: $base
+        goto Wait↑
+}
+
+
+// One check run and the display of its report
+private methode CheckRun(admin, base, keep counter, index, item, temp, work){
+    call Spawn(_, admin, focus counter, item)
+    goto_flag carry Spawned
+    prepare $pBase: "ibyt watch: the check run could not be started (fork).\n" call Basic.Print(keep base, item, admin)
+    $base: 1
+    prepare $base call Sys.Exit(keep base, admin)
+
+    ->Spawned
+        WatchPri64.Code: $counter
+        if ($counter = 3){
+            prepare $pBase: "ibyt watch: ibyt_watch is not set any more, the monitoring ends.\n" call Basic.Print(keep base, item, admin)
+            $base: 0
+            prepare $base call Sys.Exit(keep base, admin)
+        }
+        $counter: WatchPri64.Code
+        if ($counter != 0){
+            prepare $pBase: "ibyt watch: cannot check yet (the code is not complete?)\n" call Basic.Print(keep base, item, admin)
+        }
+        call ShowLog(admin, base, counter, index, item, temp, work)
+        $counter: WatchPri64.Code
+        if ($counter != 0){
+            // the compiler's own message of the run, if it wrote it on the error channel
+            $pBase: "Debug/Watch.err"
+            $pTemp: WatchBuf
+            $work: WATCH_LIST
+            prepare $base, $temp, $work call Sys.ReadFile(_, base, temp, work, focus counter)
+            goto_flag not_carry Silent
+            $pBase: WatchBuf
+            prepare $base call Basic.Print(keep base, item, admin)
+            ->Silent
+        }
+}
+
+
+// Shows the part of Debug/Watch.log that is new
+private methode ShowLog(admin, base, counter, index, item, temp, work){
+    $pBase: "Debug/Watch.log"
+    prepare 0, 0, $base call Sys.Open(_, focus counter)
+    goto_flag not_carry Done
+    WatchPri64.Fd: $counter
+
+    ->More->
+        $base: WatchPri64.LogPos
+        $temp: WatchPri64.Fd
+        prepare $base, 0, $temp call Sys.Seek(_, focus counter)
+        $base: WatchPri64.Fd
+        $pTemp: WatchBuf
+        $work: WATCH_LIST
+        $work--
+        prepare $base, $temp, $work call Sys.ReadFull(_, base, temp, work, index, focus counter)
+        goto_flag not_carry Closed
+        compare ($counter = 0) goto_true Closed
+        $pTemp: WatchBuf
+        $pTemp[$counter]: 0
+        $work: WatchPri64.LogPos
+        $work +: $counter
+        WatchPri64.LogPos: $work
+        $pBase: WatchBuf
+        prepare $base call Basic.Print(keep base, item, admin)
+        goto More↑
+
+    ->Closed
+        $base: WatchPri64.Fd
+        prepare $base call Sys.Close(_, focus counter)
+    ->Done
+}
+
+
+// Stamp: date and size of all modules in Debug/Watch.files added up → WatchPri64.Cur
+private methode Stamp(base, counter, index, slot, temp, unit, value, work){
+    WatchPri64.Cur: 0
+    $pBase: "Debug/Watch.files"
+    $pTemp: WatchBuf
+    $work: WATCH_LIST
+    prepare $base, $temp, $work call Sys.ReadFile(_, base, temp, work, focus counter)
+    goto_flag not_carry Done
+    WatchPri32.Pos: 0
+
+    ->NextPath->
+        $index: WatchPri32.Pos
+        $pBase: WatchBuf
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Done
+
+        // the end of the line becomes the end of the path
+        $unit: $index
+        loop (_ != 0 and _ != NEWLINE){
+            $unit++
+            _: $pBase[$unit]
+        }
+        $work: _
+        $pBase[$unit]: 0
+        $slot: $unit + 1
+        if ($work = 0){
+            $slot: $unit
+        }
+        WatchPri32.Pos: $slot
+
+        // the path starts at WatchBuf + $index
+        $base +: $index
+        $pTemp: WatchStat
+        prepare $base, $temp call Sys.Stat(_, focus counter)
+        goto_flag carry Ok
+        $value: WatchPri64.Cur
+        $value +: 7
+        WatchPri64.Cur: $value
+        goto NextPath↑
+
+        ->Ok
+        $value: WatchPri64.Cur
+        $work: WatchStat[6]
+        $value +: $work
+        $work: WatchStat[11]
+        $work *: 1000003
+        $value +: $work
+        $work: WatchStat[12]
+        $value +: $work
+        WatchPri64.Cur: $value
+        goto NextPath↑
+
+    ->Done
+}

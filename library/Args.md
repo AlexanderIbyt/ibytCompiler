@@ -1,42 +1,42 @@
 # Args
 
-**Kommandozeile lesen.**
+**Read the command line.**
 
-## Einbinden
+## Include
 
 ```
 import <Args.ibyt>
 ```
 
-Aufruf: `call Args.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Args.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Benutzung:   call Args.Load(_, base, temp, work, index, counter, slot)  goto_flag not_carry Fehler
-             Args.argsPub64.Count = Anzahl (Argument 0 ist der Programmname), höchstens 128; weitere Argumente werden ignoriert
-             prepare $base: 1 call Args.Get(_, focus base)     // $base = Zeiger auf Argument 1 (0 = nicht vorhanden)
+Usage:   call Args.Load(_, base, temp, work, index, counter, slot)  goto_flag not_carry Error
+             Args.argsPub64.Count = count (argument 0 is the program name), at most 128; further arguments are ignored
+             prepare $base: 1 call Args.Get(_, focus base)     // $base = pointer to argument 1 (0 = not present)
 ```
 
-## Methoden
+## Methods
 
 ### `Args.Load(_, base, temp, work, index, counter, slot)`
 
-*Methode*
+*method*
 
 ```text
-Load: liest die Kommandozeile ein und zerlegt sie. carry = 1: ok.
+Load: reads the command line and splits it. carry = 1: ok.
 ```
 
 ### `Args.Get(_, focus base)`
 
-*Methode*
+*method*
 
 ```text
-Get: $base = Index → $base = Zeiger auf das Argument (0, wenn es das Argument nicht gibt).
+Get: $base = index → $base = pointer to the argument (0 if there is no such argument).
 ```
 
-## Beispiel
+## Example
 
 ```
 import <Basic.ibyt>
@@ -44,23 +44,23 @@ import <Args.ibyt>
 
 Start{
     call Args.Load(_, base, temp, work, index, counter, slot)
-    goto_flag not_carry Fehler
+    goto_flag not_carry Failed
 
-    // Argument 1 ausgeben (Argument 0 ist der Programmname)
+    // print argument 1 (argument 0 is the program name)
     $base@Index: 1
     prepare $base@Index
     call Args.Get(_, focus base)
-    compare ($base@Argument = 0) goto_true Keins
+    compare ($base@Argument = 0) goto_true None
     prepare $base@Argument
     call Basic.Print(keep base, item, admin)
     exit
 
-    ->Keins->
-        $pBase@Text: "kein Argument\n"
+    ->None->
+        $pBase@Text: "no argument\n"
         prepare $base@Text
         call Basic.Print(keep base, item, admin)
         exit
 
-    ->Fehler->
+    ->Failed->
 }
 ```

@@ -1,34 +1,34 @@
 # Disk
 
-**Sektoren lesen und schreiben, Laufwerke finden (mit ibyt_bare und ibyt_app).**
+**Read and write sectors, find drives (with ibyt_bare and ibyt_app).**
 
-## Einbinden
+## Include
 
 ```
 import <Disk.ibyt>
 ```
 
-Aufruf: `call Disk.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Disk.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Aufgabe:    liest und schreibt Sektoren (LBA) auf Laufwerken, die das BIOS kennt: Festplatten, SSDs, USB-Sticks. Standard ist das
-            Laufwerk, von dem das System gestartet wurde; SetDrive wählt ein anderes. Info fragt Größe und Sektorgröße ab.
-Verfahren:  Das BIOS kann das schon, aber nur im 16-Bit-Modus. Read springt dafür kurz zurück in den Real Mode,
-            ruft INT 13h (erweitertes Lesen) auf und kehrt in den 64-Bit-Modus zurück (_bare_bios_call in BootBare.inc).
-            Das ist langsam (jeder Aufruf schaltet die CPU zweimal um), aber es läuft mit jedem Laufwerk, das das BIOS kennt.
-            In einer ibyt_app bringt das Programm den Umschaltcode selbst mit (library/AppBios.inc, Compiler bindet ihn ein).
-Benutzen:   $base: 0   $work: 1   $pTemp: Puffer   call Disk.Read(_, keep base, keep temp, keep work, focus counter, item, admin)
-            goto_flag not_carry Fehler        (Write genauso; prepare $base: 0x80 call Disk.SetDrive(keep base); $base: 0x80 call Disk.Info(keep base, focus value, focus counter, admin))
-            prepare $base: 0x81 call Disk.Boot(keep base, focus counter, item, admin)        (startet von einem anderen Laufwerk; kehrt bei Erfolg nicht zurueck)
-Hinweise:   Sektor 0 ist der Bootsektor. ACHTUNG: Write überschreibt Daten ohne Rückfrage; Sicherheitsabfragen sind Sache des Programms. Während des Aufrufs sind Interrupts aus (außer
-            kurz im BIOS); die Tastatur wird dabei gesperrt, ein gedrückter Tastenanschlag bleibt im Controller liegen.
+Purpose:    reads and writes sectors (LBA) on drives that the BIOS knows: hard disks, SSDs, USB sticks. The default is the
+            drive the system was started from; SetDrive selects another one. Info asks for size and sector size.
+Method:     The BIOS can do that already, but only in 16-bit mode. Read jumps back to real mode for a moment,
+            calls INT 13h (extended read) and returns to 64-bit mode (_bare_bios_call in BootBare.inc).
+            This is slow (every call switches the CPU twice), but it works with every drive the BIOS knows.
+            In an ibyt_app the program brings the switching code itself (library/AppBios.inc, the compiler adds it).
+Usage:      $base: 0   $work: 1   $pTemp: buffer   call Disk.Read(_, keep base, keep temp, keep work, focus counter, item, admin)
+            goto_flag not_carry Error        (Write the same way; prepare $base: 0x80 call Disk.SetDrive(keep base); $base: 0x80 call Disk.Info(keep base, focus value, focus counter, admin))
+            prepare $base: 0x81 call Disk.Boot(keep base, focus counter, item, admin)        (starts from another drive; does not return on success)
+Notes:      Sector 0 is the boot sector. WARNING: Write overwrites data without asking; safety questions are up to the program. During the call interrupts are off (except
+            briefly in the BIOS); the keyboard is blocked, a key press stays in the controller.
 ```
 
-## Beispiel
+## Example
 
-Den Bootsektor lesen und prüfen, ob er mit `55 AA` endet (getestet in QEMU als Platte und als USB-Stick; auf echter Hardware noch nicht):
+Read the boot sector and check whether it ends with `55 AA` (tested in QEMU as a disk and as a USB stick; not yet on real hardware):
 
 ```
 ibyt_bare
@@ -38,12 +38,12 @@ import <Disk.ibyt>
 byte Buf[512]
 
 Start{
-    $base@Sector: 0                // Sektor 0
-    $work@Count: 1                 // ein Sektor
-    $pTemp@Target: Buf             // Ziel
+    $base@Sector: 0                // sector 0
+    $work@Count: 1                 // one sector
+    $pTemp@Target: Buf             // target
     prepare $base@Sector, $temp@Target, $work@Count
     call Disk.Read(_, keep base, keep temp, keep work, focus counter, item, admin)
-    goto_flag not_carry Fehler
+    goto_flag not_carry Failed
 
     _: Buf[511]
     $base@Number: _
@@ -51,87 +51,87 @@ Start{
     call BasicBare.PrintInt(keep base, item)      // 170 (= 0xAA)
     exit
 
-    ->Fehler->
-        $pBase@Text: "Lesefehler\n"
+    ->Failed->
+        $pBase@Text: "read error\n"
         prepare $base@Text
         call BasicBare.Print(keep base, item)
         exit
 }
 ```
 
-## Hinweise
+## Notes
 
-- Jeder Aufruf schaltet die CPU für das BIOS zurück in den 16-Bit-Modus und wieder hinauf. Lieber wenige große Lesevorgänge als viele kleine (`$work` bis beliebig viele Sektoren; intern in Stücken zu 64).
-- Der BIOS-Aufruf selbst liegt in `BootBare.inc` und ist damit in **jedem** `ibyt_bare`-Image enthalten (ein Hello World wuchs dadurch von 2048 auf 2560 Byte).
-- Kein Schreiben. Kein Zugriff auf andere Laufwerke als das Bootlaufwerk.
+- Every call switches the CPU back to 16-bit mode for the BIOS and up again. Better a few large reads than many small ones (`$work` up to any number of sectors; internally in pieces of 64).
+- The BIOS call itself is in `BootBare.inc` and so is contained in **every** `ibyt_bare` image (a Hello World grew from 2048 to 2560 bytes because of it).
+- No writing. No access to drives other than the boot drive.
 
-## Methoden
+## Methods
 
 ### `Disk.Read(_, keep base, keep temp, keep work, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Read: liest $work Sektoren ab Sektornummer $base (LBA) nach $pTemp. Ziel muss unter 1 GiB liegen (Identity-Mapping).
-Carry = 1: gelesen, $counter = 0.  Carry = 0: Fehler, $counter = Fehlercode des BIOS (zum Beispiel 0x01 ungültiger Aufruf,
-0x04 Sektor nicht gefunden, 0xAA Laufwerk nicht bereit).
-Intern wird in Stücken zu 64 Sektoren über einen Puffer bei 0x70000 gelesen. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Read: reads $work sectors from sector number $base (LBA) to $pTemp. The target must be below 1 GiB (identity mapping).
+Carry = 1: read, $counter = 0.  Carry = 0: error, $counter = error code of the BIOS (for example 0x01 invalid call,
+0x04 sector not found, 0xAA drive not ready).
+Internally it reads in pieces of 64 sectors through a buffer at 0x70000. Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Disk.SetDrive(keep base)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-SetDrive: $base = BIOS-Laufwerksnummer (0x00 Diskette, 0x80 erste Platte, 0x81 zweite ...). Read und Write benutzen danach dieses
-Laufwerk. Verändert: nichts.
+SetDrive: $base = BIOS drive number (0x00 floppy, 0x80 first disk, 0x81 second ...). Read and Write then use this
+drive. Changes: nothing.
 ```
 
 ### `Disk.Redirect(keep base, keep work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Redirect: $base = BIOS-Laufwerk (0x80..0x8F), $work = USB-Laufwerk (0xE0..0xE3) oder 0: Read, Write und Info benutzen für dieses BIOS-
-Laufwerk dann das USB-Laufwerk. Nötig, wenn das System von einem USB-Stick läuft: nach Usb.Init gehört der Controller dem
-Treiber, und das BIOS kann den Stick nicht mehr lesen. 0 hebt die Umleitung auf. Verändert: rax.
+Redirect: $base = BIOS drive (0x80..0x8F), $work = USB drive (0xE0..0xE3) or 0: Read, Write and Info then use the USB drive for this BIOS
+drive. Needed when the system runs from a USB stick: after Usb.Init the controller belongs to the
+driver, and the BIOS can no longer read the stick. 0 removes the redirect. Changes: rax.
 ```
 
 ### `Disk.BootDrive(focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-BootDrive: → $counter (r12) = Nummer des Laufwerks, von dem ibytBMS gestartet wurde (steht bei 0x4C10). Verändert: nur r12.
+BootDrive: → $counter (r12) = number of the drive ibytBMS was started from (it is at 0x4C10). Changes: only r12.
 ```
 
 ### `Disk.Info(keep base, focus value, focus counter, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Info: $base = Laufwerksnummer → Carry = 1: $counter (r12) = Zahl der Sektoren, $value (r8) = Bytes je Sektor.
-Carry = 0: das BIOS kennt dieses Laufwerk nicht. Fragt das BIOS (INT 13h, AH=48h). Verändert: rax, rcx, rdx, rsi, rdi, r11, r8, r12.
+Info: $base = drive number → Carry = 1: $counter (r12) = number of sectors, $value (r8) = bytes per sector.
+Carry = 0: the BIOS does not know this drive. Asks the BIOS (INT 13h, AH=48h). Changes: rax, rcx, rdx, rsi, rdi, r11, r8, r12.
 ```
 
 ### `Disk.Write(_, keep base, keep temp, keep work, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Write: schreibt $work Sektoren ab Sektornummer $base (LBA) aus $pTemp auf das Laufwerk (SetDrive). Sonst wie Read.
-ACHTUNG: überschreibt Daten. Carry = 1: geschrieben, $counter = 0. Carry = 0: Fehler, $counter = Fehlercode des BIOS
-(0x03 schreibgeschützt, 0x04 Sektor nicht gefunden, 0xAA Laufwerk nicht bereit).
+Write: writes $work sectors from sector number $base (LBA) from $pTemp to the drive (SetDrive). Otherwise like Read.
+WARNING: overwrites data. Carry = 1: written, $counter = 0. Carry = 0: error, $counter = error code of the BIOS
+(0x03 write-protected, 0x04 sector not found, 0xAA drive not ready).
 ```
 
 ### `Disk.Boot(keep base, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Boot: $base = BIOS-Laufwerksnummer → startet den Bootsektor dieses Laufwerks (wie ein Bootmanager: Sektor 0 nach 0x7C00, dl = Laufwerk,
-Sprung im Real Mode). Bei Erfolg kehrt die Methode NICHT zurueck: der Rechner startet von diesem Laufwerk (zum Beispiel ein
-installiertes ibytBMS, Linux, Windows). Carry = 0: nichts gestartet, $counter = Fehlercode des BIOS oder 0x100 = Sektor 0 hat
-keine Kennung 0x55AA (kein Bootsektor, zum Beispiel eine leere oder reine Datenplatte). Verändert: alle Register.
+Boot: $base = BIOS drive number → starts the boot sector of this drive (like a boot manager: sector 0 to 0x7C00, dl = drive,
+jump in real mode). On success the method does NOT return: the computer starts from this drive (for example an
+installed ibytBMS, Linux, Windows). Carry = 0: nothing started, $counter = error code of the BIOS or 0x100 = sector 0 has
+no signature 0x55AA (no boot sector, for example an empty or pure data disk). Changes: all registers.
 ```
 

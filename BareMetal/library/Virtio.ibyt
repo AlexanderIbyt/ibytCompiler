@@ -1,0 +1,428 @@
+// Virtio - network card "virtio-net" (QEMU, KVM, VirtualBox, cloud machines) without an operating system (with ibyt_bare and ibyt_app).
+//
+// Purpose:    The virtual network card of virtual machines (PCI 1AF4:1000, the "legacy" or "transitional" interface). Sends and receives raw Ethernet frames.
+//             IP, DHCP, TCP and the rest are other modules (Dhcp). A card that only offers the modern interface (1AF4:1041) is NOT handled: error 2.
+// Method:     Registers through the I/O port of BAR0, polling, no interrupt. Two queues (0 = receive, 1 = send), each in the room with the layout of the
+//             legacy virtqueue (descriptors, available ring, used ring on the next 4096 boundary). No offloads: every frame is preceded by a 10 byte
+//             header of zeros. Receive: 16 buffers of 2048 bytes. Send: one buffer, one frame at a time.
+// Usage:      import <Pci.ibyt>  import <Virtio.ibyt>
+//             call Virtio.Need(focus counter)                                → $counter = bytes the room must have
+//             prepare $base: room call Virtio.Init(base, work, temp, value, unit, index, focus counter, item, admin)
+//                                                                            → Carry = 1: card is running, $counter = PCI device number
+//                                                                              Carry = 0: $counter = error code (see below)
+//             prepare $base: buffer call Virtio.Mac(keep base)               → the 6 bytes of the own MAC address in the buffer
+//             call Virtio.Link(focus counter)                                → $counter = status (bit 1 = link up, bit 0 = full duplex, bit 4 = 1000 Mbit/s; the virtual
+//                                                                              card reports 0x13 when the link is up, 0 when it is down)
+//             prepare $base: frame, $work: length call Virtio.Send(keep base, keep work, focus counter, item, admin)
+//                                                                            → Carry = 1: sent. Carry = 0: $counter = 1 length wrong, 2 the card did not send
+//             prepare $base: buffer, $work: size call Virtio.Recv(keep base, keep work, focus counter, item, admin)
+//                                                                            → Carry = 1: $counter = length of the frame, copied. Carry = 0: no frame waiting
+//             call Virtio.Ids(focus counter)  /  call Virtio.Chip(focus counter)
+//             room: 4096-aligned address below 4 GiB, Need() bytes free, reserved for the driver afterwards.
+// Errors:     1 no virtio network card   2 virtio card of another type (Ids shows it, e.g. modern-only 1AF4:1041)   3 BAR0 is not an I/O port
+//             4 reset hangs   5 room not 4096-aligned or not below 4 GiB   6 queue size not supported (needs a power of two from 16 to 256)
+// Cards:      1AF4:1000 tested in QEMU (-nic user,model=virtio-net-pci,disable-modern=on). Not tested on real hosts other than QEMU.
+
+needs ibyt_bare
+
+private int64 vioPri64{ Port: 0, Room: 0, RxIdx: 0, TxIdx: 0, Err: 0, Chip: 0, Pci: 0, Ids: 0, QSize: 0, UsedOff: 0, Feat: 0 }
+private byte vioMac[8]
+
+// Rd8 / Rd16 / Rd32 / Wr8 / Wr16 / Wr32 (internal): register at offset edx of the card; value in al / ax / eax. Change edx.
+private asm methode Rd8(_){
+    add  edx, dword [Virtio_vioPri64]
+    xor  eax, eax
+    in   al, dx
+    ret
+}
+
+private asm methode Rd16(_){
+    add  edx, dword [Virtio_vioPri64]
+    xor  eax, eax
+    in   ax, dx
+    ret
+}
+
+private asm methode Rd32(_){
+    add  edx, dword [Virtio_vioPri64]
+    in   eax, dx
+    ret
+}
+
+private asm methode Wr8(_){
+    add  edx, dword [Virtio_vioPri64]
+    out  dx, al
+    ret
+}
+
+private asm methode Wr16(_){
+    add  edx, dword [Virtio_vioPri64]
+    out  dx, ax
+    ret
+}
+
+private asm methode Wr32(_){
+    add  edx, dword [Virtio_vioPri64]
+    out  dx, eax
+    ret
+}
+
+// Need: queue 0 at 0, queue 1 at 0x3000, receive buffers 16 x 2048 from 0x6000, send buffer (header + frame) at 0xE000.
+public asm methode Need(focus counter){
+    mov  r12d, 0xF000
+    ret
+}
+
+// Init: finds the card, resets it, sets up both queues and starts it.
+prepare $base@Room
+public asm methode Init(base, work, temp, value, unit, index, focus counter, item, admin){
+%define IBYT_NET 1                      ; the program uses the network: the compiler notes it, ibytBMS always protects it
+    test r14d, 0xFFF
+    jnz  .Virtio_Init_e5
+    mov  rax, 0xFFFF0000
+    sub  rax, 0xF000
+    cmp  r14, rax
+    ja   .Virtio_Init_e5
+    mov  [Virtio_vioPri64 + 8], r14
+    xor  eax, eax
+    mov  [Virtio_vioPri64 + 0], rax
+    mov  [Virtio_vioPri64 + 16], rax
+    mov  [Virtio_vioPri64 + 24], rax
+    mov  [Virtio_vioPri64 + 40], rax
+    mov  [Virtio_vioPri64 + 56], rax
+    mov  qword [Virtio_vioPri64 + 32], 1  ; error 1 until a virtio card is found
+    xor  r13d, r13d
+.Virtio_Init_next:
+    mov  r14d, 0x020000                   ; class network, Ethernet
+    mov  ebx, r13d
+    call Pci_Find
+    jnc  .Virtio_Init_end
+    mov  r15, r12
+    mov  r14, r15
+    call Pci_Read                         ; vendor and device
+    cmp  r12w, 0x1AF4
+    jne  .Virtio_Init_cont
+    mov  [Virtio_vioPri64 + 56], r12
+    mov  rax, r12
+    shr  eax, 16
+    cmp  eax, 0x1000
+    je   .Virtio_Init_setup
+    mov  qword [Virtio_vioPri64 + 32], 2  ; virtio card of another type
+.Virtio_Init_cont:
+    inc  r13d
+    cmp  r13d, 8
+    jb   .Virtio_Init_next
+.Virtio_Init_end:
+    mov  r12, [Virtio_vioPri64 + 32]
+    clc
+    ret
+.Virtio_Init_e5:
+    mov  r12d, 5
+    clc
+    ret
+.Virtio_Init_setup:
+    mov  [Virtio_vioPri64 + 48], r15
+    mov  rax, [Virtio_vioPri64 + 56]
+    shr  rax, 16
+    mov  [Virtio_vioPri64 + 40], rax
+    lea  r14, [r15 + 0x10]                ; BAR0
+    call Pci_Read
+    test r12d, 1
+    jnz  .Virtio_Init_io
+    mov  r12d, 3
+    clc
+    ret
+.Virtio_Init_io:
+    and  r12d, 0xFFFFFFFC
+    mov  [Virtio_vioPri64 + 0], r12
+    lea  r14, [r15 + 4]                   ; command: I/O space and bus master on
+    call Pci_Read
+    and  r12d, 0xFFFF
+    or   r12d, 5
+    mov  ebx, r12d
+    call Pci_Write
+    ; ---- reset: status 0, wait until it reads 0 ----
+    mov  edx, 0x12
+    xor  eax, eax
+    call Virtio_Wr8
+    mov  ecx, 200000
+.Virtio_Init_rw:
+    mov  edx, 0x12
+    call Virtio_Rd8
+    test al, al
+    jz   .Virtio_Init_reset_ok
+    dec  ecx
+    jnz  .Virtio_Init_rw
+    mov  r12d, 4
+    clc
+    ret
+.Virtio_Init_reset_ok:
+    mov  edx, 0x12                        ; ACKNOWLEDGE | DRIVER
+    mov  eax, 3
+    call Virtio_Wr8
+    xor  edx, edx                         ; features of the card: take only MAC (bit 5) and STATUS (bit 16)
+    call Virtio_Rd32
+    and  eax, 0x10020
+    mov  [Virtio_vioPri64 + 80], rax
+    mov  edx, 4
+    call Virtio_Wr32
+    ; ---- queue sizes ----
+    mov  edx, 0x0E
+    xor  eax, eax
+    call Virtio_Wr16
+    mov  edx, 0x0C
+    call Virtio_Rd16
+    mov  r8d, eax                         ; size of queue 0
+    mov  edx, 0x0E
+    mov  eax, 1
+    call Virtio_Wr16
+    mov  edx, 0x0C
+    call Virtio_Rd16
+    cmp  eax, r8d
+    jne  .Virtio_Init_e6
+    cmp  r8d, 16
+    jb   .Virtio_Init_e6
+    cmp  r8d, 256
+    ja   .Virtio_Init_e6
+    lea  eax, [r8 - 1]
+    test eax, r8d
+    jnz  .Virtio_Init_e6                  ; not a power of two
+    mov  [Virtio_vioPri64 + 64], r8
+    lea  eax, [r8 + r8 * 8]
+    lea  eax, [rax * 2 + 6]               ; 18 * size + 6 = descriptors, available ring
+    add  eax, 4095
+    and  eax, 0xFFFFF000
+    mov  [Virtio_vioPri64 + 72], rax      ; offset of the used ring
+    ; ---- clear the queue areas, give the card the addresses ----
+    mov  r14, [Virtio_vioPri64 + 8]
+    mov  rdi, r14
+    xor  eax, eax
+    mov  ecx, 0x6000 / 4
+    rep  stosd
+    mov  edx, 0x0E
+    xor  eax, eax
+    call Virtio_Wr16
+    mov  eax, r14d
+    shr  eax, 12
+    mov  edx, 8
+    call Virtio_Wr32
+    mov  edx, 0x0E
+    mov  eax, 1
+    call Virtio_Wr16
+    mov  eax, r14d
+    add  eax, 0x3000
+    shr  eax, 12
+    mov  edx, 8
+    call Virtio_Wr32
+    ; ---- receive descriptors: 16 buffers of 2048, written by the card ----
+    xor  ecx, ecx
+.Virtio_Init_rx:
+    mov  eax, ecx
+    shl  eax, 4
+    lea  rdx, [r14 + rax]                 ; descriptor
+    mov  eax, ecx
+    shl  eax, 11
+    lea  rax, [r14 + rax + 0x6000]
+    mov  [rdx], rax                       ; address of the buffer
+    mov  dword [rdx + 8], 2048
+    mov  word [rdx + 12], 2               ; flag WRITE: the card writes into it
+    mov  r9d, [Virtio_vioPri64 + 64]
+    shl  r9d, 4
+    lea  rax, [r14 + r9 + 4]              ; available ring: ring[0..]
+    mov  [rax + rcx * 2], cx
+    inc  ecx
+    cmp  ecx, 16
+    jb   .Virtio_Init_rx
+    mov  r9d, [Virtio_vioPri64 + 64]
+    shl  r9d, 4
+    mov  word [r14 + r9 + 2], 16          ; 16 buffers are available
+    ; ---- send descriptor 0: the send buffer, read by the card ----
+    lea  rax, [r14 + 0xE000]
+    mov  [r14 + 0x3000], rax
+    ; ---- MAC from the configuration (offset 0x14) ----
+    mov  edx, 0x14
+    call Virtio_Rd32
+    mov  [Virtio_vioMac], eax
+    mov  edx, 0x18
+    call Virtio_Rd16
+    mov  [Virtio_vioMac + 4], ax
+    ; ---- go ----
+    mov  edx, 0x12                        ; ACKNOWLEDGE | DRIVER | DRIVER_OK
+    mov  eax, 7
+    call Virtio_Wr8
+    mov  edx, 0x10                        ; tell the card that queue 0 has buffers
+    xor  eax, eax
+    call Virtio_Wr16
+    mov  r12, [Virtio_vioPri64 + 40]
+    stc
+    ret
+.Virtio_Init_e6:
+    mov  r12d, 6
+    clc
+    ret
+}
+
+// Mac: copies the 6 bytes of the own MAC address to $base.
+public asm methode Mac(keep base){
+    mov  eax, [Virtio_vioMac]
+    mov  [r14], eax
+    mov  ax, [Virtio_vioMac + 4]
+    mov  [r14 + 4], ax
+    ret
+}
+
+// Link: bit 1 link up, bit 0 full duplex, bit 4 1000 Mbit/s (a virtual card has no real speed: 0x13 when up). Without the STATUS feature always up.
+public asm methode Link(focus counter){
+    mov  r12d, 0x13
+    test dword [Virtio_vioPri64 + 80], 0x10000
+    jz   .Virtio_Link_end
+    mov  edx, 0x1A                        ; configuration: status, bit 0 = link up
+    call Virtio_Rd16
+    test al, 1
+    jnz  .Virtio_Link_end
+    xor  r12d, r12d
+.Virtio_Link_end:
+    ret
+}
+
+public asm methode Ids(focus counter){
+    mov  r12, [Virtio_vioPri64 + 56]
+    ret
+}
+
+public asm methode Chip(focus counter){
+    mov  r12, [Virtio_vioPri64 + 40]
+    ret
+}
+
+// Send: $base = frame (from the destination MAC on), $work = length (14 to 1514). Shorter than 60 bytes is filled with zeros.
+prepare $base@Frame, $work@Length
+public asm methode Send(keep base, keep work, focus counter, item, admin){
+    cmp  ebx, 14
+    jb   .Virtio_Send_e1
+    cmp  ebx, 1514
+    ja   .Virtio_Send_e1
+    mov  r8, [Virtio_vioPri64 + 8]
+    mov  qword [r8 + 0xE000], 0           ; header of 10 bytes: no offload
+    mov  word [r8 + 0xE008], 0
+    lea  rdi, [r8 + 0xE00A]
+    mov  rsi, r14
+    mov  ecx, ebx
+    rep  movsb
+    mov  ecx, 60
+    sub  ecx, ebx
+    jbe  .Virtio_Send_nopad
+    xor  eax, eax
+    rep  stosb
+    mov  eax, 60
+    jmp  .Virtio_Send_len
+.Virtio_Send_nopad:
+    mov  eax, ebx
+.Virtio_Send_len:
+    add  eax, 10
+    mov  [r8 + 0x3008], eax               ; length of descriptor 0 of queue 1
+    mov  r9d, [Virtio_vioPri64 + 64]
+    mov  ecx, r9d
+    shl  r9d, 4
+    lea  r9, [r8 + r9 + 0x3000]           ; available ring of queue 1
+    dec  ecx
+    mov  rax, [Virtio_vioPri64 + 24]
+    and  ecx, eax
+    mov  word [r9 + rcx * 2 + 4], 0       ; entry: descriptor 0
+    inc  eax
+    movzx eax, ax
+    mov  [Virtio_vioPri64 + 24], rax
+    mov  [r9 + 2], ax                     ; new index: the card may take it
+    mov  edx, 0x10
+    mov  eax, 1                           ; notify queue 1
+    call Virtio_Wr16
+    mov  r8, [Virtio_vioPri64 + 8]
+    mov  ecx, [Virtio_vioPri64 + 72]
+    lea  r8, [r8 + rcx + 0x3000]          ; used ring of queue 1
+    mov  r9, [Virtio_vioPri64 + 24]
+    mov  ecx, 4000000
+.Virtio_Send_wait:
+    cmp  word [r8 + 2], r9w               ; used index = our index: the frame is out
+    je   .Virtio_Send_ok
+    pause
+    dec  ecx
+    jnz  .Virtio_Send_wait
+    mov  r12d, 2
+    clc
+    ret
+.Virtio_Send_e1:
+    mov  r12d, 1
+    clc
+    ret
+.Virtio_Send_ok:
+    xor  r12d, r12d
+    stc
+    ret
+}
+
+// Recv: $base = buffer, $work = size of the buffer. Carry = 1: a frame was copied, $counter = its length. Carry = 0: nothing waiting.
+prepare $base@Buffer, $work@Size
+public asm methode Recv(keep base, keep work, focus counter, item, admin){
+.Virtio_Recv_again:
+    mov  rdx, [Virtio_vioPri64 + 8]
+    mov  ecx, [Virtio_vioPri64 + 72]
+    add  rdx, rcx                         ; used ring of queue 0
+    movzx eax, word [rdx + 2]
+    mov  r8, [Virtio_vioPri64 + 16]
+    cmp  ax, r8w
+    je   .Virtio_Recv_none
+    mov  ecx, [Virtio_vioPri64 + 64]
+    dec  ecx
+    and  ecx, r8d
+    lea  rdx, [rdx + rcx * 8 + 4]         ; entry: id (4 bytes), length (4 bytes)
+    mov  r9d, [rdx]                       ; buffer number
+    mov  eax, [rdx + 4]                   ; length with the 10 byte header
+    sub  eax, 10
+    jbe  .Virtio_Recv_drop
+    cmp  eax, 14
+    jb   .Virtio_Recv_drop
+    cmp  eax, 1600
+    ja   .Virtio_Recv_drop
+    mov  rsi, [Virtio_vioPri64 + 8]
+    mov  ecx, r9d
+    shl  ecx, 11
+    lea  rsi, [rsi + rcx + 0x600A]        ; the frame behind the header
+    mov  ecx, eax
+    cmp  ecx, ebx
+    jbe  .Virtio_Recv_size
+    mov  ecx, ebx
+.Virtio_Recv_size:
+    mov  rdi, r14
+    mov  r12d, eax                        ; length of the frame
+    rep  movsb
+    call .Virtio_Recv_free
+    stc
+    ret
+.Virtio_Recv_drop:
+    call .Virtio_Recv_free
+    jmp  .Virtio_Recv_again
+.Virtio_Recv_none:
+    xor  r12d, r12d
+    clc
+    ret
+; give buffer r9d back to the card (r8 = number of the entry just read)
+.Virtio_Recv_free:
+    mov  rdx, [Virtio_vioPri64 + 8]
+    mov  ecx, [Virtio_vioPri64 + 64]
+    shl  ecx, 4
+    add  rdx, rcx                         ; available ring of queue 0
+    mov  ecx, [Virtio_vioPri64 + 64]
+    dec  ecx
+    lea  eax, [r8 + 16]
+    and  ecx, eax
+    mov  [rdx + rcx * 2 + 4], r9w
+    lea  eax, [r8 + 17]
+    mov  [rdx + 2], ax
+    lea  eax, [r8 + 1]
+    movzx eax, ax
+    mov  [Virtio_vioPri64 + 16], rax
+    mov  edx, 0x10
+    xor  eax, eax
+    call Virtio_Wr16
+    ret
+}

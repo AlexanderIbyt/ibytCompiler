@@ -1,0 +1,516 @@
+// Rtl - network cards Realtek RTL8111/8168 and RTL810x without an operating system (with ibyt_bare and ibyt_app).
+//
+// Purpose:    The most common wired network chips in PCs and notebooks (PCI 10EC:8168, 10EC:8161 and 10EC:8136). Rtl finds the card, resets it,
+//             sets up the send and receive rings and sends and receives raw Ethernet frames. IP, TCP and the rest come in other modules.
+// Method:     The registers are used through the I/O port of BAR0 (no memory mapping needed). Polling, no interrupt.
+//             Receive: ring of 16 descriptors with 2048 bytes each. Send: ring of 4 descriptors, one frame at a time.
+//             Frame = destination MAC (6), source MAC (6), type (2), data. The card adds and removes the CRC itself.
+// Usage:      import <Pci.ibyt>  import <Rtl.ibyt>
+//             call Rtl.Need(focus counter)                                   → $counter = bytes the room must have
+//             prepare $base: room call Rtl.Init(base, work, temp, value, unit, index, focus counter, item, admin)
+//                                                                            → Carry = 1: card is running, $counter = chip code (see Chip)
+//                                                                              Carry = 0: $counter = error code (see below)
+//             prepare $base: buffer call Rtl.Mac(keep base)                  → the 6 bytes of the own MAC address in the buffer
+//             call Rtl.Link(focus counter)                                   → $counter = PHY status (bit 1 = link up, bit 0 = full duplex,
+//                                                                              bit 2 = 10, bit 3 = 100, bit 4 = 1000 Mbit/s)
+//             prepare $base: frame, $work: length call Rtl.Send(keep base, keep work, focus counter, item, admin)
+//                                                                            → Carry = 1: sent. Carry = 0: $counter = 1 length wrong, 2 card did not send
+//             prepare $base: buffer, $work: size call Rtl.Recv(keep base, keep work, focus counter, item, admin)
+//                                                                            → Carry = 1: $counter = length of the frame (without CRC), copied
+//                                                                              Carry = 0: no frame waiting (call again)
+//             call Rtl.Ids(focus counter)                                    → $counter = PCI vendor (low 16 bits) and device (high 16 bits)
+//             call Rtl.Chip(focus counter)                                   → $counter = chip version bits of the card (for the test report)
+//             room: 4096-aligned address below 4 GiB, Need() bytes free, reserved for the driver afterwards (memory mapped by Paging.MapAll).
+// Errors:     1 no Realtek network card   2 Realtek card of another type (Ids shows it)   3 BAR0 is not an I/O port   4 reset hangs
+//             5 room not 4096-aligned or not below 4 GiB
+//             PhyRead: prepare $base: register (0 to 31) call Rtl.PhyRead(keep base, focus counter)   → $counter = PHY register (0xFFFFFFFF: no answer)
+//             Reg8:    prepare $base: offset call Rtl.Reg8(keep base, focus counter)                   → $counter = the byte of the card register
+// Cards:      10EC:8168 RTL8111/8168 Gigabit   not tested on real hardware (QEMU has no RTL8168)
+//             10EC:8161 RTL8111 variant         not tested on real hardware (same start as 8168)
+//             10EC:8136 RTL810x Fast Ethernet   tested on real hardware: an Intel Celeron computer, chip bits 0x449: link up, send and receive,
+//                                               DHCP with a FRITZ!Box (Dhcp). The start sequence is the one of the 8168 plus the power bit (below).
+//             Other Realtek cards (8139, 8169, 8125) are not handled: Init gives error 2 and Ids shows the number.
+// Notes:      For every card that is not 8168/8161 Init sets bit 7 of the register 0x6F (PHY power) after the reset (as far as known, the Linux driver
+//             does this for newer Fast Ethernet chips; not checked against its source). Whether the 8136 would also work without it was not tested.
+//             Chip versions that need a special start sequence may fail to bring up the link; PhyRead and Reg8 and the chip bits help to find out.
+//             Only the first Realtek card is used. No multicast filter other than "accept all multicast", no VLAN, no checksum offload.
+
+needs ibyt_bare
+
+private int64 rtlPri64{ Port: 0, Room: 0, RxIdx: 0, TxIdx: 0, Err: 0, Chip: 0, Pci: 0, Ids: 0 }
+private byte rtlMac[8]
+
+// Rd8 / Rd16 / Rd32 / Wr8 / Wr16 / Wr32 (internal): register at offset edx of the card; value in al / ax / eax. Change edx.
+private asm methode Rd8(_){
+    add  edx, dword [Rtl_rtlPri64]
+    xor  eax, eax
+    in   al, dx
+    ret
+}
+
+private asm methode Rd16(_){
+    add  edx, dword [Rtl_rtlPri64]
+    xor  eax, eax
+    in   ax, dx
+    ret
+}
+
+private asm methode Rd32(_){
+    add  edx, dword [Rtl_rtlPri64]
+    in   eax, dx
+    ret
+}
+
+private asm methode Wr8(_){
+    add  edx, dword [Rtl_rtlPri64]
+    out  dx, al
+    ret
+}
+
+private asm methode Wr16(_){
+    add  edx, dword [Rtl_rtlPri64]
+    out  dx, ax
+    ret
+}
+
+private asm methode Wr32(_){
+    add  edx, dword [Rtl_rtlPri64]
+    out  dx, eax
+    ret
+}
+
+// Phy (internal): writes the PHY register ecx (0 to 31) with ax through PHYAR (0x60), waits until the card has taken it.
+private asm methode Phy(_){
+    movzx eax, ax
+    shl  ecx, 16
+    or   eax, ecx
+    or   eax, 0x80000000
+    mov  edx, 0x60
+    call Rtl_Wr32
+    mov  ecx, 20000
+.Rtl_Phy_w:
+    mov  edx, 0x60
+    call Rtl_Rd32
+    test eax, 0x80000000                ; the card clears the bit when the write is done
+    jz   .Rtl_Phy_done
+    dec  ecx
+    jnz  .Rtl_Phy_w
+.Rtl_Phy_done:
+    ret
+}
+
+// Need: bytes of the room → $counter (r12). Receive ring 256, send ring 256, receive buffers 16 x 2048, send buffers 4 x 2048.
+public asm methode Need(focus counter){
+    mov  r12d, 0xB000
+    ret
+}
+
+// Init: finds the card, resets it, sets up the rings, starts send and receive.
+prepare $base@Room
+public asm methode Init(base, work, temp, value, unit, index, focus counter, item, admin){
+%define IBYT_NET 1                      ; the program uses the network: the compiler notes it, ibytBMS always protects it
+    test r14d, 0xFFF
+    jnz  .Rtl_Init_e5
+    mov  rax, 0xFFFF0000
+    sub  rax, 0xB000
+    cmp  r14, rax
+    ja   .Rtl_Init_e5
+    mov  [Rtl_rtlPri64 + 8], r14
+    xor  eax, eax
+    mov  [Rtl_rtlPri64 + 0], rax
+    mov  [Rtl_rtlPri64 + 16], rax
+    mov  [Rtl_rtlPri64 + 24], rax
+    mov  [Rtl_rtlPri64 + 32], rax
+    mov  [Rtl_rtlPri64 + 40], rax
+    mov  [Rtl_rtlPri64 + 56], rax
+    mov  qword [Rtl_rtlPri64 + 32], 1   ; error 1 until a Realtek card is found
+    xor  r13d, r13d                     ; number of the network card
+.Rtl_Init_next:
+    mov  r14d, 0x020000                 ; class 02 (network), 00 (Ethernet), 00
+    mov  ebx, r13d
+    call Pci_Find
+    jnc  .Rtl_Init_end
+    mov  r15, r12                       ; PCI address of the card
+    mov  r14, r15
+    call Pci_Read                       ; vendor and device
+    cmp  r12w, 0x10EC
+    jne  .Rtl_Init_cont
+    mov  [Rtl_rtlPri64 + 56], r12
+    mov  rax, r12
+    shr  eax, 16
+    cmp  eax, 0x8168
+    je   .Rtl_Init_setup
+    cmp  eax, 0x8161
+    je   .Rtl_Init_setup
+    cmp  eax, 0x8136                    ; RTL810x (Fast Ethernet): tested on one real card, see the header
+    je   .Rtl_Init_setup
+    mov  qword [Rtl_rtlPri64 + 32], 2   ; a Realtek card, but not this type
+.Rtl_Init_cont:
+    inc  r13d
+    cmp  r13d, 8
+    jb   .Rtl_Init_next
+.Rtl_Init_end:
+    mov  r12, [Rtl_rtlPri64 + 32]
+    clc
+    ret
+.Rtl_Init_e5:
+    mov  r12d, 5
+    clc
+    ret
+.Rtl_Init_setup:
+    mov  [Rtl_rtlPri64 + 48], r15
+    lea  r14, [r15 + 0x10]              ; BAR0
+    call Pci_Read
+    test r12d, 1
+    jnz  .Rtl_Init_io
+    mov  r12d, 3
+    clc
+    ret
+.Rtl_Init_io:
+    and  r12d, 0xFFFFFFFC
+    mov  [Rtl_rtlPri64 + 0], r12        ; I/O port of the registers
+    lea  r14, [r15 + 4]                 ; command register: I/O space (bit 0) and bus master (bit 2) on
+    call Pci_Read
+    and  r12d, 0xFFFF
+    or   r12d, 5
+    mov  ebx, r12d
+    call Pci_Write
+    ; ---- reset ----
+    mov  edx, 0x37
+    mov  eax, 0x10                      ; CmdReset
+    call Rtl_Wr8
+    mov  ecx, 200000
+.Rtl_Init_rw:
+    mov  edx, 0x37
+    call Rtl_Rd8
+    test al, 0x10
+    jz   .Rtl_Init_reset_ok
+    dec  ecx
+    jnz  .Rtl_Init_rw
+    mov  r12d, 4
+    clc
+    ret
+.Rtl_Init_reset_ok:
+    ; Cards other than 8168/8161: PHY power bit PMCH (0x6F, bit 7) set (worked together with this on the 8136; alone not tested)
+    mov  rax, [Rtl_rtlPri64 + 56]
+    shr  eax, 16
+    cmp  eax, 0x8168
+    je   .Rtl_Init_nopm
+    cmp  eax, 0x8161
+    je   .Rtl_Init_nopm
+    mov  edx, 0x6F
+    call Rtl_Rd8
+    or   eax, 0x80
+    mov  edx, 0x6F
+    call Rtl_Wr8
+.Rtl_Init_nopm:
+    ; ---- MAC address from registers 0 to 5 ----
+    xor  edx, edx
+    call Rtl_Rd32
+    mov  [Rtl_rtlMac], eax
+    mov  edx, 4
+    call Rtl_Rd16
+    mov  [Rtl_rtlMac + 4], ax
+    ; ---- rings ----
+    mov  r14, [Rtl_rtlPri64 + 8]
+    mov  rdi, r14
+    xor  eax, eax
+    mov  ecx, 0x200 / 4
+    rep  stosd                          ; both rings empty
+    xor  ecx, ecx
+.Rtl_Init_rx:
+    mov  eax, ecx
+    shl  eax, 4
+    mov  edx, 0x80000000 | 2048         ; the card owns the descriptor, buffer size 2048
+    cmp  ecx, 15
+    jne  .Rtl_Init_rxe
+    or   edx, 0x40000000                ; last descriptor: end of ring
+.Rtl_Init_rxe:
+    mov  [r14 + rax], edx
+    mov  edx, ecx
+    shl  edx, 11
+    lea  rdx, [r14 + rdx + 0x1000]      ; buffer of this descriptor
+    mov  [r14 + rax + 8], edx
+    inc  ecx
+    cmp  ecx, 16
+    jb   .Rtl_Init_rx
+    mov  dword [r14 + 0x100 + 3 * 16], 0x40000000   ; send ring: last descriptor = end of ring
+    ; ---- card registers ----
+    mov  edx, 0x50                      ; unlock the configuration registers
+    mov  eax, 0xC0
+    call Rtl_Wr8
+    mov  edx, 0xE0                      ; C+ command: no VLAN stripping, no checksum work
+    call Rtl_Rd16
+    and  eax, 0xFF9F
+    mov  edx, 0xE0
+    call Rtl_Wr16
+    mov  edx, 0xDA                      ; biggest frame the card receives
+    mov  eax, 0x0800
+    call Rtl_Wr16
+    mov  edx, 0xEC                      ; biggest frame the card sends (in 128-byte steps)
+    mov  eax, 0x3B
+    call Rtl_Wr8
+    mov  edx, 0x37                      ; send and receive on
+    mov  eax, 0x0C
+    call Rtl_Wr8
+    mov  r14, [Rtl_rtlPri64 + 8]
+    mov  edx, 0x24                      ; send ring address (high part first)
+    xor  eax, eax
+    call Rtl_Wr32
+    lea  eax, [r14 + 0x100]
+    mov  edx, 0x20
+    call Rtl_Wr32
+    mov  edx, 0xE8                      ; receive ring address
+    xor  eax, eax
+    call Rtl_Wr32
+    mov  eax, r14d
+    mov  edx, 0xE4
+    call Rtl_Wr32
+    mov  edx, 0x40                      ; send configuration: normal, gap 3, burst unlimited
+    mov  eax, 0x03000700
+    call Rtl_Wr32
+    mov  edx, 0x44                      ; receive: own address, broadcast, multicast; no threshold, burst unlimited
+    mov  eax, 0xE70E
+    call Rtl_Wr32
+    mov  edx, 0x08                      ; multicast filter: everything
+    mov  eax, 0xFFFFFFFF
+    call Rtl_Wr32
+    mov  edx, 0x0C
+    mov  eax, 0xFFFFFFFF
+    call Rtl_Wr32
+    mov  edx, 0x3C                      ; no interrupts
+    xor  eax, eax
+    call Rtl_Wr16
+    mov  edx, 0x3E
+    mov  eax, 0xFFFF
+    call Rtl_Wr16
+    mov  edx, 0x50                      ; lock the configuration registers
+    xor  eax, eax
+    call Rtl_Wr8
+    ; ---- PHY: page 0, start auto negotiation again ----
+    xor  eax, eax
+    mov  ecx, 31
+    call Rtl_Phy
+    mov  eax, 0x1200                    ; auto negotiation on and restart
+    xor  ecx, ecx
+    call Rtl_Phy
+    ; ---- chip version bits ----
+    mov  edx, 0x40
+    call Rtl_Rd32
+    shr  eax, 20
+    and  eax, 0x7CF
+    mov  [Rtl_rtlPri64 + 40], rax
+    mov  r12, rax
+    stc
+    ret
+}
+
+// Mac: copies the 6 bytes of the own MAC address to $base.
+public asm methode Mac(keep base){
+    mov  eax, [Rtl_rtlMac]
+    mov  [r14], eax
+    mov  ax, [Rtl_rtlMac + 4]
+    mov  [r14 + 4], ax
+    ret
+}
+
+// PhyRead: $base = PHY register (0 to 31) → $counter = its value (16 bit). For diagnosis.
+prepare $base@Register
+public asm methode PhyRead(keep base, focus counter){
+    mov  eax, r14d
+    shl  eax, 16
+    and  eax, 0x001F0000
+    mov  edx, 0x60
+    call Rtl_Wr32
+    mov  ecx, 20000
+.Rtl_PhyRead_w:
+    mov  edx, 0x60
+    call Rtl_Rd32
+    test eax, 0x80000000                ; the card sets the bit when the read is done
+    jnz  .Rtl_PhyRead_ok
+    dec  ecx
+    jnz  .Rtl_PhyRead_w
+    mov  r12d, 0xFFFFFFFF               ; no answer
+    ret
+.Rtl_PhyRead_ok:
+    movzx r12d, ax
+    ret
+}
+
+// Reg8: $base = register offset of the card → $counter = the byte. For diagnosis.
+prepare $base@Register
+public asm methode Reg8(keep base, focus counter){
+    mov  edx, r14d
+    call Rtl_Rd8
+    mov  r12d, eax
+    ret
+}
+
+// Link: PHY status register (0x6C) → $counter.
+public asm methode Link(focus counter){
+    mov  edx, 0x6C
+    call Rtl_Rd8
+    mov  r12d, eax
+    ret
+}
+
+public asm methode Ids(focus counter){
+    mov  r12, [Rtl_rtlPri64 + 56]
+    ret
+}
+
+public asm methode Chip(focus counter){
+    mov  r12, [Rtl_rtlPri64 + 40]
+    ret
+}
+
+// Send: $base = frame (from the destination MAC on), $work = length (14 to 1514). Shorter than 60 bytes is filled with zeros.
+prepare $base@Frame, $work@Length
+public asm methode Send(keep base, keep work, focus counter, item, admin){
+    cmp  ebx, 14
+    jb   .Rtl_Send_e1
+    cmp  ebx, 1514
+    ja   .Rtl_Send_e1
+    mov  rax, [Rtl_rtlPri64 + 24]       ; number of the send descriptor
+    and  eax, 3
+    mov  r12, [Rtl_rtlPri64 + 8]
+    mov  edx, eax
+    shl  edx, 4
+    lea  rdx, [r12 + rdx + 0x100]       ; descriptor
+    mov  ecx, 2000000
+.Rtl_Send_free:
+    test dword [rdx], 0x80000000        ; the card still owns it (the last frame is not out)
+    jz   .Rtl_Send_go
+    pause
+    dec  ecx
+    jnz  .Rtl_Send_free
+    jmp  .Rtl_Send_e2
+.Rtl_Send_go:
+    mov  ecx, eax
+    shl  ecx, 11
+    lea  rdi, [r12 + rcx + 0x9000]      ; send buffer
+    mov  [rdx + 8], edi
+    mov  dword [rdx + 12], 0
+    mov  dword [rdx + 4], 0
+    mov  rsi, r14
+    mov  ecx, ebx
+    rep  movsb                          ; the frame
+    mov  ecx, 60
+    sub  ecx, ebx
+    jbe  .Rtl_Send_nopad
+    xor  eax, eax
+    rep  stosb                          ; fill up to 60 bytes
+    mov  eax, 60
+    jmp  .Rtl_Send_len
+.Rtl_Send_nopad:
+    mov  eax, ebx
+.Rtl_Send_len:
+    or   eax, 0xB0000000                ; owned by the card, first and last part
+    mov  rcx, [Rtl_rtlPri64 + 24]
+    and  ecx, 3
+    cmp  ecx, 3
+    jne  .Rtl_Send_noeor
+    or   eax, 0x40000000                ; end of ring
+.Rtl_Send_noeor:
+    mov  [rdx], eax
+    inc  rcx
+    and  ecx, 3
+    mov  [Rtl_rtlPri64 + 24], rcx
+    mov  edx, 0x38                      ; poll register: start sending
+    mov  eax, 0x40
+    call Rtl_Wr8
+    mov  r12, [Rtl_rtlPri64 + 8]
+    mov  eax, ecx                       ; descriptor that was used = one before the new number
+    dec  eax
+    and  eax, 3
+    shl  eax, 4
+    lea  rdx, [r12 + rax + 0x100]
+    mov  ecx, 4000000
+.Rtl_Send_wait:
+    test dword [rdx], 0x80000000
+    jz   .Rtl_Send_ok
+    pause
+    dec  ecx
+    jnz  .Rtl_Send_wait
+.Rtl_Send_e2:
+    mov  r12d, 2
+    clc
+    ret
+.Rtl_Send_e1:
+    mov  r12d, 1
+    clc
+    ret
+.Rtl_Send_ok:
+    xor  r12d, r12d
+    stc
+    ret
+}
+
+// Recv: $base = buffer, $work = size of the buffer. Carry = 1: a frame was copied, $counter = its length. Carry = 0: nothing waiting.
+prepare $base@Buffer, $work@Size
+public asm methode Recv(keep base, keep work, focus counter, item, admin){
+.Rtl_Recv_again:
+    mov  rax, [Rtl_rtlPri64 + 16]
+    and  eax, 15
+    mov  r12, [Rtl_rtlPri64 + 8]
+    mov  edx, eax
+    shl  edx, 4
+    lea  rdx, [r12 + rdx]               ; descriptor
+    mov  ecx, [rdx]
+    test ecx, 0x80000000
+    jnz  .Rtl_Recv_none                 ; still owned by the card: no frame
+    mov  r12d, eax
+    shl  r12d, 11
+    add  r12, [Rtl_rtlPri64 + 8]
+    add  r12, 0x1000                    ; buffer of this descriptor
+    mov  eax, ecx
+    and  eax, 0x3FFF                    ; length with CRC
+    and  ecx, 0x30000000
+    cmp  ecx, 0x30000000                ; whole frame in one buffer?
+    jne  .Rtl_Recv_drop
+    test dword [rdx], 0x00200000        ; error summary
+    jnz  .Rtl_Recv_drop
+    sub  eax, 4                         ; without the CRC
+    cmp eax, 14
+    jb   .Rtl_Recv_drop
+    mov  ecx, eax
+    cmp  ecx, ebx
+    jbe  .Rtl_Recv_size
+    mov  ecx, ebx
+.Rtl_Recv_size:
+    mov  rsi, r12
+    mov  rdi, r14
+    mov  r12d, eax                      ; length of the frame
+    rep  movsb
+    call .Rtl_Recv_free
+    stc
+    ret
+.Rtl_Recv_drop:
+    call .Rtl_Recv_free
+    jmp  .Rtl_Recv_again
+.Rtl_Recv_none:
+    xor  r12d, r12d
+    clc
+    ret
+; give the descriptor back to the card and go to the next one (rdx = descriptor)
+.Rtl_Recv_free:
+    mov  rax, [Rtl_rtlPri64 + 16]
+    and  eax, 15
+    mov  ecx, eax
+    shl  ecx, 11
+    add  rcx, [Rtl_rtlPri64 + 8]
+    add  rcx, 0x1000
+    mov  [rdx + 8], ecx
+    mov  dword [rdx + 12], 0
+    mov  dword [rdx + 4], 0
+    mov  ecx, 0x80000000 | 2048
+    cmp  eax, 15
+    jne  .Rtl_Recv_fe
+    or   ecx, 0x40000000
+.Rtl_Recv_fe:
+    mov  [rdx], ecx
+    inc  eax
+    and  eax, 15
+    mov  [Rtl_rtlPri64 + 16], rax
+    ret
+}

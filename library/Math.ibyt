@@ -1,34 +1,34 @@
-// Math.ibyt - Ganzzahl-, Bit- und Float-Mathematik
+// Math.ibyt - integer, bit and float math
 //
-// Übergabe (Register-Vertrag):
-//   Ganzzahl : Eingabe $work (rbx), $value (r8), $unit (r9)   Ergebnis _ (rax)
-//   Float64  : Eingabe xmm0, xmm1 (bei Clamp/Lerp auch xmm2)  Ergebnis xmm0
-//   Alle Methoden verändern nur ihre Ergebnis- und Hilfsregister (rcx, rdx, rsi, rdi, r11, xmm0, xmm1).
-//   $work, $value, $unit, $base, $temp, $counter, $index, $slot bleiben erhalten.
-//   Ganzzahlen sind vorzeichenbehaftet (int64), außer wo "unsigned" steht.
+// Passing (register contract):
+//   Integer  : input $work (rbx), $value (r8), $unit (r9)   result _ (rax)
+//   Float64  : input xmm0, xmm1 (also xmm2 for Clamp/Lerp)  result xmm0
+//   All methods change only their result and helper registers (rcx, rdx, rsi, rdi, r11, xmm0, xmm1).
+//   $work, $value, $unit, $base, $temp, $counter, $index, $slot are preserved.
+//   Integers are signed (int64), except where "unsigned" is written.
 //
 // Namen:
-//   Ganzzahl: Abs Min Max Clamp Sign Pow Gcd SqrtInt Log2Int BitCount HighBit LowBit ShiftL ShiftR ShiftSar RotL RotR
-//   Konstanten: Pi Tau Euler (Ergebnis xmm0)
+//   Integer: Abs Min Max Clamp Sign Pow Gcd SqrtInt Log2Int BitCount HighBit LowBit ShiftL ShiftR ShiftSar RotL RotR
+//   Constants: Pi Tau Euler (result xmm0)
 //   Float64 : Sqrt Floor Ceil Trunc Round RoundEven AbsFl MinFl MaxFl ClampFl SignFl Lerp ToInt ToFloat
 //             Sin Cos Tan Atan Atan2 Exp Exp2 Log Log2 Log10 PowFl
-//   Float32 folgt später (Endung 32)
+//   Float32 follows later (suffix 32)
 
-// Konstanten als Methoden, Ergebnis in xmm0 (eine Zuweisung Float-Variable: Float-Variable gibt es noch nicht)
+// Constants as methods, result in xmm0 (assigning to a float variable: there are no float variables yet)
 public asm methode Pi(_){
     mov     rax, 0x400921FB54442D18
     movq    xmm0, rax
     ret
 }
 
-// Tau: 2 * Pi als Float64 in xmm0.
+// Tau: 2 * Pi as Float64 in xmm0.
 public asm methode Tau(_){
     mov     rax, 0x401921FB54442D18
     movq    xmm0, rax
     ret
 }
 
-// Euler: die Eulersche Zahl e als Float64 in xmm0.
+// Euler: Euler's number e as Float64 in xmm0.
 public asm methode Euler(_){
     mov     rax, 0x4005BF0A8B145769
     movq    xmm0, rax
@@ -37,7 +37,7 @@ public asm methode Euler(_){
 
 
 // ============================================================
-//  GANZZAHL
+//  INTEGER
 // ============================================================
 
 // Abs: |work|
@@ -45,11 +45,11 @@ prepare $work@Value
 public asm methode Abs(_, work){
     mov     rax, rbx
     neg     rax
-    cmovl   rax, rbx                ; war work positiv, ist -work negativ: work nehmen
+    cmovl   rax, rbx                ; if work was positive, -work is negative: take work
     ret
 }
 
-// Min: kleinerer von work und value (signed)
+// Min: the smaller of work and value (signed)
 prepare $work@A, $value@B
 public asm methode Min(_, work, value){
     mov     rax, rbx
@@ -58,7 +58,7 @@ public asm methode Min(_, work, value){
     ret
 }
 
-// Max: größerer von work und value (signed)
+// Max: the larger of work and value (signed)
 prepare $work@A, $value@B
 public asm methode Max(_, work, value){
     mov     rax, rbx
@@ -67,7 +67,7 @@ public asm methode Max(_, work, value){
     ret
 }
 
-// Clamp: work begrenzt auf value (Minimum) bis unit (Maximum), signed
+// Clamp: work limited to value (minimum) up to unit (maximum), signed
 prepare $work@Value, $value@Min, $unit@Max
 public asm methode Clamp(_, work, value, unit){
     mov     rax, rbx
@@ -78,11 +78,11 @@ public asm methode Clamp(_, work, value, unit){
     ret
 }
 
-// Sign: -1, 0 oder 1
+// Sign: -1, 0 or 1
 prepare $work@Value
 public asm methode Sign(_, work){
     mov     rax, rbx
-    sar     rax, 63                 ; -1 bei negativ, sonst 0
+    sar     rax, 63                 ; -1 if negative, otherwise 0
     xor     ecx, ecx
     test    rbx, rbx
     setg    cl
@@ -90,7 +90,7 @@ public asm methode Sign(_, work){
     ret
 }
 
-// Pow: work hoch value (value >= 0), Quadrieren und Multiplizieren
+// Pow: work to the power of value (value >= 0), square and multiply
 prepare $work@Base, $value@Exponent
 public asm methode Pow(_, work, value){
     mov     rax, 1
@@ -110,7 +110,7 @@ public asm methode Pow(_, work, value){
     ret
 }
 
-// Gcd: größter gemeinsamer Teiler von work und value (unsigned)
+// Gcd: greatest common divisor of work and value (unsigned)
 prepare $work@A, $value@B
 public asm methode Gcd(_, work, value){
     mov     rax, rbx
@@ -127,12 +127,12 @@ public asm methode Gcd(_, work, value){
     ret
 }
 
-// SqrtInt: abgerundete Quadratwurzel von work (unsigned)
+// SqrtInt: rounded-down square root of work (unsigned)
 prepare $work@Value
 public asm methode SqrtInt(_, work, item){
-    mov     rdx, rbx                ; Rest
-    xor     eax, eax                ; Ergebnis
-    mov     rcx, 0x4000000000000000 ; höchstes Vierer-Bit
+    mov     rdx, rbx                ; remainder
+    xor     eax, eax                ; result
+    mov     rcx, 0x4000000000000000 ; highest pair of bits
 .shrink:
     cmp     rcx, rdx
     jbe     .loop
@@ -157,7 +157,7 @@ public asm methode SqrtInt(_, work, item){
     ret
 }
 
-// Log2Int: abgerundeter Zweierlogarithmus von work (unsigned), 0 bei work = 0
+// Log2Int: rounded-down base-2 logarithm of work (unsigned), 0 for work = 0
 prepare $work@Value
 public asm methode Log2Int(_, work){
     xor     eax, eax
@@ -168,14 +168,14 @@ public asm methode Log2Int(_, work){
     ret
 }
 
-// BitCount: Anzahl gesetzter Bits von work
+// BitCount: number of set bits of work
 prepare $work@Value
 public asm methode BitCount(_, work){
     popcnt  rax, rbx
     ret
 }
 
-// HighBit: Nummer des höchsten gesetzten Bits (0..63), 64 wenn work = 0
+// HighBit: number of the highest set bit (0..63), 64 if work = 0
 prepare $work@Value
 public asm methode HighBit(_, work){
     mov     eax, 64
@@ -186,7 +186,7 @@ public asm methode HighBit(_, work){
     ret
 }
 
-// LowBit: Nummer des niedrigsten gesetzten Bits (0..63), 64 wenn work = 0
+// LowBit: number of the lowest set bit (0..63), 64 if work = 0
 prepare $work@Value
 public asm methode LowBit(_, work){
     mov     eax, 64
@@ -197,7 +197,7 @@ public asm methode LowBit(_, work){
     ret
 }
 
-// Schieben und Drehen um eine variable Anzahl (value), die Sprache selbst kennt nur feste Zahlen
+// Shifting and rotating by a variable amount (value); the language itself knows only fixed numbers
 prepare $work@Value, $value@Count
 public asm methode ShiftL(_, work, value){
     mov     rax, rbx
@@ -206,7 +206,7 @@ public asm methode ShiftL(_, work, value){
     ret
 }
 
-// ShiftR: $work logisch nach rechts um $value Bit geschoben (ohne Vorzeichen, links werden Nullen eingefüllt). Ergebnis _.
+// ShiftR: $work shifted logically right by $value bits (unsigned, zeros are filled in on the left). Result _.
 prepare $work@Value, $value@Count
 public asm methode ShiftR(_, work, value){
     mov     rax, rbx
@@ -215,7 +215,7 @@ public asm methode ShiftR(_, work, value){
     ret
 }
 
-// ShiftSar: arithmetisch nach rechts (Vorzeichen bleibt)
+// ShiftSar: arithmetically right (the sign stays)
 prepare $work@Value, $value@Count
 public asm methode ShiftSar(_, work, value){
     mov     rax, rbx
@@ -224,7 +224,7 @@ public asm methode ShiftSar(_, work, value){
     ret
 }
 
-// RotL: $work um $value Bit nach links rotiert (herausgeschobene Bits kommen rechts wieder hinein). Ergebnis _.
+// RotL: $work rotated left by $value bits (bits shifted out come back in on the right). Result _.
 prepare $work@Value, $value@Count
 public asm methode RotL(_, work, value){
     mov     rax, rbx
@@ -233,7 +233,7 @@ public asm methode RotL(_, work, value){
     ret
 }
 
-// RotR: $work um $value Bit nach rechts rotiert. Ergebnis _.
+// RotR: $work rotated right by $value bits. Result _.
 prepare $work@Value, $value@Count
 public asm methode RotR(_, work, value){
     mov     rax, rbx
@@ -244,16 +244,16 @@ public asm methode RotR(_, work, value){
 
 
 // ============================================================
-//  FLOAT64  (Eingabe xmm0, xmm1 - Ergebnis xmm0)
+//  FLOAT64  (input xmm0, xmm1 - result xmm0)
 // ============================================================
 
-// Sqrt: Quadratwurzel von xmm0 (Float64). Ergebnis xmm0.
+// Sqrt: square root of xmm0 (Float64). Result xmm0.
 public asm methode Sqrt(_){
     sqrtsd  xmm0, xmm0
     ret
 }
 
-// Floor: abrunden (Richtung minus unendlich)
+// Floor: round down (towards minus infinity)
 public asm methode Floor(_){
     roundsd xmm0, xmm0, 9
     ret
@@ -265,24 +265,24 @@ public asm methode Ceil(_){
     ret
 }
 
-// Trunc: Nachkommastellen abschneiden (Richtung 0)
+// Trunc: cut off decimal places (towards 0)
 public asm methode Trunc(_){
     roundsd xmm0, xmm0, 11
     ret
 }
 
-// RoundEven: zur nächsten geraden Zahl bei .5 (IEEE-Standard)
+// RoundEven: to the nearest even number at .5 (IEEE standard)
 public asm methode RoundEven(_){
     roundsd xmm0, xmm0, 8
     ret
 }
 
-// Round: kaufmännisch, .5 wird von 0 weg gerundet
+// Round: commercial, .5 is rounded away from 0
 public asm methode Round(_){
     movq    rax, xmm0
     mov     rcx, rax
     shr     rcx, 63
-    shl     rcx, 63                 ; Vorzeichen-Bit merken
+    shl     rcx, 63                 ; remember the sign bit
     btr     rax, 63
     movq    xmm0, rax               ; |x|
     roundsd xmm1, xmm0, 9           ; floor(|x|)
@@ -299,7 +299,7 @@ public asm methode Round(_){
 .one:   dq 1.0
 }
 
-// AbsFl: Betrag von xmm0 (Float64). Ergebnis xmm0.
+// AbsFl: absolute value of xmm0 (Float64). Result xmm0.
 public asm methode AbsFl(_){
     movq    rax, xmm0
     btr     rax, 63
@@ -307,26 +307,26 @@ public asm methode AbsFl(_){
     ret
 }
 
-// MinFl: das kleinere von xmm0 und xmm1 (Float64). Ergebnis xmm0.
+// MinFl: the smaller of xmm0 and xmm1 (Float64). Result xmm0.
 public asm methode MinFl(_){
     minsd   xmm0, xmm1
     ret
 }
 
-// MaxFl: das größere von xmm0 und xmm1 (Float64). Ergebnis xmm0.
+// MaxFl: the larger of xmm0 and xmm1 (Float64). Result xmm0.
 public asm methode MaxFl(_){
     maxsd   xmm0, xmm1
     ret
 }
 
-// ClampFl: xmm0 begrenzt auf xmm1 (Minimum) bis xmm2 (Maximum)
+// ClampFl: xmm0 limited to xmm1 (minimum) up to xmm2 (maximum)
 public asm methode ClampFl(_){
     maxsd   xmm0, xmm1
     minsd   xmm0, xmm2
     ret
 }
 
-// SignFl: -1.0, 0.0 oder 1.0
+// SignFl: -1.0, 0.0 or 1.0
 public asm methode SignFl(_){
     xorpd   xmm1, xmm1
     ucomisd xmm0, xmm1
@@ -344,7 +344,7 @@ public asm methode SignFl(_){
     ret
 }
 
-// Lerp: a + (b - a) * t   mit a = xmm0, b = xmm1, t = xmm2   (xmm1 wird verändert)
+// Lerp: a + (b - a) * t   with a = xmm0, b = xmm1, t = xmm2   (xmm1 is changed)
 public asm methode Lerp(_){
     subsd   xmm1, xmm0
     mulsd   xmm1, xmm2
@@ -352,13 +352,13 @@ public asm methode Lerp(_){
     ret
 }
 
-// ToInt: xmm0 nach _ (Nachkommastellen abgeschnitten)
+// ToInt: xmm0 to _ (decimal places cut off)
 public asm methode ToInt(_){
     cvttsd2si rax, xmm0
     ret
 }
 
-// ToFloat: work nach xmm0
+// ToFloat: work to xmm0
 prepare $work@Int
 public asm methode ToFloat(work){
     pxor    xmm0, xmm0
@@ -368,10 +368,10 @@ public asm methode ToFloat(work){
 
 
 // ============================================================
-//  WINKEL, EXPONENTIAL, LOGARITHMUS (x87)
+//  ANGLES, EXPONENTIAL, LOGARITHM (x87)
 // ============================================================
 
-// Sin: Sinus von xmm0 (Bogenmaß, Float64, x87). Ergebnis xmm0.
+// Sin: sine of xmm0 (radians, Float64, x87). Result xmm0.
 public asm methode Sin(_){
     sub     rsp, 8
     movsd   [rsp], xmm0
@@ -383,7 +383,7 @@ public asm methode Sin(_){
     ret
 }
 
-// Cos: Kosinus von xmm0 (Bogenmaß, Float64, x87). Ergebnis xmm0.
+// Cos: cosine of xmm0 (radians, Float64, x87). Result xmm0.
 public asm methode Cos(_){
     sub     rsp, 8
     movsd   [rsp], xmm0
@@ -395,20 +395,20 @@ public asm methode Cos(_){
     ret
 }
 
-// Tan: Tangens von xmm0 (Bogenmaß, Float64, x87). Ergebnis xmm0.
+// Tan: tangent of xmm0 (radians, Float64, x87). Result xmm0.
 public asm methode Tan(_){
     sub     rsp, 8
     movsd   [rsp], xmm0
     fld     qword [rsp]
     fptan
-    fstp    st0                     ; die 1.0 von fptan entfernen
+    fstp    st0                     ; remove the 1.0 left by fptan
     fstp    qword [rsp]
     movsd   xmm0, [rsp]
     add     rsp, 8
     ret
 }
 
-// Atan: Arkustangens von xmm0 (Float64, x87). Ergebnis xmm0 im Bogenmaß.
+// Atan: arctangent of xmm0 (Float64, x87). Result xmm0 in radians.
 public asm methode Atan(_){
     sub     rsp, 8
     movsd   [rsp], xmm0
@@ -421,7 +421,7 @@ public asm methode Atan(_){
     ret
 }
 
-// Atan2: Winkel von (x = xmm1, y = xmm0), Ergebnis -PI .. PI
+// Atan2: angle of (x = xmm1, y = xmm0), result -PI .. PI
 public asm methode Atan2(_){
     sub     rsp, 16
     movsd   [rsp], xmm0             ; y
@@ -435,7 +435,7 @@ public asm methode Atan2(_){
     ret
 }
 
-// Exp2: 2 hoch xmm0
+// Exp2: 2 to the power of xmm0
 public asm methode Exp2(_){
     sub     rsp, 8
     movsd   [rsp], xmm0
@@ -447,7 +447,7 @@ public asm methode Exp2(_){
     ret
 }
 
-// Exp: e hoch xmm0
+// Exp: e to the power of xmm0
 public asm methode Exp(_){
     sub     rsp, 8
     movsd   [rsp], xmm0
@@ -461,7 +461,7 @@ public asm methode Exp(_){
     ret
 }
 
-// Exp2Core: st0 = 2 hoch st0 (privat, nur für Exp und Exp2 und PowFl)
+// Exp2Core: st0 = 2 to the power of st0 (private, only for Exp and Exp2 and PowFl)
 private asm methode Exp2Core(_){
     fld     st0
     frndint
@@ -475,7 +475,7 @@ private asm methode Exp2Core(_){
     ret
 }
 
-// Log: natürlicher Logarithmus
+// Log: natural logarithm
 public asm methode Log(_){
     sub     rsp, 8
     movsd   [rsp], xmm0
@@ -488,7 +488,7 @@ public asm methode Log(_){
     ret
 }
 
-// Log2: Logarithmus zur Basis 2 von xmm0 (Float64, x87). Ergebnis xmm0.
+// Log2: base-2 logarithm of xmm0 (Float64, x87). Result xmm0.
 public asm methode Log2(_){
     sub     rsp, 8
     movsd   [rsp], xmm0
@@ -501,7 +501,7 @@ public asm methode Log2(_){
     ret
 }
 
-// Log10: Logarithmus zur Basis 10 von xmm0 (Float64, x87). Ergebnis xmm0.
+// Log10: base-10 logarithm of xmm0 (Float64, x87). Result xmm0.
 public asm methode Log10(_){
     sub     rsp, 8
     movsd   [rsp], xmm0
@@ -514,14 +514,14 @@ public asm methode Log10(_){
     ret
 }
 
-// PowFl: xmm0 hoch xmm1 (xmm0 muss > 0 sein)
+// PowFl: xmm0 to the power of xmm1 (xmm0 must be > 0)
 public asm methode PowFl(_){
     sub     rsp, 16
-    movsd   [rsp], xmm0             ; Basis
+    movsd   [rsp], xmm0             ; base
     movsd   [rsp+8], xmm1           ; Exponent
     fld     qword [rsp+8]
     fld     qword [rsp]
-    fyl2x                           ; Exponent * log2(Basis)
+    fyl2x                           ; exponent * log2(base)
     call    Exp2Core
     fstp    qword [rsp]
     movsd   xmm0, [rsp]

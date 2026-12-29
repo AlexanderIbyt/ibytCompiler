@@ -1,20 +1,20 @@
-// Float.ibyt — Gleitkommazahlen: Text prüfen und normalisieren
+// Float.ibyt — floating-point numbers: check and normalize text
 //
-// Aufgabe:    Normalize prüft einen Zahlentext und hängt ".0" an, wenn kein Punkt dabei ist.
-//             Carry = gültige Zahl. Details stehen im Kommentar darunter.
+// Purpose:    Normalize checks a number text and appends ".0" if there is no dot.
+//             Carry = valid number. Details are in the comment below.
 
 /*; Float_Normalize
-; Eingang: r14 = 0-terminierter Zahlentext (nach der 0 müssen 2 Bytes frei sein)
-; Ausgang: CF=1 gültig (".0" angehängt, falls kein Punkt dabei war)
-;          CF=0 ungültig (Text unverändert)
-; Verwendet: rax, rdx, rsi, rdi   (r14 bleibt erhalten)
+; Input: r14 = 0-terminated number text (2 bytes must be free after the 0)
+; Output: CF=1 valid (".0" appended if there was no dot)
+;          CF=0 invalid (text unchanged)
+; Uses: rax, rdx, rsi, rdi   (r14 is kept)
 */
 prepare $base@Value
 public asm methode Normalize(keep base, item, admin)
 {
-    mov     rsi, r14                ; Zeiger
-    xor     edi, edi                ; Punkte gesehen
-    xor     edx, edx                ; 1 = letztes Zeichen war Ziffer
+    mov     rsi, r14                ; pointer
+    xor     edi, edi                ; points seen
+    xor     edx, edx                ; 1 = last character was a digit
     cmp     byte [rsi], 45          ; '-'
     jne     .loop
     inc     rsi
@@ -26,7 +26,7 @@ public asm methode Normalize(keep base, item, admin)
     je      .point
     sub     eax, 48
     cmp     eax, 9
-    ja      .fail                   ; keine Ziffer
+    ja      .fail                   ; no digit
     mov     edx, 1
     inc     rsi
     jmp     .loop
@@ -34,14 +34,14 @@ public asm methode Normalize(keep base, item, admin)
     test    edx, edx
     jz      .fail                   ; ".5" / "-.5"
     test    edi, edi
-    jnz     .fail                   ; zweiter Punkt
+    jnz     .fail                   ; second point
     mov     edi, 1
-    xor     edx, edx                ; nach dem Punkt muss eine Ziffer folgen
+    xor     edx, edx                ; after the dot a digit must follow
     inc     rsi
     jmp     .loop
 .finish:
     test    edx, edx
-    jz      .fail                   ; leer, "-" oder "5."
+    jz      .fail                   ; empty, "-" or "5."
     test    edi, edi
     jnz     .ok
     mov     word [rsi], 0x302E      ; ".0"

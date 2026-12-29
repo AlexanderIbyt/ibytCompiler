@@ -1,0 +1,146 @@
+// Ram — use all the RAM of the computer with heap (ibyt_bare and ibyt_app).
+//
+// Purpose:    An ibyt_bare image or an ibyt_app program owns the whole computer, but heap and free start with only the memory behind the
+//             program (an app: behind its end, ibytBMS gives the start in the cell 0x4C20), up to the end of its memory area and the first GiB. Ram.All hands all the rest to the heap: it makes the memory
+//             above the first GiB reachable (Paging.MapAll) and puts every usable area of the memory map into the free
+//             list of the heap. Afterwards the program asks for memory with heap as always, at run time, wherever it is.
+// Usage:      call Ram.All(focus counter, item, admin)   → Carry = 1: done, $counter = bytes that are free in the heap now
+//                                                          Carry = 0: nothing changed (no memory map, or no heap)
+//             call Memmap.UsableBytes(focus counter)     → $counter = all RAM the BIOS reports as usable (find out at run time)
+//             Ram.All needs at least one heap statement in the program (the heap runtime is only written then), and Main.ibyt must
+//             import Memmap.ibyt and Paging.ibyt before Ram.ibyt (library modules do not import).
+// Notes:      The same program text runs as image and as app. An app gets all RAM behind its own end: only what lies below its load
+//             address (BIOS and the areas of ibytBMS, 8 MiB at the moment) stays outside. Call once at the start. A block of heap lies in one piece of RAM: the largest block is the largest area of the
+//             memory map (a hole that the hardware reserves cannot be crossed). The room for the page tables is taken from
+//             the heap and is never given back (4096 bytes per GiB). Areas that overlap in the map (old BIOS versions) are
+//             entered only once. Not yet tested on real hardware.
+// Changes:    only $counter, all other registers are kept.
+
+needs ibyt_bare
+
+public asm methode All(focus counter, item, admin){
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r13
+    push r14
+    push r15
+    ; make sure the heap is set up: take one page and give it back
+    mov  esi, 4096
+    call IbytHeapAlloc
+    jnc  .Ram_All_fail
+    mov  rdi, rax
+    mov  esi, 4096
+    call IbytHeapFree
+    mov  r13, [0x4C20]                  ; old heap range: start
+    mov  r15, [0x4C28]                  ; old heap range: end
+    ; room for the page tables: from the heap, never freed
+    call Paging_Need                    ; r12 = bytes
+    mov  rsi, r12
+    call IbytHeapAlloc
+    jnc  .Ram_All_fail
+    mov  r14, rax
+    mov  rsi, r12
+    call Paging_MapAll                  ; r12 = topmost mapped address, also written to the cell 0x4C18
+    jc   .Ram_All_mapped
+    mov  rdi, r14                       ; no memory map: give the room back
+    call Paging_Need
+    mov  rsi, r12
+    call IbytHeapFree
+    jmp  .Ram_All_fail
+.Ram_All_mapped:
+    cmp  dword [0x4000], 0x30323845
+    jne  .Ram_All_fail
+    ; pass 0: find the highest end of the areas to add, pass 1: add them
+    xor  r9d, r9d
+    mov  r8, r15
+.Ram_All_pass:
+    mov  r10d, [0x4004]
+    mov  ebx, 0x4010
+.Ram_All_loop:
+    test r10d, r10d
+    jz   .Ram_All_passend
+    dec  r10d
+    mov  rax, rbx
+    add  rbx, 24
+    cmp  dword [rax + 16], 1            ; usable?
+    jne  .Ram_All_loop
+    mov  rdi, [rax]
+    mov  rsi, [rax + 8]
+    add  rsi, rdi                       ; rsi = end (exclusive)
+    cmp  rdi, r15
+    jae  .Ram_All_start
+    mov  rdi, r15                       ; nothing below the old end of the heap
+.Ram_All_start:
+    add  rdi, 4095
+    and  rdi, -4096
+    cmp  rsi, r12                       ; not above the mapped memory
+    jbe  .Ram_All_end
+    mov  rsi, r12
+.Ram_All_end:
+    and  rsi, -4096
+    cmp  rsi, rdi
+    jbe  .Ram_All_loop
+    test r9d, r9d
+    jnz  .Ram_All_add
+    cmp  rsi, r8
+    jbe  .Ram_All_loop
+    mov  r8, rsi
+    jmp  .Ram_All_loop
+.Ram_All_add:
+    sub  rsi, rdi
+    call IbytHeapFree                   ; carry ignored: an overlapping area is refused, that is fine
+    jmp  .Ram_All_loop
+.Ram_All_passend:
+    test r9d, r9d
+    jnz  .Ram_All_sum
+    inc  r9d
+    cmp  r8, r15
+    jbe  .Ram_All_sum
+    mov  [0x4C28], r8                   ; Free accepts addresses up to this end
+    jmp  .Ram_All_pass
+.Ram_All_sum:
+    xor  eax, eax
+    lea  rbx, [_heap_ext]
+    mov  rcx, [_heap_n]
+.Ram_All_sumloop:
+    test rcx, rcx
+    jz   .Ram_All_done
+    add  rax, [rbx + 8]
+    add  rbx, 16
+    dec  rcx
+    jmp  .Ram_All_sumloop
+.Ram_All_done:
+    mov  r12, rax
+    mov  rax, 1
+    jmp  .Ram_All_out
+.Ram_All_fail:
+    xor  r12d, r12d
+    xor  eax, eax
+.Ram_All_out:
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r11
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rdi
+    pop  rsi
+    pop  rdx
+    pop  rcx
+    pop  rbx
+    test eax, eax                       ; Carry = 1 if done
+    jz   .Ram_All_nc
+    stc
+    ret
+.Ram_All_nc:
+    clc
+    ret
+}

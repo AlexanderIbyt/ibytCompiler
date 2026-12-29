@@ -1,0 +1,421 @@
+// Ai — a small self-learning decision maker (tabular Q-learning) for games and other programs.
+//
+// Purpose:    The program describes its situation as a state number (0 .. states-1) and asks Ai for an action number (0 .. actions-1).
+//             The program tells Ai what was good or bad with events (a reward table that the program defines: event number -> reward).
+//             From that Ai learns by itself which action pays off best in which state. What it learned lives in ONE int64 array
+//             (the brain), so it can be saved to a file and loaded again (AiFile.ibyt on Linux), or kept in a BareMetal image.
+// Memory:     The array belongs to the programmer, like Table: int64 Brain[80 + states * actions]. Ai.Bytes tells the size.
+//             No heap, no operating system, no floating point: also runs on BareMetal.
+// Build:      Init, Set (settings), Rule (reward table).
+// Use:        Every decision:  Event (as often as needed) ... Choose.   End of a round (game over, goal reached): Event ... End.
+//             Choose learns from the step before (the events since then are its reward and the new state is where it arrived)
+//             and then picks the next action. So the program only reports what happened and asks what to do.
+// Learning:   Q-values are kept times 256 (whole numbers). After every step:  Q = Q + alpha * (reward + gamma * best Q of the new state - Q).
+//             alpha = how fast it learns (percent), gamma = how far it looks ahead (percent), explore = share of random actions (percent).
+// Switches:   AI_LEARN = 0: use what is in the brain and do not change it any more (no learning, no random exploring).
+//             AI_SKILL = 0..100: share of the decisions that the AI makes. With carry = 0 Choose says "not decided": the program then
+//             uses its own classic rule. 100 = always the AI, 0 = never. (Use it as a difficulty level.)
+// Unknown situations: a state that was never seen has only zeros: the action is picked at random among the best (all equal).
+// All methods leave the register values unchanged except the listed ones (and the scratch registers).
+//
+// Layout of the brain, in int64 entries:  0 id, 1 states, 2 actions, 3 alpha, 4 gamma, 5 explore, 6 learn, 7 skill, 8 last state,
+//             9 last action, 10 reward collected, 11 random state, 12 number of rules, 13 number of decisions, 14 last step valid,
+//             15 free, 16..79 reward table (32 rules: event, reward), 80.. Q-values (state * actions + action).
+
+public define AI_ALPHA:   3       // Set: learning rate in percent (default 25)
+public define AI_GAMMA:   4       // Set: look-ahead in percent (default 90)
+public define AI_EXPLORE: 5       // Set: share of random actions while learning, in percent (default 10)
+public define AI_LEARN:   6       // Set: 1 = learn (default), 0 = only use what is known
+public define AI_SKILL:   7       // Set: share of the decisions that the AI makes, in percent (default 100)
+public define AI_SEED:    11      // Set: start value of the random numbers
+public define AI_RULES_MAX: 32    // size of the reward table
+public define AI_HEADER:  80      // entries before the Q-values
+
+// Bytes: $counter = size of the brain in bytes for $work states and $value actions (= (80 + states * actions) * 8).
+// Example:  prepare $work: 49, $value: 4 call Ai.Bytes(keep work, keep value, focus counter, focus _)
+prepare $work@States, $value@Actions
+public asm methode Bytes(keep work, keep value, focus counter, focus _){
+    mov    rax, rbx
+    imul   rax, r8
+    add    rax, 80
+    shl    rax, 3
+    mov    r12, rax
+    ret
+}
+
+// Init: turns the array at $base into an empty brain for $work states and $value actions (everything 0, settings at their defaults).
+// carry = 1: ok, carry = 0: states or actions are 0. The array must have 80 + states * actions int64 entries.
+// Example:  prepare $pBase: Brain, $work: 49, $value: 4 call Ai.Init(keep base, keep work, keep value, focus _, item, admin)
+prepare $base@Brain, $work@States, $value@Actions
+public asm methode Init(keep base, keep work, keep value, focus _, item, admin){
+    test   rbx, rbx
+    jz     .Ai_Init_bad
+    test   r8, r8
+    jz     .Ai_Init_bad
+    mov    rax, rbx
+    imul   rax, r8
+    add    rax, 80
+    mov    rcx, rax
+    mov    rdi, r14
+    xor    eax, eax
+    rep    stosq
+    mov    qword [r14], 0x31494149
+    mov    [r14 + 8], rbx
+    mov    [r14 + 16], r8
+    mov    qword [r14 + 24], 25
+    mov    qword [r14 + 32], 90
+    mov    qword [r14 + 40], 10
+    mov    qword [r14 + 48], 1
+    mov    qword [r14 + 56], 100
+    mov    rax, 0x2545F4914F6CDD1D
+    mov    [r14 + 88], rax
+    stc
+    ret
+.Ai_Init_bad:
+    clc
+    ret
+}
+
+// Set: changes a setting. $temp = which one (AI_ALPHA, AI_GAMMA, AI_EXPLORE, AI_LEARN, AI_SKILL, AI_SEED), $work = the value.
+// Percent values above 100 are cut to 100, AI_LEARN: any value but 0 means 1. carry = 0: unknown setting.
+// Example:  prepare $base: Brain call ... then  prepare $temp: AI_LEARN, $work: 0 call Ai.Set(keep base, keep temp, keep work, focus _, item)   (do not learn any more)
+prepare $base@Brain, $temp@Setting, $work@Value
+public asm methode Set(keep base, keep temp, keep work, focus _, item){
+    cmp    r15, 11
+    je     .Ai_Set_seed
+    cmp    r15, 3
+    jb     .Ai_Set_bad
+    cmp    r15, 7
+    ja     .Ai_Set_bad
+    mov    rax, rbx
+    cmp    r15, 6
+    je     .Ai_Set_flag
+    cmp    rax, 100
+    jbe    .Ai_Set_store
+    mov    eax, 100
+    jmp    .Ai_Set_store
+.Ai_Set_flag:
+    test   rax, rax
+    jz     .Ai_Set_store
+    mov    eax, 1
+.Ai_Set_store:
+    mov    [r14 + r15*8], rax
+    stc
+    ret
+.Ai_Set_seed:
+    mov    rax, 0x9E3779B97F4A7C15
+    imul   rax, rbx
+    mov    rsi, 0x2545F4914F6CDD1D
+    add    rax, rsi
+    mov    [r14 + 88], rax
+    stc
+    ret
+.Ai_Set_bad:
+    clc
+    ret
+}
+
+// Rule: defines the reward of an event ($temp = event number, any number; $work = reward, signed, for example 100 or -50).
+// An event that exists already gets the new reward. carry = 0: the table is full (32 events).
+// Example:  prepare $temp: 1, $work: 100 call Ai.Rule(keep base, keep temp, keep work, focus _, item)    (event 1 = "goal reached" pays 100)
+prepare $base@Brain, $temp@Event, $work@Reward
+public asm methode Rule(keep base, keep temp, keep work, focus _, item){
+    mov    rcx, [r14 + 96]
+    xor    esi, esi
+.Ai_Rule_find:
+    cmp    rsi, rcx
+    jae    .Ai_Rule_new
+    mov    rax, rsi
+    shl    rax, 4
+    cmp    [r14 + rax + 128], r15
+    je     .Ai_Rule_set
+    inc    rsi
+    jmp    .Ai_Rule_find
+.Ai_Rule_new:
+    cmp    rcx, 32
+    jae    .Ai_Rule_full
+    inc    rcx
+    mov    [r14 + 96], rcx
+    mov    rax, rsi
+    shl    rax, 4
+    mov    [r14 + rax + 128], r15
+.Ai_Rule_set:
+    mov    rax, rsi
+    shl    rax, 4
+    mov    [r14 + rax + 136], rbx
+    stc
+    ret
+.Ai_Rule_full:
+    clc
+    ret
+}
+
+// Event: something happened that has a reward in the table. Its reward is added to what is collected for the next Choose or End.
+// carry = 0: no rule for this event (nothing changes).
+// Example:  prepare $temp: 1 call Ai.Event(keep base, keep temp, focus _, item)
+prepare $base@Brain, $temp@Event
+public asm methode Event(keep base, keep temp, focus _, item){
+    mov    rcx, [r14 + 96]
+    xor    esi, esi
+.Ai_Event_find:
+    cmp    rsi, rcx
+    jae    .Ai_Event_none
+    mov    rax, rsi
+    shl    rax, 4
+    cmp    [r14 + rax + 128], r15
+    je     .Ai_Event_hit
+    inc    rsi
+    jmp    .Ai_Event_find
+.Ai_Event_hit:
+    mov    rax, [r14 + rax + 136]
+    add    [r14 + 80], rax
+    stc
+    ret
+.Ai_Event_none:
+    clc
+    ret
+}
+
+// Reward: adds a reward directly ($work = amount, signed), without a rule in the table.
+// Example:  prepare $work: -3 call Ai.Reward(keep base, keep work)
+prepare $base@Brain, $work@Amount
+public asm methode Reward(keep base, keep work){
+    add    [r14 + 80], rbx
+    ret
+}
+
+// Update (private): credits the last decision: Q = Q + alpha * (reward + gamma * best Q of the state in $temp - Q) / 100.
+// A $temp that is no state (for example -1) means the round is over: nothing follows, the best value is 0.
+prepare $base@Brain, $temp@NewState
+private asm methode Update(keep base, keep temp, focus _, item, admin){
+    mov    rsi, [r14 + 64]
+    imul   rsi, [r14 + 16]
+    add    rsi, [r14 + 72]
+    lea    rsi, [r14 + rsi*8 + 640]         ; rsi = address of the Q-value of the last decision
+    xor    edi, edi                         ; rdi = best Q-value of the new state (0 if the round ended)
+    cmp    r15, [r14 + 8]
+    jae    .Ai_Update_have
+    mov    rax, r15
+    imul   rax, [r14 + 16]
+    lea    rdx, [r14 + rax*8 + 640]
+    mov    rcx, [r14 + 16]
+    mov    rdi, [rdx]
+.Ai_Update_max:
+    dec    rcx
+    jz     .Ai_Update_have
+    add    rdx, 8
+    cmp    rdi, [rdx]
+    jge    .Ai_Update_max
+    mov    rdi, [rdx]
+    jmp    .Ai_Update_max
+.Ai_Update_have:
+    mov    rax, rdi
+    imul   rax, [r14 + 32]                  ; gamma
+    cqo
+    mov    ecx, 100
+    idiv   rcx
+    mov    rdi, rax
+    mov    rax, [r14 + 80]                 ; collected reward, times 256
+    shl    rax, 8
+    add    rdi, rax                         ; target
+    mov    rax, rdi
+    sub    rax, [rsi]
+    imul   rax, [r14 + 24]                  ; alpha
+    cqo
+    idiv   rcx
+    add    [rsi], rax
+    ret
+}
+
+// Choose: the program is in the state $temp (0 .. states-1) and wants an action.
+// First it credits the step before (if learning is on): the events since then are its reward, $temp is where it arrived.
+// Then it decides: carry = 1: $counter = action (0 .. actions-1). carry = 0: the AI does not decide (skill throttling, or $temp is no state):
+// the program uses its classic rule. Learning on: with the probability "explore" the action is random. Learning off: always the best known.
+// Equal values: one of them at random.
+// Example:  prepare $temp: 17 call Ai.Choose(keep base, keep temp, focus counter, focus _, item, admin)  goto_flag not_carry Classic
+prepare $base@Brain, $temp@State
+public asm methode Choose(keep base, keep temp, focus counter, focus _, item, admin){
+    push   rbx
+    push   r8
+    push   r9
+    push   r10
+    push   r13
+    xor    r12d, r12d
+    inc    qword [r14 + 104]
+    cmp    qword [r14 + 48], 0
+    je     .Ai_Choose_noupdate
+    cmp    qword [r14 + 112], 0
+    je     .Ai_Choose_noupdate
+    call   Ai_Update
+.Ai_Choose_noupdate:
+    mov    qword [r14 + 112], 0
+    mov    qword [r14 + 80], 0
+    cmp    r15, [r14 + 8]
+    jae    .Ai_Choose_skip
+    cmp    qword [r14 + 56], 100
+    jae    .Ai_Choose_decide
+    mov    ecx, 100
+    call   .Ai_Choose_rand
+    cmp    rax, [r14 + 56]
+    jae    .Ai_Choose_skip
+.Ai_Choose_decide:
+    mov    rbx, [r14 + 16]                 ; rbx = number of actions
+    cmp    qword [r14 + 48], 0
+    je     .Ai_Choose_best
+    mov    ecx, 100
+    call   .Ai_Choose_rand
+    cmp    rax, [r14 + 40]
+    jae    .Ai_Choose_best
+    mov    rcx, rbx                         ; explore: any action
+    call   .Ai_Choose_rand
+    mov    r13, rax
+    jmp    .Ai_Choose_store
+.Ai_Choose_best:
+    mov    rax, r15
+    imul   rax, rbx
+    lea    r10, [r14 + rax*8 + 640]        ; r10 = row of the state
+    xor    r13d, r13d                       ; r13 = best action so far
+    mov    r8, [r10]                        ; r8 = its value
+    mov    r9d, 1                           ; r9 = how many actions share the best value
+    mov    esi, 1
+.Ai_Choose_scan:
+    cmp    rsi, rbx
+    jae    .Ai_Choose_store
+    mov    rax, [r10 + rsi*8]
+    cmp    rax, r8
+    jl     .Ai_Choose_next
+    jg     .Ai_Choose_better
+    inc    r9
+    mov    rcx, r9
+    call   .Ai_Choose_rand
+    test   rax, rax
+    jnz    .Ai_Choose_next
+    mov    r13, rsi
+    jmp    .Ai_Choose_next
+.Ai_Choose_better:
+    mov    r8, rax
+    mov    r13, rsi
+    mov    r9d, 1
+.Ai_Choose_next:
+    inc    rsi
+    jmp    .Ai_Choose_scan
+.Ai_Choose_store:
+    mov    [r14 + 64], r15
+    mov    [r14 + 72], r13
+    mov    qword [r14 + 112], 1
+    mov    r12, r13
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    pop    rbx
+    stc
+    ret
+.Ai_Choose_skip:
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    pop    rbx
+    clc
+    ret
+.Ai_Choose_rand:                            ; rcx = n  ->  rax = random number 0 .. n-1 (xorshift), changes rdx
+    mov    rax, [r14 + 88]
+    mov    rdx, rax
+    shl    rdx, 13
+    xor    rax, rdx
+    mov    rdx, rax
+    shr    rdx, 7
+    xor    rax, rdx
+    mov    rdx, rax
+    shl    rdx, 17
+    xor    rax, rdx
+    mov    [r14 + 88], rax
+    xor    edx, edx
+    div    rcx
+    mov    rax, rdx
+    ret
+}
+
+// End: the round is over (game over, goal reached, caught): credits the last decision with the events since then, nothing follows.
+// The next Choose starts a new round. Without learning End only forgets the last step.
+// Example:  prepare $temp: 2 call Ai.Event(keep base, keep temp, focus _, item)   call Ai.End(keep base, focus _, item, admin)
+prepare $base@Brain
+public asm methode End(keep base, focus _, item, admin){
+    push   r15
+    cmp    qword [r14 + 48], 0
+    je     .Ai_End_done
+    cmp    qword [r14 + 112], 0
+    je     .Ai_End_done
+    mov    r15, -1
+    call   Ai_Update
+.Ai_End_done:
+    mov    qword [r14 + 112], 0
+    mov    qword [r14 + 80], 0
+    pop    r15
+    ret
+}
+
+// Best: $counter = the best known action for the state $temp, without learning and without exploring. carry = 0: $temp is no state.
+// Example:  prepare $temp: 17 call Ai.Best(keep base, keep temp, focus counter, focus _, item, admin)
+prepare $base@Brain, $temp@State
+public asm methode Best(keep base, keep temp, focus counter, focus _, item, admin){
+    cmp    r15, [r14 + 8]
+    jae    .Ai_Best_bad
+    mov    rax, r15
+    imul   rax, [r14 + 16]
+    lea    rdi, [r14 + rax*8 + 640]
+    xor    r12d, r12d
+    mov    rax, [rdi]
+    mov    esi, 1
+.Ai_Best_scan:
+    cmp    rsi, [r14 + 16]
+    jae    .Ai_Best_ok
+    mov    rcx, [rdi + rsi*8]
+    cmp    rcx, rax
+    jle    .Ai_Best_next
+    mov    rax, rcx
+    mov    r12, rsi
+.Ai_Best_next:
+    inc    rsi
+    jmp    .Ai_Best_scan
+.Ai_Best_ok:
+    stc
+    ret
+.Ai_Best_bad:
+    clc
+    ret
+}
+
+// Value: $counter = the Q-value (times 256, signed) of the action $work in the state $temp. carry = 0: no such state or action.
+// Example:  prepare $temp: 17, $work: 2 call Ai.Value(keep base, keep temp, keep work, focus counter, focus _)
+prepare $base@Brain, $temp@State, $work@Action
+public asm methode Value(keep base, keep temp, keep work, focus counter, focus _){
+    cmp    r15, [r14 + 8]
+    jae    .Ai_Value_bad
+    cmp    rbx, [r14 + 16]
+    jae    .Ai_Value_bad
+    mov    rax, r15
+    imul   rax, [r14 + 16]
+    add    rax, rbx
+    mov    r12, [r14 + rax*8 + 640]
+    stc
+    ret
+.Ai_Value_bad:
+    clc
+    ret
+}
+
+// Forget: the brain forgets everything it learned (all Q-values and the last step become 0). Settings and reward table stay.
+prepare $base@Brain
+public asm methode Forget(keep base, focus _, item, admin){
+    mov    rax, [r14 + 8]
+    imul   rax, [r14 + 16]
+    mov    rcx, rax
+    lea    rdi, [r14 + 640]
+    xor    eax, eax
+    rep    stosq
+    mov    qword [r14 + 112], 0
+    mov    qword [r14 + 80], 0
+    ret
+}

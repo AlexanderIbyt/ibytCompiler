@@ -1,0 +1,9 @@
+// Args.ele — command line elements. Argument 0 is the program name, argument 1 the first one of the user.
+//   element 1 | Args.Get | Console.Print
+//   element | Args.Count | Console.PrintInt
+// A missing argument is an empty text.
+needs <Args.ibyt>
+needs <ArgsFlow.ibyt>
+
+element Get: number > text | ArgsFlow.Get(focus base{CT}, temp, work, index, counter, slot)
+element Count: > number | ArgsFlow.Count(_, base, temp, work, index, focus counter, slot)

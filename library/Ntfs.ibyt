@@ -1,0 +1,1357 @@
+// Ntfs — read files from NTFS drives (Windows format; with ibyt_bare and ibyt_app).
+//
+// Purpose:    reads directories and files from hard disks, SSDs and USB sticks formatted with NTFS (the Windows disk).
+//             Read only, nothing is written. The calls are the same as for Fat (Mount, DirOpen, DirNext, Name, Open, Read ...).
+// Structure:  Disk reads sectors (512 bytes). Ntfs attaches a partition (Mount: drive and start sector, which Fat.Part returns),
+//             reads the Master File Table (MFT) with its run list, finds directories through the index ($I30: root in the MFT record,
+//             the rest in index blocks) and reads files through their runs. Small files live in the MFT record itself (resident).
+// Usage:      import <Disk.ibyt> and import <Ntfs.ibyt> (libraries do not import each other). The partitions and their type
+//             (4 = NTFS) are found by Fat.Scan / Fat.Part, so Fat has to be imported as well.
+//             prepare $base: 0x81, $work: start sector call Ntfs.Mount(keep base, keep work, keep temp, focus counter)  → Carry = 1: ok. Carry = 0: $counter = error
+//             call Ntfs.Info(focus value, focus unit, focus counter)  → $counter = bytes per cluster, $value = bytes per MFT record, $unit = number of clusters
+//             call Ntfs.Label(focus base)                             → $pBase = name of the drive (0-terminated, may be empty)
+//             prepare $pBase: "/Users" call Ntfs.DirOpen(keep base, keep work, keep temp, focus counter)  → open a directory for iteration ("/" or "" = root)
+//             call Ntfs.DirNext(keep base, keep work, keep temp, focus value, focus unit, focus counter)
+//                    → Carry = 1: $counter = size, $value = MFT number, $unit = attributes (bit 4 = directory, bit 0 = read-only, 1 = hidden, 2 = system)
+//                      Carry = 0: end ($counter = 0) or error ($counter = number, see below)
+//             call Ntfs.Name(focus base)                              → $pBase = name of the last entry (0-terminated)
+//             call Ntfs.Stamp(focus counter)                          → $counter = time of the last change of the last entry (FILETIME: 100 ns since 1 Jan 1601)
+//             prepare $pBase: "/Windows/win.ini" call Ntfs.Open(keep base, keep work, keep temp, focus counter)  → Carry = 1: $counter = size in bytes
+//             prepare $pTemp: buffer, $work: count call Ntfs.Read(keep base, keep work, keep temp, focus counter)  → reads from the current position
+//                    $counter = bytes read (0 at the end of the file, fewer than asked only at the end)
+//             prepare $base: position call Ntfs.Seek(keep base, focus counter)  → $counter = new position (at most the size)
+//             call Ntfs.Size(focus counter)  /  call Ntfs.Pos(focus counter)  → size / current position of the open file
+//             call Ntfs.Unmount(_)  /  call Ntfs.BiosError(focus counter)
+// Errors:     1 read error (Ntfs.BiosError gives the code), 2 not NTFS, 3 layout not supported (sector not 512 bytes, unusual
+//             cluster size or record size), 4 MFT damaged, 5 not supported (attribute list for very fragmented files,
+//             compressed or encrypted, more than 128 runs), 6 not found (path), 7 wrong type (file instead of directory or
+//             the other way round), 8 nothing mounted or nothing open, 9 record or index damaged.
+// Paths:      separator / or \, upper and lower case do not matter (ASCII). Names are Unicode: characters above 255 become ?, the German
+//             umlauts and the ß are given in the PC character set CP437 (as in Fat). "." in the path means here, ".." is not understood.
+//             Exactly one partition is always mounted, with one file and one directory open.
+// Notes:      The size in DirNext comes from the index of the directory and can be out of date for files that are currently open; Open and
+//             Size give the real size. Sparse files are read (holes are zeros). Not read are compressed and
+//             encrypted files (error 5), files whose runs are in an attribute list, and directories with index blocks
+//             in an attribute list. Sectors only with 512 bytes, MFT records with 1024 to 4096 bytes, index blocks up to 8192 bytes.
+//             An entry with a short DOS name (PROGRA~1) is not shown twice: DirNext returns only the long name.
+//             Buffers must be below 1 GiB. Ntfs calls Disk.SetDrive itself. The methods leave base, work and temp
+//             unchanged (except what the list names with focus); all other registers may change.
+
+needs ibyt_bare
+
+define NT_DRIVE:    0
+define NT_ERR:      8
+define NT_BIOSERR:  16
+define NT_MOUNTED:  24
+define NT_VOL:      32
+define NT_CLUS:     40
+define NT_REC:      48
+define NT_MRUNS:    56
+define NT_IBLK:     64
+define NT_DSTAGE:   72
+define NT_DBLK:     80
+define NT_DPOS:     88
+define NT_DEND:     96
+define NT_DRUNS:    104
+define NT_DALLOC:   112
+define NT_EREC:     120
+define NT_ESIZE:    128
+define NT_EATTR:    136
+define NT_ETIME:    144
+define NT_OPEN:     152
+define NT_FSIZE:    160
+define NT_FPOS:     168
+define NT_FRUNS:    176
+define NT_FRES:     184
+define NT_FINIT:    192
+define NT_BMPLEN:   200
+define NT_TOTCL:    208
+define NT_T0:       216
+define NT_T1:       224
+define NT_T2:       232
+define NT_T3:       240
+define NT_T4:       248
+define NT_T5:       256
+define NT_P0:       264
+define NT_P1:       272
+define NT_WP:       280
+
+private int64 ntfsPri64{ Drive: 128, Err: 0, BiosErr: 0, Mounted: 0, Vol: 0, Clus: 0, Rec: 0, MRuns: 0, IBlk: 0, DStage: -1, DBlk: 0, DPos: 0, DEnd: 0, DRuns: 0, DAlloc: 0, ERec: 0, ESize: 0, EAttr: 0, ETime: 0, Open: 0, FSize: 0, FPos: 0, FRuns: 0, FRes: 0, FInit: 0, BmpLen: -1, TotCl: 0, T0: 0, T1: 0, T2: 0, T3: 0, T4: 0, T5: 0, P0: 0, P1: 0, WP: 0 }
+private int64 MftRuns[64]           // Runs of the MFT: per run (first cluster, number of clusters), 32 of them
+private int64 DirRuns[64]           // Runs of the index (INDEX_ALLOCATION) of the open directory
+private int64 FileRuns[256]         // Runs of the open file, 128 of them
+private int64 BmpRuns[16]           // Runs of the allocation table of the index
+private byte SecBuf[512]
+private byte RecBuf[4096]           // the MFT record read last
+private byte IdxBuf[8192]           // the current index block
+private byte RootBuf[4096]          // copy of the index root of the open directory
+private byte ResBuf[4096]           // content of a small (resident) file
+private byte BmpBuf[512]
+private byte NameBuf[272]
+private byte CompBuf[272]
+private byte LabelBuf[272]
+
+// ── Helpers (asm) ─────────────────────────────────────────────────
+
+// ReadSec: rax = sector (LBA, from the start of the drive), rdi = target, rcx = count → Carry = 1: read. Carry = 0: error, BiosErr set.
+// Changes: rax, rcx, rdx, rsi, rdi, r11 (everything else is kept).
+private asm methode ReadSec(_){
+    push r8
+    push r9
+    push r10
+    push r12
+    push r14
+    push r15
+    push rbx
+    mov  rbx, rcx
+    mov  r15, rdi
+    push rax
+    mov  r14, [Ntfs_ntfsPri64 + NT_DRIVE]
+    call Disk_SetDrive
+    pop  r14
+    call Disk_Read
+    jnc  .Ntfs_ReadSec_fail
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    stc
+    ret
+.Ntfs_ReadSec_fail:
+    mov  [Ntfs_ntfsPri64 + NT_BIOSERR], r12
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    clc
+    ret
+}
+
+// ReadBytes: rax = byte position in the partition, rdi = target, rcx = number of bytes → Carry = 1: read. Carry = 0: read error.
+// Whole sectors go straight to the target, start and end via SecBuf. Changes: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11.
+private asm methode ReadBytes(_){
+    mov  r8, rax
+    mov  r9, rcx
+    mov  r10, rdi
+.Ntfs_ReadBytes_loop:
+    test r9, r9
+    jz   .Ntfs_ReadBytes_ok
+    test r8d, 511
+    jnz  .Ntfs_ReadBytes_part
+    cmp  r9, 512
+    jb   .Ntfs_ReadBytes_part
+    mov  rax, r8
+    shr  rax, 9
+    add  rax, [Ntfs_ntfsPri64 + NT_VOL]
+    mov  rcx, r9
+    shr  rcx, 9
+    mov  rdi, r10
+    push rcx
+    call Ntfs_ReadSec
+    pop  rcx
+    jnc  .Ntfs_ReadBytes_fail
+    shl  rcx, 9
+    add  r8, rcx
+    add  r10, rcx
+    sub  r9, rcx
+    jmp  .Ntfs_ReadBytes_loop
+.Ntfs_ReadBytes_part:
+    mov  rax, r8
+    shr  rax, 9
+    add  rax, [Ntfs_ntfsPri64 + NT_VOL]
+    lea  rdi, [Ntfs_SecBuf]
+    mov  ecx, 1
+    call Ntfs_ReadSec
+    jnc  .Ntfs_ReadBytes_fail
+    mov  eax, r8d
+    and  eax, 511
+    mov  ecx, 512
+    sub  ecx, eax
+    cmp  rcx, r9
+    jbe  .Ntfs_ReadBytes_cp
+    mov  rcx, r9
+.Ntfs_ReadBytes_cp:
+    lea  rsi, [Ntfs_SecBuf]
+    add  rsi, rax
+    mov  rdi, r10
+    mov  rdx, rcx
+    cld
+    rep  movsb
+    add  r8, rdx
+    add  r10, rdx
+    sub  r9, rdx
+    jmp  .Ntfs_ReadBytes_loop
+.Ntfs_ReadBytes_ok:
+    stc
+    ret
+.Ntfs_ReadBytes_fail:
+    clc
+    ret
+}
+
+// RunRead: reads bytes from a run list. rsi = table (per run: first cluster or -1 for a hole, number of clusters), rcx = number of runs,
+// rax = position in the stream, rdi = target, rdx = number of bytes → Carry = 1: read. Carry = 0: read error or behind the last run (Err set).
+// Changes: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, T0-T5.
+private asm methode RunRead(_){
+    mov  [Ntfs_ntfsPri64 + NT_T0], rsi
+    mov  [Ntfs_ntfsPri64 + NT_T1], rcx
+    mov  [Ntfs_ntfsPri64 + NT_T2], rax
+    mov  [Ntfs_ntfsPri64 + NT_T3], rdi
+    mov  [Ntfs_ntfsPri64 + NT_T4], rdx
+.Ntfs_RunRead_next:
+    cmp  qword [Ntfs_ntfsPri64 + NT_T4], 0
+    je   .Ntfs_RunRead_ok
+    mov  rsi, [Ntfs_ntfsPri64 + NT_T0]
+    mov  rcx, [Ntfs_ntfsPri64 + NT_T1]
+    mov  r8, [Ntfs_ntfsPri64 + NT_T2]
+    xor  r9d, r9d                       ; r9 = start of the run in the stream
+    xor  edx, edx                       ; edx = number of the run
+.Ntfs_RunRead_find:
+    cmp  rdx, rcx
+    jae  .Ntfs_RunRead_beyond
+    mov  rax, rdx
+    shl  rax, 4
+    mov  rax, [rsi + rax + 8]
+    imul rax, [Ntfs_ntfsPri64 + NT_CLUS]
+    lea  r10, [r9 + rax]                ; r10 = end of the run in the stream
+    cmp  r8, r10
+    jb   .Ntfs_RunRead_found
+    mov  r9, r10
+    inc  rdx
+    jmp  .Ntfs_RunRead_find
+.Ntfs_RunRead_found:
+    mov  rcx, r10
+    sub  rcx, r8                        ; bytes that are still in this run
+    cmp  rcx, [Ntfs_ntfsPri64 + NT_T4]
+    jbe  .Ntfs_RunRead_have
+    mov  rcx, [Ntfs_ntfsPri64 + NT_T4]
+.Ntfs_RunRead_have:
+    mov  [Ntfs_ntfsPri64 + NT_T5], rcx
+    shl  rdx, 4
+    mov  rax, [rsi + rdx]               ; first cluster
+    cmp  rax, -1
+    je   .Ntfs_RunRead_hole
+    imul rax, [Ntfs_ntfsPri64 + NT_CLUS]
+    add  rax, r8
+    sub  rax, r9                        ; byte position in the partition
+    mov  rdi, [Ntfs_ntfsPri64 + NT_T3]
+    call Ntfs_ReadBytes
+    jnc  .Ntfs_RunRead_rerr
+    jmp  .Ntfs_RunRead_adv
+.Ntfs_RunRead_hole:
+    mov  rdi, [Ntfs_ntfsPri64 + NT_T3]
+    mov  rcx, [Ntfs_ntfsPri64 + NT_T5]
+    xor  eax, eax
+    cld
+    rep  stosb
+.Ntfs_RunRead_adv:
+    mov  rcx, [Ntfs_ntfsPri64 + NT_T5]
+    add  [Ntfs_ntfsPri64 + NT_T2], rcx
+    add  [Ntfs_ntfsPri64 + NT_T3], rcx
+    sub  [Ntfs_ntfsPri64 + NT_T4], rcx
+    jmp  .Ntfs_RunRead_next
+.Ntfs_RunRead_ok:
+    stc
+    ret
+.Ntfs_RunRead_rerr:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 1
+    clc
+    ret
+.Ntfs_RunRead_beyond:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 9
+    clc
+    ret
+}
+
+// Fixup: rsi = buffer (MFT record or index block), rcx = size → puts the protection values back at the end of each sector.
+// Carry = 0: does not match (damaged). Changes: rax, rcx, rdx, r8, r9, r10, r11.
+private asm methode Fixup(_){
+    movzx eax, word [rsi + 4]           ; position of the table
+    movzx edx, word [rsi + 6]           ; number of entries (mark + one per sector)
+    test edx, edx
+    jz   .Ntfs_Fixup_bad
+    dec  edx
+    mov  r8, rcx
+    shr  r8, 9
+    cmp  rdx, r8
+    ja   .Ntfs_Fixup_bad
+    lea  r9, [rsi + rax]
+    movzx eax, word [r9]                ; mark
+    mov  r10d, 1
+.Ntfs_Fixup_loop:
+    cmp  r10, rdx
+    ja   .Ntfs_Fixup_ok
+    mov  r11, r10
+    shl  r11, 9
+    lea  r11, [rsi + r11 - 2]
+    cmp  word [r11], ax
+    jne  .Ntfs_Fixup_bad
+    movzx ecx, word [r9 + r10 * 2]
+    mov  [r11], cx
+    inc  r10
+    jmp  .Ntfs_Fixup_loop
+.Ntfs_Fixup_ok:
+    stc
+    ret
+.Ntfs_Fixup_bad:
+    clc
+    ret
+}
+
+// ReadRecord: rax = number of the MFT record → lies in RecBuf (protection values put back, signature FILE, in use).
+// Carry = 0: Err = 1 read error, 9 damaged or not in use. Changes: like RunRead.
+private asm methode ReadRecord(_){
+    imul rax, [Ntfs_ntfsPri64 + NT_REC]
+    mov  rdx, [Ntfs_ntfsPri64 + NT_REC]
+    lea  rsi, [Ntfs_MftRuns]
+    mov  rcx, [Ntfs_ntfsPri64 + NT_MRUNS]
+    lea  rdi, [Ntfs_RecBuf]
+    call Ntfs_RunRead
+    jnc  .Ntfs_ReadRecord_fail
+    lea  rsi, [Ntfs_RecBuf]
+    mov  rcx, [Ntfs_ntfsPri64 + NT_REC]
+    call Ntfs_Fixup
+    jnc  .Ntfs_ReadRecord_bad
+    cmp  dword [Ntfs_RecBuf], 0x454C4946        ; 'FILE'
+    jne  .Ntfs_ReadRecord_bad
+    test word [Ntfs_RecBuf + 0x16], 1           ; in use
+    jz   .Ntfs_ReadRecord_bad
+    stc
+    ret
+.Ntfs_ReadRecord_bad:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 9
+.Ntfs_ReadRecord_fail:
+    clc
+    ret
+}
+
+// FindAttr: eax = type of the attribute, edx = length of its name (0 = without name, 4 = $I30) → rsi = attribute in RecBuf. Carry = 0: does not exist.
+// Changes: rax, rcx, rsi, r8, r9.
+private asm methode FindAttr(_){
+    lea  rsi, [Ntfs_RecBuf]
+    movzx ecx, word [rsi + 0x14]
+    add  rsi, rcx
+    lea  r9, [Ntfs_RecBuf]
+    mov  r8, [Ntfs_ntfsPri64 + NT_REC]
+    add  r8, r9                         ; end of the record
+.Ntfs_FindAttr_n:
+    lea  rcx, [rsi + 16]
+    cmp  rcx, r8
+    ja   .Ntfs_FindAttr_nf
+    mov  ecx, [rsi]
+    cmp  ecx, -1
+    je   .Ntfs_FindAttr_nf
+    cmp  ecx, eax
+    jne  .Ntfs_FindAttr_skip
+    movzx ecx, byte [rsi + 9]
+    cmp  ecx, edx
+    je   .Ntfs_FindAttr_found
+.Ntfs_FindAttr_skip:
+    mov  ecx, [rsi + 4]
+    test ecx, ecx
+    jz   .Ntfs_FindAttr_nf
+    add  rsi, rcx
+    jmp  .Ntfs_FindAttr_n
+.Ntfs_FindAttr_found:
+    stc
+    ret
+.Ntfs_FindAttr_nf:
+    clc
+    ret
+}
+
+// ParseRuns: rsi = run list (bytes), rdx = end of the attribute, rdi = table, rcx = highest number of runs → rax = number of runs.
+// Carry = 0: too many runs or faulty. Changes: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, P0, P1.
+private asm methode ParseRuns(_){
+    mov  [Ntfs_ntfsPri64 + NT_P0], rcx
+    mov  [Ntfs_ntfsPri64 + NT_P1], rdx
+    xor  r8d, r8d                       ; number of runs
+    xor  r9d, r9d                       ; current first cluster
+.Ntfs_ParseRuns_next:
+    cmp  rsi, [Ntfs_ntfsPri64 + NT_P1]
+    jae  .Ntfs_ParseRuns_done
+    movzx eax, byte [rsi]
+    test eax, eax
+    jz   .Ntfs_ParseRuns_done
+    mov  r10d, eax
+    and  r10d, 15                       ; byte of the length
+    shr  eax, 4
+    mov  r11d, eax                      ; byte of the offset
+    inc  rsi
+    test r10d, r10d
+    jz   .Ntfs_ParseRuns_fail
+    cmp  r10d, 8
+    ja   .Ntfs_ParseRuns_fail
+    cmp  r11d, 8
+    ja   .Ntfs_ParseRuns_fail
+    xor  eax, eax
+    mov  ecx, r10d
+.Ntfs_ParseRuns_lb:
+    test ecx, ecx
+    jz   .Ntfs_ParseRuns_ld
+    shl  rax, 8
+    movzx edx, byte [rsi + rcx - 1]
+    or   rax, rdx
+    dec  ecx
+    jmp  .Ntfs_ParseRuns_lb
+.Ntfs_ParseRuns_ld:
+    add  rsi, r10
+    push rax                            ; length
+    test r11d, r11d
+    jz   .Ntfs_ParseRuns_hole
+    xor  eax, eax
+    mov  ecx, r11d
+.Ntfs_ParseRuns_ob:
+    test ecx, ecx
+    jz   .Ntfs_ParseRuns_od
+    shl  rax, 8
+    movzx edx, byte [rsi + rcx - 1]
+    or   rax, rdx
+    dec  ecx
+    jmp  .Ntfs_ParseRuns_ob
+.Ntfs_ParseRuns_od:
+    mov  ecx, 64
+    mov  edx, r11d
+    shl  edx, 3
+    sub  ecx, edx
+    shl  rax, cl                        ; sign extension
+    sar  rax, cl
+    add  rsi, r11
+    add  r9, rax
+    mov  rax, r9
+    jmp  .Ntfs_ParseRuns_store
+.Ntfs_ParseRuns_hole:
+    mov  rax, -1
+.Ntfs_ParseRuns_store:
+    cmp  r8, [Ntfs_ntfsPri64 + NT_P0]
+    jae  .Ntfs_ParseRuns_full
+    mov  rdx, r8
+    shl  rdx, 4
+    mov  [rdi + rdx], rax
+    pop  rax
+    mov  [rdi + rdx + 8], rax
+    inc  r8
+    jmp  .Ntfs_ParseRuns_next
+.Ntfs_ParseRuns_full:
+    add  rsp, 8
+.Ntfs_ParseRuns_fail:
+    clc
+    ret
+.Ntfs_ParseRuns_done:
+    mov  rax, r8
+    stc
+    ret
+}
+
+// Decode: rsi = text in UTF-16, ecx = characters, rdi = target → text in ASCII/CP437, 0-terminated (at most 255 characters).
+// Changes: rax, rcx, rsi, rdi.
+private asm methode Decode(_){
+    cmp  ecx, 255
+    jbe  .Ntfs_Decode_loop
+    mov  ecx, 255
+.Ntfs_Decode_loop:
+    test ecx, ecx
+    jz   .Ntfs_Decode_end
+    movzx eax, word [rsi]
+    add  rsi, 2
+    dec  ecx
+    cmp  eax, 128
+    jb   .Ntfs_Decode_put
+    cmp  eax, 0xE4
+    jne  .Ntfs_Decode_1
+    mov  eax, 0x84                      ; ä
+    jmp  .Ntfs_Decode_put
+.Ntfs_Decode_1:
+    cmp  eax, 0xF6
+    jne  .Ntfs_Decode_2
+    mov  eax, 0x94                      ; ö
+    jmp  .Ntfs_Decode_put
+.Ntfs_Decode_2:
+    cmp  eax, 0xFC
+    jne  .Ntfs_Decode_3
+    mov  eax, 0x81                      ; ü
+    jmp  .Ntfs_Decode_put
+.Ntfs_Decode_3:
+    cmp  eax, 0xC4
+    jne  .Ntfs_Decode_4
+    mov  eax, 0x8E                      ; Ä
+    jmp  .Ntfs_Decode_put
+.Ntfs_Decode_4:
+    cmp  eax, 0xD6
+    jne  .Ntfs_Decode_5
+    mov  eax, 0x99                      ; Ö
+    jmp  .Ntfs_Decode_put
+.Ntfs_Decode_5:
+    cmp  eax, 0xDC
+    jne  .Ntfs_Decode_6
+    mov  eax, 0x9A                      ; Ü
+    jmp  .Ntfs_Decode_put
+.Ntfs_Decode_6:
+    cmp  eax, 0xDF
+    jne  .Ntfs_Decode_7
+    mov  eax, 0xE1                      ; ß
+    jmp  .Ntfs_Decode_put
+.Ntfs_Decode_7:
+    mov  eax, '?'
+.Ntfs_Decode_put:
+    mov  [rdi], al
+    inc  rdi
+    jmp  .Ntfs_Decode_loop
+.Ntfs_Decode_end:
+    mov  byte [rdi], 0
+    ret
+}
+
+// NameEq: compares NameBuf with CompBuf ignoring upper/lower case (ASCII) → Carry = 1: equal. Changes: rax, rcx, rsi, rdi.
+private asm methode NameEq(_){
+    lea  rsi, [Ntfs_NameBuf]
+    lea  rdi, [Ntfs_CompBuf]
+.Ntfs_NameEq_loop:
+    movzx eax, byte [rsi]
+    movzx ecx, byte [rdi]
+    cmp  eax, 'A'
+    jb   .Ntfs_NameEq_a
+    cmp  eax, 'Z'
+    ja   .Ntfs_NameEq_a
+    add  eax, 32
+.Ntfs_NameEq_a:
+    cmp  ecx, 'A'
+    jb   .Ntfs_NameEq_b
+    cmp  ecx, 'Z'
+    ja   .Ntfs_NameEq_b
+    add  ecx, 32
+.Ntfs_NameEq_b:
+    cmp  eax, ecx
+    jne  .Ntfs_NameEq_no
+    test eax, eax
+    jz   .Ntfs_NameEq_yes
+    inc  rsi
+    inc  rdi
+    jmp  .Ntfs_NameEq_loop
+.Ntfs_NameEq_yes:
+    stc
+    ret
+.Ntfs_NameEq_no:
+    clc
+    ret
+}
+
+// DirBegin: rax = MFT number of a directory → starts to deliver its entries (DirStep). Carry = 0: Err = 1, 5, 7 (not a directory), 9.
+// Changes: like RunRead.
+private asm methode DirBegin(_){
+    mov  qword [Ntfs_ntfsPri64 + NT_DSTAGE], -1
+    call Ntfs_ReadRecord
+    jnc  .Ntfs_DirBegin_ret
+    test word [Ntfs_RecBuf + 0x16], 2
+    jz   .Ntfs_DirBegin_notdir
+    mov  eax, 0x90                      ; INDEX_ROOT
+    mov  edx, 4
+    call Ntfs_FindAttr
+    jnc  .Ntfs_DirBegin_bad
+    cmp  byte [rsi + 8], 0
+    jne  .Ntfs_DirBegin_unsup
+    mov  ecx, [rsi + 0x10]              ; length of the value
+    cmp  ecx, 4096
+    ja   .Ntfs_DirBegin_bad
+    cmp  ecx, 0x20
+    jb   .Ntfs_DirBegin_bad
+    movzx eax, word [rsi + 0x14]
+    add  rsi, rax
+    mov  [Ntfs_ntfsPri64 + NT_T0], rcx
+    lea  rdi, [Ntfs_RootBuf]
+    cld
+    rep  movsb
+    mov  eax, [Ntfs_RootBuf + 8]
+    mov  [Ntfs_ntfsPri64 + NT_IBLK], rax
+    mov  eax, [Ntfs_RootBuf + 0x10]
+    add  eax, 0x10
+    mov  [Ntfs_ntfsPri64 + NT_DPOS], rax
+    mov  eax, [Ntfs_RootBuf + 0x14]
+    add  eax, 0x10
+    mov  rcx, [Ntfs_ntfsPri64 + NT_T0]
+    cmp  rax, rcx
+    jbe  .Ntfs_DirBegin_e
+    mov  rax, rcx
+.Ntfs_DirBegin_e:
+    mov  [Ntfs_ntfsPri64 + NT_DEND], rax
+    mov  qword [Ntfs_ntfsPri64 + NT_DBLK], 0
+    mov  qword [Ntfs_ntfsPri64 + NT_DALLOC], 0
+    mov  qword [Ntfs_ntfsPri64 + NT_DRUNS], 0
+    mov  qword [Ntfs_ntfsPri64 + NT_BMPLEN], -1
+    mov  eax, 0xA0                      ; INDEX_ALLOCATION
+    mov  edx, 4
+    call Ntfs_FindAttr
+    jnc  .Ntfs_DirBegin_go
+    cmp  byte [rsi + 8], 0
+    je   .Ntfs_DirBegin_bad
+    mov  rax, [rsi + 0x30]
+    mov  [Ntfs_ntfsPri64 + NT_DALLOC], rax
+    mov  rax, [Ntfs_ntfsPri64 + NT_IBLK]
+    test eax, 511
+    jnz  .Ntfs_DirBegin_unsup
+    test eax, eax
+    jz   .Ntfs_DirBegin_unsup
+    cmp  eax, 8192
+    ja   .Ntfs_DirBegin_unsup
+    movzx eax, word [rsi + 0x20]
+    mov  edx, [rsi + 4]
+    add  rdx, rsi
+    add  rsi, rax
+    lea  rdi, [Ntfs_DirRuns]
+    mov  ecx, 32
+    call Ntfs_ParseRuns
+    jnc  .Ntfs_DirBegin_unsup
+    mov  [Ntfs_ntfsPri64 + NT_DRUNS], rax
+    mov  eax, 0xB0                      ; BITMAP of the index
+    mov  edx, 4
+    call Ntfs_FindAttr
+    jnc  .Ntfs_DirBegin_go
+    cmp  byte [rsi + 8], 0
+    jne  .Ntfs_DirBegin_bmpnr
+    mov  ecx, [rsi + 0x10]
+    movzx eax, word [rsi + 0x14]
+    add  rsi, rax
+    cmp  ecx, 512
+    jbe  .Ntfs_DirBegin_b1
+    mov  ecx, 512
+.Ntfs_DirBegin_b1:
+    mov  [Ntfs_ntfsPri64 + NT_BMPLEN], rcx
+    lea  rdi, [Ntfs_BmpBuf]
+    cld
+    rep  movsb
+    jmp  .Ntfs_DirBegin_go
+.Ntfs_DirBegin_bmpnr:
+    mov  rdx, [rsi + 0x30]
+    cmp  rdx, 512
+    jbe  .Ntfs_DirBegin_b2
+    mov  edx, 512
+.Ntfs_DirBegin_b2:
+    push rdx
+    movzx eax, word [rsi + 0x20]
+    mov  edx, [rsi + 4]
+    add  rdx, rsi
+    add  rsi, rax
+    lea  rdi, [Ntfs_BmpRuns]
+    mov  ecx, 8
+    call Ntfs_ParseRuns
+    jnc  .Ntfs_DirBegin_b3
+    mov  rcx, rax
+    lea  rsi, [Ntfs_BmpRuns]
+    xor  eax, eax
+    lea  rdi, [Ntfs_BmpBuf]
+    mov  rdx, [rsp]
+    call Ntfs_RunRead
+    jnc  .Ntfs_DirBegin_b3
+    pop  rax
+    mov  [Ntfs_ntfsPri64 + NT_BMPLEN], rax
+    jmp  .Ntfs_DirBegin_go
+.Ntfs_DirBegin_b3:
+    add  rsp, 8                         ; table not readable: all blocks count as used
+    jmp  .Ntfs_DirBegin_go
+.Ntfs_DirBegin_go:
+    mov  qword [Ntfs_ntfsPri64 + NT_DSTAGE], 0
+    stc
+    ret
+.Ntfs_DirBegin_notdir:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 7
+    clc
+    ret
+.Ntfs_DirBegin_unsup:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 5
+    clc
+    ret
+.Ntfs_DirBegin_bad:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 9
+.Ntfs_DirBegin_ret:
+    clc
+    ret
+}
+
+// DirStep: next entry of the directory (after DirBegin) → Carry = 1: EREC, ESize, EAttr, ETime and NameBuf are set.
+// Carry = 0: Err = 0 end, otherwise error (1, 8, 9). Changes: like RunRead, rsi, rdi.
+private asm methode DirStep(_){
+    cmp  qword [Ntfs_ntfsPri64 + NT_DSTAGE], 0
+    jl   .Ntfs_DirStep_none
+.Ntfs_DirStep_again:
+    mov  rax, [Ntfs_ntfsPri64 + NT_DPOS]
+    lea  rcx, [rax + 0x18]
+    cmp  rcx, [Ntfs_ntfsPri64 + NT_DEND]
+    ja   .Ntfs_DirStep_nextbuf
+    lea  rsi, [Ntfs_RootBuf]
+    cmp  qword [Ntfs_ntfsPri64 + NT_DSTAGE], 0
+    je   .Ntfs_DirStep_have
+    lea  rsi, [Ntfs_IdxBuf]
+.Ntfs_DirStep_have:
+    add  rsi, rax                       ; rsi = entry
+    movzx ecx, word [rsi + 8]           ; length of the entry
+    cmp  ecx, 0x18
+    jb   .Ntfs_DirStep_nextbuf
+    add  rax, rcx
+    cmp  rax, [Ntfs_ntfsPri64 + NT_DEND]
+    ja   .Ntfs_DirStep_nextbuf
+    mov  [Ntfs_ntfsPri64 + NT_DPOS], rax
+    test word [rsi + 0xC], 2            ; last entry without a name
+    jnz  .Ntfs_DirStep_again
+    movzx eax, word [rsi + 0xA]         ; length of the key
+    cmp  eax, 0x42
+    jb   .Ntfs_DirStep_again
+    cmp  byte [rsi + 0x51], 2           ; only a short DOS name: the long one exists too
+    je   .Ntfs_DirStep_again
+    movzx ecx, byte [rsi + 0x50]        ; characters in the name
+    test ecx, ecx
+    jz   .Ntfs_DirStep_again
+    lea  rax, [rcx*2 + 0x52]
+    movzx edx, word [rsi + 8]
+    cmp  eax, edx
+    ja   .Ntfs_DirStep_again
+    cmp  ecx, 1                         ; the entry "." of the root
+    jne  .Ntfs_DirStep_take
+    cmp  word [rsi + 0x52], '.'
+    je   .Ntfs_DirStep_again
+.Ntfs_DirStep_take:
+    mov  rax, [rsi]
+    shl  rax, 16
+    shr  rax, 16                        ; lower 48 bits: number of the record
+    mov  [Ntfs_ntfsPri64 + NT_EREC], rax
+    mov  rax, [rsi + 0x40]
+    mov  [Ntfs_ntfsPri64 + NT_ESIZE], rax
+    mov  eax, [rsi + 0x48]
+    mov  edx, eax
+    and  edx, 7
+    test eax, 0x10000000
+    jz   .Ntfs_DirStep_nd
+    or   edx, 0x10
+.Ntfs_DirStep_nd:
+    mov  [Ntfs_ntfsPri64 + NT_EATTR], rdx
+    mov  rax, [rsi + 0x30]
+    mov  [Ntfs_ntfsPri64 + NT_ETIME], rax
+    movzx ecx, byte [rsi + 0x50]
+    lea  rsi, [rsi + 0x52]
+    lea  rdi, [Ntfs_NameBuf]
+    call Ntfs_Decode
+    stc
+    ret
+.Ntfs_DirStep_nextbuf:
+    cmp  qword [Ntfs_ntfsPri64 + NT_DSTAGE], 0
+    jne  .Ntfs_DirStep_blk
+    mov  qword [Ntfs_ntfsPri64 + NT_DSTAGE], 1
+    mov  qword [Ntfs_ntfsPri64 + NT_DBLK], 0
+.Ntfs_DirStep_blk:
+    mov  rax, [Ntfs_ntfsPri64 + NT_DBLK]
+    imul rax, [Ntfs_ntfsPri64 + NT_IBLK]
+    cmp  rax, [Ntfs_ntfsPri64 + NT_DALLOC]
+    jae  .Ntfs_DirStep_end
+    mov  rax, [Ntfs_ntfsPri64 + NT_DBLK]
+    mov  rcx, [Ntfs_ntfsPri64 + NT_BMPLEN]
+    cmp  rcx, -1
+    je   .Ntfs_DirStep_read
+    mov  rdx, rax
+    shr  rdx, 3
+    cmp  rdx, rcx
+    jae  .Ntfs_DirStep_read             ; behind the table that was read: used
+    lea  rsi, [Ntfs_BmpBuf]
+    movzx edx, byte [rsi + rdx]
+    mov  ecx, eax
+    and  ecx, 7
+    bt   edx, ecx
+    jc   .Ntfs_DirStep_read
+    inc  qword [Ntfs_ntfsPri64 + NT_DBLK]   ; free block: skip
+    jmp  .Ntfs_DirStep_blk
+.Ntfs_DirStep_read:
+    mov  rax, [Ntfs_ntfsPri64 + NT_DBLK]
+    imul rax, [Ntfs_ntfsPri64 + NT_IBLK]
+    mov  rdx, [Ntfs_ntfsPri64 + NT_IBLK]
+    lea  rsi, [Ntfs_DirRuns]
+    mov  rcx, [Ntfs_ntfsPri64 + NT_DRUNS]
+    lea  rdi, [Ntfs_IdxBuf]
+    call Ntfs_RunRead
+    jnc  .Ntfs_DirStep_fail
+    inc  qword [Ntfs_ntfsPri64 + NT_DBLK]
+    lea  rsi, [Ntfs_IdxBuf]
+    mov  rcx, [Ntfs_ntfsPri64 + NT_IBLK]
+    call Ntfs_Fixup
+    jnc  .Ntfs_DirStep_bad
+    cmp  dword [Ntfs_IdxBuf], 0x58444E49        ; 'INDX'
+    jne  .Ntfs_DirStep_bad
+    mov  eax, [Ntfs_IdxBuf + 0x18]
+    add  eax, 0x18
+    mov  [Ntfs_ntfsPri64 + NT_DPOS], rax
+    mov  eax, [Ntfs_IdxBuf + 0x1C]
+    add  eax, 0x18
+    mov  rcx, [Ntfs_ntfsPri64 + NT_IBLK]
+    cmp  rax, rcx
+    jbe  .Ntfs_DirStep_e2
+    mov  rax, rcx
+.Ntfs_DirStep_e2:
+    mov  [Ntfs_ntfsPri64 + NT_DEND], rax
+    jmp  .Ntfs_DirStep_again
+.Ntfs_DirStep_end:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 0
+    clc
+    ret
+.Ntfs_DirStep_bad:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 9
+.Ntfs_DirStep_fail:
+    clc
+    ret
+.Ntfs_DirStep_none:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 8
+    clc
+    ret
+}
+
+// Walk: rsi = path (0-terminated) → EREC, ESize, EAttr, ETime of the entry (without a path: the root). Carry = 0: Err = 6 (not found), 7, 1, 9.
+// Changes: like DirStep, WP.
+private asm methode Walk(_){
+    mov  qword [Ntfs_ntfsPri64 + NT_EREC], 5
+    mov  qword [Ntfs_ntfsPri64 + NT_EATTR], 0x10
+    mov  qword [Ntfs_ntfsPri64 + NT_ESIZE], 0
+    mov  qword [Ntfs_ntfsPri64 + NT_ETIME], 0
+    mov  [Ntfs_ntfsPri64 + NT_WP], rsi
+.Ntfs_Walk_comp:
+    mov  rsi, [Ntfs_ntfsPri64 + NT_WP]
+.Ntfs_Walk_sep:
+    movzx eax, byte [rsi]
+    cmp  eax, '/'
+    je   .Ntfs_Walk_adv
+    cmp  eax, '\'
+    je   .Ntfs_Walk_adv
+    jmp  .Ntfs_Walk_scan
+.Ntfs_Walk_adv:
+    inc  rsi
+    jmp  .Ntfs_Walk_sep
+.Ntfs_Walk_scan:
+    test eax, eax
+    jz   .Ntfs_Walk_done
+    lea  rdi, [Ntfs_CompBuf]
+    xor  ecx, ecx
+.Ntfs_Walk_cp:
+    movzx eax, byte [rsi]
+    test eax, eax
+    jz   .Ntfs_Walk_cpend
+    cmp  eax, '/'
+    je   .Ntfs_Walk_cpend
+    cmp  eax, '\'
+    je   .Ntfs_Walk_cpend
+    cmp  ecx, 255
+    jae  .Ntfs_Walk_nf
+    mov  [rdi + rcx], al
+    inc  ecx
+    inc  rsi
+    jmp  .Ntfs_Walk_cp
+.Ntfs_Walk_cpend:
+    mov  byte [rdi + rcx], 0
+    mov  [Ntfs_ntfsPri64 + NT_WP], rsi
+    cmp  ecx, 1
+    jne  .Ntfs_Walk_look
+    cmp  byte [Ntfs_CompBuf], '.'
+    je   .Ntfs_Walk_comp
+.Ntfs_Walk_look:
+    test qword [Ntfs_ntfsPri64 + NT_EATTR], 0x10
+    jz   .Ntfs_Walk_notdir
+    mov  rax, [Ntfs_ntfsPri64 + NT_EREC]
+    call Ntfs_DirBegin
+    jnc  .Ntfs_Walk_fail
+.Ntfs_Walk_step:
+    call Ntfs_DirStep
+    jnc  .Ntfs_Walk_end
+    call Ntfs_NameEq
+    jnc  .Ntfs_Walk_step
+    jmp  .Ntfs_Walk_comp
+.Ntfs_Walk_end:
+    cmp  qword [Ntfs_ntfsPri64 + NT_ERR], 0
+    jne  .Ntfs_Walk_fail
+.Ntfs_Walk_nf:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 6
+    jmp  .Ntfs_Walk_fail
+.Ntfs_Walk_notdir:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 7
+.Ntfs_Walk_fail:
+    clc
+    ret
+.Ntfs_Walk_done:
+    stc
+    ret
+}
+
+// ── Public methods ─────────────────────────────────────────
+
+// Mount: $base = BIOS drive, $work = start sector of the partition (Fat.Part) → attaches the NTFS drive.
+// Carry = 1: ok. Carry = 0: $counter (r12) = error (1 read error, 2 not NTFS, 3 layout not supported, 4 MFT damaged, 5 not supported).
+prepare $base@Drive, $work@Start
+public asm methode Mount(keep base, keep work, keep temp, focus counter){
+    push rbx
+    push r14
+    push r15
+    mov  [Ntfs_ntfsPri64 + NT_DRIVE], r14
+    mov  [Ntfs_ntfsPri64 + NT_VOL], rbx
+    mov  qword [Ntfs_ntfsPri64 + NT_MOUNTED], 0
+    mov  qword [Ntfs_ntfsPri64 + NT_OPEN], 0
+    mov  qword [Ntfs_ntfsPri64 + NT_DSTAGE], -1
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 0
+    mov  byte [Ntfs_LabelBuf], 0
+    mov  rax, rbx
+    lea  rdi, [Ntfs_SecBuf]
+    mov  ecx, 1
+    call Ntfs_ReadSec
+    jnc  .Ntfs_Mount_rerr
+    cmp  dword [Ntfs_SecBuf + 3], 0x5346544E    ; 'NTFS'
+    jne  .Ntfs_Mount_no
+    cmp  dword [Ntfs_SecBuf + 7], 0x20202020
+    jne  .Ntfs_Mount_no
+    cmp  word [Ntfs_SecBuf + 11], 512
+    jne  .Ntfs_Mount_geo
+    movzx eax, byte [Ntfs_SecBuf + 13]
+    cmp  eax, 0x80                      ; 0x80 is still 128 sectors (64 KiB), only above that is it a power-of-two specification
+    jbe  .Ntfs_Mount_spc
+    mov  ecx, 256
+    sub  ecx, eax                       ; cluster = 2^(256-n) bytes
+    cmp  ecx, 21
+    ja   .Ntfs_Mount_geo
+    mov  eax, 1
+    shl  eax, cl
+    jmp  .Ntfs_Mount_clus
+.Ntfs_Mount_spc:
+    test eax, eax
+    jz   .Ntfs_Mount_geo
+    lea  edx, [rax - 1]
+    test edx, eax
+    jnz  .Ntfs_Mount_geo                ; not a power of two
+    shl  eax, 9
+.Ntfs_Mount_clus:
+    cmp  eax, 512
+    jb   .Ntfs_Mount_geo
+    mov  [Ntfs_ntfsPri64 + NT_CLUS], rax
+    mov  r8, [Ntfs_SecBuf + 0x28]       ; sectors in total
+    shl  r8, 9
+    xor  edx, edx
+    mov  r9, rax
+    mov  rax, r8
+    div  r9
+    mov  [Ntfs_ntfsPri64 + NT_TOTCL], rax
+    movsx eax, byte [Ntfs_SecBuf + 0x40]
+    test eax, eax
+    jg   .Ntfs_Mount_recpos
+    neg  eax
+    cmp  eax, 12
+    ja   .Ntfs_Mount_geo
+    mov  ecx, eax
+    mov  eax, 1
+    shl  eax, cl
+    jmp  .Ntfs_Mount_recok
+.Ntfs_Mount_recpos:
+    imul rax, [Ntfs_ntfsPri64 + NT_CLUS]
+.Ntfs_Mount_recok:
+    cmp  eax, 1024
+    jb   .Ntfs_Mount_geo
+    cmp  eax, 4096
+    ja   .Ntfs_Mount_geo
+    test eax, 511
+    jnz  .Ntfs_Mount_geo
+    mov  [Ntfs_ntfsPri64 + NT_REC], rax
+    mov  rcx, [Ntfs_ntfsPri64 + NT_CLUS]
+    add  rax, rcx
+    dec  rax
+    xor  edx, edx
+    div  rcx                            ; clusters for one record
+    mov  rcx, [Ntfs_SecBuf + 0x30]      ; first cluster of the MFT
+    mov  [Ntfs_MftRuns], rcx
+    mov  [Ntfs_MftRuns + 8], rax
+    mov  qword [Ntfs_ntfsPri64 + NT_MRUNS], 1
+    xor  eax, eax                       ; record 0 ($MFT)
+    call Ntfs_ReadRecord
+    jnc  .Ntfs_Mount_mft
+    mov  eax, 0x80
+    xor  edx, edx
+    call Ntfs_FindAttr
+    jnc  .Ntfs_Mount_mft
+    cmp  byte [rsi + 8], 0
+    je   .Ntfs_Mount_mft
+    movzx eax, word [rsi + 0x20]
+    mov  edx, [rsi + 4]
+    add  rdx, rsi
+    add  rsi, rax
+    lea  rdi, [Ntfs_MftRuns]
+    mov  ecx, 32
+    call Ntfs_ParseRuns
+    jnc  .Ntfs_Mount_unsup
+    test rax, rax
+    jz   .Ntfs_Mount_mft
+    mov  [Ntfs_ntfsPri64 + NT_MRUNS], rax
+    mov  eax, 3                         ; record 3 ($Volume): name of the drive
+    call Ntfs_ReadRecord
+    jnc  .Ntfs_Mount_nolabel
+    mov  eax, 0x60
+    xor  edx, edx
+    call Ntfs_FindAttr
+    jnc  .Ntfs_Mount_nolabel
+    cmp  byte [rsi + 8], 0
+    jne  .Ntfs_Mount_nolabel
+    mov  ecx, [rsi + 0x10]
+    shr  ecx, 1
+    movzx eax, word [rsi + 0x14]
+    add  rsi, rax
+    lea  rdi, [Ntfs_LabelBuf]
+    call Ntfs_Decode
+.Ntfs_Mount_nolabel:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 0
+    mov  qword [Ntfs_ntfsPri64 + NT_MOUNTED], 1
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+.Ntfs_Mount_rerr:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 1
+    jmp  .Ntfs_Mount_fail
+.Ntfs_Mount_no:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 2
+    jmp  .Ntfs_Mount_fail
+.Ntfs_Mount_geo:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 3
+    jmp  .Ntfs_Mount_fail
+.Ntfs_Mount_mft:
+    mov  rax, [Ntfs_ntfsPri64 + NT_ERR]
+    cmp  rax, 1
+    je   .Ntfs_Mount_fail
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 4
+    jmp  .Ntfs_Mount_fail
+.Ntfs_Mount_unsup:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 5
+.Ntfs_Mount_fail:
+    mov  r12, [Ntfs_ntfsPri64 + NT_ERR]
+    pop  r15
+    pop  r14
+    pop  rbx
+    clc
+    ret
+}
+
+// Unmount: forgets the mounted partition, the open file and the open directory.
+public asm methode Unmount(_){
+    mov  qword [Ntfs_ntfsPri64 + NT_MOUNTED], 0
+    mov  qword [Ntfs_ntfsPri64 + NT_OPEN], 0
+    mov  qword [Ntfs_ntfsPri64 + NT_DSTAGE], -1
+    ret
+}
+
+// BiosError: → $counter (r12) = BIOS error code of the last failed read.
+public asm methode BiosError(focus counter){
+    mov  r12, [Ntfs_ntfsPri64 + NT_BIOSERR]
+    ret
+}
+
+// Info: → Carry = 1: $counter = bytes per cluster, $value = bytes per MFT record, $unit = number of clusters. Carry = 0: nothing mounted.
+public asm methode Info(focus value, focus unit, focus counter){
+    cmp  qword [Ntfs_ntfsPri64 + NT_MOUNTED], 0
+    je   .Ntfs_Info_no
+    mov  r12, [Ntfs_ntfsPri64 + NT_CLUS]
+    mov  r8, [Ntfs_ntfsPri64 + NT_REC]
+    mov  r9, [Ntfs_ntfsPri64 + NT_TOTCL]
+    stc
+    ret
+.Ntfs_Info_no:
+    clc
+    ret
+}
+
+// Label: → $pBase (r14) = name of the drive (0-terminated, may be empty). Changes: only r14.
+public asm methode Label(focus base){
+    lea  r14, [Ntfs_LabelBuf]
+    ret
+}
+
+// DirOpen: $pBase = path (0-terminated) → opens the directory for walking through it ("/" or "" = root). Carry = 1: ok. Carry = 0: $counter (r12) = error.
+prepare $base@Path
+public asm methode DirOpen(keep base, keep work, keep temp, focus counter){
+    push rbx
+    push r14
+    push r15
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 0
+    cmp  qword [Ntfs_ntfsPri64 + NT_MOUNTED], 0
+    je   .Ntfs_DirOpen_nomount
+    mov  rsi, r14
+    call Ntfs_Walk
+    jnc  .Ntfs_DirOpen_fail
+    test qword [Ntfs_ntfsPri64 + NT_EATTR], 0x10
+    jz   .Ntfs_DirOpen_notdir
+    mov  rax, [Ntfs_ntfsPri64 + NT_EREC]
+    call Ntfs_DirBegin
+    jnc  .Ntfs_DirOpen_fail
+    xor  r12d, r12d
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+.Ntfs_DirOpen_nomount:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 8
+    jmp  .Ntfs_DirOpen_fail
+.Ntfs_DirOpen_notdir:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 7
+.Ntfs_DirOpen_fail:
+    mov  qword [Ntfs_ntfsPri64 + NT_DSTAGE], -1
+    mov  r12, [Ntfs_ntfsPri64 + NT_ERR]
+    pop  r15
+    pop  r14
+    pop  rbx
+    clc
+    ret
+}
+
+// DirNext: → Carry = 1: next entry: $counter (r12) = size in bytes, $value (r8) = number of the MFT record, $unit (r9) = attributes
+// (bit 4 = directory, bit 0 = read-only, 1 = hidden, 2 = system); the name is then at Ntfs.Name.
+// Carry = 0: end ($counter = 0) or error ($counter = number) or nothing open (8).
+public asm methode DirNext(keep base, keep work, keep temp, focus value, focus unit, focus counter){
+    push rbx
+    push r14
+    push r15
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 0
+    call Ntfs_DirStep
+    jnc  .Ntfs_DirNext_end
+    mov  r12, [Ntfs_ntfsPri64 + NT_ESIZE]
+    mov  r8, [Ntfs_ntfsPri64 + NT_EREC]
+    mov  r9, [Ntfs_ntfsPri64 + NT_EATTR]
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+.Ntfs_DirNext_end:
+    mov  r12, [Ntfs_ntfsPri64 + NT_ERR]
+    pop  r15
+    pop  r14
+    pop  rbx
+    clc
+    ret
+}
+
+// Name: → $pBase (r14) = name of the last entry from DirNext (0-terminated). Changes: only r14.
+public asm methode Name(focus base){
+    lea  r14, [Ntfs_NameBuf]
+    ret
+}
+
+// Stamp: → $counter (r12) = time of the last change of the last entry (FILETIME: 100 ns steps since 1 Jan 1601). Changes: r12 only.
+public asm methode Stamp(focus counter){
+    mov  r12, [Ntfs_ntfsPri64 + NT_ETIME]
+    ret
+}
+
+// Open: $pBase = path (0-terminated) → opens the file for reading (position 0). Carry = 1: $counter (r12) = size in bytes.
+// Carry = 0: $counter = error (6 not found, 7 is a directory, 5 not supported, 8 nothing mounted).
+prepare $base@Path
+public asm methode Open(keep base, keep work, keep temp, focus counter){
+    push rbx
+    push r14
+    push r15
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 0
+    mov  qword [Ntfs_ntfsPri64 + NT_OPEN], 0
+    cmp  qword [Ntfs_ntfsPri64 + NT_MOUNTED], 0
+    je   .Ntfs_Open_nomount
+    mov  rsi, r14
+    call Ntfs_Walk
+    jnc  .Ntfs_Open_fail
+    test qword [Ntfs_ntfsPri64 + NT_EATTR], 0x10
+    jnz  .Ntfs_Open_isdir
+    mov  rax, [Ntfs_ntfsPri64 + NT_EREC]
+    call Ntfs_ReadRecord
+    jnc  .Ntfs_Open_fail
+    mov  qword [Ntfs_ntfsPri64 + NT_FRES], 1
+    mov  qword [Ntfs_ntfsPri64 + NT_FSIZE], 0
+    mov  qword [Ntfs_ntfsPri64 + NT_FINIT], 0
+    mov  eax, 0x80                      ; DATA without a name
+    xor  edx, edx
+    call Ntfs_FindAttr
+    jnc  .Ntfs_Open_nodata
+    test word [rsi + 0xC], 0x4001       ; compressed or encrypted
+    jnz  .Ntfs_Open_unsup
+    cmp  byte [rsi + 8], 0
+    jne  .Ntfs_Open_nonres
+    mov  ecx, [rsi + 0x10]              ; small file: lives in the record
+    cmp  ecx, 4096
+    ja   .Ntfs_Open_bad
+    movzx eax, word [rsi + 0x14]
+    add  rsi, rax
+    mov  [Ntfs_ntfsPri64 + NT_FSIZE], rcx
+    mov  [Ntfs_ntfsPri64 + NT_FINIT], rcx
+    lea  rdi, [Ntfs_ResBuf]
+    cld
+    rep  movsb
+    jmp  .Ntfs_Open_ok
+.Ntfs_Open_nonres:
+    mov  rax, [rsi + 0x30]
+    mov  [Ntfs_ntfsPri64 + NT_FSIZE], rax
+    mov  rax, [rsi + 0x38]
+    mov  [Ntfs_ntfsPri64 + NT_FINIT], rax
+    mov  qword [Ntfs_ntfsPri64 + NT_FRES], 0
+    movzx eax, word [rsi + 0x20]
+    mov  edx, [rsi + 4]
+    add  rdx, rsi
+    add  rsi, rax
+    lea  rdi, [Ntfs_FileRuns]
+    mov  ecx, 128
+    call Ntfs_ParseRuns
+    jnc  .Ntfs_Open_unsup
+    mov  [Ntfs_ntfsPri64 + NT_FRUNS], rax
+    jmp  .Ntfs_Open_ok
+.Ntfs_Open_nodata:
+    mov  eax, 0x20                      ; without DATA: empty file, unless there is an attribute list
+    xor  edx, edx
+    call Ntfs_FindAttr
+    jc   .Ntfs_Open_unsup
+.Ntfs_Open_ok:
+    mov  qword [Ntfs_ntfsPri64 + NT_FPOS], 0
+    mov  qword [Ntfs_ntfsPri64 + NT_OPEN], 1
+    mov  r12, [Ntfs_ntfsPri64 + NT_FSIZE]
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+.Ntfs_Open_nomount:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 8
+    jmp  .Ntfs_Open_fail
+.Ntfs_Open_isdir:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 7
+    jmp  .Ntfs_Open_fail
+.Ntfs_Open_unsup:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 5
+    jmp  .Ntfs_Open_fail
+.Ntfs_Open_bad:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 9
+.Ntfs_Open_fail:
+    mov  r12, [Ntfs_ntfsPri64 + NT_ERR]
+    pop  r15
+    pop  r14
+    pop  rbx
+    clc
+    ret
+}
+
+// Read: $pTemp = target (below 1 GiB), $work = number of bytes → reads from the current position of the open file. Carry = 1: $counter (r12) = bytes
+// read (smaller than asked only at the end of the file, 0 = end). Carry = 0: $counter = error (1 read error, 8 no file open, 9 damaged).
+// $pTemp and $work stay unchanged.
+prepare $temp@Target, $work@Count
+public asm methode Read(keep base, keep work, keep temp, focus counter){
+    push rbx
+    push r14
+    push r15
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 0
+    cmp  qword [Ntfs_ntfsPri64 + NT_OPEN], 0
+    je   .Ntfs_Read_noopen
+    mov  rax, [Ntfs_ntfsPri64 + NT_FSIZE]
+    mov  rcx, [Ntfs_ntfsPri64 + NT_FPOS]
+    cmp  rcx, rax
+    jae  .Ntfs_Read_zero
+    sub  rax, rcx                       ; bytes up to the end
+    cmp  rbx, rax
+    jae  .Ntfs_Read_n
+    mov  rax, rbx
+.Ntfs_Read_n:
+    test rax, rax
+    jz   .Ntfs_Read_zero
+    mov  r12, rax                       ; r12 = bytes that are delivered
+    cmp  qword [Ntfs_ntfsPri64 + NT_FRES], 0
+    jne  .Ntfs_Read_res
+    mov  rdx, [Ntfs_ntfsPri64 + NT_FINIT]   ; up to the initialized size from the disk, then zeros
+    sub  rdx, rcx
+    jbe  .Ntfs_Read_zeros0
+    cmp  rdx, r12
+    jbe  .Ntfs_Read_disk
+    mov  rdx, r12
+.Ntfs_Read_disk:
+    push rdx
+    mov  rax, rcx
+    lea  rsi, [Ntfs_FileRuns]
+    mov  rcx, [Ntfs_ntfsPri64 + NT_FRUNS]
+    mov  rdi, r15
+    call Ntfs_RunRead
+    pop  rdx
+    jnc  .Ntfs_Read_fail
+    mov  rcx, r12
+    sub  rcx, rdx                       ; rest: zeros
+    lea  rdi, [r15 + rdx]
+    jmp  .Ntfs_Read_fill
+.Ntfs_Read_zeros0:
+    mov  rcx, r12
+    mov  rdi, r15
+.Ntfs_Read_fill:
+    xor  eax, eax
+    cld
+    rep  stosb
+    jmp  .Ntfs_Read_done
+.Ntfs_Read_res:
+    lea  rsi, [Ntfs_ResBuf]
+    add  rsi, rcx
+    mov  rdi, r15
+    mov  rcx, r12
+    cld
+    rep  movsb
+.Ntfs_Read_done:
+    add  [Ntfs_ntfsPri64 + NT_FPOS], r12
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+.Ntfs_Read_zero:
+    xor  r12d, r12d
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+.Ntfs_Read_noopen:
+    mov  qword [Ntfs_ntfsPri64 + NT_ERR], 8
+.Ntfs_Read_fail:
+    mov  r12, [Ntfs_ntfsPri64 + NT_ERR]
+    pop  r15
+    pop  r14
+    pop  rbx
+    clc
+    ret
+}
+
+// Seek: $base = new position in the open file → $counter (r12) = the position (at most the size). Without an open file: 0.
+prepare $base@Position
+public asm methode Seek(keep base, focus counter){
+    cmp  qword [Ntfs_ntfsPri64 + NT_OPEN], 0
+    je   .Ntfs_Seek_none
+    mov  r12, r14
+    cmp  r12, [Ntfs_ntfsPri64 + NT_FSIZE]
+    jbe  .Ntfs_Seek_set
+    mov  r12, [Ntfs_ntfsPri64 + NT_FSIZE]
+.Ntfs_Seek_set:
+    mov  [Ntfs_ntfsPri64 + NT_FPOS], r12
+    ret
+.Ntfs_Seek_none:
+    xor  r12d, r12d
+    ret
+}
+
+// Size: → $counter (r12) = size of the open file (0 without an open file).
+public asm methode Size(focus counter){
+    xor  r12d, r12d
+    cmp  qword [Ntfs_ntfsPri64 + NT_OPEN], 0
+    je   .Ntfs_Size_ret
+    mov  r12, [Ntfs_ntfsPri64 + NT_FSIZE]
+.Ntfs_Size_ret:
+    ret
+}
+
+// Pos: → $counter (r12) = current position in the open file (0 without an open file).
+public asm methode Pos(focus counter){
+    xor  r12d, r12d
+    cmp  qword [Ntfs_ntfsPri64 + NT_OPEN], 0
+    je   .Ntfs_Pos_ret
+    mov  r12, [Ntfs_ntfsPri64 + NT_FPOS]
+.Ntfs_Pos_ret:
+    ret
+}

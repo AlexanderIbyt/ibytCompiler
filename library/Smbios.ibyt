@@ -1,0 +1,105 @@
+// Smbios — find the SMBIOS table (system, mainboard, BIOS, memory modules) for ibyt_bare and ibyt_efi alike.
+//
+// Purpose:    SMBIOS describes the PC: maker, model, mainboard, processor socket, memory modules. The table is the same
+//             under BIOS and UEFI, only the way to the entry point differs. Find hides that difference.
+// Method:     Under ibyt_efi the loader (Efi.Boot) puts the entry point from the configuration table of the firmware into the
+//             cell 0x4C30. Under ibyt_img (BIOS) there is no such cell, so Find searches the entry point ("_SM3_" or "_SM_" and "_DMI_")
+//             in 0xF0000 to 0xFFFFF. Both are tried in this order, the checksum of the entry point must be 0.
+//             The table can lie above the mapped memory: call Paging.MapAll first. Find reads nothing that is not mapped
+//             (upper limit in 0x4C18) and returns 0 then.
+// Usage:      call Smbios.Find(focus counter, focus value)         → $counter = address of the structure table (0: none or not reachable),
+//                                                                      $value = length of the table in bytes
+// Notes:      Read only. Structures: a formatted part (type at offset 0, length at offset 1) followed by its texts (end: two zero bytes).
+
+needs ibyt_bare
+
+// Find: → $counter (r12) = table address, $value (r8) = table length. 0 and 0 if there is none. Changes: only r12 and r8.
+public asm methode Find(focus counter, focus value){
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    xor  r12d, r12d
+    xor  r8d, r8d
+    mov  rsi, [0x4C30]                  ; entry point from the loader (ibyt_efi)
+    test rsi, rsi
+    jz   .Smbios_Find_scan0
+    cmp  rsi, 0x1000
+    jb   .Smbios_Find_scan0
+    mov  rax, [0x4C18]
+    cmp  rsi, rax
+    jae  .Smbios_Find_scan0
+    call .Smbios_Find_parse
+    jc   .Smbios_Find_end
+.Smbios_Find_scan0:
+    mov  rsi, 0xF0000                   ; BIOS: the entry point sits on a 16 byte boundary in 0xF0000 to 0xFFFFF
+.Smbios_Find_scan:
+    cmp  rsi, 0x100000
+    jae  .Smbios_Find_none
+    call .Smbios_Find_parse
+    jc   .Smbios_Find_end
+    add  rsi, 16
+    jmp  .Smbios_Find_scan
+.Smbios_Find_none:
+    xor  r12d, r12d
+    xor  r8d, r8d
+.Smbios_Find_end:
+    pop  rsi
+    pop  rdx
+    pop  rcx
+    pop  rax
+    ret
+
+; parse: rsi = candidate entry point. Carry = 1: r12 = table, r8 = length. Carry = 0: not an entry point (or table not reachable).
+.Smbios_Find_parse:
+    mov  eax, [rsi]
+    cmp  eax, 0x5F4D535F                ; "_SM_"
+    je   .Smbios_Find_sm2
+    cmp  eax, 0x334D535F                ; "_SM3"
+    jne  .Smbios_Find_no
+    cmp  byte [rsi + 4], 0x5F           ; "_SM3_"
+    jne  .Smbios_Find_no
+    movzx ecx, byte [rsi + 6]           ; length of the entry point
+    call .Smbios_Find_sum
+    jnz  .Smbios_Find_no
+    mov  r12, [rsi + 16]                ; table address (64 bit)
+    mov  r8d, [rsi + 12]                ; maximum table length
+    jmp  .Smbios_Find_ok
+.Smbios_Find_sm2:
+    movzx ecx, byte [rsi + 5]           ; length of the entry point (0x1F)
+    cmp  ecx, 0x1F
+    jb   .Smbios_Find_no
+    cmp  dword [rsi + 16], 0x494D445F   ; "_DMI"
+    jne  .Smbios_Find_no
+    call .Smbios_Find_sum
+    jnz  .Smbios_Find_no
+    mov  r12d, [rsi + 24]               ; table address (32 bit)
+    movzx r8d, word [rsi + 22]          ; table length
+.Smbios_Find_ok:
+    test r12, r12
+    jz   .Smbios_Find_no
+    mov  rax, [0x4C18]
+    cmp  r12, rax
+    jae  .Smbios_Find_no                ; above the mapped memory
+    stc
+    ret
+.Smbios_Find_no:
+    xor  r12d, r12d
+    xor  r8d, r8d
+    clc
+    ret
+
+; sum: ecx bytes from rsi added up. ZF = 1: the sum is 0
+.Smbios_Find_sum:
+    xor  eax, eax
+    xor  edx, edx
+.Smbios_Find_sum1:
+    cmp  edx, ecx
+    jae  .Smbios_Find_sum2
+    add  al, [rsi + rdx]
+    inc  edx
+    jmp  .Smbios_Find_sum1
+.Smbios_Find_sum2:
+    test al, al
+    ret
+}

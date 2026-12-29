@@ -31,8 +31,8 @@ public int16 RegCheckPub16{ BodyMethode, BodyLine }
 public byte RegCheckPub8{ Free, Verbose, Skip: 0 }
 
 // ── State of the scanner ───────────────────────────────────────────────
-private int32 RegCheckPri32{ TokStart, TokEnd, SaveSlot, PW_SaveSlot, PW_OuterSlot: 0 }
-private int16 RegCheckPri16{ TokReg, SaveCount, CallTotal, HeaderDone, CntMeth, CntA, CntB, CntC, CntD, PW_Listed, FirstM: 0, HaveFirst: 0 }
+private int32 RegCheckPri32{ TokStart, TokEnd, SaveSlot, PW_SaveSlot, PW_OuterSlot, DeadPos, DeadJump, DeadCaller: 0 }
+private int16 RegCheckPri16{ TokReg, SaveCount, CallTotal, HeaderDone, CntMeth, CntA, CntB, CntC, CntD, PW_Listed, ShownM, MoreM, FirstM: 0, HaveFirst: 0, JsonN: 0, JsonFound: 0 }
 private byte RegCheckPri8{ PW_Straight, PW_Full }
 private flag Chk{
     Changed
@@ -43,13 +43,28 @@ public int32 PW_PipeA[4]       // start value of unit 0
 public int32 PW_PipeB[4]       // start value of unit 1
 private byte RC_Word[32]       // the word that ReadWord has read (lower case, 0-terminated)
 public byte RC_MsgF[700]    // error text: which registers are missing or too many
-public byte RC_MsgH[300]    // hint: the new register list
+public byte RC_MsgH[700]    // hint: the new register list
+public byte RC_MsgL[700]    // suggested call line (call Name(declaration list)), added to the hint of a call mismatch
 public byte RC_MsgS[96]     // statement: Module.Methode
 private byte CM_DT[40]       // call message: token of the declaration
 private byte CM_DP[40]       // property of the declaration (0 bare, 1 keep, 2 focus)
 private byte CM_CT[40]       // token of the call
 private byte CM_CP[40]       // property of the call
-public int16 RegCheckPubCM{ DN, CN, Meth, Jump, Cnt: 0 }
+public int16 RegCheckPubCM{ DN, CN, Meth, Jump, Cnt: 0, LS: 0, Rank: 0, Printed: 0, Len: 0 }
+// Fixed order of register lists in messages and suggestions: _ first, then alphabetical (admin, base, counter, index, item, peta, slot, temp, unit, value, work), then xmm2 ... xmm15
+private byte RC_RegTok[RC_REGS]    // register number -> the token of its entry in a list (for the lists the compiler writes)
+private byte RC_Order[]: {0, 24, 1, 5, 4, 23, 25, 6, 2, 8, 7, 3, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22}
+// notes: call lists that the compiler replaced by the declaration (shown at the end of the run)
+public define NOTE_MAX: 1000
+public define NOTE_POOL: 200000
+public define NOTE_POOL_LAST: 199998
+public byte RC_NotePool[NOTE_POOL]
+public int32 RC_NoteStart[NOTE_MAX]
+public byte RC_NoteModul[NOTE_MAX]    // module of the note (for Fix.ibyt)
+public int32 RC_NoteLine[NOTE_MAX]    // line of the note
+public byte RC_MsgN[700]
+private byte RC_NumBuf[24]
+public int32 RegCheckPubN{ Count: 0, Next: 0 }
 private byte RC_TokBit[256]
 private byte RC_Out[32]
 private byte RC_AnyRestore[32]
@@ -1735,6 +1750,26 @@ private methode InitTokBit(work, counter){
         $work++
         $counter++
     }
+
+    // the other way round: register number (RC) -> token of the list entry
+    RC_RegTok[1]: Token.ID.BaseRegister
+    RC_RegTok[2]: Token.ID.TempRegister
+    RC_RegTok[3]: Token.ID.WorkRegister
+    RC_RegTok[4]: Token.ID.IndexRegister
+    RC_RegTok[5]: Token.ID.CounterRegister
+    RC_RegTok[6]: Token.ID.SlotRegister
+    RC_RegTok[7]: Token.ID.ValueRegister
+    RC_RegTok[8]: Token.ID.UnitRegister
+    RC_RegTok[23]: Token.ID.ItemRegister
+    RC_RegTok[24]: Token.ID.AdminRegister
+    RC_RegTok[25]: Token.ID.PetaRegister
+    $work: Token.ID.XmmRegister2
+    $counter: 9
+    loop ($counter < 23){
+        RC_RegTok[ $counter ]: $work
+        $work++
+        $counter++
+    }
 }
 
 
@@ -2029,7 +2064,7 @@ private methode ReportCategory(_, base, temp, work, index, counter, keep slot, v
                 prepare $base: POINT_SIGN call Basic.PrintChar(keep base, item, admin)
                 $temp: $slot << 5
                 prepare $pBase: Data.MethodeName_Pool[ $temp ] call Basic.Print(keep base, item, admin)
-                prepare $pBase: "  (Zeile " call Basic.Print(keep base, item, admin)
+                prepare $pBase: "  (line " call Basic.Print(keep base, item, admin)
                 prepare $base: RC_Line[ $slot ] call Basic.PrintInt(keep base, item, admin)
                 prepare $pBase: ")" call Basic.Print(keep base, item, admin)
                 prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
@@ -2042,24 +2077,24 @@ private methode ReportCategory(_, base, temp, work, index, counter, keep slot, v
                 call NoteFirst(_, keep slot)
                 _: RC_HasList[ $slot ]
                 if (_ = 0){
-                    $pBase: "    A  keine Liste, benutzt: "
+                    $pBase: "    A  no list, but used: "
                 } else{
-                    $pBase: "    A  nicht gelistet: "
+                    $pBase: "    A  not listed: "
                 }
             }
             if ($unit = 1){
                 RegCheckPri16.CntB++
                 prepare $slot
                 call NoteFirst(_, keep slot)
-                $pBase: "    B  keep, aber veraendert: "
+                $pBase: "    B  keep, but changed: "
             }
             if ($unit = 2){
                 RegCheckPri16.CntC++
-                $pBase: "    C  focus, aber nie geschrieben: "
+                $pBase: "    C  focus, but never written: "
             }
             if ($unit = 3){
                 RegCheckPri16.CntD++
-                $pBase: "    D  gelistet, aber ungenutzt: "
+                $pBase: "    D  listed, but unused: "
             }
             prepare $base call Basic.Print(keep base, item, admin)
             call PrintOut(_, base, temp, work, counter, value, item, admin)
@@ -2071,11 +2106,12 @@ private methode ReportCategory(_, base, temp, work, index, counter, keep slot, v
 
 // List suggestion: used + only read = keep, used + written = bare (focus stays focus)
 prepare $slot@Method
-private methode ReportSuggestion(_, base, temp, work, counter, keep slot, value, unit, item, admin){
-    prepare $pBase: "    Vorschlag: (" call Basic.Print(keep base, item, admin)
+private methode ReportSuggestion(_, base, temp, work, index, counter, keep slot, value, unit, item, admin){
+    prepare $pBase: "    Suggestion: (" call Basic.Print(keep base, item, admin)
     $unit@Printed: 0
-    $counter@Reg: 0
-    loop ($counter < RC_REGS){
+    $index@Rank: 0
+    loop ($index < RC_REGS){
+        $counter@Reg: RC_Order[ $index ]
         $work@Cell: $slot << 5
         $work +: $counter
         $temp@Reads: RC_ReadT[ $work ]
@@ -2096,7 +2132,7 @@ private methode ReportSuggestion(_, base, temp, work, counter, keep slot, value,
             prepare $value: $counter
             call PrintRegName(_, base, temp, work, keep value, item, admin)
         }
-        $counter++
+        $index++
     }
     prepare $pBase: ")" call Basic.Print(keep base, item, admin)
     prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
@@ -2117,7 +2153,7 @@ private methode StrCat(_, keep base, keep temp, work, index){
     if ($index < 600){
         // copy (at most 100 characters), then the 0
         $work@Pos: 0
-        loop ($work < 100){
+        loop ($work < 250){
             _: $pTemp[ $work ]
             $pBase[ $index ]: _
             if (_ = 0){ return }
@@ -2214,9 +2250,12 @@ private methode BuildMsg(_, base, temp, work, index, counter, keep slot, value, 
 
     // hint: the new list (used + only read = keep, used + written = bare, focus stays focus)
     prepare $pBase: RC_MsgH, $pTemp: "Use this list: (" call StrCat(_, keep base, keep temp, work, index)
-    $counter@Reg: 0
     $value@Names: 0
-    loop ($counter < RC_REGS){
+    RegCheckPubCM.Rank: 0
+    ->HintLoop->
+        $counter@Reg: RegCheckPubCM.Rank
+        compare ($counter >= RC_REGS) goto_true HintEnd
+        $counter: RC_Order[ $counter ]
         $work@Cell: $slot << 5
         $work +: $counter
         $temp@Reads: RC_ReadT[ $work ]
@@ -2239,8 +2278,9 @@ private methode BuildMsg(_, base, temp, work, index, counter, keep slot, value, 
             prepare $work: $counter call RegWord(_, work, focus temp)
             prepare $pBase: RC_MsgH, $temp call StrCat(_, keep base, keep temp, work, index)
         }
-        $counter++
-    }
+        RegCheckPubCM.Rank++
+        goto HintLoop↑
+    ->HintEnd
     prepare $pBase: RC_MsgH, $pTemp: ")  (the calls need the same entries)" call StrCat(_, keep base, keep temp, work, index)
 }
 
@@ -2273,31 +2313,47 @@ private methode EmitEntry(_, keep base, temp, work, index, keep slot){
 }
 
 // Write the entries of a list to RC_MsgF: $unit = 0 declaration, 1 call
+// Register number (RC) of a list token: the key for the fixed order
+prepare $slot@Token
+private methode TokKey(_, keep slot, focus work){
+    $work: 0
+    if ($slot != Token.ID.Rax){
+        $work: RC_TokBit[ $slot ]
+        $work--
+    }
+}
+
+// The entries come in the fixed order of RC_Order: _ first, then alphabetical
 prepare $unit@Which
-private methode EmitList(_, base, temp, work, index, counter, slot, keep unit){
-    $counter@Entry: 0
-    if ($unit = 0){
-        loop ($counter < RegCheckPubCM.DN){
-            if ($counter != 0){
-                prepare $pBase: RC_MsgF, $pTemp: ", " call StrCat(_, keep base, keep temp, work, index)
+private methode EmitList(_, base, temp, work, index, counter, slot, value, keep unit){
+    RegCheckPubCM.Printed: 0
+    if ($unit = 0){ RegCheckPubCM.Len: RegCheckPubCM.DN } else{ RegCheckPubCM.Len: RegCheckPubCM.CN }
+    $value@Rank: 0
+    loop ($value < RC_REGS){
+        $temp@WantedKey: RC_Order[ $value ]
+        RegCheckPubCM.Rank: $temp
+        $counter@Entry: 0
+        ->EntryLoop->
+            $temp@EntryCount: RegCheckPubCM.Len
+            compare ($counter >= $temp) goto_true EntryDone
+            if ($unit = 0){ $slot@Token: CM_DT[ $counter ] } else{ $slot: CM_CT[ $counter ] }
+            prepare $slot
+            call TokKey(_, keep slot, focus work)
+            $index@WantedNo: RegCheckPubCM.Rank
+            if ($work = $index){
+                _: RegCheckPubCM.Printed
+                if (_ != 0){
+                    prepare $pBase: RC_MsgF, $pTemp: ", " call StrCat(_, keep base, keep temp, work, index)
+                }
+                RegCheckPubCM.Printed++
+                if ($unit = 0){ $index@Prop: CM_DP[ $counter ] } else{ $index: CM_CP[ $counter ] }
+                prepare $pBase: RC_MsgF, $slot, $index
+                call EmitEntry(_, keep base, temp, work, index, keep slot)
             }
-            $slot@Token: CM_DT[ $counter ]
-            $index@Prop: CM_DP[ $counter ]
-            prepare $pBase: RC_MsgF, $slot, $index
-            call EmitEntry(_, keep base, temp, work, index, keep slot)
             $counter++
-        }
-    } else{
-        loop ($counter < RegCheckPubCM.CN){
-            if ($counter != 0){
-                prepare $pBase: RC_MsgF, $pTemp: ", " call StrCat(_, keep base, keep temp, work, index)
-            }
-            $slot: CM_CT[ $counter ]
-            $index: CM_CP[ $counter ]
-            prepare $pBase: RC_MsgF, $slot, $index
-            call EmitEntry(_, keep base, temp, work, index, keep slot)
-            $counter++
-        }
+            goto EntryLoop↑
+        ->EntryDone
+        $value++
     }
 }
 
@@ -2423,11 +2479,40 @@ public methode CallMsg(_, base, temp, work, index, counter, slot, value, unit){
 
     // error text: both lists
     prepare $pBase: RC_MsgF, $pTemp: "The register list of this call does not match the declaration. Declaration: (" call StrCat(_, keep base, keep temp, work, index)
+    call FLen(_, focus index)
+    RegCheckPubCM.LS: $index
     prepare $unit: 0
-    call EmitList(_, base, temp, work, index, counter, slot, keep unit)
+    call EmitList(_, base, temp, work, index, counter, slot, value, keep unit)
+
+    // the finished call line: the declared list is the correct one (the text of the list stands in RC_MsgF behind LS)
+    RC_MsgL[0]: 0
+    prepare $pBase: RC_MsgL, $pTemp: "call " call StrCat(_, keep base, keep temp, work, index)
+    $slot: RegCheckPubCM.Meth
+    $temp: Data.MethodeIModulID[ $slot ]
+    $unit: RegCheckPubCM.Jump
+    $work: Data.JumpCurrentModulID[ $unit ]
+    if ($temp != $work){
+        $temp <<: 5
+        prepare $pBase: RC_MsgL, $pTemp: Data.ImportModulName_Pool[ $temp ] call StrCat(_, keep base, keep temp, work, index)
+        prepare $pBase: RC_MsgL, $pTemp: "." call StrCat(_, keep base, keep temp, work, index)
+    }
+    $slot: RegCheckPubCM.Meth
+    $temp: $slot << 5
+    prepare $pBase: RC_MsgL, $pTemp: Data.MethodeName_Pool[ $temp ] call StrCat(_, keep base, keep temp, work, index)
+    prepare $pBase: RC_MsgL, $pTemp: "(" call StrCat(_, keep base, keep temp, work, index)
+    $slot: RegCheckPubCM.Meth
+    _: Data.MethodeListRax[ $slot ]
+    if (_ = 1){
+        prepare $pBase: RC_MsgL, $pTemp: "_, " call StrCat(_, keep base, keep temp, work, index)
+    }
+    $pTemp: RC_MsgF
+    $work: RegCheckPubCM.LS
+    $pTemp +: $work
+    prepare $pBase: RC_MsgL, $temp call StrCat(_, keep base, keep temp, work, index)
+    prepare $pBase: RC_MsgL, $pTemp: ")" call StrCat(_, keep base, keep temp, work, index)
     prepare $pBase: RC_MsgF, $pTemp: ").  This call: (" call StrCat(_, keep base, keep temp, work, index)
     prepare $unit: 1
-    call EmitList(_, base, temp, work, index, counter, slot, keep unit)
+    call EmitList(_, base, temp, work, index, counter, slot, value, keep unit)
     prepare $pBase: RC_MsgF, $pTemp: ")." call StrCat(_, keep base, keep temp, work, index)
 
     // hint: the differences
@@ -2441,6 +2526,18 @@ public methode CallMsg(_, base, temp, work, index, counter, slot, value, unit){
     prepare $unit: 2
     call EmitDiff(_, base, temp, work, index, counter, slot, value, keep unit)
     prepare $pBase: RC_MsgH, $pTemp: "  (the declaration is the boss, or use (=))" call StrCat(_, keep base, keep temp, work, index)
+    prepare $pBase: RC_MsgH, $pTemp: "  Correct call: " call StrCat(_, keep base, keep temp, work, index)
+    prepare $pBase: RC_MsgH, $pTemp: RC_MsgL call StrCat(_, keep base, keep temp, work, index)
+}
+
+// Length of the text in RC_MsgF (up to 600)
+private methode FLen(_, focus index){
+    $index: 0
+    _: RC_MsgF[ $index ]
+    loop (_ != 0 and $index < 600){
+        $index++
+        _: RC_MsgF[ $index ]
+    }
 }
 
 // Error text for power: registers used in the block but not in the list (RegCheckPub32.PW_Bad = bits of the RC numbers)
@@ -2481,6 +2578,8 @@ private methode Report(_, base, temp, work, index, counter, slot, value, unit, i
     RegCheckPri16.CntB: 0
     RegCheckPri16.CntC: 0
     RegCheckPri16.CntD: 0
+    RegCheckPri16.ShownM: 0
+    RegCheckPri16.MoreM: 0
 
     $slot@Method: 0
     loop ($slot < Data.DataPub16.MethodeIndex){
@@ -2488,6 +2587,25 @@ private methode Report(_, base, temp, work, index, counter, slot, value, unit, i
         if ($temp != 0){
             RegCheckPri16.CntMeth++
             RegCheckPri16.HeaderDone: 0
+
+            // Not verbose: after SOFT_ERROR_MAX methods with findings the rest is only counted (no screen full of messages)
+            _: RegCheckPub8.Verbose
+            if (_ = 0){
+                _: RegCheckPri16.ShownM
+                if (_ >= SOFT_ERROR_MAX){
+                    $unit@Category: 0
+                    loop ($unit < 2){
+                        prepare $slot, $unit
+                        call MarkCat(_, temp, work, focus index, counter, value, keep slot, keep unit)
+                        if ($index != 0){
+                            if ($unit = 0){ RegCheckPri16.CntA++ } else{ RegCheckPri16.CntB++ }
+                            RegCheckPri16.MoreM++
+                        }
+                        $unit++
+                    }
+                    goto NextMethod
+                }
+            }
 
             // A and B always, C and D only in the verbose report
             $unit@Category: 0
@@ -2502,18 +2620,28 @@ private methode Report(_, base, temp, work, index, counter, slot, value, unit, i
             }
             _: RegCheckPri16.HeaderDone
             if (_ != 0){
+                RegCheckPri16.ShownM++
                 prepare $slot
-                call ReportSuggestion(_, base, temp, work, counter, keep slot, value, unit, item, admin)
+                call ReportSuggestion(_, base, temp, work, index, counter, keep slot, value, unit, item, admin)
             }
         }
+        ->NextMethod
         $slot++
+    }
+
+    _: RegCheckPri16.MoreM
+    if (_ != 0){
+        prepare $pBase: "RegCheck: more methods with a wrong register list are not shown here (" call Basic.Print(keep base, item, admin)
+        prepare $base: RegCheckPri16.MoreM call Basic.PrintInt(keep base, item, admin)
+        prepare $pBase: "). Fix the ones above, then compile again; ibyt_regcheck shows everything." call Basic.Print(keep base, item, admin)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
     }
 
     _: RegCheckPub8.Verbose
     if (_ != 0){
         prepare $pBase: "RegCheck: " call Basic.Print(keep base, item, admin)
         prepare $base: RegCheckPri16.CntMeth call Basic.PrintInt(keep base, item, admin)
-        prepare $pBase: " Methoden geprueft, A=" call Basic.Print(keep base, item, admin)
+        prepare $pBase: " methodes checked, A=" call Basic.Print(keep base, item, admin)
         prepare $base: RegCheckPri16.CntA call Basic.PrintInt(keep base, item, admin)
         prepare $pBase: " B=" call Basic.Print(keep base, item, admin)
         prepare $base: RegCheckPri16.CntB call Basic.PrintInt(keep base, item, admin)
@@ -2538,12 +2666,55 @@ private methode Report(_, base, temp, work, index, counter, slot, value, unit, i
             Lexer.LexerPub32.CurrentLine: _
             prepare $slot
             call BuildMsg(_, base, temp, work, index, counter, keep slot, value, unit)
+            $pBase: RC_MsgH
+            $base +: 15                                     // behind "Use this list: "
+            prepare $base call Error.ListFix(keep base)
             $pItem: RC_MsgF
             $pAdmin: RC_MsgH
             $pPeta: RC_MsgS
             prepare $item, $admin, $peta
-            call Error.Fatal(=)
+            call Error.Soft(=)
+            call MoreJson(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
         }
+    }
+}
+
+// The other methods with a wrong list (after the first one): one line each in Debug/Errors.json, with fix, at most 50
+private methode MoreJson(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    RegCheckPri16.JsonN: 0
+    $slot: RegCheckPri16.FirstM
+    $slot++
+    loop ($slot < Data.DataPub16.MethodeIndex){
+        $temp: RC_Scanned[ $slot ]
+        if ($temp != 0){
+            RegCheckPri16.JsonFound: 0
+            $unit: 0
+            loop ($unit < 2){
+                prepare $slot, $unit
+                call MarkCat(_, temp, work, focus index, counter, value, keep slot, keep unit)
+                if ($index != 0){ RegCheckPri16.JsonFound: 1 }
+                $unit++
+            }
+            _: RegCheckPri16.JsonFound
+            if (_ != 0){
+                _: RegCheckPri16.JsonN
+                if (_ >= 50){ return }
+                RegCheckPri16.JsonN++
+                _: Data.MethodeIModulID[ $slot ]
+                Lexer.LexerPub8.CurrentModulID: _
+                _: RC_Line[ $slot ]
+                Lexer.LexerPub32.CurrentLine: _
+                prepare $slot
+                call BuildMsg(_, base, temp, work, index, counter, keep slot, value, unit)
+                $pBase: RC_MsgH
+                $base +: 15
+                $pItem: RC_MsgF
+                $pAdmin: RC_MsgH
+                $pPeta: RC_MsgS
+                prepare $base, $item, $admin, $peta call Error.ListNote(_, base, temp, item, admin, peta)
+            }
+        }
+        $slot++
     }
 }
 
@@ -2564,5 +2735,342 @@ public methode Run(_, base, temp, work, index, counter, slot, value, unit, admin
     call BuildLists(_, temp, work, index, counter, slot, value, unit)
     call BuildCalls(_, base, temp, work, index, counter, slot, value, unit, admin)
     call Propagate(_, base, temp, work, index, counter, slot, value, unit)
+
+    // A methode without a list ("methode Name{" or "Name()"): the compiler writes the list (focus stays your job)
+    _: RegCheckPub8.Free
+    if (_ = 0){
+        call InferLists(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    }
     call Report(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// Notes: call lists that the compiler replaced by the declaration
+// ══════════════════════════════════════════════════════════════════════
+
+// Calls in methods that were not written (dead code, never called): the code generator does not see them, so the call
+// lists are checked here, with the same check (ASM.RegisterList_Check). Main calls this after the code generation.
+public methode DeadCalls(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    _: RegCheckPub8.Free
+    compare (_ != 0) goto_true Back
+    if (Data.Modus.isDeadCode){ return }
+
+    $unit@Caller: 0
+    ->CallerLoop->
+        compare ($unit >= Data.DataPub16.MethodeIndex) goto_true Back
+        _: RC_Scanned[ $unit ]
+        compare (_ = 0) goto_true NextCaller
+        // a methode that the code generator did write is not checked again
+        _: Data.MethodeIsCodeblock[ $unit ]
+        compare (_ != 0) goto_true NextCaller
+        _: Data.MethodeCoreID[ $unit ]
+        compare (_ != 0) goto_true NextCaller
+        _: Lexer.LexerPub8.StartMethodeID
+        compare (_ = $unit) goto_true NextCaller
+        $temp: Data.MethodeIDCID[ $unit ]
+        _: Data.MethodeDCIsUse[ $temp ]
+        $work: Data.MethodeDCCalled[ $temp ]
+        if (_ != 0 and $work != 0){ goto NextCaller }
+        RegCheckPri32.DeadCaller: $unit
+        prepare $unit
+        call DeadOne(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        $unit: RegCheckPri32.DeadCaller
+
+        ->NextCaller
+        $unit++
+        goto CallerLoop↑
+
+    ->Back
+}
+
+// The calls in the stream of the methode $unit
+prepare $unit@Caller
+private methode DeadOne(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $index@StreamPos: Data.MethodeStreamID[ $unit ]
+    $index +: 3
+    ->DeadLoop->
+        compare ($index >= Data.DataPub32.StreamIndex) goto_true DeadEnd
+        _: Data.StreamData[ $index ]
+        compare (_ = Token.ID.Methode_End) goto_true DeadEnd
+        if (_ = Token.ID.Call or _ = Token.ID.Inline){
+            $temp: $index + 1
+            $work@CallNo: Data.StreamData[ $temp ]
+            $temp++
+            _: Data.StreamData[ $temp ]
+            _ <<: 8
+            $work +: _
+            RegCheckPri32.DeadPos: $index
+            _: Data.JumpListMuted[ $work ]
+            if (_ = 0){
+                // the callee by its name, like AddCall
+                $temp: $work << 5
+                $pBase: Data.JumpTargetName_Pool[ $temp ]
+                $slot@ModuleID: Data.JumpModulID[ $work ]
+                RegCheckPri32.DeadJump: $work
+                prepare $slot
+                call Data.FindMethode(_, keep base, temp, work, focus counter, keep slot, value, keep unit, admin)
+                if_flag carry{
+                    _: Data.MethodeCoreID[ $counter ]
+                    if (_ = 0){
+                        $index: RegCheckPri32.DeadJump
+                        prepare $index, $counter
+                        call ASM.RegisterList_Check(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+                    }
+                }
+            }
+            $index: RegCheckPri32.DeadPos
+        }
+        $index +: 3
+        goto DeadLoop↑
+    ->DeadEnd
+}
+
+// Remember one note "Module, line N: call Name(declared list)". Input: RegCheckPubCM.Meth / .Jump (CallMsg has run).
+public methode NoteAdd(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    $slot@Entry: RegCheckPubN.Count
+    RegCheckPubN.Count++
+    compare ($slot >= NOTE_MAX) goto_true NoteDone
+
+    RC_MsgN[0]: 0
+    $unit@Jump: RegCheckPubCM.Jump
+    _: Data.JumpCurrentModulID[ $unit ]
+    RC_NoteModul[ $slot ]: _
+    _: Data.JumpSourceLine[ $unit ]
+    RC_NoteLine[ $slot ]: _
+    $temp: Data.JumpCurrentModulID[ $unit ]
+    $temp <<: 5
+    prepare $pBase: RC_MsgN, $pTemp: Data.ImportModulName_Pool[ $temp ] call StrCat(_, keep base, keep temp, work, index)
+    prepare $pBase: RC_MsgN, $pTemp: ", line " call StrCat(_, keep base, keep temp, work, index)
+    $unit: RegCheckPubCM.Jump
+    $value@LineNo: Data.JumpSourceLine[ $unit ]
+    prepare $pBase: RC_NumBuf, $value
+    call Basic.ItoA(_, keep base, keep value, item, admin)
+    prepare $pBase: RC_MsgN, $pTemp: RC_NumBuf call StrCat(_, keep base, keep temp, work, index)
+    prepare $pBase: RC_MsgN, $pTemp: ": " call StrCat(_, keep base, keep temp, work, index)
+    prepare $pBase: RC_MsgN, $pTemp: RC_MsgL call StrCat(_, keep base, keep temp, work, index)
+
+    call NoteStore(_, index, counter, value)
+
+    ->NoteDone
+}
+
+// Copy RC_MsgN into the pool as the last note (the note number is RegCheckPubN.Count - 1, its module and line are set)
+private methode NoteStore(_, index, counter, value){
+    $value: RegCheckPubN.Count
+    $value--
+    $index@PoolPos: RegCheckPubN.Next
+    RC_NoteStart[ $value ]: $index
+    $counter@From: 0
+    ->NoteCopy->
+        compare ($index >= NOTE_POOL_LAST) goto_true NoteFull
+        _: RC_MsgN[ $counter ]
+        RC_NotePool[ $index ]: _
+        $index++
+        $counter++
+        compare (_ != 0) goto_true NoteCopy↑
+    RegCheckPubN.Next: $index
+    return
+
+    ->NoteFull
+        RC_NotePool[ $index ]: 0
+        $index++
+        RegCheckPubN.Next: $index
+}
+
+// A methode without a list: take the list from what the methode does (reads only = keep, writes = bare; focus is your job),
+// write it into the tables so that the calls are checked against it, and remember a note for the source (Fix.ibyt).
+private methode InferLists(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    $slot@Method: 0
+    loop ($slot < Data.DataPub16.MethodeIndex){
+        _: RC_Scanned[ $slot ]
+        if (_ != 0){
+            _: RC_HasList[ $slot ]
+            if (_ = 0){
+                $temp: Data.MethodeIsASM[ $slot ]
+                $work: RC_HasAsm[ $slot ]
+                $index: Data.MethodeCoreID[ $slot ]
+                if ($temp = 0 and $work = 0 and $index = 0){
+                    prepare $slot
+                    call InferOne(_, admin, base, counter, index, item, keep slot, temp, unit, value, work)
+                }
+            }
+        }
+        $slot++
+    }
+}
+
+prepare $slot@Method
+private methode InferOne(_, base, temp, work, index, counter, keep slot, value, unit, item, admin){
+    // 1. which registers, with which property (1 bare, 2 keep) -> RC_List
+    $unit@Count: 0
+    $counter@Reg: 1
+    loop ($counter < RC_REGS){
+        $work@Cell: $slot << 5
+        $work +: $counter
+        $temp@Reads: RC_ReadT[ $work ]
+        $value@Writes: RC_WriteT[ $work ]
+        if ($temp != 0 or $value != 0){
+            if ($value != 0){ RC_List[ $work ]: 1 } else{ RC_List[ $work ]: 2 }
+            $unit++
+        }
+        $counter++
+    }
+    if ($unit = 0){ return }
+
+    // 2. into the list tables of the declarations (new entries at the end), in the fixed order
+    $index@NewStart: Data.DataPub16.MethodeRegisterListIndex
+    $work: $index
+    $work +: $unit
+    if ($work >= METH_RL_MAX){
+        // no room: forget the list again, the old error shows
+        $counter: 1
+        loop ($counter < RC_REGS){
+            $work: $slot << 5
+            $work +: $counter
+            RC_List[ $work ]: 0
+            $counter++
+        }
+        return
+    }
+    Data.MethodeRegisterListStart[ $slot ]: $index
+    Data.MethodeRegisterListCount[ $slot ]: $unit
+    $value@Rank: 0
+    loop ($value < RC_REGS){
+        $counter: RC_Order[ $value ]
+        $work: $slot << 5
+        $work +: $counter
+        _: RC_List[ $work ]
+        if (_ != 0){
+            $temp@Token: RC_RegTok[ $counter ]
+            Data.MethodeRegisterListTokenID[ $index ]: $temp
+            _--
+            Data.MethodeRegisterListProperty[ $index ]: _
+            $index++
+        }
+        $value++
+    }
+    Data.DataPub16.MethodeRegisterListIndex: $index
+    RC_HasList[ $slot ]: 1
+
+    // 3. the note for the source
+    prepare $slot
+    call NoteAddDecl(_, admin, base, counter, index, item, keep slot, temp, unit, value, work)
+}
+
+// "Module, line N: methode Name(list)" as a note (the list as RC_List has it, in the fixed order)
+prepare $slot@Method
+private methode NoteAddDecl(_, base, temp, work, index, counter, keep slot, value, unit, item, admin){
+    $unit@Entry: RegCheckPubN.Count
+    RegCheckPubN.Count++
+    compare ($unit >= NOTE_MAX) goto_true NoteDone
+
+    $temp: Data.MethodeIModulID[ $slot ]
+    RC_NoteModul[ $unit ]: $temp
+    $value@LineNo: Data.MethodeLine[ $slot ]
+    RC_NoteLine[ $unit ]: $value
+    RC_MsgN[0]: 0
+    $temp <<: 5
+    prepare $pBase: RC_MsgN, $pTemp: Data.ImportModulName_Pool[ $temp ] call StrCat(_, keep base, keep temp, work, index)
+    prepare $pBase: RC_MsgN, $pTemp: ", line " call StrCat(_, keep base, keep temp, work, index)
+    prepare $pBase: RC_NumBuf, $value
+    call Basic.ItoA(_, keep base, keep value, item, admin)
+    prepare $pBase: RC_MsgN, $pTemp: RC_NumBuf call StrCat(_, keep base, keep temp, work, index)
+    prepare $pBase: RC_MsgN, $pTemp: ": methode " call StrCat(_, keep base, keep temp, work, index)
+    $temp: $slot << 5
+    prepare $pBase: RC_MsgN, $pTemp: Data.MethodeName_Pool[ $temp ] call StrCat(_, keep base, keep temp, work, index)
+    prepare $pBase: RC_MsgN, $pTemp: "(" call StrCat(_, keep base, keep temp, work, index)
+
+    $unit@Printed: 0
+    $value@Rank: 0
+    ->DeclLoop->
+        compare ($value >= RC_REGS) goto_true DeclEnd
+        $counter@Reg: RC_Order[ $value ]
+        $work: $slot << 5
+        $work +: $counter
+        _: RC_List[ $work ]
+        compare (_ = 0) goto_true DeclNext
+        if ($unit != 0){
+            prepare $pBase: RC_MsgN, $pTemp: ", " call StrCat(_, keep base, keep temp, work, index)
+        }
+        $unit++
+        $work: $slot << 5
+        $work +: $counter
+        _: RC_List[ $work ]
+        if (_ = 2){
+            prepare $pBase: RC_MsgN, $pTemp: "keep " call StrCat(_, keep base, keep temp, work, index)
+        }
+        prepare $work: $counter call RegWord(_, work, focus temp)
+        prepare $pBase: RC_MsgN, $temp call StrCat(_, keep base, keep temp, work, index)
+        ->DeclNext
+        $value++
+        goto DeclLoop↑
+    ->DeclEnd
+    prepare $pBase: RC_MsgN, $pTemp: ")" call StrCat(_, keep base, keep temp, work, index)
+    call NoteStore(_, index, counter, value)
+
+    ->NoteDone
+}
+
+// At the end of the run: the notes on the screen (the first SOFT_ERROR_MAX) and all of them in Debug/Inferred.txt
+public methode NoteFinish(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+    _: RegCheckPubN.Count
+    compare (_ = 0) goto_true NoteNone
+
+    prepare $pBase: "ibyt: " call Basic.Print(keep base, item, admin)
+    prepare $base: RegCheckPubN.Count call Basic.PrintInt(keep base, item, admin)
+    prepare $pBase: " register list(s) were completed by the compiler (a call list that differs counts as the declaration; a methode without a list gets one):\n" call Basic.Print(keep base, item, admin)
+
+    $index@Shown: 0
+    ->NoteShow->
+        $work: RegCheckPubN.Count
+        compare ($index >= $work) goto_true NoteMore
+        compare ($index >= SOFT_ERROR_MAX) goto_true NoteMore
+        compare ($index >= NOTE_MAX) goto_true NoteMore
+        prepare $pBase: "  " call Basic.Print(keep base, item, admin)
+        $slot: RC_NoteStart[ $index ]
+        prepare $pBase: RC_NotePool[ $slot ] call Basic.Print(keep base, item, admin)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+        $index++
+        goto NoteShow↑
+
+    ->NoteMore
+        $work: RegCheckPubN.Count
+        compare ($index >= $work) goto_true NoteFile
+        prepare $pBase: "  ... and more, all of them are in Debug/Inferred.txt\n" call Basic.Print(keep base, item, admin)
+
+    ->NoteFile
+        $pItem: DEBUG_DIR
+        IO.ioPub64.FilePathAdr: $item
+        call IO.MakeDir(_, item, admin)
+        IO.ioPub32.Flag: 577
+        IO.ioPub32.Mode: 420
+        prepare $pBase: "Debug/Inferred.txt" call IO.Open2(keep base, item, admin)
+        $index: 0
+        ->NoteEach->
+            $work: RegCheckPubN.Count
+            compare ($index >= $work) goto_true NoteEnd
+            compare ($index >= NOTE_MAX) goto_true NoteEnd
+            $slot: RC_NoteStart[ $index ]
+            prepare $pBase: RC_NotePool[ $slot ] call IO.AddBuf(keep base, item, admin)
+            prepare $base: NEWLINE call IO.AddBufChar(keep base, item, admin)
+            $index++
+            goto NoteEach↑
+        ->NoteEnd
+        call IO.SetBuf(_, item, admin)
+        call IO.Close(_, admin)
+        return
+
+    ->NoteNone
+        prepare $pBase: "Debug/Inferred.txt" call RemoveOld(=)
+}
+
+// Delete a file of an earlier run (no output)
+prepare $pBase@Path
+private asm methode RemoveOld(_, keep base, keep admin){
+    push   rdi
+    mov    rdi, r14
+    mov    eax, 87
+    syscall
+    pop    rdi
+    ret
 }

@@ -1,80 +1,78 @@
 # Timer
 
-**Zeitmessung: CPU-Ticks und Nanosekunden**
+**Time measurement: CPU ticks and nanoseconds**
 
-## Einbinden
+## Include
 
 ```
 import <Timer.ibyt>
 ```
 
-Aufruf: `call Timer.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Timer.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Aufgabe:    Ticks liefert den CPU-Takt-Zähler (kein Systemaufruf). Start und Stop messen die Zeit in CPU-Takt-Ticks (TSC, rdtsc; nicht in Nanosekunden - durch die Takt-Frequenz in GHz geteilt ergibt es Nanosekunden):
-            Stop schreibt die Dauer seit Start nach Timer.Result.
-Benutzung:  call Timer.Start(_)   ...   call Timer.Stop(_)   prepare $base: Timer.Result call Basic.PrintInt(keep base, item, admin)
+Purpose:    Ticks returns the CPU clock counter (no system call). Start and Stop measure time in CPU clock ticks (TSC, rdtsc; not in nanoseconds - divided by the clock frequency in GHz it gives nanoseconds):
+            Stop writes the duration since Start to Timer.Result.
+Usage:  call Timer.Start(_)   ...   call Timer.Stop(_)   prepare $base: Timer.Result call Basic.PrintInt(keep base, item, admin)
 ```
 
-## Methoden
+## Methods
 
 ### `Timer.Ticks(_, peta)`
 
-*asm-Methode*
+*asm method*
 
 ```text
 ============================================================
- Ticks — CPU-Takt-Zähler (kein Syscall, extrem schnell)
+ Ticks — CPU clock counter (no syscall, extremely fast)
 ============================================================
 ```
 
 ### `Timer.Start(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
 ============================================================
- Start — Startzeitpunkt merken (Ticks)
+ Start — remember the start time (ticks)
 ============================================================
 ```
 
 ### `Timer.Stop(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
 ============================================================
- Stop — Differenz seit Start() ausgeben (Ticks)
+ Stop — output the difference since Start() (ticks)
 ============================================================
 ```
 
 
 ### `Timer.Nano(_, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Nano: Nanosekunden seit einem festen Zeitpunkt (CLOCK_MONOTONIC, ein Systemaufruf). Ergebnis: _ (rax).
-Zeitmessung: zweimal aufrufen und die Differenz bilden. Beispiel:  call Timer.Nano(_, item, admin)  ...  call Timer.Nano(_, item, admin)
+Nano: nanoseconds since a fixed point in time (CLOCK_MONOTONIC, one system call). Result: _ (rax).
+Time measurement: call twice and take the difference. Example:  call Timer.Nano(_, item, admin)  ...  call Timer.Nano(_, item, admin)
 ```
 
-## Beispiel
+## Example
 
 ```
 import <Basic.ibyt>
 import <Timer.ibyt>
 
-int64 Zeit{ Start: 0 }
-
 Start{
-    // Zwei Zeitpunkte in Nanosekunden, die Differenz ist die Dauer dazwischen
+    // Two points in time in nanoseconds, the difference is the duration in between
     call Timer.Nano(_, item, admin)
-    Zeit.Start: _
+    $slot: _                                         // the first point waits in slot
 
     call Timer.Nano(_, item, admin)
-    _ -: Zeit.Start
+    _ -: $slot
     $base@Nanoseconds: _
     prepare $base@Nanoseconds
     call Basic.PrintInt(keep base, item, admin)

@@ -1,0 +1,547 @@
+// Query.ibyt — command line queries: ./ibytCompiler --query callers Name | clobbers Name | refs Name
+//
+// Task:    Answers questions about the program in a fixed, line by line format (fields separated by |), so that a tool
+//          or a person can read the answer without searching text. The compiler reads Main.ibyt and its imports like
+//          a normal run, prints the answer and ends (nothing is assembled, nothing is written). Exit code 0 = ok, 1 = error.
+//   callers Name    every `call Name` / `inline Name` in all modules (also the library), with the methode that contains it
+//   clobbers Name   the register list of the methode: what it changes, keeps and returns, and its prepare names
+//   refs Name       every line where the word Name stands (variable, container, field, define, label ...): Name matches a
+//                   whole word or a whole part of Container.Field (comments and strings are ignored)
+// Format:  query|kind|Name
+//          target|Module.Name|path|line                      (callers, clobbers)
+//          call|path|line|Module.Name of the containing methode   or   ref|path|line|containing methode  ("-" = none)
+//          changes|...   keeps|...   focus|...   prepare|...  (clobbers: register names, blank separated; "_" = rax)
+//          count|N                                            (callers, refs)
+//          error|not found|Name   error|ambiguous|Name  + candidate|Module.Name   error|usage|text   (exit code 1)
+// Notes:   A name that exists in several modules is ambiguous: write Module.Name. A register that is not in the list of the
+//          methode is not touched by it. Calls inside asm bodies are found by their text only (mangled names do not resolve).
+
+public byte QueryPub8{ Kind: 0 }                  // 1 = callers, 2 = clobbers, 3 = refs, 0 = no query
+private int32 QueryPri32{ Mod: 0, Line: 0, Pos: 0, Count: 0, Target: 0, PrevCall: 0, Best: 0, BestLine: 0, Idx: 0, End: 0, Pass: 0, First: 0, Skip: 0 }
+private byte QueryWord[64]
+private byte QueryName[64]
+
+
+// SetKind: the text in $base (callers, clobbers or refs) sets QueryPub8.Kind (0 if unknown)
+prepare $base@Text
+public methode SetKind(_, keep base, temp, work, admin){
+    QueryPub8.Kind: 0
+    $pTemp: "callers"
+    $work: 8
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{
+        QueryPub8.Kind: 1
+        return
+    }
+    $pTemp: "clobbers"
+    $work: 9
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{
+        QueryPub8.Kind: 2
+        return
+    }
+    $pTemp: "refs"
+    $work: 5
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{
+        QueryPub8.Kind: 3
+    }
+}
+
+
+// Usage: wrong command line
+public methode Usage(base, item, admin){
+    prepare $pBase: "error|usage|ibytCompiler --query callers Name | clobbers Name | refs Name\n" call Basic.Print(keep base, item, admin)
+    $base: 1
+    prepare $base call Sys.Exit(keep base, admin)
+}
+
+
+// Run: the tables are built; answers the query and ends the compiler. HelpName holds the name (Help.SetName).
+public methode Run(admin, base, counter, index, item, slot, temp, unit, value, work){
+
+    // keep the name: Help.HelpName is used again for every call that is looked up
+    $pBase: Help.HelpName
+    $pTemp: QueryName
+    $work: 0
+    _: $pBase[$work]
+    loop (_ != 0){
+        $pTemp[$work]: _
+        $work++
+        _: $pBase[$work]
+    }
+    $pTemp[$work]: 0
+
+    prepare $pBase: "query|" call Basic.Print(keep base, item, admin)
+    _: QueryPub8.Kind
+    if (_ = 1){ prepare $pBase: "callers" call Basic.Print(keep base, item, admin) }
+    if (_ = 2){ prepare $pBase: "clobbers" call Basic.Print(keep base, item, admin) }
+    if (_ = 3){ prepare $pBase: "refs" call Basic.Print(keep base, item, admin) }
+    prepare $pBase: "|" call Basic.Print(keep base, item, admin)
+    prepare $pBase: QueryName call Basic.Print(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    QueryPri32.Count: 0
+    _: QueryPub8.Kind
+    if (_ = 3){
+        call ScanAll(admin, base, counter, index, item, slot, temp, unit, value, work)
+        call Finish(admin, base, counter, index, item, slot, temp, unit, value, work)
+    }
+
+    // callers / clobbers: the methode must exist and be unique
+    Help.HelpPub16.Modul: 0
+    call Help.CallLookup(=)
+    $work: Help.HelpPub16.Found
+    if ($work = 0){
+        prepare $pBase: "error|not found|" call Basic.Print(keep base, item, admin)
+        prepare $pBase: QueryName call Basic.Print(keep base, item, admin)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+        $base: 1
+        prepare $base call Sys.Exit(keep base, admin)
+    }
+    $temp: Help.HelpPub16.Local
+    if ($work > 1 and $temp = 0){
+        prepare $pBase: "error|ambiguous|" call Basic.Print(keep base, item, admin)
+        prepare $pBase: QueryName call Basic.Print(keep base, item, admin)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+        $index: 0
+        $value: Data.DataPub16.MethodeIndex
+        loop ($index < $value){
+            prepare $index call Help.IsWanted(_, base, temp, work, keep index, counter, slot, unit, admin)
+            if_flag carry{
+                prepare $pBase: "candidate|" call Basic.Print(keep base, item, admin)
+                prepare $index call PrintMeth(admin, base, keep index, item, slot, temp)
+                prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+            }
+            $value: Data.DataPub16.MethodeIndex
+            $index++
+        }
+        $base: 1
+        prepare $base call Sys.Exit(keep base, admin)
+    }
+
+    $work: Help.HelpPub16.Cur
+    QueryPri32.Target: $work
+    call PrintTarget(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+    _: QueryPub8.Kind
+    if (_ = 2){
+        call Clobbers(admin, base, counter, index, item, slot, temp, unit, value, work)
+    } else{
+        call ScanAll(admin, base, counter, index, item, slot, temp, unit, value, work)
+    }
+    call Finish(admin, base, counter, index, item, slot, temp, unit, value, work)
+}
+
+
+// Finish: count line (callers, refs) and end
+private methode Finish(admin, base, counter, index, item, slot, temp, unit, value, work){
+    _: QueryPub8.Kind
+    if (_ != 2){
+        prepare $pBase: "count|" call Basic.Print(keep base, item, admin)
+        prepare $base: QueryPri32.Count call Basic.PrintInt(keep base, item, admin)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    }
+    $base: 0
+    prepare $base call Sys.Exit(keep base, admin)
+}
+
+
+// Module.Name of the methode $index
+prepare $index@Method
+private methode PrintMeth(admin, base, keep index, item, slot, temp){
+    $slot: Data.MethodeIModulID[ $index ]
+    $temp: $slot << 5
+    prepare $pBase: Data.ImportModulName_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+    prepare $pBase: "." call Basic.Print(keep base, item, admin)
+    $temp: $index << 5
+    _: Data.MethodeName_Pool[ $temp ]
+    if (_ = 0){
+        prepare $pBase: "Start" call Basic.Print(keep base, item, admin)
+        return
+    }
+    prepare $pBase: Data.MethodeName_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+}
+
+
+// target|Module.Name|path|line
+private methode PrintTarget(admin, base, counter, index, item, slot, temp, unit, value, work){
+    $index: QueryPri32.Target
+    prepare $pBase: "target|" call Basic.Print(keep base, item, admin)
+    prepare $index call PrintMeth(admin, base, keep index, item, slot, temp)
+    prepare $pBase: "|" call Basic.Print(keep base, item, admin)
+    $index: QueryPri32.Target
+    $slot: Data.MethodeIModulID[ $index ]
+    prepare $slot call Watch.ModulPath(_, focus base, keep slot, temp)
+    prepare $base call Basic.Print(keep base, item, admin)
+    prepare $pBase: "|" call Basic.Print(keep base, item, admin)
+    $index: QueryPri32.Target
+    prepare $base: Data.MethodeLine[ $index ] call Basic.PrintInt(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+}
+
+
+// clobbers: changes|keeps|focus|prepare of the target methode
+private methode Clobbers(admin, base, counter, index, item, slot, temp, unit, value, work){
+    QueryPri32.Pass: 0
+
+    ->PassLoop->
+        $work: QueryPri32.Pass
+        compare ($work >= 3) goto_true Passed
+        if ($work = 0){ prepare $pBase: "changes|" call Basic.Print(keep base, item, admin) }
+        if ($work = 1){ prepare $pBase: "keeps|" call Basic.Print(keep base, item, admin) }
+        if ($work = 2){ prepare $pBase: "focus|" call Basic.Print(keep base, item, admin) }
+        QueryPri32.First: 1
+
+        // the rax entry "_" of the list counts as a changed register
+        $index: QueryPri32.Target
+        $work: QueryPri32.Pass
+        if ($work = 0){
+            _: Data.MethodeListRax[ $index ]
+            if (_ = 1){
+                prepare $pBase: "_" call Basic.Print(keep base, item, admin)
+                QueryPri32.First: 0
+            }
+        }
+
+        $index: QueryPri32.Target
+        $counter: Data.MethodeRegisterListCount[ $index ]
+        $temp: Data.MethodeRegisterListStart[ $index ]
+        QueryPri32.Idx: $temp
+        $counter +: $temp
+        QueryPri32.End: $counter
+
+        ->EntryLoop->
+            $temp: QueryPri32.Idx
+            $counter: QueryPri32.End
+            compare ($temp >= $counter) goto_true EntriesDone
+            $slot: Data.MethodeRegisterListProperty[ $temp ]
+            $unit: 0                                    // 0 = changes, 1 = keeps, 2 = focus
+            if ($slot = RL_SOLID){ $unit: 1 }
+            if ($slot = RL_FOCUS){ $unit: 2 }
+            $value: QueryPri32.Pass
+            if ($unit = $value){
+                $work: QueryPri32.First
+                if ($work = 0){
+                    prepare $pBase: " " call Basic.Print(keep base, item, admin)
+                }
+                QueryPri32.First: 0
+                $temp: QueryPri32.Idx
+                $work: Data.MethodeRegisterListTokenID[ $temp ]
+                prepare $work call Help.TokName(_, base, work, index, unit, item, admin)
+            }
+            QueryPri32.Idx++
+            goto EntryLoop↑
+
+        ->EntriesDone
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+        QueryPri32.Pass++
+        goto PassLoop↑
+
+    ->Passed
+    prepare $pBase: "prepare|" call Basic.Print(keep base, item, admin)
+    $index: QueryPri32.Target
+    $counter: Data.MethodePrepareCount[ $index ]
+    if ($counter != 0){
+        prepare $index, $unit: 0 call Help.PrintPrepareNames(_, base, temp, work, keep index, counter, keep unit, item, admin)
+    }
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+}
+
+
+// ══ The scan of the source texts ════════════════════════════════════════════════════════
+
+// ScanAll: all modules (also the library), one after the other
+private methode ScanAll(admin, base, counter, index, item, slot, temp, unit, value, work){
+    QueryPri32.Mod: 0
+
+    ->NextMod->
+        $slot: QueryPri32.Mod
+        $value: Data.DataPub8.ImportModulIndex
+        compare ($slot >= $value) goto_true Done
+        prepare $slot call Watch.ModulPath(_, focus base, keep slot, temp)
+        IO.ioPub64.FilePathAdr: $base
+        IO.ioPub32.Flag: 0
+        IO.ioPub32.Mode: 0
+        call IO.Open(_, item, admin)
+        goto_flag carry Step
+        call IO.Read(_, item, admin)
+        goto_flag carry CloseIt
+        call ScanText(admin, base, counter, index, item, slot, temp, unit, value, work)
+
+    ->CloseIt
+        call IO.Close(_, admin)
+
+    ->Step
+        QueryPri32.Mod++
+        goto NextMod↑
+
+    ->Done
+}
+
+
+// Word character: letter, digit, underscore or dot. _ stays unchanged. Carry = yes
+private methode IsWord(keep _){
+    compare (_ < 46) goto_true No
+    compare (_ = 46) goto_true Yes
+    compare (_ < 48) goto_true No
+    compare (_ <= 57) goto_true Yes
+    compare (_ < 65) goto_true No
+    compare (_ <= 90) goto_true Yes
+    compare (_ = 95) goto_true Yes
+    compare (_ < 97) goto_true No
+    compare (_ <= 122) goto_true Yes
+
+    ->No
+        unset_carry
+        return
+
+    ->Yes
+        set_carry
+}
+
+
+// The text in IO.Source (0-terminated): the words outside strings and comments are handed to Word
+private methode ScanText(admin, base, counter, index, item, slot, temp, unit, value, work){
+    QueryPri32.Line: 1
+    QueryPri32.PrevCall: 0
+    $index: 0
+
+    ->Next->
+        $pBase: IO.Source
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Done
+
+        if (_ = NEWLINE){
+            QueryPri32.Line++
+            $index++
+            goto Next↑
+        }
+
+        // a text in quotes: up to the closing quote (or the end of the line)
+        if (_ = 34){
+            $index++
+            _: $pBase[$index]
+            loop (_ != 34 and _ != 0 and _ != NEWLINE){
+                $index++
+                _: $pBase[$index]
+            }
+            if (_ = 34){
+                $index++
+            }
+            goto Next↑
+        }
+
+        // a comment: the rest of the line
+        if (_ = 47){
+            $work: $index + 1
+            $work: $pBase[$work]
+            if ($work = 47){
+                loop (_ != 0 and _ != NEWLINE){
+                    $index++
+                    _: $pBase[$index]
+                }
+                goto Next↑
+            }
+        }
+
+        // a word
+        call IsWord(keep _)
+        goto_flag not_carry Other
+        $counter: 0
+        $pTemp: QueryWord
+        ->WordLoop->
+            $pBase: IO.Source
+            _: $pBase[$index]
+            call IsWord(keep _)
+            goto_flag not_carry WordEnd
+            if ($counter < 63){
+                $pTemp: QueryWord
+                $pTemp[$counter]: _
+                $counter++
+            }
+            $index++
+            goto WordLoop↑
+        ->WordEnd
+        $pTemp: QueryWord
+        $pTemp[$counter]: 0
+        QueryPri32.Pos: $index
+        call Word(admin, base, counter, index, item, slot, temp, unit, value, work)
+        $index: QueryPri32.Pos
+        goto Next↑
+
+    ->Other
+        $index++
+        goto Next↑
+
+    ->Done
+}
+
+
+// One word (QueryWord)
+private methode Word(admin, base, counter, index, item, slot, temp, unit, value, work){
+    _: QueryPub8.Kind
+    if (_ = 3){
+        call RefWord(admin, base, counter, index, item, slot, temp, unit, value, work)
+        return
+    }
+
+    // the word behind call / inline: the callee
+    $work: QueryPri32.PrevCall
+    QueryPri32.PrevCall: 0
+    if ($work = 1){
+        $slot: QueryPri32.Mod
+        Help.HelpPub16.Modul: $slot
+        $pBase: QueryWord
+        prepare $base call Help.SetName(_, keep base, temp, work)
+        call Help.CallLookup(=)
+        goto_flag not_carry Done
+        $work: Help.HelpPub16.Cur
+        $temp: QueryPri32.Target
+        compare ($work != $temp) goto_true Done
+        prepare $pBase: "call|" call Basic.Print(keep base, item, admin)
+        call Hit(admin, base, counter, index, item, slot, temp, unit, value, work)
+        return
+    }
+
+    $pBase: QueryWord
+    $pTemp: "call"
+    $work: 5
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{
+        QueryPri32.PrevCall: 1
+        return
+    }
+    $pBase: QueryWord
+    $pTemp: "inline"
+    $work: 7
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{
+        QueryPri32.PrevCall: 1
+    }
+
+    ->Done
+}
+
+
+// refs: does QueryName stand in QueryWord as a whole word or a whole part between dots?
+private methode RefWord(admin, base, counter, index, item, slot, temp, unit, value, work){
+    QueryPri32.Skip: 0                                  // part of QueryName in front of the compared name
+
+    ->Again
+    $index: 0                                           // position in the word
+
+    ->TryPos->
+        $pBase: QueryWord
+        _: $pBase[$index]
+        compare (_ = 0) goto_true No
+
+        // a part starts at the beginning or behind a dot
+        if ($index > 0){
+            $work: $index - 1
+            $work: $pBase[$work]
+            compare ($work != 46) goto_true NextPos
+        }
+
+        // the name from here
+        $counter: 0
+        ->Cmp->
+            $pTemp: QueryName
+            $slot: QueryPri32.Skip
+            $slot +: $counter
+            $value: $pTemp[$slot]
+            compare ($value = 0) goto_true NameEnd
+            $slot: $index + $counter
+            $pBase: QueryWord
+            $work: $pBase[$slot]
+            compare ($work != $value) goto_true NextPos
+            $counter++
+            goto Cmp↑
+
+        ->NameEnd
+            // the name must end where the word ends or a dot follows
+            $slot: $index + $counter
+            $pBase: QueryWord
+            $work: $pBase[$slot]
+            compare ($work = 0) goto_true Yes
+            compare ($work = 46) goto_true Yes
+
+        ->NextPos
+            $index++
+            goto TryPos↑
+
+    ->Yes
+        prepare $pBase: "ref|" call Basic.Print(keep base, item, admin)
+        call Hit(admin, base, counter, index, item, slot, temp, unit, value, work)
+        return
+
+    ->No
+        // refs Module.Name: inside that module the name stands without the module in front
+        $work: QueryPri32.Skip
+        compare ($work != 0) goto_true Done
+
+        $slot: QueryPri32.Mod
+        $slot <<: 5
+        $pBase: Data.ImportModulName_Pool[ $slot ]
+        $pTemp: QueryName
+        $counter: 0
+        ->Prefix->
+            $value: $pBase[$counter]
+            compare ($value = 0) goto_true PrefixEnd
+            $work: $pTemp[$counter]
+            compare ($work != $value) goto_true Done
+            $counter++
+            goto Prefix↑
+
+        ->PrefixEnd
+        $work: $pTemp[$counter]
+        compare ($work != 46) goto_true Done
+        $counter++
+        QueryPri32.Skip: $counter
+        goto Again
+
+    ->Done
+}
+
+
+// path|line|containing methode (the start of the line is printed by the caller: call| or ref|)
+private methode Hit(admin, base, counter, index, item, slot, temp, unit, value, work){
+    QueryPri32.Count++
+    $slot: QueryPri32.Mod
+    prepare $slot call Watch.ModulPath(_, focus base, keep slot, temp)
+    prepare $base call Basic.Print(keep base, item, admin)
+    prepare $pBase: "|" call Basic.Print(keep base, item, admin)
+    prepare $base: QueryPri32.Line call Basic.PrintInt(keep base, item, admin)
+    prepare $pBase: "|" call Basic.Print(keep base, item, admin)
+
+    // the methode that contains the line: the last declaration in this module on or before the line
+    QueryPri32.Best: 0
+    QueryPri32.BestLine: 0
+    $index: 0
+    $value: Data.DataPub16.MethodeIndex
+    loop ($index < $value){
+        $slot: Data.MethodeIModulID[ $index ]
+        $temp: QueryPri32.Mod
+        if ($slot = $temp){
+            $unit: Data.MethodeLine[ $index ]
+            $work: QueryPri32.Line
+            if ($unit <= $work){
+                $counter: QueryPri32.BestLine
+                if ($unit >= $counter){
+                    QueryPri32.BestLine: $unit
+                    $counter: $index + 1
+                    QueryPri32.Best: $counter
+                }
+            }
+        }
+        $index++
+    }
+    $index: QueryPri32.Best
+    if ($index = 0){
+        prepare $pBase: "-" call Basic.Print(keep base, item, admin)
+    } else{
+        $index--
+        prepare $index call PrintMeth(admin, base, keep index, item, slot, temp)
+    }
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+}

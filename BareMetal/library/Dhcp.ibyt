@@ -1,0 +1,265 @@
+// Dhcp - gets an IPv4 address from the router (DHCP client, only the frames: no network card inside) for BareMetal.
+//
+// Purpose:    Builds the frames Discover and Request and reads the answers Offer, Ack and Nak. Sending and receiving is done by the
+//             network card module (for example Rtl). The frames are whole Ethernet frames from the destination MAC on.
+// Steps:      1  prepare $base: xid call Dhcp.Reset(keep base, item, admin)         start (xid = any number that is different each run)
+//             2  prepare $base: buffer, $temp: mac, $work: 1 call Dhcp.Build(keep base, keep temp, keep work, focus counter, item, admin)   Discover (frame length → $counter)
+//             3  send the frame, then read every frame that comes in:
+//                prepare $base: frame, $work: length call Dhcp.Parse(keep base, keep work, focus counter, item, admin)
+//                → $counter = 0 not for us, 2 Offer, 5 Ack, 6 Nak
+//             4  after the Offer: Build with $work: 3 (Request), send it, wait for Ack (5)
+//             5  prepare $base: n call Dhcp.Info(keep base, focus counter, item)  the data of the last Offer or Ack (see below)
+// Info:       0 the offered address   1 server   2 router   3 subnet mask   4 first DNS server   5 lease time in seconds (big endian as sent)
+//             The addresses are 4 bytes in the order of the network: the first number of "192.168.178.1" is the lowest byte.
+// Buffer:     At least 512 bytes. MAC: 6 bytes. The frame is broadcast, so the answer arrives before the card has an address.
+// Notes:      Only plain frames (IP header 20 bytes). Tested with the Realtek card (Rtl) at a FRITZ!Box: Discover, Offer, Request, Ack.
+
+needs ibyt_bare
+
+private int64 dhcPri64{ Xid: 0, Ip: 0, Server: 0, Router: 0, Mask: 0, Dns: 0, Lease: 0, S7: 0, TIp: 0, TServer: 0, TRouter: 0, TMask: 0, TDns: 0, TLease: 0, S14: 0, S15: 0 }
+
+// Reset: $base = transaction number (xid). Clears everything that was learned.
+prepare $base@Number
+public asm methode Reset(keep base, item, admin){
+    lea  rdi, [Dhcp_dhcPri64 + 8]
+    xor  eax, eax
+    mov  ecx, 15
+    rep  stosq
+    mov  [Dhcp_dhcPri64], r14
+    ret
+}
+
+// Build: $base = buffer (512 bytes), $temp = own MAC (6 bytes), $work = 1 (Discover) or 3 (Request, uses the last Offer).
+// Result: $counter = length of the frame.
+prepare $base@Buffer, $temp@Mac, $work@Type
+public asm methode Build(keep base, keep temp, keep work, focus counter, item, admin){
+    push r8
+    mov  rdi, r14
+    xor  eax, eax
+    mov  ecx, 512
+    rep  stosb                          ; clear
+    ; ---- options first, from byte 282 ----
+    lea  rdi, [r14 + 282]
+    mov  byte [rdi], 53                 ; message type
+    mov  byte [rdi + 1], 1
+    mov  [rdi + 2], bl
+    add  rdi, 3
+    mov  byte [rdi], 61                 ; client identifier: type 1 and the MAC
+    mov  byte [rdi + 1], 7
+    mov  byte [rdi + 2], 1
+    mov  eax, [r15]
+    mov  [rdi + 3], eax
+    mov  ax, [r15 + 4]
+    mov  [rdi + 7], ax
+    add  rdi, 9
+    mov  byte [rdi], 55                 ; parameter request list: mask, router, DNS, lease time
+    mov  byte [rdi + 1], 4
+    mov  byte [rdi + 2], 1
+    mov  byte [rdi + 3], 3
+    mov  byte [rdi + 4], 6
+    mov  byte [rdi + 5], 51
+    add  rdi, 6
+    cmp  ebx, 3
+    jne  .Dhcp_Build_end
+    mov  byte [rdi], 50                 ; requested address (from the Offer)
+    mov  byte [rdi + 1], 4
+    mov  eax, [Dhcp_dhcPri64 + 8]
+    mov  [rdi + 2], eax
+    add  rdi, 6
+    mov  byte [rdi], 54                 ; server identifier (from the Offer)
+    mov  byte [rdi + 1], 4
+    mov  eax, [Dhcp_dhcPri64 + 16]
+    mov  [rdi + 2], eax
+    add  rdi, 6
+.Dhcp_Build_end:
+    mov  byte [rdi], 255
+    inc  rdi
+    mov  r8, rdi
+    sub  r8, r14                        ; length of the frame
+    ; ---- Ethernet ----
+    mov  rdi, r14
+    mov  dword [rdi], 0xFFFFFFFF        ; to everybody
+    mov  word [rdi + 4], 0xFFFF
+    mov  eax, [r15]
+    mov  [rdi + 6], eax
+    mov  ax, [r15 + 4]
+    mov  [rdi + 10], ax
+    mov  word [rdi + 12], 0x0008        ; type 0x0800 (IPv4)
+    ; ---- IPv4 ----
+    mov  byte [rdi + 14], 0x45
+    lea  eax, [r8 - 14]
+    xchg al, ah
+    mov  [rdi + 16], ax                 ; total length
+    mov  byte [rdi + 22], 64            ; time to live
+    mov  byte [rdi + 23], 17            ; protocol UDP
+    mov  dword [rdi + 30], 0xFFFFFFFF   ; to 255.255.255.255 (source 0.0.0.0)
+    ; ---- UDP ----
+    mov  word [rdi + 34], 0x4400        ; port 68 (client)
+    mov  word [rdi + 36], 0x4300        ; port 67 (server)
+    lea  eax, [r8 - 34]
+    xchg al, ah
+    mov  [rdi + 38], ax                 ; UDP length, checksum 0 = none
+    ; ---- BOOTP ----
+    mov  byte [rdi + 42], 1             ; request
+    mov  byte [rdi + 43], 1             ; Ethernet
+    mov  byte [rdi + 44], 6
+    mov  eax, [Dhcp_dhcPri64]
+    mov  [rdi + 46], eax                ; transaction number
+    mov  word [rdi + 52], 0x0080        ; flags: answer to everybody (we have no address yet)
+    mov  eax, [r15]
+    mov  [rdi + 70], eax                ; client hardware address
+    mov  ax, [r15 + 4]
+    mov  [rdi + 74], ax
+    mov  dword [rdi + 278], 0x63538263  ; magic cookie 99.130.83.99
+    ; ---- IPv4 header checksum ----
+    xor  eax, eax
+    lea  rsi, [rdi + 14]
+    mov  ecx, 10
+.Dhcp_Build_sum:
+    movzx edx, word [rsi]
+    add  eax, edx
+    add  rsi, 2
+    dec  ecx
+    jnz  .Dhcp_Build_sum
+    mov  edx, eax
+    shr  edx, 16
+    and  eax, 0xFFFF
+    add  eax, edx
+    mov  edx, eax
+    shr  edx, 16
+    add  eax, edx
+    not  eax
+    mov  [rdi + 24], ax
+    mov  r12d, r8d
+    pop  r8
+    stc
+    ret
+}
+
+// Parse: $base = frame, $work = its length. $counter = 0 (not an answer to our request), 2 Offer, 5 Ack, 6 Nak (or another type).
+// After an Offer or Ack the data can be read with Info.
+prepare $base@Frame, $work@Length
+public asm methode Parse(keep base, keep work, focus counter, item, admin){
+    push r8
+    push r9
+    push r10
+    xor  r12d, r12d
+    cmp  ebx, 283
+    jb   .Dhcp_Parse_out
+    cmp  word [r14 + 12], 0x0008
+    jne  .Dhcp_Parse_out
+    cmp  byte [r14 + 14], 0x45
+    jne  .Dhcp_Parse_out
+    cmp  byte [r14 + 23], 17
+    jne  .Dhcp_Parse_out
+    cmp  word [r14 + 36], 0x4400        ; to port 68
+    jne  .Dhcp_Parse_out
+    cmp  byte [r14 + 42], 2             ; BOOTP reply
+    jne  .Dhcp_Parse_out
+    mov  eax, [Dhcp_dhcPri64]
+    cmp  [r14 + 46], eax                ; our transaction number
+    jne  .Dhcp_Parse_out
+    cmp  dword [r14 + 278], 0x63538263
+    jne  .Dhcp_Parse_out
+    mov  r8d, [r14 + 58]                ; the address on offer
+    lea  rdi, [Dhcp_dhcPri64 + 64]
+    xor  eax, eax
+    mov  ecx, 8
+    rep  stosq                          ; clear the temporary part
+    lea  rsi, [r14 + 282]
+    mov  r9d, ebx
+    add  r9, r14                        ; end of the frame
+    xor  r10d, r10d                     ; message type
+.Dhcp_Parse_opt:
+    cmp  rsi, r9
+    jae  .Dhcp_Parse_done
+    movzx eax, byte [rsi]
+    cmp  al, 255
+    je   .Dhcp_Parse_done
+    test al, al
+    jnz  .Dhcp_Parse_len
+    inc  rsi                            ; pad
+    jmp  .Dhcp_Parse_opt
+.Dhcp_Parse_len:
+    lea  rcx, [rsi + 2]
+    cmp  rcx, r9
+    ja   .Dhcp_Parse_done
+    movzx ecx, byte [rsi + 1]
+    lea  rdx, [rsi + rcx + 2]           ; the next option
+    cmp  rdx, r9
+    ja   .Dhcp_Parse_done               ; longer than the frame: stop
+    cmp  al, 53
+    jne  .Dhcp_Parse_n54
+    test ecx, ecx
+    jz   .Dhcp_Parse_next
+    movzx r10d, byte [rsi + 2]
+    jmp  .Dhcp_Parse_next
+.Dhcp_Parse_n54:
+    cmp  ecx, 4
+    jb   .Dhcp_Parse_next               ; all other options we use have 4 bytes or more
+    mov  edi, [rsi + 2]
+    cmp  al, 54
+    jne  .Dhcp_Parse_n3
+    mov  [Dhcp_dhcPri64 + 80], edi
+    jmp  .Dhcp_Parse_next
+.Dhcp_Parse_n3:
+    cmp  al, 3
+    jne  .Dhcp_Parse_n1
+    mov  [Dhcp_dhcPri64 + 88], edi
+    jmp  .Dhcp_Parse_next
+.Dhcp_Parse_n1:
+    cmp  al, 1
+    jne  .Dhcp_Parse_n6
+    mov  [Dhcp_dhcPri64 + 96], edi
+    jmp  .Dhcp_Parse_next
+.Dhcp_Parse_n6:
+    cmp  al, 6
+    jne  .Dhcp_Parse_n51
+    mov  [Dhcp_dhcPri64 + 104], edi
+    jmp  .Dhcp_Parse_next
+.Dhcp_Parse_n51:
+    cmp  al, 51
+    jne  .Dhcp_Parse_next
+    mov  [Dhcp_dhcPri64 + 112], edi
+.Dhcp_Parse_next:
+    mov  rsi, rdx
+    jmp  .Dhcp_Parse_opt
+.Dhcp_Parse_done:
+    cmp  r10d, 2
+    je   .Dhcp_Parse_keep
+    cmp  r10d, 5
+    jne  .Dhcp_Parse_ret
+.Dhcp_Parse_keep:
+    mov  [Dhcp_dhcPri64 + 8], r8d       ; address
+    mov  eax, [Dhcp_dhcPri64 + 80]
+    mov  [Dhcp_dhcPri64 + 16], eax      ; server
+    mov  eax, [Dhcp_dhcPri64 + 88]
+    mov  [Dhcp_dhcPri64 + 24], eax      ; router
+    mov  eax, [Dhcp_dhcPri64 + 96]
+    mov  [Dhcp_dhcPri64 + 32], eax      ; mask
+    mov  eax, [Dhcp_dhcPri64 + 104]
+    mov  [Dhcp_dhcPri64 + 40], eax      ; DNS
+    mov  eax, [Dhcp_dhcPri64 + 112]
+    mov  [Dhcp_dhcPri64 + 48], eax      ; lease time
+.Dhcp_Parse_ret:
+    mov  r12d, r10d
+.Dhcp_Parse_out:
+    pop  r10
+    pop  r9
+    pop  r8
+    ret
+}
+
+// Info: $base = 0 address, 1 server, 2 router, 3 mask, 4 DNS, 5 lease time → $counter (4 bytes in network order).
+prepare $base@Number
+public asm methode Info(keep base, focus counter, item){
+    mov  eax, r14d
+    cmp  eax, 5
+    ja   .Dhcp_Info_none
+    lea  rdx, [Dhcp_dhcPri64 + 8]
+    mov  r12d, [rdx + rax * 8]
+    ret
+.Dhcp_Info_none:
+    xor  r12d, r12d
+    ret
+}

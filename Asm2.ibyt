@@ -18,16 +18,19 @@ private define BIG: 0x40000000
 private define PH: 0x7A5B3C1D
 
 public byte Src[SRC_MAX]
-public int64 Asm2Pub64{ SrcLen: 0, DatLen: 0, RodLen: 0, BssLen: 0, Err: 0, Opt: 0, ErrItem: 0 }
+public int64 Asm2Pub64{ SrcLen: 0, DatLen: 0, RodLen: 0, BssLen: 0, Err: 0, Opt: 0, ErrItem: 0, MarkN: 0 }
+public int32 MarkItem[262144]   // item number at each line mark ";@L" of the asm text (monitoring mode: bytes per source line)
 public int64 BaseSec[4]
 public int64 SecAlign[4]
 public byte DatBuf[4194304]
 public byte RodBuf[4194304]
-private int64 Asm2Pri64{ BsPos: 0, OL: 0, OE: 0, ON: 0, BsCnt: 0, PoolLen: 0, LN: 0, QChar: 0, WLen: 0, WcH: 0, WcB: 0, PEnd: 0, CurSec: 9, LastGLen: 0, NameLen: 0, CurBits: 64, PokeN: 4, RunDelta: 0, TimN: 0, ItemN: 0, SymN: 0, FoundSym: 0, SBLen: 0, SubSrc: 0, SubEnd: 0, SubMode: 0, SubRelSym: 0, SubRelOn: 0, RelNow: 0, SubPrevRel: 0, DstSec: 0, DWPos: 0, DWN: 0, DWMode: 0, DWItem: 0, ES: 0, EE: 0, TextLong: 0, MsReg: 0, SecPos: 0, DigBuf: 0, WOffs: 0, InsStart: 0, W2Len: 0, DirP: 0, PnVal: 0, PnI: 0, PnStarted: 0, SCur: 0, SubIns: 0, ETrim: 0, DWVal: 0, DWN2: 0, RxPass: 0, RxChanged: 0, FoldOL: 0, FoldP: 0, FoldStart: 0, FoldVN: 0, FoldON: 0, FoldMin: 0, FoldEx: 0, FoldBin: 0, FoldRes: 0, FoldAcc: 0, FoldBase: 0, FoldCnt: 0, Pos: 0, WP: 0, Num: 0, DWTotal: 0, CurItem: 0 }
+private int64 Asm2Pri64{ BsPos: 0, OL: 0, OE: 0, ON: 0, BsCnt: 0, PoolLen: 0, LN: 0, QChar: 0, WLen: 0, WcH: 0, WcB: 0, PEnd: 0, CurSec: 9, LastGLen: 0, NameLen: 0, CurBits: 64, PokeN: 4, RunDelta: 0, TimN: 0, ItemN: 0, SymN: 0, FoundSym: 0, SBLen: 0, SubSrc: 0, SubEnd: 0, SubMode: 0, SubRelSym: 0, SubRelOn: 0, RelNow: 0, SubPrevRel: 0, DstSec: 0, DWPos: 0, DWN: 0, DWMode: 0, DWItem: 0, ES: 0, EE: 0, TextLong: 0, MsReg: 0, SecPos: 0, DigBuf: 0, WOffs: 0, InsStart: 0, W2Len: 0, DirP: 0, PnVal: 0, PnI: 0, PnStarted: 0, SCur: 0, SubIns: 0, ETrim: 0, DWVal: 0, DWN2: 0, RxPass: 0, RxChanged: 0, FoldOL: 0, FoldP: 0, FoldStart: 0, FoldVN: 0, FoldON: 0, FoldMin: 0, FoldEx: 0, FoldBin: 0, FoldRes: 0, FoldAcc: 0, FoldBase: 0, FoldCnt: 0, Pos: 0, WP: 0, Num: 0, DWTotal: 0, CurItem: 0, FltOn: 0, FltBits: 0 }
+private int64 Asm2Flt{ Sign: 0, N: 0, D: 1, Frac: 0, Digs: 0, Rem: 0, Mant: 0, Bits: 0, Exp: 0, P: 0, Bias: 0, Guard: 0, Sticky: 0 }
 private byte OB[64]
 
 private byte Pool[POOL_MAX]
-private byte Ln[4096]
+private define LINE_MAX: 262_000          // longest assembler line (a long text is one db line)
+private byte Ln[262_144]
 private byte W[256]
 private int64 WcKey[8192]
 private int64 WcInfo[8192]
@@ -541,7 +544,13 @@ private methode CleanLine(_, base, temp, work, index, counter, slot, value, unit
         ->Keep
         Ln[$slot]: _
         $slot++
-        compare ($slot < 4000) goto_true Ch↑
+        compare ($slot < LINE_MAX) goto_true Ch↑
+        // the line is longer than LINE_MAX: stop with an error, never cut silently
+        Ln[$slot]: 0
+        Asm2Pri64.LN: $slot
+        Asm2Pub64.Err: 6
+        Asm2Pub64.ErrItem: 0xFFFFFFF
+        return
     ->Cut->
         $work: Asm2Pri64.Pos
         $index: Asm2Pub64.SrcLen
@@ -947,12 +956,29 @@ private methode DoDirective(_, base, temp, work, index, counter, slot, value, un
     call DecAt(_, base, temp, work, index, counter, slot, value, unit)
     Asm2Pri64.DWMode: Asm2Pri64.Num
     call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+
+    // A product as count (times 32 * 16 db 0)
+    ->TimesMul
+    $index: Asm2Pri64.WP
+    _: Ln[$index]
+    compare (_ != 42) goto_true TimesCounted
+    Asm2Pri64.WP++
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    call DecAt(_, base, temp, work, index, counter, slot, value, unit)
+    $work: Asm2Pri64.DWMode
+    $index: Asm2Pri64.Num
+    $work *: $index
+    Asm2Pri64.DWMode: $work
+    call SkipBlank(_, base, temp, work, index, counter, focus slot, value, unit)
+    goto TimesMul
+
+    ->TimesCounted
     call WordAt(_, base, temp, work, index, counter, slot, value, unit)
     Asm2Pri64.WOffs: 0
     $pBase: Dn
     prepare $base
     call ListIdx(_, base, temp, work, index, focus counter, slot, value, unit)
-    compare ($counter = 255) goto_true Done
+    compare ($counter = 255) goto_true TimesUnknown      // only data may follow: never drop the line silently
     prepare $counter
     call Pow2(_, base, temp, work, index, focus counter, slot, value, unit)
     Asm2Pri64.DWN: $counter
@@ -972,6 +998,10 @@ private methode DoDirective(_, base, temp, work, index, counter, slot, value, un
     IArg2[$work]: $index
     $index: Asm2Pri64.DWMode
     IArg[$work]: $index
+    return
+    ->TimesUnknown
+    Asm2Pub64.Err: 2
+    Asm2Pub64.ErrItem: 0xFFFFFFF
     return
     ->IsRes
     Asm2Pri64.WOffs: 0
@@ -2408,6 +2438,219 @@ private methode Subst(_, base, temp, work, index, counter, slot, value, unit){
 // ── Data: elements of a db/dw/dd/dq list ──────────────────────────────
 
 
+// ── Float numbers in a data list ──────────────────────────────────────────
+// FloatBits - the text of a float number (Pool from Asm2Pri64.ES up to Asm2Pri64.ETrim, like 2.5 or -0.125) as the bits of a
+// float32 (element size DWN = 4) or float64 (DWN = 8). The value is N / D with whole numbers; the bits come one by one by
+// long division, rounded to the nearest even. No exponent form (1e5), no denormal numbers.
+// out: $counter = the bits; carry = ok, no carry = this text cannot be written
+private methode FloatBits(_, base, temp, work, index, counter, slot, value, unit){
+    $base: Asm2Pri64.DWN
+    compare ($base = 4) goto_true Single
+    compare ($base != 8) goto_true Bad
+    Asm2Flt.P: 53
+    Asm2Flt.Bias: 1023
+    goto Setup
+    ->Single
+    Asm2Flt.P: 24
+    Asm2Flt.Bias: 127
+    ->Setup
+    Asm2Flt.Sign: 0
+    Asm2Flt.N: 0
+    Asm2Flt.D: 1
+    Asm2Flt.Frac: 0
+    Asm2Flt.Digs: 0
+    $slot: Asm2Pri64.ES
+    _: Pool[$slot]
+    compare (_ != 45) goto_true Parse
+    Asm2Flt.Sign: 1
+    $slot++
+    ->Parse->
+        $work: Asm2Pri64.ETrim
+        compare ($slot >= $work) goto_true Parsed
+        _: Pool[$slot]
+        $slot++
+        compare (_ = 46) goto_true Dot
+        compare (_ < 48) goto_true Bad
+        compare (_ > 57) goto_true Bad
+        $index: Asm2Flt.Digs
+        $index++
+        compare ($index > 18) goto_true Bad
+        Asm2Flt.Digs: $index
+        $base: Asm2Flt.N
+        $base *: 10
+        $base +: _
+        $base -: 48
+        Asm2Flt.N: $base
+        $work: Asm2Flt.Frac
+        compare ($work = 0) goto_true Parse↑
+        $base: Asm2Flt.D
+        $base *: 10
+        Asm2Flt.D: $base
+        goto Parse↑
+        ->Dot
+        $work: Asm2Flt.Frac
+        compare ($work != 0) goto_true Bad
+        Asm2Flt.Frac: 1
+        goto Parse↑
+    ->Parsed
+    $base: Asm2Flt.Digs
+    compare ($base = 0) goto_true Bad
+    $base: Asm2Flt.N
+    $counter: 0
+    compare ($base = 0) goto_true Signed
+    // whole part and remainder
+    $index: Asm2Flt.D
+    $value: $base
+    $value /: $index
+    $work: $base
+    $work %: $index
+    Asm2Flt.Mant: $value
+    Asm2Flt.Rem: $work
+    Asm2Flt.Exp: 0
+    compare ($value != 0) goto_true HaveWhole
+    // below 1: double the remainder until the whole part is 1
+    ->Up->
+        $work: Asm2Flt.Rem
+        $work *: 2
+        $slot: Asm2Flt.Exp
+        $slot--
+        Asm2Flt.Exp: $slot
+        $index: Asm2Flt.D
+        compare ($work < $index) goto_true UpKeep
+        $work -: $index
+        Asm2Flt.Rem: $work
+        Asm2Flt.Mant: 1
+        goto UpDone
+        ->UpKeep
+        Asm2Flt.Rem: $work
+        goto Up↑
+    ->UpDone
+    Asm2Flt.Bits: 1
+    goto Fill
+    ->HaveWhole
+    // count the bits of the whole part: exponent = number of bits - 1
+    $index: 0
+    ->BitCount->
+        $index++
+        $value >>: 1
+        compare ($value != 0) goto_true BitCount↑
+    Asm2Flt.Bits: $index
+    $index--
+    Asm2Flt.Exp: $index
+    // more bits from the remainder until there are P bits
+    ->Fill->
+        $base: Asm2Flt.Bits
+        $work: Asm2Flt.P
+        compare ($base >= $work) goto_true Filled
+        $value: Asm2Flt.Mant
+        $value <<: 1
+        $unit: Asm2Flt.Rem
+        $unit *: 2
+        $index: Asm2Flt.D
+        compare ($unit < $index) goto_true FillBit
+        $unit -: $index
+        $value |: 1
+        ->FillBit
+        Asm2Flt.Mant: $value
+        Asm2Flt.Rem: $unit
+        $base++
+        Asm2Flt.Bits: $base
+        goto Fill↑
+    ->Filled
+    $base: Asm2Flt.Bits
+    $work: Asm2Flt.P
+    compare ($base = $work) goto_true Exact
+    // too many bits: cut them off, remember the guard bit and whether anything below it is set
+    $base -: $work
+    $value: Asm2Flt.Mant
+    $index: $base
+    $index--
+    $unit: $value
+    $unit >>: $index
+    $unit &: 1
+    Asm2Flt.Guard: $unit
+    $unit: 1
+    $unit <<: $index
+    $unit--
+    $unit &: $value
+    Asm2Flt.Sticky: 0
+    compare ($unit = 0) goto_true CutRem
+    Asm2Flt.Sticky: 1
+    ->CutRem
+    $unit: Asm2Flt.Rem
+    compare ($unit = 0) goto_true Cut
+    Asm2Flt.Sticky: 1
+    ->Cut
+    $value >>: $base
+    Asm2Flt.Mant: $value
+    goto Round
+    ->Exact
+    // exactly P bits: the next bit of the division is the guard bit
+    $unit: Asm2Flt.Rem
+    $unit *: 2
+    $index: Asm2Flt.D
+    Asm2Flt.Guard: 0
+    compare ($unit < $index) goto_true ExactRest
+    $unit -: $index
+    Asm2Flt.Guard: 1
+    ->ExactRest
+    Asm2Flt.Sticky: 0
+    compare ($unit = 0) goto_true Round
+    Asm2Flt.Sticky: 1
+    ->Round
+    $base: Asm2Flt.Guard
+    compare ($base = 0) goto_true Rounded
+    $value: Asm2Flt.Mant
+    $work: Asm2Flt.Sticky
+    $unit: $value
+    $unit &: 1
+    $work |: $unit
+    compare ($work = 0) goto_true Rounded
+    $value++
+    $unit: 1
+    $index: Asm2Flt.P
+    $unit <<: $index
+    compare ($value != $unit) goto_true RoundKeep
+    $value >>: 1
+    $index: Asm2Flt.Exp
+    $index++
+    Asm2Flt.Exp: $index
+    ->RoundKeep
+    Asm2Flt.Mant: $value
+    ->Rounded
+    // biased exponent must lie in 1 .. 2 * Bias
+    $base: Asm2Flt.Exp
+    $work: Asm2Flt.Bias
+    $base +: $work
+    compare (signed $base <= 0) goto_true Bad
+    $work *: 2
+    compare (signed $base > $work) goto_true Bad
+    $work: Asm2Flt.P
+    $work--
+    $base <<: $work
+    $unit: 1
+    $unit <<: $work
+    $unit--
+    $value: Asm2Flt.Mant
+    $value &: $unit
+    $value |: $base
+    $counter: $value
+    ->Signed
+    $index: Asm2Flt.Sign
+    compare ($index = 0) goto_true Good
+    $work: Asm2Pri64.DWN
+    $work *: 8
+    $work--
+    $unit: 1
+    $unit <<: $work
+    $counter |: $unit
+    ->Good
+    set_carry
+    return
+    ->Bad
+    unset_carry
+}
+
 // Entry DWItem (kind 3 times / 4 data): DWMode 0 = size only, 1 = bytes to DstSec. -> DWTotal
 private methode DataWalk(_, base, temp, work, index, counter, slot, value, unit){
     Asm2Pri64.DWTotal: 0
@@ -2478,6 +2721,7 @@ private methode DataWalk(_, base, temp, work, index, counter, slot, value, unit)
             goto Tr↑
         ->Trd
         Asm2Pri64.ETrim: $slot
+        Asm2Pri64.FltOn: 0
         $slot: Asm2Pri64.ES
         _: Pool[$slot]
         compare (_ = 34) goto_true Str
@@ -2496,7 +2740,13 @@ private methode DataWalk(_, base, temp, work, index, counter, slot, value, unit)
             $slot++
             goto Fc↑
         ->IsFloat
+        call FloatBits(_, base, temp, work, index, counter, slot, value, unit)
+        goto_flag carry FloatOk
         Asm2Pub64.Err: 5
+        goto Numeric
+        ->FloatOk
+        Asm2Pri64.FltBits: $counter
+        Asm2Pri64.FltOn: 1
         goto Numeric
         ->Numeric
         $work: Asm2Pri64.DWTotal
@@ -2505,6 +2755,11 @@ private methode DataWalk(_, base, temp, work, index, counter, slot, value, unit)
         Asm2Pri64.DWTotal: $work
         $work: Asm2Pri64.DWMode
         compare ($work = 0) goto_true Elem↑
+        $work: Asm2Pri64.FltOn
+        compare ($work = 0) goto_true WholeNum
+        $counter: Asm2Pri64.FltBits
+        goto NumKnown
+        ->WholeNum
         Asm2Pri64.SubSrc: Asm2Pri64.ES
         $work: Asm2Pri64.ETrim
         Asm2Pri64.SubEnd: $work
@@ -2515,6 +2770,7 @@ private methode DataWalk(_, base, temp, work, index, counter, slot, value, unit)
         $pBase: SB
         prepare $base
         call Enc.Eval(_, base, temp, work, index, focus counter, slot, value, unit)
+        ->NumKnown
         Asm2Pri64.DWVal: $counter
         $unit: Asm2Pri64.DWN
         Asm2Pri64.DWN2: $unit
@@ -2601,6 +2857,26 @@ private methode ParseAll(_, base, temp, work, index, counter, slot, value, unit)
         $work: Asm2Pri64.Pos
         $index: Asm2Pub64.SrcLen
         compare ($work >= $index) goto_true Done
+
+        // a line mark ";@L module line": remember the number of the next item
+        _: Src[$work]
+        if (_ = 59){
+            $work++
+            _: Src[$work]
+            if (_ = 64){
+                $work++
+                _: Src[$work]
+                if (_ = 76){
+                    $work: Asm2Pub64.MarkN
+                    if ($work < 262144){
+                        $index: Asm2Pri64.ItemN
+                        MarkItem[$work]: $index
+                        $work++
+                        Asm2Pub64.MarkN: $work
+                    }
+                }
+            }
+        }
         call CleanLine(_, base, temp, work, index, counter, slot, value, unit)
         call DoLine(_, base, temp, work, index, counter, slot, value, unit)
         $work: Asm2Pub64.Err
@@ -2619,7 +2895,7 @@ private methode LoadItem(_, base, temp, work, index, counter, slot, value, unit)
         compare (_ = 0) goto_true Done
         $slot++
         $index++
-        compare ($index < 4000) goto_true Cp↑
+        compare ($index < LINE_MAX) goto_true Cp↑
         Ln[$index]: 0
     ->Done
     Asm2Pri64.LN: $index
@@ -3458,6 +3734,7 @@ private methode EmitAll(_, base, temp, work, index, counter, slot, value, unit){
 public methode Run(_, base, temp, work, index, counter, slot, value, unit){
     Asm2Pub64.Err: 0
     Asm2Pub64.ErrItem: 0
+    Asm2Pub64.MarkN: 0
     Asm2Pri64.ItemN: 0
     Asm2Pri64.SymN: 0
     Asm2Pri64.PoolLen: 1
@@ -3495,6 +3772,52 @@ public methode Run(_, base, temp, work, index, counter, slot, value, unit){
     set_carry
     return
     ->Bad
+    unset_carry
+}
+
+// Bytes of the text items between line mark $base and the next one (monitoring mode, after a successful build). carry = 0: no such mark.
+prepare $base@MarkNo
+public methode MarkBytes(_, base, temp, work, index, focus counter, slot, value, unit){
+    $work: Asm2Pub64.MarkN
+    compare ($base >= $work) goto_true None
+    $index: MarkItem[$base]
+    $slot: Asm2Pri64.ItemN
+    $base++
+    compare ($base >= $work) goto_true UseEnd
+    $slot: MarkItem[$base]
+    ->UseEnd
+    $counter: 0
+    ->Sum->
+        compare ($index >= $slot) goto_true Summed
+        $temp: ISec[$index]
+        if ($temp = 3){
+            $temp: ISize[$index]
+            $value: IKind[$index]
+            if ($value = 7){
+                $temp: 5                                // call
+            }
+            if ($value = 8 or $value = 9){
+                $temp: 2                                // short jump
+                $work: IJLong[$index]
+                if ($work != 0){
+                    $temp: 5                            // long jmp
+                    if ($value = 9){
+                        $temp: 6                        // long jcc
+                    }
+                    $work: IBits[$index]
+                    if ($work = 16){
+                        $temp -: 2
+                    }
+                }
+            }
+            $counter +: $temp
+        }
+        $index++
+        goto Sum↑
+    ->Summed
+    set_carry
+    return
+    ->None
     unset_carry
 }
 

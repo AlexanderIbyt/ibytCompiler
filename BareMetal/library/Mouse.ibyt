@@ -1,0 +1,331 @@
+// Mouse - PS/2 mouse (and notebook touchpad in PS/2 mode) without an operating system (with ibyt_bare, ibyt_app and ibyt_efi).
+//
+// Purpose:    Position and buttons of the mouse for games and for the Ui module (buttons). Mouse has no picture of its own:
+//             the cursor is drawn by Ui.End.
+// Method:     The PS/2 controller (ports 0x60 and 0x64) is polled, no interrupt. A mouse packet has 3 bytes (buttons, dx, dy). Mouse and keyboard
+//             share the same output port of the controller, so a mouse byte can arrive while the keyboard is read. Mouse.Init therefore tells
+//             Keyboard.TryKey to hand every mouse byte over (Keyboard.SetMouseHook); Poll reads the rest. Call Poll (or Ui.Begin) every round.
+// Usage:      import <Keyboard.ibyt>  import <Mouse.ibyt>
+//             prepare $base: width, $work: height call Mouse.Limit(keep base, keep work)       the pointer stays inside the screen, starts in the middle
+//             call Mouse.Init(focus counter, item, admin)                                       → Carry = 1: mouse found and switched on
+//                                                                                                  Carry = 0: $counter = 1 no PS/2 controller, 2 no mouse answers
+//             prepare $base: 0 to 9 call Mouse.Speed(keep base)                                 pointer speed (default 3, 0 = no acceleration)
+//             call Mouse.Poll(_)                                                                reads all waiting mouse bytes and updates the state
+//             call Mouse.X(focus counter)   call Mouse.Y(focus counter)                         position in pixels (0, 0 = top left)
+//             call Mouse.Buttons(focus counter)                                                 buttons now: bit 0 left, bit 1 right, bit 2 middle
+//             call Mouse.Edges(focus counter)                                                   → bits 0 to 2 = buttons pressed since the last call,
+//                                                                                                  bits 8 to 10 = buttons released since the last call; clears them
+//             call Mouse.PressPos(focus base, focus work)                                       position where the left button was pressed the last time
+// Errors:     see Init. A USB mouse is not supported yet (only PS/2); many notebook touchpads work as PS/2 mouse.
+// Notes:      Not tested on real hardware yet.
+
+needs ibyt_bare
+
+private int64 mousePri64{ X: 0, Y: 0, W: 0, H: 0, Down: 0, Pressed: 0, Released: 0, PressX: 0, PressY: 0, Phase: 0, B0: 0, B1: 0, B2: 0, Speed: 3 }
+
+// Limit: $base = width, $work = height of the screen; the pointer goes to the middle. Changes: nothing else.
+prepare $base@Width, $work@Height
+public asm methode Limit(keep base, keep work){
+    mov  [Mouse_mousePri64 + 16], r14
+    mov  [Mouse_mousePri64 + 24], rbx
+    mov  rax, r14
+    shr  rax, 1
+    mov  [Mouse_mousePri64 + 0], rax
+    mov  rax, rbx
+    shr  rax, 1
+    mov  [Mouse_mousePri64 + 8], rax
+    ret
+}
+
+// WaitIn (internal): waits until the controller takes a byte (status bit 1 = 0). Carry = 0 after the time-out. Changes: eax, ecx.
+private asm methode WaitIn(_){
+    mov  ecx, 200000
+.Mouse_WaitIn_l:
+    in   al, 0x64
+    test al, 2
+    jz   .Mouse_WaitIn_ok
+    dec  ecx
+    jnz  .Mouse_WaitIn_l
+    clc
+    ret
+.Mouse_WaitIn_ok:
+    stc
+    ret
+}
+
+// WaitOut (internal): waits until a byte is there (status bit 0 = 1). Carry = 0 after the time-out. Changes: eax, ecx.
+private asm methode WaitOut(_){
+    mov  ecx, 300000
+.Mouse_WaitOut_l:
+    in   al, 0x64
+    test al, 1
+    jnz  .Mouse_WaitOut_ok
+    dec  ecx
+    jnz  .Mouse_WaitOut_l
+    clc
+    ret
+.Mouse_WaitOut_ok:
+    stc
+    ret
+}
+
+// Send (internal): sends the byte in dl to the mouse and waits for the answer 0xFA. Carry = 1: acknowledged. Changes: eax, ecx.
+private asm methode Send(_){
+    call Mouse_WaitIn
+    jnc  .Mouse_Send_fail
+    mov  al, 0xD4                       ; the next byte goes to the mouse
+    out  0x64, al
+    call Mouse_WaitIn
+    jnc  .Mouse_Send_fail
+    mov  al, dl
+    out  0x60, al
+    call Mouse_WaitOut
+    jnc  .Mouse_Send_fail
+    in   al, 0x60
+    cmp  al, 0xFA
+    jne  .Mouse_Send_fail
+    stc
+    ret
+.Mouse_Send_fail:
+    clc
+    ret
+}
+
+// Init: switches the mouse on. Carry = 1: ok. Carry = 0: $counter = 1 no PS/2 controller, 2 no mouse.
+public asm methode Init(focus counter, item, admin){
+    in   al, 0x64
+    cmp  al, 0xFF
+    je   .Mouse_Init_e1                 ; no PS/2 controller (computer with USB only)
+    mov  edx, 32
+.Mouse_Init_flush:                      ; empty the output buffer
+    in   al, 0x64
+    test al, 1
+    jz   .Mouse_Init_flushed
+    in   al, 0x60
+    dec  edx
+    jnz  .Mouse_Init_flush
+.Mouse_Init_flushed:
+    call Mouse_WaitIn
+    jnc  .Mouse_Init_e2
+    mov  al, 0xA8                       ; mouse interface on
+    out  0x64, al
+    call Mouse_WaitIn
+    jnc  .Mouse_Init_e2
+    mov  al, 0x20                       ; read the command byte
+    out  0x64, al
+    call Mouse_WaitOut
+    jnc  .Mouse_Init_e2
+    in   al, 0x60
+    and  al, 0xDF                       ; bit 5 = 0: the mouse clock runs
+    mov  dh, al
+    call Mouse_WaitIn
+    jnc  .Mouse_Init_e2
+    mov  al, 0x60                       ; write the command byte
+    out  0x64, al
+    call Mouse_WaitIn
+    jnc  .Mouse_Init_e2
+    mov  al, dh
+    out  0x60, al
+    mov  dl, 0xF6                       ; standard settings
+    call Mouse_Send
+    jnc  .Mouse_Init_e2
+    mov  dl, 0xF4                       ; send packets
+    call Mouse_Send
+    jnc  .Mouse_Init_e2
+    xor  eax, eax
+    mov  [Mouse_mousePri64 + 32], rax
+    mov  [Mouse_mousePri64 + 40], rax
+    mov  [Mouse_mousePri64 + 48], rax
+    mov  [Mouse_mousePri64 + 72], rax
+    push r14
+    lea  r14, [rel Mouse_Feed]
+    call Keyboard_SetMouseHook
+    pop  r14
+    stc
+    ret
+.Mouse_Init_e1:
+    mov  r12d, 1
+    clc
+    ret
+.Mouse_Init_e2:
+    mov  r12d, 2
+    clc
+    ret
+}
+
+// Feed (internal): takes one byte of the mouse in al. Changes: rax, rcx, rdx.
+private asm methode Feed(_){
+    mov  ecx, [Mouse_mousePri64 + 72]
+    test ecx, ecx
+    jnz  .Mouse_Feed_p1
+    test al, 8                          ; the first byte of a packet always has bit 3 set; otherwise we are out of step
+    jz   .Mouse_Feed_end
+    movzx eax, al
+    mov  [Mouse_mousePri64 + 80], rax
+    mov  dword [Mouse_mousePri64 + 72], 1
+    ret
+.Mouse_Feed_p1:
+    cmp  ecx, 1
+    jne  .Mouse_Feed_p2
+    movzx eax, al
+    mov  [Mouse_mousePri64 + 88], rax
+    mov  dword [Mouse_mousePri64 + 72], 2
+    ret
+.Mouse_Feed_p2:                         ; third byte: the packet is complete
+    mov  dword [Mouse_mousePri64 + 72], 0
+    mov  [Mouse_mousePri64 + 96], al    ; dy (the clamp routines use rax)
+    movzx edx, byte [Mouse_mousePri64 + 80]
+    test dl, 0xC0                       ; overflow: ignore the movement
+    jnz  .Mouse_Feed_buttons
+    movzx ecx, byte [Mouse_mousePri64 + 88]
+    test dl, 0x10
+    jz   .Mouse_Feed_xp
+    sub  ecx, 256
+.Mouse_Feed_xp:
+    call .Mouse_Feed_accel
+    add  rcx, [Mouse_mousePri64 + 0]
+    call .Mouse_Feed_clampx
+    mov  [Mouse_mousePri64 + 0], rcx
+    movzx ecx, byte [Mouse_mousePri64 + 96]
+    test dl, 0x20
+    jz   .Mouse_Feed_yp
+    sub  ecx, 256
+.Mouse_Feed_yp:
+    call .Mouse_Feed_accel
+    neg  rcx                            ; the mouse counts upwards, the screen downwards
+    add  rcx, [Mouse_mousePri64 + 8]
+    call .Mouse_Feed_clampy
+    mov  [Mouse_mousePri64 + 8], rcx
+.Mouse_Feed_buttons:
+    and  edx, 7
+    mov  eax, [Mouse_mousePri64 + 32]   ; buttons before
+    mov  ecx, eax
+    not  ecx
+    and  ecx, edx                       ; pressed now
+    or   [Mouse_mousePri64 + 40], rcx
+    test cl, 1
+    jz   .Mouse_Feed_nopress
+    mov  rcx, [Mouse_mousePri64 + 0]
+    mov  [Mouse_mousePri64 + 56], rcx
+    mov  rcx, [Mouse_mousePri64 + 8]
+    mov  [Mouse_mousePri64 + 64], rcx
+.Mouse_Feed_nopress:
+    mov  ecx, edx
+    not  ecx
+    mov  eax, [Mouse_mousePri64 + 32]
+    and  eax, ecx                       ; released now
+    movzx eax, al
+    or   [Mouse_mousePri64 + 48], rax
+    mov  [Mouse_mousePri64 + 32], rdx
+.Mouse_Feed_end:
+    ret
+; accel: ecx = movement in counts (signed) → rcx = movement in pixels. Speed 0: 1 to 1. Otherwise d * S / 2 + d * |d| * S / 64: slow movements stay fine,
+; fast movements get longer. Changes rax.
+.Mouse_Feed_accel:
+    movsxd rcx, ecx
+    mov  rax, [Mouse_mousePri64 + 104]
+    test rax, rax
+    jz   .Mouse_Feed_accel_end
+    push rdx
+    mov  rdx, rcx
+    test rdx, rdx
+    jns  .Mouse_Feed_accel_abs
+    neg  rdx
+.Mouse_Feed_accel_abs:
+    imul rdx, rcx                       ; d * |d|
+    imul rdx, rax                       ; * S
+    sar  rdx, 6
+    imul rcx, rax                       ; d * S
+    sar  rcx, 1                         ; half steps: S = 3 means 1.5 pixels per count
+    add  rcx, rdx
+    pop  rdx
+.Mouse_Feed_accel_end:
+    ret
+.Mouse_Feed_clampx:
+    test rcx, rcx
+    jns  .Mouse_Feed_cx1
+    xor  ecx, ecx
+.Mouse_Feed_cx1:
+    mov  rax, [Mouse_mousePri64 + 16]
+    test rax, rax
+    jz   .Mouse_Feed_cx2
+    dec  rax
+    cmp  rcx, rax
+    jle  .Mouse_Feed_cx2
+    mov  rcx, rax
+.Mouse_Feed_cx2:
+    ret
+.Mouse_Feed_clampy:
+    test rcx, rcx
+    jns  .Mouse_Feed_cy1
+    xor  ecx, ecx
+.Mouse_Feed_cy1:
+    mov  rax, [Mouse_mousePri64 + 24]
+    test rax, rax
+    jz   .Mouse_Feed_cy2
+    dec  rax
+    cmp  rcx, rax
+    jle  .Mouse_Feed_cy2
+    mov  rcx, rax
+.Mouse_Feed_cy2:
+    ret
+}
+
+// Poll: reads all mouse bytes that are waiting. A byte of the keyboard stays where it is (Keyboard.TryKey reads it). Changes: rax, rcx, rdx.
+public asm methode Poll(_){
+    mov  edx, 64
+.Mouse_Poll_l:
+    in   al, 0x64
+    cmp  al, 0xFF
+    je   .Mouse_Poll_end
+    and  al, 0x21
+    cmp  al, 0x21                       ; bit 0: byte there, bit 5: it is from the mouse
+    jne  .Mouse_Poll_end
+    in   al, 0x60
+    push rdx
+    call Mouse_Feed
+    pop  rdx
+    dec  edx
+    jnz  .Mouse_Poll_l
+.Mouse_Poll_end:
+    ret
+}
+
+// Speed: $base = 0 to 9: how fast the pointer moves. 0 = exactly the counts of the mouse, 3 = default, 6 = fast. Changes: nothing.
+prepare $base@Speed
+public asm methode Speed(keep base){
+    mov  [Mouse_mousePri64 + 104], r14
+    ret
+}
+
+public asm methode X(focus counter){
+    mov  r12, [Mouse_mousePri64 + 0]
+    ret
+}
+
+public asm methode Y(focus counter){
+    mov  r12, [Mouse_mousePri64 + 8]
+    ret
+}
+
+public asm methode Buttons(focus counter){
+    mov  r12, [Mouse_mousePri64 + 32]
+    ret
+}
+
+// Edges: bits 0 to 2 = pressed since the last call, bits 8 to 10 = released. Clears both.
+public asm methode Edges(focus counter){
+    mov  r12, [Mouse_mousePri64 + 48]
+    shl  r12, 8
+    or   r12, [Mouse_mousePri64 + 40]
+    xor  eax, eax
+    mov  [Mouse_mousePri64 + 40], rax
+    mov  [Mouse_mousePri64 + 48], rax
+    ret
+}
+
+public asm methode PressPos(focus base, focus work){
+    mov  r14, [Mouse_mousePri64 + 56]
+    mov  rbx, [Mouse_mousePri64 + 64]
+    ret
+}

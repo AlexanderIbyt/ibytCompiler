@@ -1,0 +1,53 @@
+// Number.ibyt — small number operations for element chains (Number.ele)
+// Convention of the elements: the first input comes in $base, the second in $temp, the result goes to $counter,
+// the inputs stay unchanged.
+
+// counter = base + temp
+prepare $base@A, $temp@B
+public methode Add(_, keep base, keep temp, focus counter){
+    $counter: $base
+    $counter +: $temp
+}
+
+// counter = base - temp
+prepare $base@A, $temp@B
+public methode Sub(_, keep base, keep temp, focus counter){
+    $counter: $base
+    $counter -: $temp
+}
+
+// counter = base * temp
+prepare $base@A, $temp@B
+public methode Mul(_, keep base, keep temp, focus counter){
+    $counter: $base
+    $counter *: $temp
+}
+
+// counter = the smaller of base and temp
+prepare $base@A, $temp@B
+public methode Min(_, keep base, keep temp, focus counter){
+    $counter: $base
+    compare ($counter <= $temp) goto_true Done
+    $counter: $temp
+
+    ->Done
+}
+
+// counter = the larger of base and temp
+prepare $base@A, $temp@B
+public methode Max(_, keep base, keep temp, focus counter){
+    $counter: $base
+    compare ($counter >= $temp) goto_true Done
+    $counter: $temp
+
+    ->Done
+}
+
+// base = number, temp = buffer (at least 21 bytes). Result: base = the buffer with the number as text
+prepare $base@Value, $temp@Buffer
+public methode ToText(_, focus base, keep temp, value, item, admin){
+    $value: $base
+    $base: $temp
+    prepare $base, $value
+    call Basic.ItoA(_, keep base, keep value, item, admin)
+}

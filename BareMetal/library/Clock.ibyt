@@ -1,0 +1,215 @@
+// Clock - time, speaker and random for BareMetal games (only with ibyt_bare and ibyt_app)
+//
+// Time:     The PIT counter (channel 0, 1.193182 MHz) is set to 65536 ticks per cycle and read at every call of Ms.
+//            The difference to the last reading is summed up. This holds as long as Ms is called at least every 50 ms.
+//            Ms returns the milliseconds since Init. No interrupts, no calibration against the TSC needed.
+// Sound:    The PC speaker (PIT channel 2, port 0x61) plays tones from a small queue (up to 15 tones).
+//            Tone adds a tone (frequency in Hz, 0 = pause; duration in ms), Pump (call it every round) moves on.
+//            Some laptops have no speaker: then it stays silent, the game runs anyway.
+// Random:   Rand returns a number from 0 to base-1 (xorshift, start value from the TSC).
+
+needs ibyt_bare
+
+private int64 clockPri64{ Ticks: 0, LastCnt: 0, SndEnd: 0, QHead: 0, QTail: 0, RandState: 2685821657736338717 }
+private int64 QBuf[32]         // pairs (frequency, duration in ms); 16 slots, one stays free
+
+// Init: set the counter (mode 2, divisor 65536), time to 0, mix the random, speaker off.
+public asm methode Init(_){
+    mov  al, 0x34
+    out  0x43, al
+    xor  eax, eax
+    out  0x40, al
+    out  0x40, al
+    xor  eax, eax
+    out  0x43, al
+    in   al, 0x40
+    mov  cl, al
+    in   al, 0x40
+    mov  ch, al
+    movzx ecx, cx
+    mov  [Clock_clockPri64+8], rcx
+    mov  qword [Clock_clockPri64+0], 0
+    mov  qword [Clock_clockPri64+16], 0
+    mov  qword [Clock_clockPri64+24], 0
+    mov  qword [Clock_clockPri64+32], 0
+    rdtsc
+    shl  rdx, 32
+    or   rax, rdx
+    xor  [Clock_clockPri64+40], rax
+    in   al, 0x61
+    and  al, 0xFC
+    out  0x61, al
+    ret
+}
+
+// Ms: rax = milliseconds since Init. Changes: rax, rcx, rdx.
+public asm methode Ms(_){
+    xor  eax, eax
+    out  0x43, al
+    in   al, 0x40
+    mov  cl, al
+    in   al, 0x40
+    mov  ch, al
+    movzx ecx, cx
+    mov  rax, [Clock_clockPri64+8]
+    sub  eax, ecx
+    and  eax, 0xFFFF
+    mov  [Clock_clockPri64+8], rcx
+    add  rax, [Clock_clockPri64+0]
+    mov  [Clock_clockPri64+0], rax
+    mov  ecx, 1000
+    mul  rcx
+    mov  ecx, 1193182
+    div  rcx
+    ret
+}
+
+// Rand: $base = n -> $counter = number from 0 to n-1. Changes: rax, rcx, rdx, r11.
+prepare $base@Limit
+public asm methode Rand(keep base, focus counter){
+    mov  rax, [Clock_clockPri64+40]
+    mov  rcx, rax
+    shl  rcx, 13
+    xor  rax, rcx
+    mov  rcx, rax
+    shr  rcx, 7
+    xor  rax, rcx
+    mov  rcx, rax
+    shl  rcx, 17
+    xor  rax, rcx
+    mov  [Clock_clockPri64+40], rax
+    shr  rax, 11
+    xor  edx, edx
+    mov  r11, r14
+    test r11, r11
+    jz   .Clock_Rand_zero
+    div  r11
+    mov  r12, rdx
+    ret
+.Clock_Rand_zero:
+    xor  r12d, r12d
+    ret
+}
+
+// Tone: $base = frequency in Hz (0 = pause), $work = duration in ms. Queues the tone (if the queue is full, it is dropped).
+prepare $base@Hz, $work@Ms
+public asm methode Tone(keep base, keep work){
+    mov  rax, [Clock_clockPri64+32]
+    lea  rcx, [rax + 1]
+    and  ecx, 15
+    cmp  rcx, [Clock_clockPri64+24]
+    je   .Clock_Tone_full
+    shl  rax, 4
+    lea  rdx, [Clock_QBuf]
+    mov  [rdx + rax], r14
+    mov  [rdx + rax + 8], rbx
+    mov  [Clock_clockPri64+32], rcx
+.Clock_Tone_full:
+    ret
+}
+
+// Pump: call it in every game round. Ends expired tones and starts the next one from the queue.
+public asm methode Pump(keep base){
+    push r14
+    call Clock_Ms
+    mov  r11, rax                       ; now
+    mov  rax, [Clock_clockPri64+16]
+    test rax, rax
+    jz   .Clock_Pump_next
+    cmp  r11, rax
+    jb   .Clock_Pump_done
+    in   al, 0x61                       ; tone is over: speaker off
+    and  al, 0xFC
+    out  0x61, al
+    mov  qword [Clock_clockPri64+16], 0
+.Clock_Pump_next:
+    mov  rax, [Clock_clockPri64+24]
+    cmp  rax, [Clock_clockPri64+32]
+    je   .Clock_Pump_done
+    shl  rax, 4
+    lea  rdx, [Clock_QBuf]
+    mov  rcx, [rdx + rax]               ; frequency
+    mov  rax, [rdx + rax + 8]           ; duration
+    add  r11, rax
+    mov  [Clock_clockPri64+16], r11
+    mov  rax, [Clock_clockPri64+24]
+    inc  eax
+    and  eax, 15
+    mov  [Clock_clockPri64+24], rax
+    test rcx, rcx
+    jz   .Clock_Pump_done               ; pause: only wait
+    mov  eax, 1193182
+    xor  edx, edx
+    div  rcx
+    mov  rcx, rax                       ; divisor
+    mov  al, 0xB6
+    out  0x43, al
+    mov  al, cl
+    out  0x42, al
+    mov  al, ch
+    out  0x42, al
+    in   al, 0x61
+    or   al, 3
+    out  0x61, al
+.Clock_Pump_done:
+    pop  r14
+    ret
+}
+
+// Silence: speaker off, empty the queue.
+public asm methode Silence(_){
+    in   al, 0x61
+    and  al, 0xFC
+    out  0x61, al
+    mov  qword [Clock_clockPri64+16], 0
+    mov  qword [Clock_clockPri64+24], 0
+    mov  qword [Clock_clockPri64+32], 0
+    ret
+}
+
+// Tsc: reads the CPU time stamp counter -> $counter (r12). Changes: rax, rdx, r12.
+public asm methode Tsc(focus counter){
+    rdtsc
+    shl  rdx, 32
+    or   rax, rdx
+    mov  r12, rax
+    ret
+}
+
+// TscMhz: measures the time stamp counter against the PIT (channel 2, about 50 ms) -> $counter (r12) = ticks per microsecond, 0 if not measurable.
+// Changes: rax, rcx, rdx, r11, r12. Does not need Init. Switches the speaker gate on and off (the speaker stays silent).
+public asm methode TscMhz(focus counter){
+    in   al, 0x61
+    and  al, 0xFD
+    or   al, 0x01
+    out  0x61, al
+    mov  al, 0xB0
+    out  0x43, al
+    mov  al, 0x0B
+    out  0x42, al
+    mov  al, 0xE9
+    out  0x42, al
+    rdtsc
+    shl  rdx, 32
+    or   rax, rdx
+    mov  r11, rax
+    mov  ecx, 100000000
+.Clock_TscMhz_wait:
+    in   al, 0x61
+    test al, 0x20
+    jnz  .Clock_TscMhz_done
+    dec  ecx
+    jnz  .Clock_TscMhz_wait
+    xor  r12d, r12d
+    ret
+.Clock_TscMhz_done:
+    rdtsc
+    shl  rdx, 32
+    or   rax, rdx
+    sub  rax, r11
+    xor  edx, edx
+    mov  ecx, 50000
+    div  rcx
+    mov  r12, rax
+    ret
+}

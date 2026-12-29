@@ -1,66 +1,66 @@
 # Sound
 
-**einfache Töne und Melodien (Linux, über den Player aplay)**
+**simple tones and melodies (Linux, through the player aplay)**
 
-## Einbinden
+## Include
 
 ```
 import <Sound.ibyt>
 ```
 
-Aufruf: `call Sound.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Sound.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Aufgabe:    Rechteckton und Melodien auf der Soundkarte, 8000 Hz, 8 Bit, mono. Der Ton geht über eine Pipe an den
-            Player-Prozess aplay, den die Methode Start startet.
-Benutzung:  call Sound.Start(_, item, admin)   ...   call Sound.Beep(_, keep base, keep temp, item, admin) oder call Sound.Play(keep base, keep _, item, admin)   ...   call Sound.Stop(_, item, admin)
-            Play spielt Paare (Ton, Länge) ab, Tempo steht in Sound.soundPub32.Tempo. Näheres bei den Methoden unten.
-Hinweise:   Ob aplay vorhanden ist, merkt man erst beim Hören (Start meldet nur, ob der Prozess lief).
+Purpose:    Square-wave tone and melodies on the sound card, 8000 Hz, 8 bit, mono. The sound goes through a pipe to the
+            player process aplay, which the method Start starts.
+Usage:      call Sound.Start(_, item, admin)   ...   call Sound.Beep(_, keep base, keep temp, item, admin) or call Sound.Play(keep base, keep _, item, admin)   ...   call Sound.Stop(_, item, admin)
+            Play plays pairs (tone, length), the tempo is in Sound.soundPub32.Tempo. More at the methods below.
+Notes:      Whether aplay exists you only notice when listening (Start only reports whether the process ran).
 ```
 
-## Methoden
+## Methods
 
 ### `Sound.Start(_, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Startet den Player. Carry = Prozess gestartet (ob aplay existiert, merkt man erst beim Hoeren).
+Starts the player. Carry = process started (whether aplay exists you only notice when listening).
 ```
 
 ### `Sound.Beep(_, keep base, keep temp, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Rechteckton. in: $base = Frequenz in Hz (0 = Pause), $temp = Dauer in ms (max. 1000).
-Kehrt sofort zurueck, der Ton laeuft im Player weiter.
+Square-wave tone. in: $base = frequency in Hz (0 = rest), $temp = duration in ms (max. 1000).
+Returns at once, the sound keeps running in the player.
 ```
 
 ### `Sound.Stop(_, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Beendet den Player und wartet, bis alles gespielt ist.
+Ends the player and waits until everything has been played.
 ```
 
 ### `Sound.Play(keep base, keep _, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Spielt eine Melodie. in: $pBase = Zeiger auf Paare (Tone, Length), je 1 Byte.
-Die Melodie endet bei Length.End (0); Length.Repeat (1) springt an den Anfang zurueck.
-Tempo steht in Sound.soundPub32.Tempo (Viertelnoten pro Minute). Sound.Halt ungleich 0 beendet Play nach der laufenden Note.
-Jede Note klingt zu 15/16, das letzte 1/16 ist Stille, damit gleiche Toene hintereinander getrennt klingen.
-Play kehrt erst zurueck, wenn alles in die Pipe geschrieben ist (die Pipe fasst etwa 8 Sekunden). Fuer Hintergrundmusik
-in einem eigenen Thread als core-Methode aufrufen. Alle Register bleiben erhalten.
+Plays a melody. in: $pBase = pointer to pairs (Tone, Length), 1 byte each.
+The melody ends at Length.End (0); Length.Repeat (1) jumps back to the start.
+The tempo is in Sound.soundPub32.Tempo (quarter notes per minute). Sound.Halt not equal to 0 ends Play after the current note.
+Each note sounds for 15/16, the last 1/16 is silence, so that equal tones one after the other sound separate.
+Play returns only when everything has been written into the pipe (the pipe holds about 8 seconds). For background music
+call it as a core method in a thread of its own. All registers are preserved.
 ```
 
-## Beispiel
+## Example
 
 ```
 import <Sys.ibyt>
@@ -69,9 +69,9 @@ import <Sound.ibyt>
 
 Start{
     call Sound.Start(_, item, admin)
-    goto_flag not_carry Fertig
+    goto_flag not_carry Done
 
-    // 440 Hz für 500 ms (kehrt sofort zurück, der Ton läuft im Player weiter)
+    // 440 Hz for 500 ms (returns at once, the tone keeps playing in the player)
     $base@Hz: 440
     $temp@Ms: 500
     prepare $base@Hz, $temp@Ms
@@ -82,6 +82,6 @@ Start{
     call Time.SleepMs(_, keep value, item, admin)
     call Sound.Stop(_, item, admin)
 
-    ->Fertig->
+    ->Done->
 }
 ```

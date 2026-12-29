@@ -1,19 +1,19 @@
-// Clock - Zeit, Lautsprecher und Zufall fuer BareMetal-Spiele (nur mit ibyt_bare und ibyt_app)
+// Clock - time, speaker and random for BareMetal games (only with ibyt_bare and ibyt_app)
 //
-// Zeit:      Der PIT-Zaehler (Kanal 0, 1,193182 MHz) wird auf 65536 Takte je Umlauf gestellt und bei jedem Aufruf von Ms gelesen.
-//            Die Differenz zum letzten Lesen wird aufsummiert. Das gilt, solange Ms mindestens alle 50 ms aufgerufen wird.
-//            Ms liefert die Millisekunden seit Init. Keine Unterbrechungen, keine Eichung gegen den TSC noetig.
-// Ton:       Der PC-Lautsprecher (PIT-Kanal 2, Port 0x61) spielt Toene aus einer kleinen Warteschlange (bis zu 15 Toene).
-//            Tone legt einen Ton an (Frequenz in Hz, 0 = Pause; Dauer in ms), Pump (jede Runde aufrufen) schaltet weiter.
-//            Manche Laptops haben keinen Lautsprecher: dann bleibt es still, das Spiel laeuft trotzdem.
-// Zufall:    Rand liefert eine Zahl von 0 bis base-1 (xorshift, Startwert aus dem TSC).
+// Time:     The PIT counter (channel 0, 1.193182 MHz) is set to 65536 ticks per cycle and read at every call of Ms.
+//            The difference to the last reading is summed up. This holds as long as Ms is called at least every 50 ms.
+//            Ms returns the milliseconds since Init. No interrupts, no calibration against the TSC needed.
+// Sound:    The PC speaker (PIT channel 2, port 0x61) plays tones from a small queue (up to 15 tones).
+//            Tone adds a tone (frequency in Hz, 0 = pause; duration in ms), Pump (call it every round) moves on.
+//            Some laptops have no speaker: then it stays silent, the game runs anyway.
+// Random:   Rand returns a number from 0 to base-1 (xorshift, start value from the TSC).
 
 needs ibyt_bare
 
 private int64 clockPri64{ Ticks: 0, LastCnt: 0, SndEnd: 0, QHead: 0, QTail: 0, RandState: 2685821657736338717 }
-private int64 QBuf[32]         // Paare (Frequenz, Dauer in ms); 16 Plaetze, einer bleibt frei
+private int64 QBuf[32]         // pairs (frequency, duration in ms); 16 slots, one stays free
 
-// Init: Zaehler stellen (Betriebsart 2, Teiler 65536), Zeit auf 0, Zufall mischen, Lautsprecher aus.
+// Init: set the counter (mode 2, divisor 65536), time to 0, mix the random, speaker off.
 public asm methode Init(_){
     mov  al, 0x34
     out  0x43, al
@@ -42,7 +42,7 @@ public asm methode Init(_){
     ret
 }
 
-// Ms: rax = Millisekunden seit Init. Verändert: rax, rcx, rdx.
+// Ms: rax = milliseconds since Init. Changes: rax, rcx, rdx.
 public asm methode Ms(_){
     xor  eax, eax
     out  0x43, al
@@ -64,7 +64,7 @@ public asm methode Ms(_){
     ret
 }
 
-// Rand: $base = n -> $counter = Zahl von 0 bis n-1. Verändert: rax, rcx, rdx, r11.
+// Rand: $base = n -> $counter = number from 0 to n-1. Changes: rax, rcx, rdx, r11.
 prepare $base@Limit
 public asm methode Rand(keep base, focus counter){
     mov  rax, [Clock_clockPri64+40]
@@ -91,7 +91,7 @@ public asm methode Rand(keep base, focus counter){
     ret
 }
 
-// Tone: $base = Frequenz in Hz (0 = Pause), $work = Dauer in ms. Reiht den Ton ein (ist die Warteschlange voll, wird er verworfen).
+// Tone: $base = frequency in Hz (0 = pause), $work = duration in ms. Queues the tone (if the queue is full, it is dropped).
 prepare $base@Hz, $work@Ms
 public asm methode Tone(keep base, keep work){
     mov  rax, [Clock_clockPri64+32]
@@ -108,17 +108,17 @@ public asm methode Tone(keep base, keep work){
     ret
 }
 
-// Pump: in jeder Spielrunde aufrufen. Beendet abgelaufene Toene und startet den naechsten aus der Warteschlange.
+// Pump: call it in every game round. Ends expired tones and starts the next one from the queue.
 public asm methode Pump(keep base){
     push r14
     call Clock_Ms
-    mov  r11, rax                       ; jetzt
+    mov  r11, rax                       ; now
     mov  rax, [Clock_clockPri64+16]
     test rax, rax
     jz   .Clock_Pump_next
     cmp  r11, rax
     jb   .Clock_Pump_done
-    in   al, 0x61                       ; Ton zu Ende: Lautsprecher aus
+    in   al, 0x61                       ; tone is over: speaker off
     and  al, 0xFC
     out  0x61, al
     mov  qword [Clock_clockPri64+16], 0
@@ -128,8 +128,8 @@ public asm methode Pump(keep base){
     je   .Clock_Pump_done
     shl  rax, 4
     lea  rdx, [Clock_QBuf]
-    mov  rcx, [rdx + rax]               ; Frequenz
-    mov  rax, [rdx + rax + 8]           ; Dauer
+    mov  rcx, [rdx + rax]               ; frequency
+    mov  rax, [rdx + rax + 8]           ; duration
     add  r11, rax
     mov  [Clock_clockPri64+16], r11
     mov  rax, [Clock_clockPri64+24]
@@ -137,11 +137,11 @@ public asm methode Pump(keep base){
     and  eax, 15
     mov  [Clock_clockPri64+24], rax
     test rcx, rcx
-    jz   .Clock_Pump_done               ; Pause: nur warten
+    jz   .Clock_Pump_done               ; pause: only wait
     mov  eax, 1193182
     xor  edx, edx
     div  rcx
-    mov  rcx, rax                       ; Teiler
+    mov  rcx, rax                       ; divisor
     mov  al, 0xB6
     out  0x43, al
     mov  al, cl
@@ -156,7 +156,7 @@ public asm methode Pump(keep base){
     ret
 }
 
-// Silence: Lautsprecher aus, Warteschlange leeren.
+// Silence: speaker off, empty the queue.
 public asm methode Silence(_){
     in   al, 0x61
     and  al, 0xFC
@@ -164,5 +164,52 @@ public asm methode Silence(_){
     mov  qword [Clock_clockPri64+16], 0
     mov  qword [Clock_clockPri64+24], 0
     mov  qword [Clock_clockPri64+32], 0
+    ret
+}
+
+// Tsc: reads the CPU time stamp counter -> $counter (r12). Changes: rax, rdx, r12.
+public asm methode Tsc(focus counter){
+    rdtsc
+    shl  rdx, 32
+    or   rax, rdx
+    mov  r12, rax
+    ret
+}
+
+// TscMhz: measures the time stamp counter against the PIT (channel 2, about 50 ms) -> $counter (r12) = ticks per microsecond, 0 if not measurable.
+// Changes: rax, rcx, rdx, r11, r12. Does not need Init. Switches the speaker gate on and off (the speaker stays silent).
+public asm methode TscMhz(focus counter){
+    in   al, 0x61
+    and  al, 0xFD
+    or   al, 0x01
+    out  0x61, al
+    mov  al, 0xB0
+    out  0x43, al
+    mov  al, 0x0B
+    out  0x42, al
+    mov  al, 0xE9
+    out  0x42, al
+    rdtsc
+    shl  rdx, 32
+    or   rax, rdx
+    mov  r11, rax
+    mov  ecx, 100000000
+.Clock_TscMhz_wait:
+    in   al, 0x61
+    test al, 0x20
+    jnz  .Clock_TscMhz_done
+    dec  ecx
+    jnz  .Clock_TscMhz_wait
+    xor  r12d, r12d
+    ret
+.Clock_TscMhz_done:
+    rdtsc
+    shl  rdx, 32
+    or   rax, rdx
+    sub  rax, r11
+    xor  edx, edx
+    mov  ecx, 50000
+    div  rcx
+    mov  r12, rax
     ret
 }

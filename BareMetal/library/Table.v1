@@ -1,0 +1,229 @@
+// Table — kleine Schlüssel-Wert-Tabelle im Speicher: aufbauen, sortieren, suchen (Heapsort + binäre Suche).
+//
+// Eine Zeile hat 16 Byte: Schlüssel (int64, vorzeichenbehaftet) und Wert (int64: Zahl oder Zeiger auf Text).
+// Der Speicher gehört dem Programmierer: ein int64-Feld mit  4 + 2 * Zeilen  Einträgen (zum Beispiel 100 Zeilen: int64 Namen[204]).
+// Die ersten 32 Byte sind der Kopf (Anzahl, Reserve, Sortiert-Flag), danach folgen die Zeilen.
+// Kein Heap, kein Betriebssystem: läuft auch auf BareMetal.
+//
+// Aufbauen:  Init, Add, (Sort)        Suchen: Find, Lookup        Lesen: At, Count        Leeren: Clear
+// Find sucht binär, wenn die Tabelle sortiert ist (Add in aufsteigender Reihenfolge hält sie sortiert, sonst Sort aufrufen),
+// und linear, wenn nicht. Doppelte Schlüssel sind erlaubt, Find liefert dann irgendeinen davon.
+// Alle Methoden lassen die Registerwerte außer den gelisteten (und den Scratch-Registern) unverändert.
+
+// Init: macht aus dem Feld ab $base eine leere Tabelle mit Platz für $work Zeilen.
+// Beispiel:  prepare $pBase: Namen, $work: 100 call Table.Init(keep base, keep work)
+prepare $base@Table, $work@Rows
+public asm methode Init(keep base, keep work){
+    mov    qword [r14], 0
+    mov    [r14 + 8], rbx
+    mov    qword [r14 + 16], 1
+    mov    qword [r14 + 24], 0
+    ret
+}
+
+// Clear: leert die Tabelle (Reserve bleibt).
+prepare $base@Table
+public asm methode Clear(keep base){
+    mov    qword [r14], 0
+    mov    qword [r14 + 16], 1
+    ret
+}
+
+// Count: $counter = Anzahl der Zeilen.
+prepare $base@Table
+public asm methode Count(keep base, focus counter){
+    mov    r12, [r14]
+    ret
+}
+
+// Add: hängt die Zeile ($temp = Schlüssel, $value = Wert) an. carry = 1: ok, carry = 0: die Tabelle ist voll.
+// Kommt der Schlüssel nicht größer als der letzte, ist die Tabelle danach nicht mehr sortiert (Sort holt das nach).
+// Beispiel:  prepare $pBase: Namen, $temp: 0x8086, $value: adr "Intel" call Table.Add(keep base, keep temp, keep value, focus _, item)
+prepare $base@Table, $temp@Key, $value@Val
+public asm methode Add(keep base, keep temp, keep value, focus _, item){
+    mov    rax, [r14]
+    cmp    rax, [r14 + 8]
+    jae    .Table_Add_full
+    mov    rsi, rax
+    shl    rsi, 4
+    test   rax, rax
+    jz     .Table_Add_store
+    cmp    r15, [r14 + rsi + 16]    ; letzter Schlüssel
+    jg     .Table_Add_store
+    mov    qword [r14 + 16], 0
+.Table_Add_store:
+    mov    [r14 + rsi + 32], r15
+    mov    [r14 + rsi + 40], r8
+    inc    rax
+    mov    [r14], rax
+    stc
+    ret
+.Table_Add_full:
+    clc
+    ret
+}
+
+// Sort: sortiert die Zeilen nach dem Schlüssel aufsteigend (Heapsort, ohne Zusatzspeicher, nicht stabil).
+// Ist die Tabelle schon sortiert, geschieht nichts.
+prepare $base@Table
+public asm methode Sort(keep base, focus _, item, admin){
+    cmp    qword [r14 + 16], 0
+    jne    .Table_Sort_ret
+    mov    rax, [r14]
+    cmp    rax, 2
+    jb     .Table_Sort_done
+    push   r8
+    push   r9
+    push   r10
+    lea    rsi, [r14 + 32]
+    mov    r9, rax                  ; r9 = Größe des Heaps
+    mov    rdi, rax
+    shr    rdi, 1                   ; Heap von der Mitte nach vorn aufbauen
+.Table_Sort_build:
+    test   rdi, rdi
+    jz     .Table_Sort_extract
+    dec    rdi
+    mov    r8, rdi
+    call   .Table_Sort_sift
+    jmp    .Table_Sort_build
+.Table_Sort_extract:
+    dec    r9                       ; Wurzel (Größtes) ans Ende, Heap um 1 kleiner
+    jz     .Table_Sort_end
+    mov    rdx, r9
+    shl    rdx, 4
+    mov    rax, [rsi]
+    xchg   rax, [rsi + rdx]
+    mov    [rsi], rax
+    mov    rax, [rsi + 8]
+    xchg   rax, [rsi + rdx + 8]
+    mov    [rsi + 8], rax
+    xor    r8d, r8d
+    call   .Table_Sort_sift
+    jmp    .Table_Sort_extract
+.Table_Sort_end:
+    pop    r10
+    pop    r9
+    pop    r8
+.Table_Sort_done:
+    mov    qword [r14 + 16], 1
+.Table_Sort_ret:
+    ret
+.Table_Sort_sift:                   ; r8 = Wurzel, r9 = Heapgröße, rsi = erste Zeile
+    lea    r10, [r8*2 + 1]
+    cmp    r10, r9
+    jge    .Table_Sort_siftdone
+    lea    r11, [r10 + 1]
+    cmp    r11, r9
+    jge    .Table_Sort_one
+    mov    rdx, r10
+    shl    rdx, 4
+    mov    rax, [rsi + rdx]
+    mov    rdx, r11
+    shl    rdx, 4
+    cmp    rax, [rsi + rdx]
+    jge    .Table_Sort_one
+    mov    r10, r11                 ; rechtes Kind ist größer
+.Table_Sort_one:
+    mov    r11, r8
+    shl    r11, 4                   ; Offset der Wurzel
+    mov    rax, [rsi + r11]
+    mov    rdx, r10
+    shl    rdx, 4                   ; Offset des Kindes
+    cmp    rax, [rsi + rdx]
+    jge    .Table_Sort_siftdone
+    xchg   rax, [rsi + rdx]         ; Schlüssel tauschen
+    mov    [rsi + r11], rax
+    mov    rax, [rsi + r11 + 8]
+    xchg   rax, [rsi + rdx + 8]     ; Werte tauschen
+    mov    [rsi + r11 + 8], rax
+    mov    r8, r10
+    jmp    .Table_Sort_sift
+.Table_Sort_siftdone:
+    ret
+}
+
+// Find: sucht den Schlüssel $temp. carry = 1: gefunden, $counter = Nummer der Zeile (0 beginnend).
+// carry = 0: nicht da. $counter = Stelle zum Einsortieren (sortiert) oder die Anzahl der Zeilen (unsortiert).
+prepare $base@Table, $temp@Key
+public asm methode Find(keep base, keep temp, focus counter, focus _, item){
+    cmp    qword [r14 + 16], 0
+    je     .Table_Find_linear
+    xor    ecx, ecx                 ; unten (inklusive)
+    mov    rdx, [r14]               ; oben (exklusive)
+.Table_Find_loop:
+    cmp    rcx, rdx
+    jae    .Table_Find_no
+    lea    rsi, [rcx + rdx]
+    shr    rsi, 1
+    mov    rax, rsi
+    shl    rax, 4
+    mov    rax, [r14 + rax + 32]
+    cmp    rax, r15
+    je     .Table_Find_yes
+    jl     .Table_Find_right
+    mov    rdx, rsi
+    jmp    .Table_Find_loop
+.Table_Find_right:
+    lea    rcx, [rsi + 1]
+    jmp    .Table_Find_loop
+.Table_Find_yes:
+    mov    r12, rsi
+    stc
+    ret
+.Table_Find_no:
+    mov    r12, rcx
+    clc
+    ret
+.Table_Find_linear:
+    xor    ecx, ecx
+    mov    rdx, [r14]
+    lea    rsi, [r14 + 32]
+.Table_Find_lloop:
+    cmp    rcx, rdx
+    jae    .Table_Find_lno
+    cmp    [rsi], r15
+    je     .Table_Find_lyes
+    add    rsi, 16
+    inc    rcx
+    jmp    .Table_Find_lloop
+.Table_Find_lyes:
+    mov    r12, rcx
+    stc
+    ret
+.Table_Find_lno:
+    mov    r12, rdx
+    clc
+    ret
+}
+
+// At: liest die Zeile Nr. $counter. carry = 1: $temp = Schlüssel, $value = Wert. carry = 0: es gibt die Zeile nicht.
+prepare $base@Table, $counter@Row
+public asm methode At(keep base, keep counter, focus temp, focus value, focus _){
+    cmp    r12, [r14]
+    jae    .Table_At_no
+    mov    rax, r12
+    shl    rax, 4
+    mov    r15, [r14 + rax + 32]
+    mov    r8, [r14 + rax + 40]
+    stc
+    ret
+.Table_At_no:
+    clc
+    ret
+}
+
+// Lookup: Find und gleich den Wert holen. carry = 1: $value = Wert, $counter = Nummer der Zeile. carry = 0: nicht da, $value unverändert.
+// Beispiel:  prepare $pBase: Namen, $temp: 0x10DE call Table.Lookup(keep base, keep temp, focus counter, focus value, focus _, item)
+prepare $base@Table, $temp@Key
+public asm methode Lookup(keep base, keep temp, focus counter, focus value, focus _, item){
+    call   Table_Find
+    jnc    .Table_Lookup_no
+    mov    rax, r12
+    shl    rax, 4
+    mov    r8, [r14 + rax + 40]
+    stc
+    ret
+.Table_Lookup_no:
+    clc
+    ret
+}

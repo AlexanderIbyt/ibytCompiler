@@ -1,0 +1,18 @@
+// Net.ele — web elements (http:// only). Simple variant: errors show in the value.
+//   element "http://example.org/" | Net.Get Page 65536 | Console.Print
+//   element | Net.Status | Console.PrintInt                     (status code of the last request, 0 = failed)
+//   element | Net.Size | Console.PrintInt                       (length of the last body)
+//   element "name=ibyt" | Net.Body                              (the body for Post)
+//   element "http://127.0.0.1:8080/form" | Net.Post Page 65536 | Console.Print
+// The buffer (a byte array, written as in ibyt) holds the whole answer, header and body.
+needs <Sys.ibyt>
+needs <Net.ibyt>
+needs <Dns.ibyt>
+needs <Http.ibyt>
+needs <NetFlow.ibyt>
+
+element Get: text, name, number > text | =prepare $base, $pTemp: {1}, $work: {2} call NetFlow.Get(_, focus base, temp, work, focus counter)
+element Post: text, name, number > text | =prepare $base, $pTemp: {1}, $work: {2} call NetFlow.Post(_, focus base, temp, work, focus counter)
+element Body: text | NetFlow.Body(keep base{CT}, focus counter, value, item, admin)
+element Status: > number | NetFlow.Status(_, focus counter)
+element Size: > number | NetFlow.Size(_, focus counter)

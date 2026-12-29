@@ -1,44 +1,105 @@
 # Keyboard
 
-**PS/2- und USB-Tastatur ohne Betriebssystem (nur mit ibyt_bare, zusammen mit BasicBare benutzen).**
+**PS/2 and USB keyboard without an operating system (ibyt_bare; also after Efi.Boot under ibyt_efi; use together with BasicBare).**
 
-## Einbinden
+## Include
 
 ```
 import <Keyboard.ibyt>
 ```
 
-Aufruf: `call Keyboard.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Keyboard.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Liest den Tastaturcontroller direkt (Ports 0x60 Daten, 0x64 Status), ohne Interrupts (Polling).
-Wandelt Scancodes (Set 1, so liefern es BIOS und QEMU) in Zeichen um: Shift, Caps Lock, AltGr, Ziffernblock.
-Layouts: 0 = US (Standard), 1 = Deutsch. Zeichensatz wie der VGA-Textmodus (CP437): ä ö ü ß stehen auf 0x84, 0x94, 0x81, 0xE1.
-Zeichen sind 1..255. Sondertasten (Pfeile, Pos1, Ende, Entf, Bild) liefern Codes ab 256, damit kein druckbares Zeichen
-verloren geht (zum Beispiel § auf Code 21). Enter, Rückschritt, Tab und Esc sind die normalen Steuerzeichen 10, 8, 9, 27.
-Benutzen:  import <BasicBare.ibyt>  import <Keyboard.ibyt>   call Keyboard.Init()   call Keyboard.GetKey()
+Reads the keyboard controller directly (ports 0x60 data, 0x64 status), without interrupts (polling).
+Converts scancodes (set 1, as BIOS and QEMU deliver them) to characters: Shift, Caps Lock, AltGr, number pad.
+Layouts: 0 = US (default), 1 = German. Character set like the VGA text mode (CP437): ä ö ü ß are at 0x84, 0x94, 0x81, 0xE1.
+Characters are 1..255. Special keys (arrows, Home, End, Del, Page) return codes from 256, so that no printable character
+is lost (for example § on code 21). Enter, backspace, Tab and Esc are the normal control characters 10, 8, 9, 27.
+Usage:  import <BasicBare.ibyt>  import <Keyboard.ibyt>   call Keyboard.Init()   call Keyboard.GetKey()
 ```
 
-## USB-Tastatur
+## USB keyboard
 
-Nach `Usb.KeyStart` (Bibliothek Usb) liefern `TryKey` und `GetKey` auch die Tasten einer USB-Tastatur: Der USB-Treiber legt Scancodes in einen Ring bei 0x4C60, `TryKey` liest ihn vor dem PS/2-Port. Layout, Shift, AltGr und Sondertasten gelten gleich. Ohne PS/2-Controller (Port 0x64 liest 0xFF) bleibt nur USB.
+After `Usb.KeyStart` (library Usb) `TryKey` and `GetKey` also return the keys of a USB keyboard: the USB driver puts scancodes into a ring at 0x4C60, `TryKey` reads it before the PS/2 port. Layout, Shift, AltGr and special keys apply the same way. Without a PS/2 controller (port 0x64 reads 0xFF) only USB remains.
 
-## Tastencodes
+## Key codes
 
-| Taste | Code | Define |
+| Key | Code | Define |
 |---|---|---|
-| Rückschritt, Tab, Enter, Esc | 8, 9, 10, 27 | `KB_BACKSPACE`, `KB_TAB`, `KB_ENTER`, `KB_ESC` |
-| Pfeil hoch, runter, links, rechts | 256, 257, 258, 259 | `KB_UP`, `KB_DOWN`, `KB_LEFT`, `KB_RIGHT` |
-| Pos1, Ende, Bild hoch, Bild runter, Entf | 260, 261, 262, 263, 264 | `KB_HOME`, `KB_END`, `KB_PGUP`, `KB_PGDOWN`, `KB_DELETE` |
-| alles andere | 1..255 | Zeichen im PC-Zeichensatz (CP437), zum Beispiel ä = 132, ö = 148, ü = 129, ß = 225 |
+| Backspace, Tab, Enter, Esc | 8, 9, 10, 27 | `KB_BACKSPACE`, `KB_TAB`, `KB_ENTER`, `KB_ESC` |
+| Arrow up, down, left, right | 256, 257, 258, 259 | `KB_UP`, `KB_DOWN`, `KB_LEFT`, `KB_RIGHT` |
+| Home, End, Page up, Page down, Del | 260, 261, 262, 263, 264 | `KB_HOME`, `KB_END`, `KB_PGUP`, `KB_PGDOWN`, `KB_DELETE` |
+| everything else | 1..255 | character in the PC character set (CP437), for example ä = 132, ö = 148, ü = 129, ß = 225 |
 
-Umschalter (Shift, Strg, Alt, Caps Lock) liefern selbst keinen Code. Caps Lock wirkt nur auf a..z.
+Modifier keys (Shift, Ctrl, Alt, Caps Lock) return no code themselves. Caps Lock affects a..z only.
 
-## Beispiel
+## Example
 
-Eine Taste holen und anzeigen (getestet in QEMU; auf echter Hardware noch nicht):
+Read a line (Enter ends it, Backspace deletes). Compiled and run in QEMU (BIOS): after `Al`, `ex`, two Backspaces and `xander` the screen shows `Your name: Alxander` and `Hello, Alxander!`.
+Not yet run on real hardware with this exact program; the PS/2 keyboard itself works on a notebook (see Findings).
+
+```
+ibyt_bare
+import <BasicBare.ibyt>
+import <Keyboard.ibyt>
+
+byte Name[32]                                      // the typed line, ends with a zero byte
+
+// ReadLine - reads a line into Name: Enter ends it, Backspace deletes the last character, Esc empties the line
+// $counter = number of characters
+private methode ReadLine(_, focus counter, base, temp, index, item, admin, work, value, unit){
+    $counter: 0
+    ->Next
+        call Keyboard.GetKey(_, focus base)
+        compare($base > 255) goto_true Next↑           // arrows and so on: ignore
+        compare($base = 10) goto_true Done↓
+        compare($base = 8) goto_true Back↓
+        compare($base < 32) goto_true Next↑            // other control characters
+        compare($counter >= 31) goto_true Next↑        // line is full
+        $pTemp: Name
+        $pTemp[$counter]: $base
+        $counter++
+        prepare $base
+        call BasicBare.PutChar(keep base, item, admin)
+        goto Next↑
+    ->Back
+        compare($counter = 0) goto_true Next↑
+        $counter--
+        $base: 8
+        prepare $base
+        call BasicBare.PutChar(keep base, item, admin)
+        goto Next↑
+    ->Done
+        $pTemp: Name
+        $pTemp[$counter]: 0
+}
+
+Start{
+    call Keyboard.Init(_, admin)
+    prepare $pBase: "Your name: "
+    call BasicBare.Print(keep base, item)
+    call ReadLine(_, focus counter, base, temp, index, item, admin, work, value, unit)
+    prepare $pBase: "\nHello, "
+    call BasicBare.Print(keep base, item)
+    prepare $pBase: Name
+    call BasicBare.Print(keep base, item)
+    prepare $pBase: "!\n"
+    call BasicBare.Print(keep base, item)
+    ->Stop
+    goto Stop↑
+}
+```
+
+`TryKey` does not wait: Carry = 1 means "key there", Carry = 0 "nothing pressed" (for loops that do something else on the side).
+
+## Use in a program (a game loop that reads the keyboard)
+
+A game does not wait for a key. Every frame it calls `TryKey` (which also keeps the state for `IsDown`), then asks the keys it needs with `IsDown`: arrow keys move, Space shoots, Esc ends. Menus and text input use `GetKey` as in the example above.
+
+Compiled and run in QEMU: while the left arrow is held (`sendkey left 600`) the screen fills with `L`, after Esc `bye` appears. (The loop is very fast: add a delay or a frame timer in a real game.)
 
 ```
 ibyt_bare
@@ -46,106 +107,125 @@ import <BasicBare.ibyt>
 import <Keyboard.ibyt>
 
 Start{
-    call Keyboard.Init()
-
-    ->Again
-        call Keyboard.GetKey(_, focus base)
-        compare($base > 255) goto_true Again↑      // Pfeile und Co. überspringen
-        call BasicBare.PutChar()
-        goto Again↑
+    call Keyboard.Init(_, admin)
+    prepare $pBase: "Hold the left arrow, Esc ends.\n"
+    call BasicBare.Print(keep base, item)
+    ->Frame
+        call Keyboard.TryKey(_, focus base, item, admin)     // refreshes the key state
+        prepare $base: 203                                   // arrow left (75 + 128)
+        call Keyboard.IsDown(keep base)
+        goto_flag carry GoLeft↓
+        goto Esc↓
+        ->GoLeft
+            $base: 76                                        // letter L
+            prepare $base
+            call BasicBare.PutChar(keep base, item, admin)
+        ->Esc
+        prepare $base: 1                                     // Esc
+        call Keyboard.IsDown(keep base)
+        goto_flag not_carry Frame↑
+    prepare $pBase: "\nbye\n"
+    call BasicBare.Print(keep base, item)
+    ->Stop
+    goto Stop↑
 }
 ```
 
-`TryKey` wartet nicht: Carry = 1 heißt „Taste da“, Carry = 0 „nichts gedrückt“ (für Schleifen, die nebenbei etwas anderes tun).
+For several keys at the same time or while a key is held, use `Input.Sample` (see Findings from real hardware).
 
-## Grenzen
+## Pitfall
 
-- Nur PS/2 (Ports 0x60 und 0x64). Auf Rechnern mit reiner USB-Tastatur funktioniert das, wenn das BIOS „USB Legacy Support“ anbietet (es spiegelt die USB-Tastatur dann als PS/2 vor); ein eigener USB-Treiber fehlt noch.
-- Keine Interrupts, kein Tastaturpuffer: wer zu selten abfragt, verliert Tasten.
-- Die Tabellen liegen im Quelltext (`db`-Zeilen am Ende von `TryKey`) und werden mit `tools/gen_keytab.py` erzeugt. Weitere Layouts: Skript erweitern, Tabellen neu einfügen, `imul eax, eax, 384` bleibt (3 × 128 Byte je Layout).
+`TryKey` and `GetKey` and `RawNext` empty the same buffer: never mix `RawNext` with them. `IsDown` is only right if `TryKey` (or `GetKey`, or `Game.Poll`) runs every frame; a loop that calls it rarely sees old states.
+Special keys return codes from 256: `PutChar` with such a code prints rubbish, so test `$base > 255` first as in the example. Without `Keyboard.Init` the layout is US and the buffer may hold old bytes.
 
-## Methoden
+## Limits
 
-### `Keyboard.Init`
+- PS/2 (ports 0x60 and 0x64) and, after `Usb.KeyStart`, USB keyboards (see above). A USB keyboard on a computer without a PS/2 controller works only with the USB driver started; on BIOS computers "USB Legacy Support" in the BIOS setup mirrors a USB keyboard as PS/2 too.
+- No interrupts, no keyboard buffer: whoever polls too rarely loses keys.
+- The tables are in the source text (`db` lines at the end of `TryKey`) and are generated with `tools/gen_keytab.py`. More layouts: extend the script, insert the tables again, `imul eax, eax, 384` stays (3 × 128 bytes per layout).
 
-*asm-Methode*
+## Methods
+
+### `Keyboard.Init(_, admin)`
+
+*asm method*
 
 ```text
-Leert den Tastaturpuffer, schaltet die Tastatur ein und uebernimmt das Layout, das ibytBMS (layout us|de) bei 0x4C11 hinterlassen
-hat (Standard US). Einmal am Programmanfang aufrufen.
+Empties the keyboard buffer, switches the keyboard on and takes over the layout that ibytBMS (layout us|de) left at 0x4C11
+(default US). Call once at the start of the program.
 ```
 
-### `Keyboard.SetLayout`
+### `Keyboard.SetLayout(keep base)`
 
-*asm-Methode*
+*asm method*  ·  prepare `$base@Layout`
 
 ```text
-$base = 0 (US) oder 1 (Deutsch): stellt das Tastaturlayout um. Andere Werte werden ignoriert.
+$base = 0 (US) or 1 (German): switches the keyboard layout. Other values are ignored.
 ```
 
-### `Keyboard.Reboot`
+### `Keyboard.Reboot(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Neustart des Rechners. Kehrt nicht zurueck. Es werden nacheinander drei Wege versucht, weil nicht jeder Rechner auf alle hoert:
-1. Reset-Leitung ueber den Tastaturcontroller (Port 0x64, Befehl 0xFE; vorher warten, bis der Controller bereit ist),
-2. Reset-Register des Chipsatzes (Port 0xCF9: 0x02, dann 0x06; moderne Notebooks und Mainboards),
-3. Dreifachfehler der CPU (leere IDT laden und einen Interrupt ausloesen): das erzwingt einen Reset.
+Restart of the computer. Does not return. Three ways are tried one after the other, because not every computer responds to all of them:
+1. reset line through the keyboard controller (port 0x64, command 0xFE; wait beforehand until the controller is ready),
+2. reset register of the chipset (port 0xCF9: 0x02, then 0x06; modern notebooks and mainboards),
+3. triple fault of the CPU (load an empty IDT and trigger an interrupt): this forces a reset.
 ```
 
-### `Keyboard.TryKey(_, focus base)`
+### `Keyboard.TryKey(_, focus base, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Holt eine Taste, ohne zu warten.
-Carry = 1: $base = Zeichen (1..255, CP437) oder Sondertaste (ab 256, KB_...). Carry = 0: nichts gedrueckt.
-Loslassen, Shift, Strg, Alt und unbekannte Tasten liefern kein Zeichen (die Methode liest dann weiter).
-Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Gets a key without waiting.
+Carry = 1: $base = character (1..255, CP437) or special key (from 256, KB_...). Carry = 0: nothing pressed.
+Release, Shift, Ctrl, Alt and unknown keys return no character (the method keeps reading then).
+Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Keyboard.GetKey(_, focus base)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Wartet auf eine Taste. $base = Zeichen (1..255) oder Sondertaste (ab 256, KB_...), Carry immer 1.
-Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Waits for a key. $base = character (1..255) or special key (from 256, KB_...), Carry always 1.
+Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 
 
-### `Keyboard.IsDown`
+### `Keyboard.IsDown(keep base)`
 
-*asm-Methode*
+*asm method*  ·  prepare `$base@Scancode`
 
 ```text
-IsDown: $base = Scancode → Carry = 1: die Taste ist gerade gedrückt. Erweiterte Tasten (Pfeile, Pos1, Ende, ...) haben +128:
-Pfeil links 203, rechts 205, hoch 200, runter 208. Leertaste 57, Esc 1, Enter 28, P 25.
-Der Zustand wird von TryKey nachgeführt (auch bei USB-Tastaturen): Die Spielschleife muss TryKey (oder Game.Poll) jedes Bild aufrufen. Verändert: rax.
+IsDown: $base = scancode → Carry = 1: the key is pressed right now. Extended keys (arrows, Home, End, ...) have +128:
+arrow left 203, right 205, up 200, down 208. Space bar 57, Esc 1, Enter 28, P 25.
+The state is maintained by TryKey (also for USB keyboards): the game loop must call TryKey (or Game.Poll) every frame. Changes: rax.
 ```
 
 ### `Keyboard.RawNext(_, focus base, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Fehlersuche: holt das naechste rohe Byte der Tastatur ohne jede Auswertung (kein Shift, kein Zeichen, keine Prefix-Behandlung).
-Quelle wie TryKey: zuerst der USB-Ring, dann der PS/2-Controller. Carry = 1: $base = Byte, $counter = 1 wenn es vom Maus-Kanal (Touchpad) kam, sonst 0.
-Carry = 0: nichts da. Nicht zusammen mit TryKey benutzen (beide leeren denselben Puffer). Benutzt von apps/keylog.
+Debugging: gets the next raw byte of the keyboard without any processing (no Shift, no character, no prefix handling).
+Source like TryKey: first the USB ring, then the PS/2 controller. Carry = 1: $base = byte, $counter = 1 if it came from the mouse channel (touchpad), otherwise 0.
+Carry = 0: nothing there. Do not use together with TryKey (both empty the same buffer). Used by apps/keylog.
 ```
 
-### `Keyboard.Raw`
+### `Keyboard.Raw(_, focus base)`
 
-*asm-Methode*
+*asm method*  ·  prepare `$base@Back`
 
 ```text
-Fehlersuche: $base = 0..7 liefert das n-te letzte rohe Byte, das TryKey gelesen hat (0 = neuestes); $base = 8 die Zahl der verworfenen Maus-Bytes.
-TryKey fuehrt dafuer einen Ring von acht Bytes (Feld RawPos in keyboardPri8, Offset 7). Input.Sample liest diesen Stand, um zu sehen, ob noch Bytes ankommen.
+Debugging: $base = 0..7 returns the n-th last raw byte that TryKey read (0 = newest); $base = 8 the number of discarded mouse bytes.
+For this TryKey keeps a ring of eight bytes (field RawPos in keyboardPri8, offset 7). Input.Sample reads this state to see whether more bytes are still arriving.
 ```
 
-## Erkenntnisse von echter Hardware (Notebook, PS/2)
+## Findings from real hardware (notebook, PS/2)
 
-- Das Loslassen kommt als eigenes Byte an (links: `E0 4B` Druck und Wiederholung, `E0 CB` Loslassen). Es geht nur verloren, wenn der Controller nicht gründlich geleert wird.
-- Der Controller liefert ein Byte etwa je 1 ms. Ein Leseschritt, der nur aufhört, wenn gerade nichts bereitliegt, holt pro Bild nur ein bis zwei Bytes ab; beim Halten (etwa 60 Byte je Sekunde) entsteht ein Rückstau, der nach dem Loslassen nachläuft. Spiele sollten `Input.Sample` benutzen, das nach jedem Byte kurz auf das nächste wartet.
+- The release arrives as a byte of its own (left: `E0 4B` press and repeat, `E0 CB` release). It is lost only if the controller is not emptied thoroughly.
+- The controller delivers about one byte per ms. A read step that stops only when nothing is ready fetches only one or two bytes per frame; while a key is held (about 60 bytes per second) a backlog builds up that keeps running after the release. Games should use `Input.Sample`, which waits briefly for the next byte after every byte.

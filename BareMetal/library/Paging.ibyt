@@ -1,0 +1,484 @@
+// Paging — make all of main memory reachable (only with ibyt_bare and ibyt_app).
+//
+// Purpose:    ibytBMS and ibyt_bare map only the first GiB at startup (identity mapping). Everything above is in RAM,
+//             but not reachable for the CPU. Paging builds new page tables from the memory map (Memmap) and switches
+//             over. Afterwards all addresses up to at least 4 GiB (or up to the topmost usable RAM, at most 64 GiB)
+//             can be read and written, every address stays the same (identity: virtual = physical).
+// Method:     2 MiB pages. A 2 MiB page is entered as normal memory (write-back, with cache) if it contains
+//             usable RAM (type 1) or ACPI tables (type 3). Everything else (devices, APIC, graphics memory, the
+//             hole below 4 GiB, reserved areas) is entered without cache, so that the CPU does not read stale device values.
+//             The first page (0 to 2 MiB: BIOS areas, VGA, stack, program) always stays normal.
+//             Each GiB needs one table page (4096 bytes). The upper levels (PML4, PDPT) are already at 0x1000 and
+//             0x2000; MapAll reads them through CR3 and enters only the new tables in the PDPT.
+// Usage:      call Paging.Need(focus counter, item)                        → $counter = bytes that the room for the tables must have
+//             prepare $base: room call Paging.MapAll(keep base, focus counter, item, admin)         → Carry = 1: done, $counter = topmost mapped address (exclusive)
+//                                                         Carry = 0: nothing changed (room not 4096-aligned or
+//                                                         no memory map)
+//             Room: a 4096-aligned address in the first GiB (so already reachable), with Need() bytes free that neither
+//             the program nor stack nor data occupy. Example: 0x800000 (8 MiB) if the program is smaller.
+// Notes:      Call once at the start of the program. The room then belongs to the page tables and must not be
+//             written any more. A program is only safe if it uses only addresses that the memory map reports as
+//             usable (Memmap.RegionEnd). Not yet tested on real hardware.
+
+// Need: how much room MapAll needs → $counter (r12) = bytes (4096 per GiB). Changes: rax, rcx, rdx, rsi.
+needs ibyt_bare
+
+// Pool: page tables for MapMmio and MapPci come from here (Pool sets the room).
+private int64 pagingPri64{ Next: 0, End: 0, Flag: 1 }
+
+public asm methode Need(focus counter, item){
+    mov  rax, 0x100000000               ; at least 4 GiB (hole for devices below 4 GiB)
+    cmp  dword [0x4000], 0x30323845
+    jne  .Paging_Need_done
+    mov  ecx, [0x4004]
+    mov  edx, 0x4010
+.Paging_Need_loop:
+    test ecx, ecx
+    jz   .Paging_Need_done
+    cmp  dword [rdx + 16], 1
+    jne  .Paging_Need_next
+    mov  rsi, [rdx]
+    add  rsi, [rdx + 8]
+    cmp  rsi, rax
+    jbe  .Paging_Need_next
+    mov  rax, rsi
+.Paging_Need_next:
+    add  rdx, 24
+    dec  ecx
+    jmp  .Paging_Need_loop
+.Paging_Need_done:
+    add  rax, 0x3FFFFFFF
+    and  rax, -0x40000000
+    mov  rsi, 0x1000000000              ; at most 64 GiB
+    cmp  rax, rsi
+    jbe  .Paging_Need_ok
+    mov  rax, rsi
+.Paging_Need_ok:
+    shr  rax, 30
+    shl  rax, 12
+    mov  r12, rax
+    ret
+}
+
+// MapAll: $base = room (4096-aligned, Need() bytes) → new page tables, switch over.
+// Carry = 1: ok, $counter (r12) = topmost mapped address (exclusive). Carry = 0: nothing changed.
+// Changes: rax, rcx, rdx, rsi, rdi, r11, CR3.
+prepare $base@Space
+public asm methode MapAll(keep base, focus counter, item, admin){
+%macro PG_LIMIT 0
+    mov  rax, 0x100000000
+    cmp  dword [0x4000], 0x30323845
+    jne  %%done
+    mov  ecx, [0x4004]
+    mov  edx, 0x4010
+%%loop:
+    test ecx, ecx
+    jz   %%done
+    cmp  dword [rdx + 16], 1
+    jne  %%next
+    mov  rsi, [rdx]
+    add  rsi, [rdx + 8]
+    cmp  rsi, rax
+    jbe  %%next
+    mov  rax, rsi
+%%next:
+    add  rdx, 24
+    dec  ecx
+    jmp  %%loop
+%%done:
+    add  rax, 0x3FFFFFFF
+    and  rax, -0x40000000
+    mov  rsi, 0x1000000000
+    cmp  rax, rsi
+    jbe  %%ok
+    mov  rax, rsi
+%%ok:
+%endmacro
+    test r14, 0xFFF
+    jnz  .Paging_MapAll_fail
+    cmp  dword [0x4000], 0x30323845
+    jne  .Paging_MapAll_fail
+    PG_LIMIT
+    mov  r12, rax
+    mov  r11, rax
+    shr  r11, 21                        ; number of 2 MiB pages
+    mov  rdi, r14
+    xor  esi, esi                       ; rsi = start of the current page
+.Paging_MapAll_page:
+    test rsi, rsi
+    jz   .Paging_MapAll_wb              ; page 0 always normal
+    mov  ecx, [0x4004]
+    mov  edx, 0x4010
+.Paging_MapAll_scan:
+    test ecx, ecx
+    jz   .Paging_MapAll_uc
+    mov  eax, [rdx + 16]
+    cmp  eax, 1
+    je   .Paging_MapAll_chk
+    cmp  eax, 3
+    jne  .Paging_MapAll_next
+.Paging_MapAll_chk:
+    lea  rax, [rsi + 0x200000]
+    cmp  [rdx], rax                     ; base >= end of the page: no overlap
+    jae  .Paging_MapAll_next
+    mov  rax, [rdx]
+    add  rax, [rdx + 8]
+    cmp  rax, rsi                       ; end of the area > start of the page: overlap
+    ja   .Paging_MapAll_wb
+.Paging_MapAll_next:
+    add  rdx, 24
+    dec  ecx
+    jmp  .Paging_MapAll_scan
+.Paging_MapAll_wb:
+    lea  rax, [rsi + 0x83]              ; present, writable, 2 MiB page
+    jmp  .Paging_MapAll_store
+.Paging_MapAll_uc:
+    lea  rax, [rsi + 0x9B]              ; as above plus PWT and PCD (without cache)
+.Paging_MapAll_store:
+    ; keep the memory protection of Guard: its page tables stay, "no execute" stays page by page
+    push rcx
+    push rdx
+    push r8
+    mov  r8, 0x000FFFFFFFFFF000
+    mov  rdx, cr3
+    and  rdx, r8
+    mov  rdx, [rdx]
+    and  rdx, r8                        ; current PDPT
+    mov  rcx, [rdx]
+    and  rcx, r8                        ; current directory of the first GiB
+    mov  rcx, [rcx]
+    and  ecx, 0x281
+    cmp  ecx, 0x201                     ; its first entry is a table marked by Guard
+    jne  .Paging_MapAll_plain
+    mov  rcx, rsi
+    shr  rcx, 30
+    mov  rdx, [rdx + rcx * 8]
+    test dl, 1
+    jz   .Paging_MapAll_new
+    test dl, 0x80
+    jnz  .Paging_MapAll_new
+    and  rdx, r8
+    mov  rcx, rsi
+    shr  rcx, 21
+    and  ecx, 511
+    mov  rdx, [rdx + rcx * 8]
+    test dl, 1
+    jz   .Paging_MapAll_new
+    test dl, 0x80
+    jnz  .Paging_MapAll_old
+    mov  rax, rdx                       ; a table of Guard: take it over
+    jmp  .Paging_MapAll_plain
+.Paging_MapAll_new:
+    mov  rdx, cr3                       ; not mapped so far: like the pages from 2 MiB on
+    and  rdx, r8
+    mov  rdx, [rdx]
+    and  rdx, r8
+    mov  rdx, [rdx]
+    and  rdx, r8
+    mov  rdx, [rdx + 8]
+.Paging_MapAll_old:
+    bt   rdx, 63                        ; "no execute" stays as it was
+    jnc  .Paging_MapAll_plain
+    bts  rax, 63
+.Paging_MapAll_plain:
+    pop  r8
+    pop  rdx
+    pop  rcx
+    mov  [rdi], rax
+    add  rdi, 8
+    add  rsi, 0x200000
+    dec  r11
+    jnz  .Paging_MapAll_page
+    mov  rax, cr3
+    and  rax, -4096
+    mov  rdi, [rax]
+    and  rdi, -4096                     ; rdi = PDPT
+    mov  rcx, r12
+    shr  rcx, 30                        ; number of GiB
+    mov  rdx, r14
+.Paging_MapAll_pd:
+    lea  rax, [rdx + 3]
+    mov  [rdi], rax
+    add  rdi, 8
+    add  rdx, 4096
+    dec  rcx
+    jnz  .Paging_MapAll_pd
+    mov  rax, cr3
+    mov  cr3, rax                       ; flush the TLB, new tables apply
+    mov  [0x4C18], r12                  ; remember the upper limit (Acpi checks pointers against it)
+    stc
+    ret
+.Paging_MapAll_fail:
+    clc
+    ret
+}
+
+
+// ── Devices above the mapped memory (PCI controllers with 64-bit BARs, graphics memory) ──────────────────────────
+// MapAll maps the RAM (at most 64 GiB). Controllers that the firmware puts into the address space above it (xHCI at 0xC000000000, for example)
+// are not reachable then (Usb.Init error 2, Hda). Pool, MapMmio and MapPci map such areas: 2 MiB pages without cache, any address up to 2^48.
+
+// Pool: $base = room (4096-aligned), $work = bytes (a multiple of 4096) → the page tables of MapMmio and MapPci are taken from there
+// (4096 bytes for each new table: one PDPT for each 512 GiB and one page directory for each GiB that is used; 64 KiB are plenty).
+// Changes: nothing.
+prepare $base@Room, $work@Bytes
+public asm methode Pool(keep base, keep work){
+    test r14, 0xFFF
+    jnz  .Paging_Pool_fail
+    mov  [Paging_pagingPri64], r14
+    lea  rax, [r14 + rbx]
+    mov  [Paging_pagingPri64 + 8], rax
+    stc
+    ret
+.Paging_Pool_fail:
+    clc
+    ret
+}
+
+// MapMmio: $base = address, $work = length in bytes → the area is entered as 2 MiB pages without cache (identity). Areas that are mapped already stay as
+// they are. Carry = 1: done. Carry = 0: no pool (Pool) or it is used up, address beyond 2^48, or length 0. Changes: rax, rcx, rdx, rsi, rdi, r11, CR3 (reloaded).
+prepare $base@Address, $work@Bytes
+public asm methode MapMmio(keep base, keep work, item, admin){
+    test rbx, rbx
+    jz   .Paging_MapMmio_fail
+    mov  rax, 0x1000000000000
+    cmp  r14, rax
+    jae  .Paging_MapMmio_fail
+    mov  rsi, r14
+    and  rsi, -0x200000                 ; start of the first page
+    lea  r11, [r14 + rbx]               ; end
+.Paging_MapMmio_loop:
+    cmp  rsi, r11
+    jae  .Paging_MapMmio_done
+    mov  rax, cr3
+    and  rax, -4096
+    mov  rcx, rsi
+    shr  rcx, 39
+    and  ecx, 511
+    lea  rdi, [rax + rcx*8]             ; entry in the PML4
+    call .Paging_MapMmio_down
+    jnc  .Paging_MapMmio_fail
+    mov  rcx, rsi
+    shr  rcx, 30
+    and  ecx, 511
+    lea  rdi, [rax + rcx*8]             ; entry in the PDPT
+    call .Paging_MapMmio_down
+    jnc  .Paging_MapMmio_fail
+    mov  rcx, rsi
+    shr  rcx, 21
+    and  ecx, 511
+    lea  rdi, [rax + rcx*8]             ; entry in the page directory
+    test byte [rdi], 1
+    jnz  .Paging_MapMmio_next           ; mapped already
+    mov  rax, rsi
+    or   rax, 0x9B                      ; present, writable, 2 MiB, no cache
+    mov  [rdi], rax
+.Paging_MapMmio_next:
+    add  rsi, 0x200000
+    jmp  .Paging_MapMmio_loop
+.Paging_MapMmio_done:
+    mov  rax, cr3
+    mov  cr3, rax                       ; flush the TLB
+    mov  rsi, r14
+    and  rsi, -0x200000                 ; remember the area in the table at 0x4CC0 (4 entries: start, end; end 0 = free)
+    mov  rdi, 0x4CC0
+.Paging_MapMmio_rec:
+    cmp  qword [rdi + 8], 0
+    je   .Paging_MapMmio_put
+    add  rdi, 16
+    cmp  rdi, 0x4D00
+    jb   .Paging_MapMmio_rec
+    stc                                 ; table full: mapped anyway, only the check of the drivers will not know it
+    ret
+.Paging_MapMmio_put:
+    mov  [rdi], rsi
+    lea  rax, [r11 + 0x1FFFFF]
+    and  rax, -0x200000
+    mov  [rdi + 8], rax
+    stc
+    ret
+.Paging_MapMmio_fail:
+    mov  rax, cr3
+    mov  cr3, rax
+    clc
+    ret
+; down: rdi = entry of a table level → rax = address of the table below; a missing table is taken from the pool and cleared. Carry = 0: pool used up.
+.Paging_MapMmio_down:
+    mov  rax, [rdi]
+    test al, 1
+    jz   .Paging_MapMmio_new
+    mov  rdx, 0x000FFFFFFFFFF000
+    and  rax, rdx
+    stc
+    ret
+.Paging_MapMmio_new:
+    mov  rax, [Paging_pagingPri64]
+    test rax, rax
+    jz   .Paging_MapMmio_none
+    lea  rdx, [rax + 4096]
+    cmp  rdx, [Paging_pagingPri64 + 8]
+    ja   .Paging_MapMmio_none
+    mov  [Paging_pagingPri64], rdx
+    mov  rdx, rdi
+    mov  rdi, rax
+    push rax
+    xor  eax, eax
+    mov  ecx, 512
+    rep  stosq
+    pop  rax
+    lea  rcx, [rax + 3]
+    mov  [rdx], rcx
+    mov  rdi, rdx
+    stc
+    ret
+.Paging_MapMmio_none:
+    clc
+    ret
+}
+
+// MapPci: goes through all PCI devices and maps the first 4 MiB of every memory BAR that lies above the memory mapped so far (cell 0x4C18),
+// with MapMmio. Needs the library Pci (import <Pci.ibyt>) and a pool (Pool). Call it once after MapAll, before Usb.Init, Hda.Init and so on.
+// Carry = 1: done. Carry = 0: the pool was used up (what could be mapped is mapped). Changes: all registers except r10.
+public asm methode MapPci(base, work, temp, value, unit, counter, item, admin){
+    push r13
+    xor  r13d, r13d                     ; bus << 8 | device << 3 | function
+    mov  qword [Paging_pagingPri64 + 16], 1     ; result flag: 1 = ok
+.Paging_MapPci_dev:
+    cmp  r13d, 0x10000
+    jae  .Paging_MapPci_end
+    mov  r15d, r13d
+    shl  r15d, 8                        ; address of the device (register 0)
+    mov  r14d, r15d
+    call Pci_Read
+    and  r12d, 0xFFFF
+    cmp  r12d, 0xFFFF
+    je   .Paging_MapPci_next
+    lea  r14, [r15 + 0x0C]
+    call Pci_Read
+    shr  r12d, 16
+    and  r12d, 0x7F                     ; header type
+    mov  r8d, 6                         ; BARs of a normal device
+    test r12d, r12d
+    jz   .Paging_MapPci_bars
+    mov  r8d, 2                         ; bridge: two BARs
+    cmp  r12d, 1
+    jne  .Paging_MapPci_next
+.Paging_MapPci_bars:
+    xor  r9d, r9d                       ; BAR number
+.Paging_MapPci_bar:
+    cmp  r9d, r8d
+    jae  .Paging_MapPci_next
+    lea  r14, [r15 + 0x10 + r9*4]
+    call Pci_Read
+    inc  r9d
+    test r12d, 1                        ; I/O BAR
+    jnz  .Paging_MapPci_bar
+    mov  eax, r12d
+    and  eax, 6
+    mov  r11d, r12d
+    and  r11d, -16                      ; low part of the address
+    cmp  eax, 4                         ; 64-bit BAR: the next dword is the high part
+    jne  .Paging_MapPci_have
+    lea  r14, [r15 + 0x10 + r9*4]
+    call Pci_Read
+    inc  r9d
+    shl  r12, 32
+    or   r11, r12
+.Paging_MapPci_have:
+    test r11, r11
+    jz   .Paging_MapPci_bar
+    cmp  r11, [0x4C18]
+    jb   .Paging_MapPci_bar             ; mapped already
+    push r8
+    push r9
+    mov  r14, r11
+    mov  ebx, 0x400000
+    call Paging_MapMmio
+    pop  r9
+    pop  r8
+    jc   .Paging_MapPci_bar
+    mov  qword [Paging_pagingPri64 + 16], 0     ; pool used up
+    jmp  .Paging_MapPci_bar
+.Paging_MapPci_next:
+    inc  r13d
+    jmp  .Paging_MapPci_dev
+.Paging_MapPci_end:
+    pop  r13
+    cmp  qword [Paging_pagingPri64 + 16], 0
+    je   .Paging_MapPci_fail
+    stc
+    ret
+.Paging_MapPci_fail:
+    clc
+    ret
+}
+
+// Wc: writing to graphics memory becomes much faster if the CPU collects writes (write-combining) instead of sending each one
+// separately. Wc switches the 2 MiB pages from address to address + length to it (PAT entry 4 = write-combining).
+// Call after Paging.MapAll or Gfx.Open, for the frame buffer: prepare $base: frame, $work: pitch * height call Paging.Wc(keep base, keep work, item, admin)
+// Carry = 1: switched. Carry = 0: the CPU has no PAT, nothing changed. Changes: rax, rcx, rdx, rsi, rdi, r11, CR3, MSR 0x277.
+// On real hardware use only with care: changes to the memory type take effect at once for the whole area.
+prepare $base@Address, $work@Bytes
+public asm methode Wc(keep base, keep work, item, admin){
+    mov  r11, rbx                       ; remember the length (cpuid overwrites rbx)
+    mov  eax, 1
+    push rbx
+    cpuid
+    pop  rbx
+    test edx, 0x10000                   ; PAT present?
+    jz   .Paging_Wc_fail
+    mov  ecx, 0x277                     ; IA32_PAT
+    db   0x0F, 0x32                     ; rdmsr (the own assembler does not know it)
+    and  edx, 0xFFFFFF00                ; entry 4 = 01 (write-combining)
+    or   edx, 1
+    db   0x0F, 0x30                     ; wrmsr
+    mov  rsi, r14
+    and  rsi, -0x200000                 ; start of the first page
+    lea  rcx, [r14 + r11]               ; end
+    mov  rdi, 0x000FFFFFFFFFF000        ; mask of a table address
+.Paging_Wc_loop:
+    cmp  rsi, rcx
+    jae  .Paging_Wc_done
+    mov  rax, cr3                       ; all four levels: the frame buffer often lies above 512 GiB
+    and  rax, rdi
+    mov  rdx, rsi
+    shr  rdx, 39
+    and  edx, 511
+    mov  rax, [rax + rdx*8]             ; PML4 entry
+    test al, 1
+    jz   .Paging_Wc_next
+    and  rax, rdi
+    mov  rdx, rsi
+    shr  rdx, 30
+    and  edx, 511
+    mov  rax, [rax + rdx*8]             ; PDPT entry
+    test al, 1
+    jz   .Paging_Wc_next
+    test al, 0x80                       ; a 1 GiB page: left alone
+    jnz  .Paging_Wc_next
+    and  rax, rdi
+    mov  rdx, rsi
+    shr  rdx, 21
+    and  edx, 511
+    lea  rdx, [rax + rdx*8]             ; page directory entry
+    mov  rax, [rdx]
+    test al, 1
+    jz   .Paging_Wc_next
+    test al, 0x80                       ; only a 2 MiB page
+    jz   .Paging_Wc_next
+    and  rax, -25                       ; PWT and PCD removed
+    or   rax, 0x1000                    ; PAT bit of the 2 MiB page
+    mov  [rdx], rax
+.Paging_Wc_next:
+    add  rsi, 0x200000
+    jmp  .Paging_Wc_loop
+.Paging_Wc_done:
+    wbinvd
+    mov  rax, cr3
+    mov  cr3, rax
+    stc
+    ret
+.Paging_Wc_fail:
+    clc
+    ret
+}

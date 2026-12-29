@@ -1,0 +1,99 @@
+// Pci — find PCI devices and read and write their configuration (only with ibyt_bare and ibyt_app).
+//
+// Purpose:    Almost all devices of a PC (USB controller, network, graphics, SATA) report through the PCI configuration space.
+//             Pci reads and writes it and searches for devices by their class. This is how drivers find their hardware.
+// Method:     Access mechanism 1: address to port 0xCF8, data through port 0xCFC. A device address is a number
+//             (bus << 16) | (device << 11) | (function << 8) | register; the register is a multiple of 4 (one dword).
+//             Find goes through buses 0 to 255, devices 0 to 31, functions 0 to 7.
+// Usage:      prepare $base: address call Pci.Read(keep base, focus counter)            → $counter = dword from the configuration space
+//             prepare $base: address, $work: value call Pci.Write(keep base, keep work)
+//             prepare $base: class, $work: number call Pci.Find(keep base, keep work, keep value, keep unit, focus counter, item, admin)   → Carry = 1: $counter = address (register 0) of the device
+//                                                          Carry = 0: there is no device with this number
+//             Class: (class code << 16) | (subclass << 8) | programming interface, for example 0x0C0330 for xHCI
+//             (USB 3). Number 0 is the first device, 1 the second and so on.
+// Notes:      Configuration space only, no interrupts. Not yet tested on real hardware.
+
+needs ibyt_bare
+
+// Read: $base = address → $counter (r12) = dword. $base is preserved. Changes: rax, rdx, r12.
+prepare $base@Address
+public asm methode Read(keep base, focus counter){
+    mov  eax, r14d
+    and  eax, 0x00FFFFFC
+    or   eax, 0x80000000
+    mov  dx, 0xCF8
+    out  dx, eax
+    mov  dx, 0xCFC
+    in   eax, dx
+    mov  r12d, eax
+    ret
+}
+
+// Write: $base = address, $work = value (dword). Changes: rax, rdx.
+prepare $base@Address, $work@Value
+public asm methode Write(keep base, keep work){
+    mov  eax, r14d
+    and  eax, 0x00FFFFFC
+    or   eax, 0x80000000
+    mov  dx, 0xCF8
+    out  dx, eax
+    mov  dx, 0xCFC
+    mov  eax, ebx
+    out  dx, eax
+    ret
+}
+
+// Find: $base = class, $work = number → Carry = 1: $counter (r12) = address of the device. Carry = 0: none.
+// $base and $work are preserved. Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
+prepare $base@Class, $work@Number
+public asm methode Find(keep base, keep work, keep value, keep unit, focus counter, item, admin){
+    push r8
+    push r9
+    mov  r9, rbx                        ; r9 = hits still to skip
+    xor  r8d, r8d                       ; r8 = bus << 8 | device << 3 | function
+.Pci_Find_next:
+    cmp  r8d, 0x10000
+    jae  .Pci_Find_none
+    mov  esi, r8d
+    shl  esi, 8                         ; address in the configuration space
+    mov  edi, esi
+    or   edi, 0x80000000
+    mov  eax, edi
+    mov  dx, 0xCF8
+    out  dx, eax
+    mov  dx, 0xCFC
+    in   eax, dx
+    cmp  ax, 0xFFFF                     ; vendor 0xFFFF: no device
+    jne  .Pci_Find_present
+    test r8d, 7
+    jnz  .Pci_Find_inc
+    or   r8d, 7                         ; function 0 missing: the whole device is missing
+    jmp  .Pci_Find_inc
+.Pci_Find_present:
+    lea  eax, [rdi + 8]                 ; register 8: class, subclass, interface, revision
+    mov  dx, 0xCF8
+    out  dx, eax
+    mov  dx, 0xCFC
+    in   eax, dx
+    shr  eax, 8
+    cmp  eax, r14d
+    jne  .Pci_Find_inc
+    test r9, r9
+    jz   .Pci_Find_found
+    dec  r9
+.Pci_Find_inc:
+    inc  r8d
+    jmp  .Pci_Find_next
+.Pci_Find_found:
+    mov  r12d, esi
+    pop  r9
+    pop  r8
+    stc
+    ret
+.Pci_Find_none:
+    xor  r12d, r12d
+    pop  r9
+    pop  r8
+    clc
+    ret
+}

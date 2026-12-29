@@ -1,0 +1,522 @@
+// Nvme - NVMe SSDs without firmware or operating system (with ibyt_bare, ibyt_app and ibyt_efi, also after Efi.Boot).
+//
+// Purpose:    Most notebooks and new PCs have their internal drive as an NVMe SSD. Nvme finds the controller on the PCI bus, starts it,
+//             lists the namespaces (the drives) and puts them into Disk as drives 0xD0 to 0xD7. Then Disk, Fat, FatWrite, ExFat and Ntfs
+//             work with them as with every other drive.
+// Method:     Registers of the controller (PCI BAR0, memory mapped), one admin queue and one I/O queue with 64 entries each, commands one
+//             at a time with polling (no interrupt). Data goes through a bounce buffer of 64 KiB (up to 128 sectors per command).
+// Usage:      import <Pci.ibyt>  import <Paging.ibyt>  import <Disk.ibyt>  import <Nvme.ibyt>  (and Fat.ibyt ...)
+//             Paging.MapAll and (for the registers above the mapped memory) Paging.Pool and Paging.MapPci come first.
+//             call Nvme.Need(focus counter)                                  → $counter = bytes the room must have
+//             prepare $base: room call Nvme.Init(base, work, temp, value, unit, counter, item, admin)
+//                                                                            → Carry = 1: $counter = number of drives, the first is 0xD0
+//                                                                              Carry = 0: $counter = error code (see below)
+//             prepare $base: 0xD0 call Disk.Info(keep base, focus value, focus counter, admin)    → $counter = sectors
+//             prepare $base: 0xD0 call Fat.Scan(keep base, keep work, keep temp, focus counter)   ... as with any drive
+//             room: 4096-aligned address in mapped memory, Need() bytes free, reserved for the driver afterwards.
+// Errors:     1 no NVMe controller   2 registers not mapped (Paging.MapPci)   3 reset hangs   4 start hangs   5 BAR0 unusable
+//             6 room not 4096-aligned   7 queues could not be created   8 controller wants pages bigger than 4 KiB
+//             9 no namespace with 512 bytes per sector
+// Notes:      Only the first working controller is used, at most 8 namespaces with 512-byte sectors (4Kn formats are skipped).
+//             Read and Write errors: Carry = 0, $counter = 0x04 (behind the end of the drive) or 0xAA (drive does not answer).
+//             WARNING: Write overwrites data without asking.
+
+needs ibyt_bare
+
+private int64 nvmePri64{ Regs: 0, Room: 0, Stride: 0, Count: 0, Err: 0 }
+private int64 nvmeQ[12]                // two queues (admin, I/O) of 6 values: +0 SQ, +8 CQ, +16 tail, +24 head, +32 phase, +40 number
+private int64 nvmeNs[16]               // 8 namespaces of 2 values: number, sectors
+private byte nvmeCmd[64]               // the command that Submit sends
+
+// Need: bytes of the room → $counter (r12). Queues 4 pages, answer buffer 1 page, list of pages 1 page, bounce buffer 16 pages.
+public asm methode Need(focus counter){
+    mov  r12d, 0x16000
+    ret
+}
+
+// Submit (internal): sends the command in nvmeCmd to queue ecx (0 admin, 1 I/O) and waits for the answer.
+// Carry = 1: eax = status (0 = ok). Carry = 0: no answer in time.
+private asm methode Submit(_, item, admin){
+    push r8
+    push r9
+    imul r8d, ecx, 48
+    lea  r9, [Nvme_nvmeQ]
+    add  r9, r8                         ; r9 = state of the queue
+    mov  r8, [r9 + 16]                  ; tail
+    mov  rax, r8
+    shl  rax, 6
+    add  rax, [r9]
+    mov  rdi, rax                       ; slot in the submission queue
+    lea  rsi, [Nvme_nvmeCmd]
+    mov  eax, [rsi]
+    and  eax, 0xFFFF
+    mov  edx, r8d
+    shl  edx, 16
+    or   eax, edx                       ; command number = tail
+    mov  [rsi], eax
+    mov  ecx, 8
+    rep  movsq
+    inc  r8d
+    and  r8d, 63
+    mov  [r9 + 16], r8
+    mov  rax, [Nvme_nvmePri64 + 0]
+    mov  rcx, [r9 + 40]
+    add  rcx, rcx
+    mov  rdx, [Nvme_nvmePri64 + 16]
+    imul rcx, rdx
+    mov  [rax + rcx + 0x1000], r8d      ; doorbell of the submission queue
+    mov  rsi, [r9 + 24]                 ; head of the completion queue
+    mov  rax, rsi
+    shl  rax, 4
+    add  rax, [r9 + 8]                  ; entry
+    mov  rcx, 300000000
+.Nvme_Submit_w:
+    mov  edx, [rax + 12]
+    shr  edx, 16
+    and  edx, 1
+    cmp  rdx, [r9 + 32]                 ; phase bit as expected: the entry is new
+    je   .Nvme_Submit_got
+    pause
+    dec  rcx
+    jnz  .Nvme_Submit_w
+    pop  r9
+    pop  r8
+    mov  eax, 0xFFFF
+    clc
+    ret
+.Nvme_Submit_got:
+    mov  eax, [rax + 12]
+    shr  eax, 17                        ; status
+    inc  rsi
+    cmp  rsi, 64
+    jb   .Nvme_Submit_nw
+    xor  esi, esi
+    xor  qword [r9 + 32], 1
+.Nvme_Submit_nw:
+    mov  [r9 + 24], rsi
+    mov  rdx, [Nvme_nvmePri64 + 0]
+    mov  rcx, [r9 + 40]
+    add  rcx, rcx
+    inc  rcx
+    mov  r8, [Nvme_nvmePri64 + 16]
+    imul rcx, r8
+    mov  [rdx + rcx + 0x1000], esi      ; doorbell of the completion queue
+    pop  r9
+    pop  r8
+    stc
+    ret
+}
+
+// Init: finds the controller, starts it, enters the namespaces into Disk (0xD0 ...).
+prepare $base@Room
+public asm methode Init(base, work, temp, value, unit, index, focus counter, item, admin){
+    push rbx
+    push rbp
+    push r10
+    test r14d, 0xFFF
+    jnz  .Nvme_Init_e6
+    mov  [Nvme_nvmePri64 + 8], r14
+    mov  qword [Nvme_nvmePri64 + 24], 0
+    mov  qword [Nvme_nvmePri64 + 32], 0
+    xor  r13d, r13d                     ; number of the controller
+.Nvme_Init_next:
+    mov  r14d, 0x010802                 ; class 01 (storage), 08 (non-volatile), 02 (NVMe)
+    mov  ebx, r13d
+    call Pci_Find
+    jnc  .Nvme_Init_none
+    mov  r15, r12                       ; PCI address of the controller
+    call .Nvme_Init_setup
+    jc   .Nvme_Init_ok
+    cmp  r12, [Nvme_nvmePri64 + 32]     ; keep the largest error (the one that got furthest)
+    jbe  .Nvme_Init_cont
+    mov  [Nvme_nvmePri64 + 32], r12
+.Nvme_Init_cont:
+    inc  r13d
+    cmp  r13d, 4
+    jb   .Nvme_Init_next
+.Nvme_Init_none:
+    mov  r12, [Nvme_nvmePri64 + 32]
+    test r12, r12
+    jnz  .Nvme_Init_fail
+    mov  r12d, 1
+    jmp  .Nvme_Init_fail
+.Nvme_Init_e6:
+    mov  r12d, 6
+.Nvme_Init_fail:
+    pop  r10
+    pop  rbp
+    pop  rbx
+    clc
+    ret
+.Nvme_Init_ok:
+    lea  rax, [rel .Nvme_Init_read]
+    mov  [Disk_diskPri64 + 24], rax
+    lea  rax, [rel .Nvme_Init_write]
+    mov  [Disk_diskPri64 + 32], rax
+    lea  rax, [rel .Nvme_Init_info]
+    mov  [Disk_diskPri64 + 40], rax
+    mov  r12, [Nvme_nvmePri64 + 24]
+    pop  r10
+    pop  rbp
+    pop  rbx
+    stc
+    ret
+
+; clr: clears the command (nvmeCmd). Changes: rax, rcx, rdi.
+.Nvme_Init_clr:
+    lea  rdi, [Nvme_nvmeCmd]
+    xor  eax, eax
+    mov  ecx, 8
+    rep  stosq
+    ret
+
+; setup: r15 = PCI address of the controller. Carry = 1: running, namespaces entered. Carry = 0: r12 = error code.
+.Nvme_Init_setup:
+    lea  r14, [r15 + 4]
+    call Pci_Read
+    movzx ebx, r12w
+    or   ebx, 0x406                     ; memory access, bus master, interrupt line off
+    call Pci_Write
+    lea  r14, [r15 + 0x10]
+    call Pci_Read                       ; BAR0
+    mov  eax, r12d
+    test al, 1
+    jnz  .Nvme_Init_e5
+    mov  r8d, eax
+    and  r8d, 0xFFFFFFF0
+    and  eax, 6
+    cmp  eax, 4                         ; 64-bit BAR: the next dword is the upper half
+    jne  .Nvme_Init_bar
+    lea  r14, [r15 + 0x14]
+    call Pci_Read
+    shl  r12, 32
+    or   r8, r12
+.Nvme_Init_bar:
+    test r8, r8
+    jz   .Nvme_Init_e5
+    lea  rcx, [r8 + 0x2000]             ; the end of the registers must be mapped (below 0x4C18 or in an area of Paging.MapMmio)
+    cmp  rcx, [0x4C18]
+    jbe  .Nvme_Init_okb
+    push rax
+    push rdx
+    mov  edx, 0x4CC0
+.Nvme_Init_rng:
+    mov  rax, [rdx + 8]
+    test rax, rax
+    jz   .Nvme_Init_nob
+    cmp  r8, [rdx]
+    jb   .Nvme_Init_nxt
+    cmp  rcx, rax
+    jbe  .Nvme_Init_inb
+.Nvme_Init_nxt:
+    add  edx, 16
+    cmp  edx, 0x4D00
+    jb   .Nvme_Init_rng
+.Nvme_Init_nob:
+    pop  rdx
+    pop  rax
+    jmp  .Nvme_Init_e2
+.Nvme_Init_inb:
+    pop  rdx
+    pop  rax
+.Nvme_Init_okb:
+    mov  rax, [r8]                      ; CAP
+    cmp  rax, -1                        ; does not answer
+    je   .Nvme_Init_e5
+    mov  rcx, rax
+    shr  rcx, 48
+    and  ecx, 15                        ; smallest page size: 0 = 4 KiB
+    jnz  .Nvme_Init_e8
+    mov  rcx, rax
+    shr  rcx, 32
+    and  ecx, 15                        ; doorbell stride
+    mov  edx, 4
+    shl  edx, cl
+    mov  [Nvme_nvmePri64 + 16], rdx
+    mov  [Nvme_nvmePri64 + 0], r8
+    mov  eax, [r8 + 0x14]               ; CC: controller off
+    and  eax, -2
+    mov  [r8 + 0x14], eax
+    mov  ecx, 300000000
+.Nvme_Init_dw:
+    test dword [r8 + 0x1C], 1
+    jz   .Nvme_Init_off
+    pause
+    dec  ecx
+    jnz  .Nvme_Init_dw
+    jmp  .Nvme_Init_e3
+.Nvme_Init_off:
+    mov  rdi, [Nvme_nvmePri64 + 8]      ; clear room (queues, answer buffer, list)
+    xor  eax, eax
+    mov  ecx, 0xC00
+    rep  stosq
+    mov  dword [r8 + 0x24], 0x003F003F  ; admin queues: 64 entries each
+    mov  rax, [Nvme_nvmePri64 + 8]
+    mov  [r8 + 0x28], rax               ; ASQ
+    add  rax, 0x1000
+    mov  [r8 + 0x30], rax               ; ACQ
+    mov  dword [r8 + 0x14], 0x460001    ; CC: on, NVM command set, 4 KiB pages, entry sizes 64 and 16
+    mov  ecx, 300000000
+.Nvme_Init_ew:
+    test dword [r8 + 0x1C], 1
+    jnz  .Nvme_Init_on
+    pause
+    dec  ecx
+    jnz  .Nvme_Init_ew
+    jmp  .Nvme_Init_e4
+.Nvme_Init_on:
+    mov  rax, [Nvme_nvmePri64 + 8]
+    lea  rsi, [Nvme_nvmeQ]
+    mov  [rsi], rax                     ; admin queue
+    lea  rcx, [rax + 0x1000]
+    mov  [rsi + 8], rcx
+    mov  qword [rsi + 16], 0
+    mov  qword [rsi + 24], 0
+    mov  qword [rsi + 32], 1
+    mov  qword [rsi + 40], 0
+    lea  rcx, [rax + 0x2000]            ; I/O queue
+    mov  [rsi + 48], rcx
+    lea  rcx, [rax + 0x3000]
+    mov  [rsi + 56], rcx
+    mov  qword [rsi + 64], 0
+    mov  qword [rsi + 72], 0
+    mov  qword [rsi + 80], 1
+    mov  qword [rsi + 88], 1
+    call .Nvme_Init_clr                            ; create I/O completion queue 1
+    lea  rdi, [Nvme_nvmeCmd]
+    mov  dword [rdi], 5
+    mov  rax, [Nvme_nvmePri64 + 8]
+    add  rax, 0x3000
+    mov  [rdi + 24], rax
+    mov  dword [rdi + 40], 0x003F0001
+    mov  dword [rdi + 44], 1
+    xor  ecx, ecx
+    call Nvme_Submit
+    jnc  .Nvme_Init_e7
+    test eax, eax
+    jnz  .Nvme_Init_e7
+    call .Nvme_Init_clr                            ; create I/O submission queue 1
+    lea  rdi, [Nvme_nvmeCmd]
+    mov  dword [rdi], 1
+    mov  rax, [Nvme_nvmePri64 + 8]
+    add  rax, 0x2000
+    mov  [rdi + 24], rax
+    mov  dword [rdi + 40], 0x003F0001
+    mov  dword [rdi + 44], 0x00010001
+    xor  ecx, ecx
+    call Nvme_Submit
+    jnc  .Nvme_Init_e7
+    test eax, eax
+    jnz  .Nvme_Init_e7
+    mov  rdi, [Nvme_nvmePri64 + 8]      ; list of pages for the bounce buffer: pages 1 to 15 (page 0 is PRP1)
+    lea  rsi, [rdi + 0x6000]
+    add  rdi, 0x5000
+    mov  ecx, 15
+.Nvme_Init_lst:
+    add  rsi, 0x1000
+    mov  [rdi], rsi
+    add  rdi, 8
+    dec  ecx
+    jnz  .Nvme_Init_lst
+    mov  ebp, 1                         ; namespace number
+.Nvme_Init_ns:
+    call .Nvme_Init_clr
+    lea  rdi, [Nvme_nvmeCmd]
+    mov  dword [rdi], 6                 ; identify namespace
+    mov  [rdi + 4], ebp
+    mov  rax, [Nvme_nvmePri64 + 8]
+    add  rax, 0x4000
+    mov  [rdi + 24], rax
+    mov  dword [rdi + 40], 0
+    xor  ecx, ecx
+    call Nvme_Submit
+    jnc  .Nvme_Init_nsnext
+    test eax, eax
+    jnz  .Nvme_Init_nsnext
+    mov  rsi, [Nvme_nvmePri64 + 8]
+    add  rsi, 0x4000
+    mov  rax, [rsi]                     ; NSZE: size in sectors
+    test rax, rax
+    jz   .Nvme_Init_nsnext
+    movzx ecx, byte [rsi + 26]
+    and  ecx, 15                        ; number of the format in use
+    mov  edx, [rsi + rcx*4 + 128]
+    shr  edx, 16
+    and  edx, 0xFF                      ; log2 of the bytes per sector
+    cmp  edx, 9
+    jne  .Nvme_Init_nsnext
+    mov  rcx, [Nvme_nvmePri64 + 24]
+    cmp  rcx, 8
+    jae  .Nvme_Init_nsdone
+    shl  rcx, 4
+    lea  rdx, [Nvme_nvmeNs]
+    mov  [rdx + rcx], rbp
+    mov  [rdx + rcx + 8], rax
+    inc  qword [Nvme_nvmePri64 + 24]
+.Nvme_Init_nsnext:
+    inc  ebp
+    cmp  ebp, 8
+    jbe  .Nvme_Init_ns
+.Nvme_Init_nsdone:
+    cmp  qword [Nvme_nvmePri64 + 24], 0
+    je   .Nvme_Init_e9
+    stc
+    ret
+.Nvme_Init_e2:
+    mov  r12d, 2
+    clc
+    ret
+.Nvme_Init_e3:
+    mov  r12d, 3
+    clc
+    ret
+.Nvme_Init_e4:
+    mov  r12d, 4
+    clc
+    ret
+.Nvme_Init_e5:
+    mov  r12d, 5
+    clc
+    ret
+.Nvme_Init_e7:
+    mov  r12d, 7
+    clc
+    ret
+.Nvme_Init_e8:
+    mov  r12d, 8
+    clc
+    ret
+.Nvme_Init_e9:
+    mov  r12d, 9
+    clc
+    ret
+
+; the entry points that Disk calls (eax = drive 0xD0 ...; r14 = sector, r15 = target / source, rbx = count; all registers except
+; rax, rcx, rdx, rsi, rdi, r11, r12 are kept)
+.Nvme_Init_read:
+    mov  r11d, 2                        ; command: read
+    jmp  .Nvme_Init_rw
+.Nvme_Init_write:
+    mov  r11d, 1                        ; command: write
+.Nvme_Init_rw:
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r13
+    push r14
+    push r15
+    push rbx
+    mov  r13d, r11d
+    sub  eax, 0xD0
+    cmp  rax, [Nvme_nvmePri64 + 24]
+    jae  .Nvme_Init_rwfail
+    shl  eax, 4
+    lea  rcx, [Nvme_nvmeNs]
+    mov  rbp, [rcx + rax]               ; namespace number
+    mov  r8, [rcx + rax + 8]            ; sectors
+    mov  r10, r14
+    add  r10, rbx
+    cmp  r10, r8                        ; behind the end of the drive
+    ja   .Nvme_Init_rwend
+.Nvme_Init_rwloop:
+    test rbx, rbx
+    jz   .Nvme_Init_rwok
+    mov  r9, rbx
+    cmp  r9, 128
+    jbe  .Nvme_Init_rwchunk
+    mov  r9d, 128                       ; at most 128 sectors (64 KiB) per command
+.Nvme_Init_rwchunk:
+    cmp  r13d, 1
+    jne  .Nvme_Init_rwcmd
+    mov  rsi, r15                       ; write: data into the bounce buffer
+    mov  rdi, [Nvme_nvmePri64 + 8]
+    add  rdi, 0x6000
+    mov  rcx, r9
+    shl  rcx, 9
+    rep  movsb
+.Nvme_Init_rwcmd:
+    call .Nvme_Init_clr
+    lea  rdi, [Nvme_nvmeCmd]
+    mov  [rdi], r13d
+    mov  [rdi + 4], ebp
+    mov  rax, [Nvme_nvmePri64 + 8]
+    add  rax, 0x6000
+    mov  [rdi + 24], rax                ; PRP1: the bounce buffer
+    lea  rcx, [r9 + 7]
+    shr  rcx, 3                         ; pages
+    cmp  rcx, 2
+    jb   .Nvme_Init_rwp2
+    jne  .Nvme_Init_rwlist
+    add  rax, 0x1000                    ; two pages: PRP2 = second page
+    mov  [rdi + 32], rax
+    jmp  .Nvme_Init_rwp2
+.Nvme_Init_rwlist:
+    mov  rax, [Nvme_nvmePri64 + 8]
+    add  rax, 0x5000                    ; more: PRP2 = list of pages
+    mov  [rdi + 32], rax
+.Nvme_Init_rwp2:
+    mov  [rdi + 40], r14d               ; first sector, lower half
+    mov  rax, r14
+    shr  rax, 32
+    mov  [rdi + 44], eax
+    lea  eax, [r9 - 1]
+    mov  [rdi + 48], eax                ; number of sectors minus 1
+    mov  ecx, 1
+    call Nvme_Submit
+    jnc  .Nvme_Init_rwfail
+    test eax, eax
+    jnz  .Nvme_Init_rwfail
+    cmp  r13d, 2
+    jne  .Nvme_Init_rwadv
+    mov  rsi, [Nvme_nvmePri64 + 8]      ; read: data from the bounce buffer to the target
+    add  rsi, 0x6000
+    mov  rdi, r15
+    mov  rcx, r9
+    shl  rcx, 9
+    rep  movsb
+.Nvme_Init_rwadv:
+    add  r14, r9
+    mov  rax, r9
+    shl  rax, 9
+    add  r15, rax
+    sub  rbx, r9
+    jmp  .Nvme_Init_rwloop
+.Nvme_Init_rwok:
+    xor  r12d, r12d
+    stc
+    jmp  .Nvme_Init_rwout
+.Nvme_Init_rwend:
+    mov  r12d, 0x04                     ; sector not found
+    clc
+    jmp  .Nvme_Init_rwout
+.Nvme_Init_rwfail:
+    mov  r12d, 0xAA                     ; drive not ready
+    clc
+.Nvme_Init_rwout:
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbp
+    ret
+
+.Nvme_Init_info:
+    sub  eax, 0xD0
+    cmp  rax, [Nvme_nvmePri64 + 24]
+    jae  .Nvme_Init_infofail
+    shl  eax, 4
+    lea  rcx, [Nvme_nvmeNs]
+    mov  r12, [rcx + rax + 8]
+    mov  r8d, 512
+    stc
+    ret
+.Nvme_Init_infofail:
+    xor  r12d, r12d
+    xor  r8d, r8d
+    clc
+    ret
+}

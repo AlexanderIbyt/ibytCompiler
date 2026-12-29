@@ -1,36 +1,36 @@
 # Table
 
-**Kleine Schlüssel-Wert-Tabelle im Speicher: aufbauen, sortieren, suchen (Heapsort + binäre Suche).**
+**Small key-value table in memory: build, sort, search (heapsort + binary search).**
 
-## Einbinden
+## Include
 
 ```
 import <Table.ibyt>
 ```
 
-Aufruf: `call Table.Methode(...)`. Kein Heap und kein Betriebssystem nötig, das Modul läuft auch auf BareMetal.
+Call: `call Table.Method(...)`. Needs no heap and no operating system, the module also runs on BareMetal.
 
-## Überblick
+## Overview
 
 ```text
-Zeile:    16 Byte = Schlüssel (int64, vorzeichenbehaftet) + Wert (int64: eine Zahl oder ein Zeiger auf einen Text).
-Speicher: gehört dem Programmierer, ein int64-Feld mit  6 + 2 * Zeilen + Text / 8  Einträgen (100 Zeilen, 800 Byte Text: public int64 Namen[306]).
-          Die ersten 6 Einträge (48 Byte) sind der Kopf (Anzahl, Reserve, Sortiert-Flag, Text belegt, Text Reserve), dann die Zeilen, dann der Textblock.
-Suchen:   binär, wenn die Tabelle sortiert ist, sonst linear. Add in aufsteigender Schlüsselfolge hält sie sortiert,
-          sonst holt Sort es nach. Doppelte Schlüssel sind erlaubt, Find liefert dann irgendeinen davon.
-Carry:    1 = Erfolg / gefunden, 0 = voll / nicht da.
-Alle Methoden lassen die Registerwerte außer den gelisteten (und den Scratch-Registern) unverändert.
+Row:      16 bytes = key (int64, signed) + value (int64: a number or a pointer to a text).
+Memory:   belongs to the programmer, an int64 array with  6 + 2 * rows + text / 8  entries (100 rows, 800 bytes of text: public int64 Names[306]).
+          The first 6 entries (48 bytes) are the head (count, reserve, sorted flag, text used, text reserve), then the rows, then the text block.
+Search:   binary if the table is sorted, otherwise linear. Add in ascending key order keeps it sorted,
+          otherwise Sort catches up. Duplicate keys are allowed, Find then returns any one of them.
+Carry:    1 = success / found, 0 = full / not there.
+All methods leave the register values unchanged except the listed ones (and the scratch registers).
 ```
 
-## Beispiel
+## Example
 
-PCI-Hersteller nachschlagen (getestet):
+Look up PCI vendors (tested):
 
 ```
 import <Basic.ibyt>
 import <Table.ibyt>
 
-public int64 Namen[30]          // 6 + 2 * 8 Zeilen + 64 / 8 Text
+public int64 Names[30]          // 6 + 2 * 8 rows + 64 / 8 text
 
 Start{
     $pBase: Namen
@@ -49,42 +49,42 @@ Start{
     $temp: 0x10DE
     prepare $base, $temp
     call Table.Lookup(keep base, keep temp, focus counter, focus value, focus _, item)
-    // carry = 1: $value zeigt auf "NVIDIA"
+    // carry = 1: $value points to "NVIDIA"
 }
 ```
 
-## Methoden
+## Methods
 
 ### `Table.Init(keep base, keep work, keep value)`
-*asm-Methode.* Macht aus dem Feld ab `$base` eine leere Tabelle mit Platz für `$work` Zeilen und `$value` Byte Text (für `LoadText`, sonst 0).
+*asm method.* Turns the array starting at `$base` into an empty table with room for `$work` rows and `$value` bytes of text (for `LoadText`, otherwise 0).
 
 ### `Table.Clear(keep base)`
-*asm-Methode.* Leert die Tabelle, die Reserve bleibt.
+*asm method.* Empties the table, the reserve stays.
 
 ### `Table.Count(keep base, focus counter)`
-*asm-Methode.* `$counter` = Anzahl der Zeilen.
+*asm method.* `$counter` = number of rows.
 
 ### `Table.Add(keep base, keep temp, keep value, focus _, item)`
-*asm-Methode.* Hängt die Zeile an (`$temp` = Schlüssel, `$value` = Wert). carry = 1: ok. carry = 0: die Tabelle ist voll.
-Kommt der Schlüssel nicht größer als der letzte, ist die Tabelle danach unsortiert.
+*asm method.* Appends the row (`$temp` = key, `$value` = value). carry = 1: ok. carry = 0: the table is full.
+If the key is not greater than the last one, the table is unsorted afterwards.
 
 ### `Table.LoadText(keep base, keep temp, focus _, item, admin)`
-*asm-Methode.* Liest Zeilen der Form `8086 Intel` aus dem 0-terminierten Text `$temp` und hängt sie an.
-Schlüssel = Hexzahl (ohne `0x`, ohne Vorzeichen), ein Leerzeichen, dann der Name bis zum Zeilenende (`\n`) oder zum Textende.
-Die Namen werden in den Textblock der Tabelle kopiert, der Wert der Zeile zeigt dorthin. Leere Zeilen sind erlaubt.
-carry = 1: alles gelesen. carry = 0: eine Zeile ist ungültig oder Zeilen oder Textblock sind voll (die Zeilen davor bleiben).
-Mehrere Aufrufe nacheinander sind möglich, denn ein Text in ibyt hat höchstens 253 Zeichen. Eine Zeile darf nicht über zwei Texte gehen.
-So wird eine lange feste Liste (PCI-Hersteller, Gerätenamen) als Daten statt als Code abgelegt.
+*asm method.* Reads rows of the form `8086 Intel` from the 0-terminated text `$temp` and appends them.
+Key = hex number (without `0x`, without sign), a space, then the name up to the line end (`\n`) or the end of the text.
+The names are copied into the text block of the table, the value of the row points there. Empty lines are allowed.
+carry = 1: everything read. carry = 0: a line is invalid or the rows or the text block are full (the rows before it stay).
+Several calls in a row are possible, because a text in ibyt has at most 253 characters. A line must not span two texts.
+This way a long fixed list (PCI vendors, device names) is stored as data instead of code.
 
 ### `Table.Sort(keep base, focus _, item, admin)`
-*asm-Methode.* Sortiert nach dem Schlüssel aufsteigend (Heapsort, ohne Zusatzspeicher, nicht stabil). Bei schon sortierter Tabelle geschieht nichts.
+*asm method.* Sorts by key in ascending order (heapsort, without extra memory, not stable). Nothing happens if the table is already sorted.
 
 ### `Table.Find(keep base, keep temp, focus counter, focus _, item)`
-*asm-Methode.* Sucht den Schlüssel `$temp`. carry = 1: gefunden, `$counter` = Zeilennummer (ab 0).
-carry = 0: nicht da, `$counter` = Stelle zum Einsortieren (sortiert) oder die Anzahl der Zeilen (unsortiert).
+*asm method.* Searches for the key `$temp`. carry = 1: found, `$counter` = row number (from 0).
+carry = 0: not there, `$counter` = position to insert at (sorted) or the number of rows (unsorted).
 
 ### `Table.At(keep base, keep counter, focus temp, focus value, focus _)`
-*asm-Methode.* Liest Zeile Nr. `$counter`. carry = 1: `$temp` = Schlüssel, `$value` = Wert. carry = 0: die Zeile gibt es nicht.
+*asm method.* Reads row no. `$counter`. carry = 1: `$temp` = key, `$value` = value. carry = 0: the row does not exist.
 
 ### `Table.Lookup(keep base, keep temp, focus counter, focus value, focus _, item)`
-*asm-Methode.* Find und gleich den Wert holen. carry = 1: `$value` = Wert, `$counter` = Zeilennummer. carry = 0: nicht da.
+*asm method.* Find and fetch the value right away. carry = 1: `$value` = value, `$counter` = row number. carry = 0: not there.

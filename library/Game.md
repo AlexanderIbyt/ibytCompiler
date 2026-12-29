@@ -1,51 +1,289 @@
-# Bibliothek `Game` (BareMetal, nur Grafik)
+# Game
 
-Bausteine für Spiele wie Tetris, Snake oder kleine Jump-and-Runs: Bildtakt, Tasten, Kachelblatt/Sprites, Kachelkarte, Kollision.
-Baut auf `Gfx` (Rückpuffer, Blit) und `Clock` (Zeit, Zufall, Ton) auf. Der Textmodus bleibt bei ConsoleGfx.
+**Building blocks for BareMetal games: frame clock, keys, tile sheet and sprites, tile map, collision (graphics only; ibyt_bare and ibyt_app).**
 
-Importe: `BasicBare, Keyboard, Bios, Paging, Vbe, Gfx, Clock, Game` (in dieser Reihenfolge).
+## Include
 
-## Ablauf eines Spiels
-
-```ibyt
-prepare $temp: 0x800000 call Gfx.OpenBest(base, temp, work, counter, value, unit, item, admin)   // Seitentabellen bei 0x800000
-prepare $base: 0x2000000 call Game.Init(keep base)                                  // Rückpuffer, Uhr, Tastatur
-->Loop
-    call Game.Poll(focus base, focus counter)        // $base = Tasten-Bitmaske
-    ... Spiel rechnen, zeichnen ...
-    prepare $base: 60 call Game.Frame(keep base)    // Present + auf den nächsten Takt warten
-    goto Loop↑
+```
+import <BasicBare.ibyt>
+import <Keyboard.ibyt>
+import <Bios.ibyt>
+import <Paging.ibyt>
+import <Vbe.ibyt>
+import <Gfx.ibyt>
+import <Clock.ibyt>
+import <Game.ibyt>
 ```
 
-## Methoden
+Call: `call Game.Method(...)` (register lists and effects are given at the methods below). Text mode stays with ConsoleGfx. For keys that are independent of the frame rate add `Input.ibyt` (see Input).
 
-| Methode | Vorbereitung | Wirkung |
-|---|---|---|
-| `Init` | `$base` Rückpuffer-Adresse | Rückpuffer an, Clock/Keyboard starten. Carry = 0: kein Grafikmodus |
-| `Frame` | `$base` Bilder je Sekunde | `Gfx.Present`, dann warten; fällt das Spiel zurück, beginnt der Takt neu |
-| `Tick` | `$base` Bilder je Sekunde | nur `Gfx.Present`, das Warten macht das Programm selbst |
-| `Due` | → `$counter` | 1, wenn das nächste Bild fällig ist (Takt läuft weiter), sonst 0; in einer Warteschleife mit z. B. `Game.Poll` benutzen, damit kein Tastendruck zwischen zwei Bildern verloren geht |
-| `Poll` | – | `$base` = Bitmaske `GK_LEFT 1, GK_RIGHT 2, GK_UP 4, GK_DOWN 8, GK_FIRE 16 (Leertaste), GK_ESC 32, GK_ENTER 64, GK_PAUSE 128 (P), GK_BOMB 256 (B oder 0)`; `$counter` = letzte Taste (Zeichen/`KB_`-Code, 0 = keine) |
-| `Held` | – | `$base` = Bitmaske der Tasten, die **gerade gedrückt** sind (gleiche `GK_...` wie Poll); vorher `Poll` aufrufen, das den Zustand nachführt |
-| `Sheet` | `$base` Bild, `$work` Blattbreite px, `$temp` Kachelbreite, `$value` Kachelhöhe | Kachelblatt merken (0x00RRGGBB je Pixel) |
-| `Tile` | `$base` x, `$work` y, `$temp` Nummer (0 = erste) | Kachel/Sprite zeichnen, `Gfx.Key` = durchsichtige Farbe |
-| `Map` | `$base` Felder, `$work` Spalten, `$temp` Zeilen | Karte merken (1 Byte je Feld, 0 = leer, n = Kachel n-1) |
-| `DrawMap` | `$base` x, `$work` y | ganze Karte zeichnen |
-| `Cell` / `CellSet` | Spalte, Zeile (, Wert) | Feld lesen (255 außerhalb) / setzen |
-| `Hit` | `$pBase` Rechteck A, `$pTemp` Rechteck B (je 4 × int32: x, y, Breite, Höhe) | Carry = 1: überlappen |
+## Overview
 
-Zufall und Ton: `Clock.Rand`, `Clock.Tone`, `Clock.Pump` (jede Runde aufrufen).
+```text
+Purpose:    Takes the always-the-same work off a game like Tetris, Snake or a small jump-and-run: switch on the back buffer,
+            draw with a fixed frame rate, poll keys as a bit mask, draw tiles from a picture sheet, check rectangles for collision.
+Flow:       Gfx.OpenBest (graphics mode) -> Game.Init (back buffer, clock, keyboard) -> loop: Poll, compute, draw, Frame.
+Data:       Key bits GK_LEFT 1, GK_RIGHT 2, GK_UP 4, GK_DOWN 8, GK_FIRE 16, GK_ESC 32, GK_ENTER 64, GK_PAUSE 128, GK_BOMB 256 (public defines).
+Notes:      Random numbers and sound come from Clock (Clock.Rand, Clock.Tone, Clock.Pump; call Pump every round).
+            Demos: apps/gamedemo/Main.ibyt (map, sprite, collision, points, sound), apps/cave/Main.ibyt (complete cave game).
+```
 
-## Achtung
+## Methods
 
-- Arrays als Zeiger übergeben: `prepare $pBase: Pic` (nicht `$base: Pic`, das lädt den **Inhalt**).
-- `Poll` liefert Anschläge (mit Wiederholung der Tastatur), `Held` den Dauerzustand (gedrückt/losgelassen über `Keyboard.IsDown`). Für Laufen und Steuern `Held`, für Menü, Pause und Schuss `Poll`.
-- Der Rückpuffer (`Gfx.BackSize` Bytes, 1024×768 = 3 MB) muss im abgebildeten Speicher liegen und frei sein (0x2000000 ist üblich).
-- `Frame` ruft `Clock.Ms` ständig auf; sonst muss `Ms` mindestens alle 50 ms laufen.
+### `Game.Init(keep base)`
 
-Demos: `apps/gamedemo/Main.ibyt` (Karte, Sprite, Kollision, Punkte, Ton), `apps/cave/Main.ibyt` (vollständiges Höhlenspiel).
+*asm method*  ·  prepare `$base@Buffer`
 
-## Beispiel
+```text
+Init: $base = back buffer (Gfx.BackSize bytes in mapped memory, free). Starts keyboard and clock; from now on all drawing goes into the buffer.
+Carry = 1: ready. Carry = 0: no graphics mode open. Changes: rax, rcx, rdx, rsi, rdi, r11.
+```
+
+### `Game.Frame(keep base)`
+
+*asm method*  ·  prepare `$base@Fps`
+
+```text
+Frame: $base = frames per second (1..1000). Shows the back buffer (Gfx.Present) and waits for the next tick.
+If the game is more than one frame behind, the timing starts anew. Changes: rax, rcx, rdx, rsi, rdi, r11.
+```
+
+### `Game.Tick(keep base)`
+
+*asm method*  ·  prepare `$base@Fps`
+
+```text
+Tick: like Frame, but only shows the image (Present); the program does the waiting itself, see Due. Changes: rax, rcx, rdx, rsi, rdi, r11.
+```
+
+### `Game.Due(focus counter)`
+
+*asm method*
+
+```text
+Due: $counter = 1 if the next frame is due (the timing then goes on), otherwise 0. Use it in a waiting loop together with Poll or Input.Sample,
+so that no key press is lost between two frames.
+```
+
+### `Game.Poll(focus base, focus counter)`
+
+*asm method*
+
+```text
+Poll: fetches all waiting keys. $base = bit mask of the keys since the last Poll, $counter = last key as a character or KB_ code (0 = none).
+Bits: GK_LEFT 1, GK_RIGHT 2, GK_UP 4, GK_DOWN 8, GK_FIRE 16 (space bar), GK_ESC 32, GK_ENTER 64, GK_PAUSE 128 (P), GK_BOMB 256 (B or 0).
+The keyboard repeat counts as new key strokes. Changes: rax, rcx, rdx, rsi, rdi, r11.
+```
+
+### `Game.Held(focus base)`
+
+*asm method*
+
+```text
+Held: $base = bit mask of the keys that are pressed right now (same GK_ bits as Poll). Call Poll first, it keeps the state up to date. Changes: rax, rcx.
+```
+
+### `Game.Sheet(keep base, keep work, keep temp, keep value)`
+
+*asm method*  ·  prepare `$base@Image, $work@SheetWidth, $temp@TileWidth, $value@TileHeight`
+
+```text
+Sheet: $base = picture with all tiles (0x00RRGGBB per pixel, row by row), $work = width of the picture in pixels,
+$temp = width of a tile, $value = height of a tile. All tiles have the same size and lie in a grid. Remembers the sheet for Tile and DrawMap. Changes: nothing.
+```
+
+### `Game.Tile(keep base, keep work, keep temp)`
+
+*asm method*  ·  prepare `$base@X, $work@Y, $temp@Index`
+
+```text
+Tile: draws tile number $temp (0 = the first) at x = $base, y = $work as a sprite (Gfx.Key counts as the transparent color).
+Changes: rax, rcx, rdx, rsi, rdi, r11.
+```
+
+### `Game.Map(keep base, keep work, keep temp)`
+
+*asm method*  ·  prepare `$base@Cells, $work@Columns, $temp@Rows`
+
+```text
+Map: $base = map (one byte per cell, row by row, 0 = empty, n = tile n-1), $work = columns, $temp = rows. Changes: nothing.
+```
+
+### `Game.DrawMap(keep base, keep work)`
+
+*asm method*  ·  prepare `$base@X, $work@Y`
+
+```text
+DrawMap: draws all cells of the map with the top left corner at x = $base, y = $work. Changes: rax, rcx, rdx, rsi, rdi, r11.
+```
+
+### `Game.Cell(keep base, keep work, focus counter)`
+
+*asm method*  ·  prepare `$base@Column, $work@Row`
+
+```text
+Cell: $counter = value of the cell (255 outside the map). Changes: rax.
+```
+
+### `Game.CellSet(keep base, keep work, keep value)`
+
+*asm method*  ·  prepare `$base@Column, $work@Row, $value@Cell`
+
+```text
+CellSet: sets the cell to $value; outside the map nothing happens. Changes: rax.
+```
+
+### `Game.Hit(keep base, keep temp)`
+
+*asm method*  ·  prepare `$base@RectA, $temp@RectB`
+
+```text
+Hit: $base = pointer to rectangle A, $temp = pointer to rectangle B (four int32 each: x, y, width, height).
+Carry = 1: the rectangles overlap. Changes: rax, rcx.
+```
+
+## Use in a program (a room with a wall)
+
+The player moves with `Input.Dir`. Before a step is taken the new box is tested against every wall cell with `Game.Hit`; the step is made only when nothing is in the way, so the player stops at the wall. The loop reads the keys again and again while it waits for the next frame (`Game.Tick` and `Game.Due`).
+
+```
+ibyt_bare
+import <BasicBare.ibyt>
+import <Keyboard.ibyt>
+import <Bios.ibyt>
+import <Paging.ibyt>
+import <Vbe.ibyt>
+import <Gfx.ibyt>
+import <Clock.ibyt>
+import <Game.ibyt>
+import <Input.ibyt>
+
+define COLS: 8
+define CELLS: 48                                        // 8 columns x 6 rows
+define TILE: 32
+
+byte Level[CELLS]                                  // 0 = free, 1 = wall (filled in Start)
+int32 Box{ X: 0, Y: 0, W: 24, H: 24 }                    // the player
+int32 Wall{ X: 0, Y: 0, W: 32, H: 32 }               // one wall cell, moved over the map for the test
+
+// Blocked - the player box at x = $base, y = $work; $counter = 1 when it touches a wall cell, otherwise 0
+prepare $base@X, $work@Y
+private methode Blocked(_, base, focus counter, index, temp, value, keep work){
+    Box.X: $base
+    Box.Y: $work
+    $counter: 0
+    $index: 0
+    loop ($index < CELLS){
+        $pTemp: Level
+        $value: $pTemp[$index]
+        compare ($value = 0) goto_true Free
+        Wall.X: $index                                   // column = index % COLS, row = index / COLS
+        Wall.X %: COLS
+        Wall.X *: TILE
+        Wall.Y: $index
+        Wall.Y /: COLS
+        Wall.Y *: TILE
+        prepare $pBase: Box, $pTemp: Wall
+        call Game.Hit(keep base, keep temp)
+        goto_flag not_carry Free
+        $counter: 1
+        return
+        ->Free
+        $index++
+    }
+}
+
+Start{
+    $temp@Space: 0x800000
+    prepare $temp@Space
+    call Gfx.OpenBest(base, temp, work, counter, value, unit, item, admin)
+    goto_flag not_carry NoMode
+    $base@Buffer: 0x2000000
+    prepare $base@Buffer
+    call Game.Init(keep base)
+
+    $base: 40                                        // the player (x in xmm2, y in xmm3)
+    $xmm2: $base
+    $base: 56
+    $xmm3: $base
+
+    $pTemp: Level                                         // a wall in the middle of the room
+    $pTemp[20]: 1
+    $pTemp[21]: 1
+
+    ->Loop->
+        call Input.Sample(_, base, item, admin)
+        call Input.Take(_, focus base, focus counter)
+        $base &: Game.GK_ESC
+        compare ($base != 0) goto_true End
+
+        call Input.Dir(_, focus base)                    // -1, 0, +1
+        $base *: 4
+        $temp: $xmm2
+        $base +: $temp                                   // try the step first ...
+        $slot: $base                                     // (slot is not in the list of Blocked: it stays)
+        $work@Y: $xmm3
+        prepare $base@X, $work@Y
+        call Blocked(_, base, focus counter, index, temp, value, keep work)
+        compare ($counter != 0) goto_true Stay
+        $base: $slot                                     // ... and take it only when nothing is in the way
+        $xmm2: $base
+        ->Stay
+
+        $base@Rgb: 0x203060
+        prepare $base@Rgb
+        call Gfx.Color(keep counter)
+        call Gfx.Clear(keep base, keep work, keep temp, keep value)
+        $base@Rgb: 0x808890                              // the wall: cells 20 and 21 (row 2, columns 4 and 5)
+        prepare $base@Rgb
+        call Gfx.Color(keep counter)
+        $base@X: 128
+        $work@Y: 64
+        $temp@Width: 64
+        $value@Height: 32
+        prepare $base@X, $work@Y, $temp@Width, $value@Height
+        call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
+        $base@Rgb: 0xFFD000
+        prepare $base@Rgb
+        call Gfx.Color(keep counter)
+        $base@X: $xmm2
+        $work@Y: $xmm3
+        $temp@Width: 24
+        $value@Height: 24
+        prepare $base@X, $work@Y, $temp@Width, $value@Height
+        call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
+
+        $base@Fps: 60
+        prepare $base@Fps
+        call Game.Tick(keep base)
+        ->Wait->
+            call Input.Sample(_, base, item, admin)
+            call Clock.Pump(keep base)
+            call Game.Due(focus counter)
+            compare ($counter = 0) goto_true Wait↑
+        goto Loop↑
+
+    ->End->
+        call Gfx.Close(_)
+        exit
+
+    ->NoMode->
+        $pBase@Text: "no graphics mode\n"
+        prepare $base@Text
+        call BasicBare.Print(keep base, item)
+}
+```
+
+Tested in QEMU: the square runs to the right and stops in front of the wall at x = 104.
+
+## Pitfall
+
+- Pass arrays as pointers: `prepare $pBase: Pic` (not `$base: Pic`, which loads the **content**).
+- `Poll` delivers key strokes (with the repeat of the keyboard), `Held` the continuous state. For walking and steering use `Held` or `Input`, for menu, pause and shooting `Poll`.
+- The back buffer (`Gfx.BackSize` bytes, 1024x768 = 3 MB) must be in mapped memory and free (0x2000000 is usual).
+- `Frame` calls `Clock.Ms` all the time; otherwise `Ms` must run at least every 50 ms.
+
+## Example
 
 ```
 ibyt_bare
@@ -58,38 +296,40 @@ import <Gfx.ibyt>
 import <Clock.ibyt>
 import <Game.ibyt>
 
-int64 Spieler{ X: 100, Y: 100, Keys: 0 }
-
 Start{
     $temp@Space: 0x800000
     prepare $temp@Space
     call Gfx.OpenBest(base, temp, work, counter, value, unit, item, admin)
-    goto_flag not_carry KeinModus
+    goto_flag not_carry NoMode
 
-    $base@Buffer: 0x2000000                          // Rückpuffer, Uhr und Tastatur starten
+    $base@Buffer: 0x2000000                          // start back buffer, clock and keyboard
     prepare $base@Buffer
     call Game.Init(keep base)
 
-    ->Schleife->
-        call Game.Poll(focus base, focus counter)    // $base = Tasten-Bitmaske
-        Spieler.Keys: $base@Keys
-        $base: Spieler.Keys
+    $base: 100                                       // the square: x waits in xmm2
+    $xmm2: $base
+
+    ->Loop->
+        call Game.Poll(focus base, focus counter)    // $base = key bit mask
+        $index: $base@Keys                           // the keys stay in index until the picture is drawn
         $base &: Game.GK_ESC
-        compare ($base != 0) goto_true Ende
+        compare ($base != 0) goto_true End
 
-        $base: Spieler.Keys                          // Pfeil links / rechts bewegt das Quadrat
+        $work: $xmm2                                 // arrow left / right moves the square
+        $base: $index
         $base &: Game.GK_LEFT
-        compare ($base = 0) goto_true NichtLinks
-        Spieler.X -: 8
+        compare ($base = 0) goto_true NotLeft
+        $work -: 8
 
-        ->NichtLinks->
-        $base: Spieler.Keys
+        ->NotLeft->
+        $base: $index
         $base &: Game.GK_RIGHT
-        compare ($base = 0) goto_true NichtRechts
-        Spieler.X +: 8
+        compare ($base = 0) goto_true NotRight
+        $work +: 8
 
-        ->NichtRechts->
-        $base@Rgb: 0x203060                          // Hintergrund
+        ->NotRight->
+        $xmm2: $work
+        $base@Rgb: 0x203060                          // background
         prepare $base@Rgb
         call Gfx.Color(keep counter)
         $base@X: 0
@@ -99,27 +339,27 @@ Start{
         prepare $base@X, $work@Y, $temp@Width, $value@Height
         call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
 
-        $base@Rgb: 0xFFD000                          // Quadrat 32 x 32
+        $base@Rgb: 0xFFD000                          // square 32 x 32
         prepare $base@Rgb
         call Gfx.Color(keep counter)
-        $base@X: Spieler.X
-        $work@Y: Spieler.Y
+        $base@X: $xmm2
+        $work@Y: 100
         $temp@Width: 32
         $value@Height: 32
         prepare $base@X, $work@Y, $temp@Width, $value@Height
         call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
 
-        $base@Fps: 60                                // zeigen und auf den nächsten Takt warten
+        $base@Fps: 60                                // show and wait for the next tick
         prepare $base@Fps
         call Game.Frame(keep base)
-        goto Schleife↑
+        goto Loop↑
 
-    ->Ende->
+    ->End->
         call Gfx.Close(_)
         exit
 
-    ->KeinModus->
-        $pBase@Text: "kein Grafikmodus\n"
+    ->NoMode->
+        $pBase@Text: "no graphics mode\n"
         prepare $base@Text
         call BasicBare.Print(keep base, item)
 }

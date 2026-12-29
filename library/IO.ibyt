@@ -1,12 +1,12 @@
-// IO.ibyt — Dateien lesen und schreiben, Text in Puffer sammeln (Linux, Systemaufrufe)
+// IO.ibyt — read and write files, collect text in a buffer (Linux, system calls)
 //
-// Aufgabe:    Öffnen, Lesen und Schließen einer Datei, Ordner anlegen, Pfad und Dateiname untersuchen.
-//             Dazu die Ausgabe in eine Datei: FPrint* schreiben direkt, AddBuf* sammeln Text in einem Puffer,
-//             SetBuf schreibt den Puffer in die geöffnete Datei.
-// Benutzung:  IO.pFilePath: "./datei.txt"   call IO.GetLength(_)   IO.Flag / IO.Mode setzen   call IO.Open(_, item, admin)
-//             IO.Source = eingelesener Inhalt (0-terminiert, höchstens MAX_BYTES). Open, Read: Carry = Fehler.
-// Hinweise:   MAX_BYTES ist die größte Datei, die der Compiler als Quelltext einliest.
-//             Die Methoden sind asm-Methoden: sie ändern nur ihre dokumentierten Register.
+// Purpose:    Open, read and close a file, create folders, examine path and file name.
+//             Plus output to a file: FPrint* write directly, AddBuf* collect text in a buffer,
+//             SetBuf writes the buffer to the open file.
+// Usage:      IO.pFilePath: "./file.txt"   call IO.GetLength(_)   set IO.Flag / IO.Mode   call IO.Open(_, item, admin)
+//             IO.Source = content that was read (0-terminated, at most MAX_BYTES). Open, Read: Carry = error.
+// Notes:      MAX_BYTES is the largest file the compiler reads in as source text.
+//             The methods are asm methods: they change only their documented registers.
 
 ////////////////////////////////////////////////
 // IBYT - IO.ibyt
@@ -22,22 +22,22 @@ public enum SeekMode {
 
 public define MAX_BYTES: 4_000_000
 
-// Interne Daten
+// Internal data
 public int64 ioPub64{ FilePathAdr, Position: 0, InversePosition: 8192 }
 public byte ioPub8{ FilePathLength: 0, FileNameLength: 0, CleanPathLength: 0 }
 public byte FileName[32]
-public byte Source[MAX_BYTES]	// mit 0 terminiert und +1 mehr 
+public byte Source[MAX_BYTES]	// terminated with 0 and +1 more 
 public int32 ioPub32{ I32r: 0, FileDescriptor: 0, Flag: 0, Mode: 0 }
 public byte CleanPath[64]
-// IO.Open & IO.Read - CarryFlag wird gesetzt bei Fehler
+// IO.Open & IO.Read - CarryFlag is set on error
 
-// Interne Puffer
+// Internal buffers
 private byte CharBuffer[1]   // FPrintChar
-private byte NumBuffer[24]   // FPrintInt: bis 20 Ziffern (int64) + Null-Byte
+private byte NumBuffer[24]   // FPrintInt: up to 20 digits (int64) + null byte
 private byte FileBuffer[8192]
 
-// Open: öffnet die Datei, deren Pfad in IO.ioPub64.FilePathAdr steht, mit den Flags IO.ioPub32.Flag und den Rechten IO.ioPub32.Mode (Rechte nur mit O_CREAT).
-// Flags: 0 = lesen, 577 = schreiben + anlegen + leeren. Rechte: 420 = 0644. Carry = 1: Fehler. Sonst steht der fd in IO.ioPub32.FileDescriptor.
+// Open: opens the file whose path is in IO.ioPub64.FilePathAdr, with the flags IO.ioPub32.Flag and the permissions IO.ioPub32.Mode (permissions only with O_CREAT).
+// Flags: 0 = read, 577 = write + create + truncate. Permissions: 420 = 0644. Carry = 1: error. Otherwise the fd is in IO.ioPub32.FileDescriptor.
 public asm methode Open(_, item, admin){
     mov  rax, 2
     mov  rdi, [IO_ioPub64+0]
@@ -56,7 +56,7 @@ public asm methode Open(_, item, admin){
     ret
 }
 
-// Open2: wie Open, aber der Pfad (0-terminiert) kommt in $base statt aus FilePathAdr.
+// Open2: like Open, but the path (0-terminated) comes in $base instead of from FilePathAdr.
 prepare $base@Path
 public asm methode Open2(keep base, item, admin){
     mov  rax, 2
@@ -76,7 +76,7 @@ public asm methode Open2(keep base, item, admin){
     ret
 }
 
-// Close: schließt die mit Open geöffnete Datei.
+// Close: closes the file opened with Open.
 public asm methode Close(_, admin){
     mov  eax, 3
     mov  edi, dword [IO_ioPub32+4]
@@ -85,7 +85,7 @@ public asm methode Close(_, admin){
     ret
 }
 
-// Read: liest die geöffnete Datei (höchstens MAX_BYTES) nach IO.Source und hängt eine 0 an. IO.ioPub32.I32r = Zahl der gelesenen Bytes. Carry = 1: Fehler.
+// Read: reads the open file (at most MAX_BYTES) to IO.Source and appends a 0. IO.ioPub32.I32r = number of bytes read. Carry = 1: error.
 public asm methode Read(_, item, admin){
     mov  rax, 0
     mov  edi, dword [IO_ioPub32+4]
@@ -93,15 +93,15 @@ public asm methode Read(_, item, admin){
     mov  rdx, 2000000
     syscall
 
-    ; Fehler prüfen zuerst
+    ; check for errors first
     mov  rcx, 0xFFFFF000
 	cmp  rax, rcx
 	ja   .IO_Read_Error
 
-    ; Gelesene Bytes speichern
+    ; store bytes read
     mov  dword [IO_ioPub32+0], eax
 
-    ; Null-Byte setzen
+    ; set null byte
     movsxd rcx, eax
     lea  rdi, [IO_Source]
     mov  byte [rdi + rcx], 0
@@ -114,9 +114,9 @@ public asm methode Read(_, item, admin){
     ret
 }
 
-// Voraussetzung: IO.þFilePath zeigt auf den Verzeichnisnamen
+// Prerequisite: IO.þFilePath points to the directory name
 // IO.þFilePath: "Debug"
-//    call IO.MakeDir(_, item, admin)          // Verzeichnis anlegen (falls nicht vorhanden)
+//    call IO.MakeDir(_, item, admin)          // create directory (if it does not exist)
 public asm methode MakeDir(_, item, admin){
     mov rax, 83
     mov rdi, [IO_ioPub64+0]
@@ -126,7 +126,7 @@ public asm methode MakeDir(_, item, admin){
 }
 
 
-// GetLength: zählt die Zeichen des Pfads in IO.ioPub64.FilePathAdr bis zur 0 und legt das Ergebnis in IO.ioPub8.FilePathLength ab.
+// GetLength: counts the characters of the path in IO.ioPub64.FilePathAdr up to the 0 and stores the result in IO.ioPub8.FilePathLength.
 public asm methode GetLength(_){
     mov byte [IO_ioPub8+0], 0
  .LIO_GetLength_Loop:
@@ -144,10 +144,10 @@ public asm methode GetLength(_){
 
 
 
-// CarryFlag wenn gefunden: .ibyt, .mp3, .jpg
+// CarryFlag if found: .ibyt, .mp3, .jpg
 // Endungen Interface: $þBase
-// Vorher muss Datei eingelesen werden
-// Oder þFilePath vorher definieren
+// The file must be read in beforehand
+// Or define þFilePath beforehand
 prepare $base@Ending
 public asm methode CheckEndsWith(_, keep base, unit){
     mov r11,  [IO_ioPub64+0]
@@ -196,7 +196,7 @@ public asm methode CheckEndsWith(_, keep base, unit){
 }
 
 
-// GetFileName: zerlegt den Pfad in IO.ioPub64.FilePathAdr: der Dateiname kommt nach IO.FileName (Länge in IO.ioPub8.FileNameLength), der Ordnerteil nach IO.CleanPath.
+// GetFileName: splits the path in IO.ioPub64.FilePathAdr: the file name goes to IO.FileName (length in IO.ioPub8.FileNameLength), the folder part to IO.CleanPath.
 public asm methode GetFileName(_, slot, value, unit){
     mov r8,  [IO_ioPub64+0]
     lea r10, [IO_FileName]
@@ -254,14 +254,14 @@ public asm methode GetFileName(_, slot, value, unit){
 
 
 // ══════════════════════════════════════════════════════
-// Direktes Schreiben OHNE Puffer (sofort, ein Syscall pro Aufruf)
-// Schnittstelle: Wert in r14 ($base / $pBase), Ziel ist IO.FileDescriptor
-// Für viele kleine Ausgaben besser AddBuf / AddBufInt / AddBufChar + SetBuf.
-// Achtung: Direkt geschriebenes erscheint VOR noch nicht geleertem Pufferinhalt,
-// bei gemischter Nutzung vorher SetBuf aufrufen.
+// Direct writing WITHOUT buffer (immediately, one syscall per call)
+// Interface: value in r14 ($base / $pBase), target is IO.FileDescriptor
+// For many small outputs AddBuf / AddBufInt / AddBufChar + SetBuf are better.
+// Caution: what is written directly appears BEFORE buffer content that has not been flushed yet,
+// with mixed use call SetBuf first.
 // ══════════════════════════════════════════════════════
 
-// r14 = Pointer auf Text (nullterminiert)
+// r14 = pointer to text (null-terminated)
 prepare $base@Text
 public asm methode FPrint(keep base, item, admin){
     xor rcx, rcx
@@ -282,7 +282,7 @@ public asm methode FPrint(keep base, item, admin){
     ret
 }
 
-// r14 = Zahl (int64, ohne Vorzeichen), wird als Dezimalzahl geschrieben
+// r14 = number (int64, unsigned), is written as a decimal number
 prepare $base@Number
 public asm methode FPrintInt(keep base, focus value, focus unit, item, admin){
     mov rax, r14
@@ -329,7 +329,7 @@ public asm methode FPrintInt(keep base, focus value, focus unit, item, admin){
     ret
 }
 
-// r14b = Zeichen
+// r14b = character
 prepare $base@Char
 public asm methode FPrintChar(keep base, item, admin){
     movzx rax, r14b
@@ -343,8 +343,8 @@ public asm methode FPrintChar(keep base, item, admin){
 }
 
 
-// CmpToTest: macht aus der zuletzt geschriebenen Zeile "cmp REG, 0" ein "test REG, REG" (gleiche Flags, kuerzer).
-// Nur wenn die Zeile komplett im Puffer steht und genug Platz ist; sonst bleibt alles wie es ist.
+// CmpToTest: turns the last written line "cmp REG, 0" into "test REG, REG" (same flags, shorter).
+// Only if the line is completely in the buffer and there is enough room; otherwise everything stays as it is.
 public asm methode CmpToTest(item, admin){
     mov  rcx, [IO_ioPub64+8]
     cmp  rcx, 32
@@ -433,10 +433,10 @@ public asm methode CmpToTest(item, admin){
     ret
 }
 
-// r14 = Pointer auf Text (nullterminiert)
-// Kopiert nach FileBuffer+Position, bis 0-Byte.
-// Schutz: sind weniger als 1024 Byte frei, wird der Puffer vorher geschrieben (SetBuf).
-// Dadurch läuft der Puffer nie über; ein SetBuf am Schluss vor Close bleibt Pflicht.
+// r14 = pointer to text (null-terminated)
+// Copies to FileBuffer+position, up to the 0 byte.
+// Protection: if fewer than 1024 bytes are free, the buffer is written first (SetBuf).
+// So the buffer never overflows; a SetBuf at the end before Close remains mandatory.
 prepare $base@Text
 public asm methode AddBuf(keep base, item, admin){
     cmp qword [IO_ioPub64+16], 1024
@@ -464,7 +464,7 @@ public asm methode AddBuf(keep base, item, admin){
 }
 
 
-// r14 = Zahl (int64), wird als Dezimalstring in FileBuffer geschrieben
+// r14 = number (int64), is written as a decimal string into FileBuffer
 prepare $base@Number
 public asm methode AddBufInt(keep base, focus unit, admin){
     cmp qword [IO_ioPub64+16], 1024
@@ -519,7 +519,7 @@ public asm methode AddBufInt(keep base, focus unit, admin){
     ret
 }
 
-// AddBufChar: hängt das Zeichen $base (unterstes Byte) an den Dateipuffer. Ist er voll, wird er mit SetBuf geschrieben. $base bleibt erhalten.
+// AddBufChar: appends the character $base (lowest byte) to the file buffer. If it is full, it is written with SetBuf. $base is preserved.
 prepare $base@Char
 public asm methode AddBufChar(keep base, item, admin){
     cmp qword [IO_ioPub64+16], 1024
@@ -537,7 +537,7 @@ public asm methode AddBufChar(keep base, item, admin){
 }
 
 
-// SetBuf: schreibt den gesammelten Text des Puffers in die geöffnete Datei und leert den Puffer. Ohne Inhalt passiert nichts.
+// SetBuf: writes the collected text of the buffer to the open file and empties the buffer. Without content nothing happens.
 public asm methode SetBuf(_, item, admin){
     cmp qword [IO_ioPub64+8], 0
     je .SetBuf_done

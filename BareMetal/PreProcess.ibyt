@@ -1,0 +1,43 @@
+// PreProcess.ibyt — read source text: read in and scan all modules
+//
+// Task:      General starts the lexer for Main.ibyt and then for every imported module
+//             (Data.ImportModulPath_Pool). The lexer fills all tables and the stream.
+// Flow:      Main.ibyt is read first (CurrentModulID 0). The lexer enters the imports.
+//             Then every new file is loaded (File.Read_All) and scanned until all modules are done.
+
+public methode General(_, base, temp, work, index, counter, slot, value, unit, xmm2, xmm3, xmm4, xmm5, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15, item, admin, peta){
+	
+	// Register protection (hold): instances for the calls inside hold blocks; without the word "hold" nothing changes
+	call ChangeTo.Run(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
+	// Start the scan with 0 (MainModul)
+	// CurrentModulID is 0
+	// In the import all modules are scanned and module names and file names are prepared
+	call Lexer.Lexer_Run(_, base, temp, work, index, counter, slot, value, unit, xmm2, xmm3, xmm4, xmm5, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15, item, admin, peta)
+
+	// Start the lexer for all the others
+	// and scan the code
+	// Aller Module
+	Lexer.LexerPub8.CurrentModulID: 1 // Next module
+	Data.DataPub8.AutoImportOn: 1 // Library modules: load library modules that nobody included (new entries are scanned here as well)
+	_: Lexer.LexerPub8.CurrentModulID
+	loop (_ < Data.DataPub8.ImportModulIndex){
+
+		$index: Lexer.LexerPub8.CurrentModulID
+		$index <<: 7
+		$pItem: Data.ImportModulPath_Pool[ $index ] // e.g. fetch x.ibyt and preload it into IO
+		IO.ioPub64.FilePathAdr: $item
+		
+		call IO.GetLength(_)		// Get the path length and remember it in FilePathLength
+
+		// read file x.ibyt
+		call File.Read_All(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)	// read file
+
+		call Lexer.Lexer_Run(_, base, temp, work, index, counter, slot, value, unit, xmm2, xmm3, xmm4, xmm5, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15, item, admin, peta)
+		
+		Lexer.LexerPub8.CurrentModulID ++
+		_: Lexer.LexerPub8.CurrentModulID
+	}
+	Data.DataPub8.AutoImportOn: 0
+
+}

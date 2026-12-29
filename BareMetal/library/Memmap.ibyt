@@ -1,0 +1,237 @@
+// Memmap — read the memory map of the BIOS (only with ibyt_bare and ibyt_app).
+//
+// Purpose:    says which areas of the address space are real main memory and which the BIOS has reserved for itself or for
+//             devices. Without this map a program does not know how much RAM the computer has.
+// Method:     The BIOS knows the map, but only in 16-bit mode (INT 15h, E820h). The boot stage (BootBare.inc) fetches it
+//             once, still in real mode, and puts it at 0x4000. Memmap only reads this table, it does not call the BIOS
+//             any more. ibytBMS leaves the table in place, so programs (ibyt_app) see it too.
+// Table:      0x4000 "E820" (0x30323845), +4 count, +8 entry size (24), +12 flags (bit 0 = the BIOS can E820),
+//             from 0x4010 one entry of 24 bytes each: base (8), length (8), type (4), extended attributes (4).
+//             Type: 1 usable, 2 reserved, 3 ACPI tables (free after reading), 4 ACPI NVS, 5 defective, 6 disabled, 7 persistent.
+//             Up to 128 entries, empty entries are missing.
+// Usage:      call Memmap.Count(focus counter)                       → $counter = count (0: no map)
+//             prepare $base: number call Memmap.Entry(focus base)        → $pBase points to the entry, Carry = 0 if the number is too large
+//             prepare $base: number call Memmap.Get(base, focus counter, focus value, focus unit)          → $counter = base, $value = length, $unit = type; Carry as for Entry
+//             call Memmap.UsableBytes(focus counter)                → $counter = sum of all usable areas in bytes
+//             call Memmap.Top(focus counter)                        → $counter = highest address (exclusive) of a usable area
+//             prepare $base: address call Memmap.RegionEnd(keep base, focus counter)   → $counter = end (exclusive) of the usable area that contains the address
+//                                                        contains it, otherwise 0
+//             call Memmap.Claim(focus base, focus counter)           → $pBase = start, $counter = size of the free memory behind the program (Carry = 0: none). A program takes its memory from here, never from a fixed address
+//             prepare $base: type call Memmap.TypeName(focus base)        → $pBase = name of the type (0-terminated)
+// Notes:      The entries are not sorted and can overlap with very old BIOS versions (sums are then too
+//             large). Programs at first see only the first GiB (identity mapping of ibytBMS); with Paging.MapAll the rest becomes reachable. Memory above that is reported but
+//             not reachable.
+
+// Count: number of entries → $counter (r12). 0 if the BIOS delivered no map. Changes: r12 only.
+needs ibyt_bare
+
+public asm methode Count(focus counter){
+    xor  r12d, r12d
+    cmp  dword [0x4000], 0x30323845
+    jne  .Memmap_Count_end
+    mov  r12d, [0x4004]
+.Memmap_Count_end:
+    ret
+}
+
+// Entry: $base = number (0-based) → $pBase = pointer to the entry (24 bytes). Carry = 1: ok, Carry = 0: no map or
+// number too large ($base stays unchanged then). Changes: rax.
+prepare $base@Index
+public asm methode Entry(focus base){
+    cmp  dword [0x4000], 0x30323845
+    jne  .Memmap_Entry_fail
+    mov  eax, [0x4004]
+    cmp  r14, rax
+    jae  .Memmap_Entry_fail
+    imul r14, r14, 24
+    add  r14, 0x4010
+    stc
+    ret
+.Memmap_Entry_fail:
+    clc
+    ret
+}
+
+// Get: $base = number (0-based) → $counter (r12) = base address, $value (r8) = length in bytes, $unit (r9) = type.
+// Carry = 1: ok, Carry = 0: no map or number too large. Changes: rax.
+prepare $base@Index
+public asm methode Get(base, focus counter, focus value, focus unit){
+    cmp  dword [0x4000], 0x30323845
+    jne  .Memmap_Get_fail
+    mov  eax, [0x4004]
+    cmp  r14, rax
+    jae  .Memmap_Get_fail
+    imul rax, r14, 24
+    mov  r12, [rax + 0x4010]
+    mov  r8, [rax + 0x4018]
+    mov  r9d, [rax + 0x4020]
+    stc
+    ret
+.Memmap_Get_fail:
+    clc
+    ret
+}
+
+// UsableBytes: sum of the lengths of all entries of type 1 → $counter (r12). Changes: rax, rcx, rdx.
+public asm methode UsableBytes(focus counter){
+    xor  r12d, r12d
+    cmp  dword [0x4000], 0x30323845
+    jne  .Memmap_UsableBytes_end
+    mov  ecx, [0x4004]
+    mov  edx, 0x4010
+.Memmap_UsableBytes_loop:
+    test ecx, ecx
+    jz   .Memmap_UsableBytes_end
+    cmp  dword [rdx + 16], 1
+    jne  .Memmap_UsableBytes_next
+    add  r12, [rdx + 8]
+.Memmap_UsableBytes_next:
+    add  edx, 24
+    dec  ecx
+    jmp  .Memmap_UsableBytes_loop
+.Memmap_UsableBytes_end:
+    ret
+}
+
+// Top: highest end address (exclusive) of a usable entry → $counter (r12), 0 without a map. Changes: rax, rcx, rdx.
+public asm methode Top(focus counter){
+    xor  r12d, r12d
+    cmp  dword [0x4000], 0x30323845
+    jne  .Memmap_Top_end
+    mov  ecx, [0x4004]
+    mov  edx, 0x4010
+.Memmap_Top_loop:
+    test ecx, ecx
+    jz   .Memmap_Top_end
+    cmp  dword [rdx + 16], 1
+    jne  .Memmap_Top_next
+    mov  rax, [rdx]
+    add  rax, [rdx + 8]
+    cmp  rax, r12
+    jbe  .Memmap_Top_next
+    mov  r12, rax
+.Memmap_Top_next:
+    add  edx, 24
+    dec  ecx
+    jmp  .Memmap_Top_loop
+.Memmap_Top_end:
+    ret
+}
+
+// RegionEnd: $base = address → $counter (r12) = end (exclusive) of the usable entry that contains the address; 0 if
+// none contains it. Changes: rax, rcx, rdx.
+prepare $base@Address
+public asm methode RegionEnd(keep base, focus counter){
+    xor  r12d, r12d
+    cmp  dword [0x4000], 0x30323845
+    jne  .Memmap_RegionEnd_end
+    mov  ecx, [0x4004]
+    mov  edx, 0x4010
+.Memmap_RegionEnd_loop:
+    test ecx, ecx
+    jz   .Memmap_RegionEnd_end
+    cmp  dword [rdx + 16], 1
+    jne  .Memmap_RegionEnd_next
+    mov  rax, [rdx]
+    cmp  r14, rax
+    jb   .Memmap_RegionEnd_next
+    add  rax, [rdx + 8]
+    cmp  r14, rax
+    jae  .Memmap_RegionEnd_next
+    mov  r12, rax
+    ret
+.Memmap_RegionEnd_next:
+    add  edx, 24
+    dec  ecx
+    jmp  .Memmap_RegionEnd_loop
+.Memmap_RegionEnd_end:
+    ret
+}
+
+// Claim: the free memory behind the program, for the program alone. → $base = start (page aligned), $counter = size in bytes.
+// Carry = 1: set. Carry = 0: nothing free ($counter = 0).
+// A program (ibyt_app) never picks a memory area itself: ibytBMS 0.40 and later put start and end in the cells 0x4C20 and 0x4C28 before the
+// jump, Claim reads them. The area runs from the end of the program (including .bss) to the end of the usable region of the BIOS, at most the
+// end of the mapped memory (0x4C18; Paging.MapAll raises it). As an ibyt_bare image (cells are 0) Claim works out the same from the end of the image.
+// Changes: rax, rcx, rdx.
+public asm methode Claim(focus base, focus counter){
+    mov  r14, [0x4C20]
+    mov  r12, [0x4C28]
+    test r14, r14
+    jnz  .Memmap_Claim_have
+    mov  r14d, _bare_bss_end
+    add  r14, 4095
+    and  r14, -4096
+    mov  r12, [0x4C18]
+    cmp  dword [0x4000], 0x30323845
+    jne  .Memmap_Claim_have
+    mov  ecx, [0x4004]
+    mov  edx, 0x4010
+.Memmap_Claim_loop:
+    test ecx, ecx
+    jz   .Memmap_Claim_have
+    cmp  dword [rdx + 16], 1
+    jne  .Memmap_Claim_next
+    mov  rax, [rdx]
+    cmp  r14, rax
+    jb   .Memmap_Claim_next
+    add  rax, [rdx + 8]
+    cmp  r14, rax
+    jae  .Memmap_Claim_next
+    cmp  rax, r12
+    jae  .Memmap_Claim_have
+    mov  r12, rax
+    jmp  .Memmap_Claim_have
+.Memmap_Claim_next:
+    add  edx, 24
+    dec  ecx
+    jmp  .Memmap_Claim_loop
+.Memmap_Claim_have:
+    cmp  r12, r14
+    jbe  .Memmap_Claim_none
+    sub  r12, r14
+    stc
+    ret
+.Memmap_Claim_none:
+    xor  r12d, r12d
+    clc
+    ret
+}
+
+// TypeName: $base = type → $pBase = pointer to the name (0-terminated). Changes: rax.
+prepare $base@Type
+public asm methode TypeName(focus base){
+    mov  eax, .Memmap_TypeName_1
+    cmp  r14, 1
+    je   .Memmap_TypeName_out
+    mov  eax, .Memmap_TypeName_2
+    cmp  r14, 2
+    je   .Memmap_TypeName_out
+    mov  eax, .Memmap_TypeName_3
+    cmp  r14, 3
+    je   .Memmap_TypeName_out
+    mov  eax, .Memmap_TypeName_4
+    cmp  r14, 4
+    je   .Memmap_TypeName_out
+    mov  eax, .Memmap_TypeName_5
+    cmp  r14, 5
+    je   .Memmap_TypeName_out
+    mov  eax, .Memmap_TypeName_6
+    cmp  r14, 6
+    je   .Memmap_TypeName_out
+    mov  eax, .Memmap_TypeName_7
+    cmp  r14, 7
+    je   .Memmap_TypeName_out
+    mov  eax, .Memmap_TypeName_x
+.Memmap_TypeName_out:
+    mov  r14d, eax
+    ret
+.Memmap_TypeName_1: db "usable", 0
+.Memmap_TypeName_2: db "reserved", 0
+.Memmap_TypeName_3: db "ACPI tables", 0
+.Memmap_TypeName_4: db "ACPI NVS", 0
+.Memmap_TypeName_5: db "bad", 0
+.Memmap_TypeName_6: db "disabled", 0
+.Memmap_TypeName_7: db "persistent", 0
+.Memmap_TypeName_x: db "unknown", 0
+}

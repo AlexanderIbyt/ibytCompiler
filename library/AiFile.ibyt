@@ -1,0 +1,200 @@
+// AiFile — save and load the brain of Ai.ibyt as a file (Linux).
+//
+// Purpose:    A brain (the int64 array that Ai.Init prepared) is saved as it is: the learned Q-values, the reward table and the settings.
+//             Load puts a saved brain back, so a program can start with what an earlier run learned (or what you trained by playing).
+// Usage:      import <Ai.ibyt> and <AiFile.ibyt>        needs not ibyt_bare
+//             prepare $pBase: Brain, $pTemp: "ghost.ai" call AiFile.Save(...)          carry = 1: saved
+//             prepare $pBase: Brain, $pTemp: "ghost.ai" call AiFile.Load(...)          carry = 1: loaded
+// Notes:      Load needs a brain that was prepared with Ai.Init for the same number of states and actions (the file must have the same
+//             size and the same numbers in its header, otherwise carry = 0 and the brain stays as it was). Load takes over the learned
+//             values and the reward table, but keeps the settings that the program has made (learning on/off, skill, speed ...):
+//             so the program decides after loading whether the brain may learn on or only be used.
+//             The file is a plain copy of the memory (little endian, 8 bytes per entry), so it can also be put on a stick or into an
+//             image and be read back by a BareMetal program with the same layout.
+// Changes:    rax, rsi, rdi (scratch, as listed); all other registers are kept.
+
+// Save: writes the brain at $base to the file whose 0-terminated name is at $temp (created or overwritten). carry = 1: all bytes written.
+// Example:  prepare $pBase: Brain, $pTemp: "ghost.ai" call AiFile.Save(keep base, keep temp, focus _, item, admin)
+prepare $base@Brain, $temp@Path
+public asm methode Save(keep base, keep temp, focus _, item, admin){
+    push   rbx
+    push   r13
+    mov    rax, 2
+    mov    rdi, r15
+    mov    esi, 577                         ; write + create + truncate
+    mov    edx, 420                         ; 0644
+    syscall
+    mov    rcx, 0xFFFFF000
+    cmp    rax, rcx
+    ja     .AiFile_Save_bad
+    mov    rbx, rax                         ; rbx = file
+    mov    r13, [r14 + 8]
+    imul   r13, [r14 + 16]
+    add    r13, 80
+    shl    r13, 3                           ; r13 = bytes to write
+    mov    rsi, r14
+.AiFile_Save_loop:
+    test   r13, r13
+    jz     .AiFile_Save_done
+    mov    rax, 1
+    mov    rdi, rbx
+    mov    rdx, r13
+    syscall
+    mov    rcx, 0xFFFFF000
+    cmp    rax, rcx
+    ja     .AiFile_Save_fail
+    test   rax, rax
+    jz     .AiFile_Save_fail
+    add    rsi, rax
+    sub    r13, rax
+    jmp    .AiFile_Save_loop
+.AiFile_Save_done:
+    mov    rax, 3
+    mov    rdi, rbx
+    syscall
+    pop    r13
+    pop    rbx
+    stc
+    ret
+.AiFile_Save_fail:
+    mov    rax, 3
+    mov    rdi, rbx
+    syscall
+.AiFile_Save_bad:
+    pop    r13
+    pop    rbx
+    clc
+    ret
+}
+
+// Load: reads the file whose 0-terminated name is at $temp into the brain at $base. The brain must have been prepared with Ai.Init for the same
+// states and actions. carry = 1: loaded (Q-values and reward table from the file, settings as they were). carry = 0: no such file,
+// wrong size or different numbers of states/actions: the brain is not changed. (A file that breaks off while reading leaves the brain half loaded: Init it again.)
+// Example:  prepare $pBase: Brain, $pTemp: "ghost.ai" call AiFile.Load(keep base, keep temp, focus _, item, admin)
+prepare $base@Brain, $temp@Path
+public asm methode Load(keep base, keep temp, focus _, item, admin){
+    push   rbx
+    push   r13
+    push   r8
+    push   r9
+    sub    rsp, 128
+    mov    rax, 2
+    mov    rdi, r15
+    xor    esi, esi                         ; read only
+    xor    edx, edx
+    syscall
+    mov    rcx, 0xFFFFF000
+    cmp    rax, rcx
+    ja     .AiFile_Load_bad
+    mov    rbx, rax                         ; rbx = file
+    mov    r13, [r14 + 8]
+    imul   r13, [r14 + 16]
+    add    r13, 80
+    shl    r13, 3                           ; r13 = bytes the file must have
+    ; size of the file
+    mov    rax, 8
+    mov    rdi, rbx
+    xor    esi, esi
+    mov    edx, 2                           ; SEEK_END
+    syscall
+    cmp    rax, r13
+    jne    .AiFile_Load_fail
+    mov    rax, 8
+    mov    rdi, rbx
+    xor    esi, esi
+    xor    edx, edx                         ; SEEK_SET
+    syscall
+    ; read the header first and check it
+    xor    eax, eax
+    mov    rdi, rbx
+    mov    rsi, rsp
+    mov    edx, 128
+    syscall
+    cmp    rax, 128
+    jne    .AiFile_Load_fail
+    cmp    qword [rsp], 0x31494149
+    jne    .AiFile_Load_fail
+    mov    rax, [r14 + 8]
+    cmp    [rsp + 8], rax
+    jne    .AiFile_Load_fail
+    mov    rax, [r14 + 16]
+    cmp    [rsp + 16], rax
+    jne    .AiFile_Load_fail
+    ; keep the settings of the program, then read everything behind the header and put the header back
+    mov    r8, [r14 + 24]
+    mov    r9, [r14 + 32]
+    mov    rax, [r14 + 40]
+    mov    [rsp + 40], rax
+    mov    rax, [r14 + 48]
+    mov    [rsp + 48], rax
+    mov    rax, [r14 + 56]
+    mov    [rsp + 56], rax
+    mov    rax, [r14 + 88]
+    mov    [rsp + 88], rax
+    mov    [rsp + 24], r8
+    mov    [rsp + 32], r9
+    mov    qword [rsp + 64], 0
+    mov    qword [rsp + 72], 0
+    mov    qword [rsp + 80], 0
+    mov    qword [rsp + 112], 0
+    lea    rsi, [r14 + 128]
+    mov    r13, [r14 + 8]
+    imul   r13, [r14 + 16]
+    add    r13, 80
+    shl    r13, 3
+    sub    r13, 128                         ; bytes behind the header
+.AiFile_Load_loop:
+    test   r13, r13
+    jz     .AiFile_Load_done
+    xor    eax, eax
+    mov    rdi, rbx
+    mov    rdx, r13
+    syscall
+    mov    rcx, 0xFFFFF000
+    cmp    rax, rcx
+    ja     .AiFile_Load_broken
+    test   rax, rax
+    jz     .AiFile_Load_broken
+    add    rsi, rax
+    sub    r13, rax
+    jmp    .AiFile_Load_loop
+.AiFile_Load_done:
+    mov    rcx, 16
+    mov    rsi, rsp
+    mov    rdi, r14
+    rep    movsq
+    mov    rax, 3
+    mov    rdi, rbx
+    syscall
+    add    rsp, 128
+    pop    r9
+    pop    r8
+    pop    r13
+    pop    rbx
+    stc
+    ret
+.AiFile_Load_broken:
+    ; the file was cut off while reading: the brain is only partly loaded, so report the error (Init it again)
+    mov    rax, 3
+    mov    rdi, rbx
+    syscall
+    add    rsp, 128
+    pop    r9
+    pop    r8
+    pop    r13
+    pop    rbx
+    clc
+    ret
+.AiFile_Load_fail:
+    mov    rax, 3
+    mov    rdi, rbx
+    syscall
+.AiFile_Load_bad:
+    add    rsp, 128
+    pop    r9
+    pop    r8
+    pop    r13
+    pop    rbx
+    clc
+    ret
+}

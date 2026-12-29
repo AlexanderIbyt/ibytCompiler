@@ -1,0 +1,87 @@
+// Storage - the internal drives of the computer in one call (NVMe and SATA), whatever the computer has.
+//
+// Purpose:    A program should not have to know whether the computer has an NVMe SSD or a SATA disk. Storage starts both drivers
+//             (Nvme and Ahci), enters every drive it finds into Disk and tells how many there are.
+//             NVMe drives are 0xD0 to 0xD7, SATA disks (AHCI) are 0xD8 to 0xDF. Then Disk, Fat, FatWrite, ExFat and Ntfs work with them.
+// Usage:      import <Pci.ibyt>  import <Paging.ibyt>  import <Disk.ibyt>  import <Nvme.ibyt>  import <Ahci.ibyt>  import <Storage.ibyt>
+//             Paging.MapAll first, then Paging.Pool and Paging.MapPci when the registers lie above the mapped memory (see Nvme, Ahci).
+//             call Storage.Need(focus counter)                                → $counter = bytes the room must have
+//             prepare $base: room call Storage.Init(base, work, temp, value, unit, index, focus counter, item, admin)
+//                                                                             → Carry = 1: $counter = number of drives (NVMe and SATA together)
+//                                                                               Carry = 0: nothing found, $counter = the larger error code of the two drivers
+//             call Storage.First(focus counter)                               → $counter = number of the first drive (0xD0 or 0xD8), 0 = none
+//             prepare $base: 0 call Storage.Count(keep base, focus counter)   → $counter = number of NVMe drives (with $base 1: SATA disks)
+//             room: 4096-aligned address in mapped memory, Need() bytes free, reserved for the drivers afterwards.
+// Notes:      The drivers work after Efi.Boot too. If one of the two finds nothing, the other one still works.
+
+needs ibyt_bare
+
+private int64 storagePri64{ Room: 0, Nvme: 0, Ahci: 0, Err: 0 }
+
+// Need: bytes of the room → $counter (r12): Nvme and Ahci one after the other.
+public asm methode Need(focus counter){
+    mov  r12d, 0x16000
+    add  r12d, 0x18000
+    ret
+}
+
+prepare $base@Room
+public asm methode Init(base, work, temp, value, unit, index, focus counter, item, admin){
+    mov  [Storage_storagePri64 + 0], r14
+    mov  qword [Storage_storagePri64 + 8], 0
+    mov  qword [Storage_storagePri64 + 16], 0
+    mov  qword [Storage_storagePri64 + 24], 0
+    call Nvme_Init
+    jnc  .Storage_Init_nvmeFail
+    mov  [Storage_storagePri64 + 8], r12
+    jmp  .Storage_Init_ahci
+.Storage_Init_nvmeFail:
+    mov  [Storage_storagePri64 + 24], r12
+.Storage_Init_ahci:
+    mov  r14, [Storage_storagePri64 + 0]
+    add  r14, 0x16000
+    call Ahci_Init
+    jnc  .Storage_Init_ahciFail
+    mov  [Storage_storagePri64 + 16], r12
+    jmp  .Storage_Init_total
+.Storage_Init_ahciFail:
+    cmp  r12, [Storage_storagePri64 + 24]
+    jbe  .Storage_Init_total
+    mov  [Storage_storagePri64 + 24], r12
+.Storage_Init_total:
+    mov  r12, [Storage_storagePri64 + 8]
+    add  r12, [Storage_storagePri64 + 16]
+    jnz  .Storage_Init_ok
+    mov  r12, [Storage_storagePri64 + 24]
+    clc
+    ret
+.Storage_Init_ok:
+    stc
+    ret
+}
+
+// First: number of the first drive → $counter (r12): 0xD0 (NVMe), else 0xD8 (SATA), else 0.
+public asm methode First(focus counter){
+    xor  r12d, r12d
+    cmp  qword [Storage_storagePri64 + 8], 0
+    je   .Storage_First_ahci
+    mov  r12d, 0xD0
+    ret
+.Storage_First_ahci:
+    cmp  qword [Storage_storagePri64 + 16], 0
+    je   .Storage_First_end
+    mov  r12d, 0xD8
+.Storage_First_end:
+    ret
+}
+
+// Count: $base = 0 → number of NVMe drives, $base = 1 → number of SATA disks → $counter (r12).
+prepare $base@Kind
+public asm methode Count(keep base, focus counter){
+    xor  r12d, r12d
+    cmp  r14d, 1
+    ja   .Storage_Count_end
+    mov  r12, [Storage_storagePri64 + r14*8 + 8]
+.Storage_Count_end:
+    ret
+}

@@ -1,8 +1,8 @@
-// Mem — Speicherblöcke (Binärdaten, 0-Bytes gehören dazu; für Strings gibt es String).
+// Mem — memory blocks (binary data, 0 bytes belong to it; for strings there is String).
 
-// Compare: vergleicht $work Byte ab $base mit $work Byte ab $temp. SSE2, 16 Byte pro Schritt.
-// carry = 1: gleich, $counter = $work.  carry = 0: ungleich, $counter = Index des ersten abweichenden Bytes.
-// Beispiel:  prepare $pBase: A, $pTemp: B, $work: 4096 call Mem.Compare(keep base, keep temp, keep work, focus counter, item) goto_flag not_carry Anders
+// Compare: compares $work bytes from $base with $work bytes from $temp. SSE2, 16 bytes per step.
+// carry = 1: equal, $counter = $work.  carry = 0: different, $counter = index of the first differing byte.
+// Example:  prepare $pBase: A, $pTemp: B, $work: 4096 call Mem.Compare(keep base, keep temp, keep work, focus counter, item) goto_flag not_carry Different
 prepare $base@First, $temp@Second, $work@Length
 public asm methode Compare(keep base, keep temp, keep work, focus counter, item){
     xor    ecx, ecx

@@ -1,0 +1,6 @@
+// Array.ele — array access as elements. The array is the first argument, written as in ibyt (Module.Name or Name).
+// A body that starts with = is a statement written on the same line, no call. Tags: {IN} {OUT} {1} {2}.
+//   element 3 | Array.Get Table | Console.PrintInt
+//   element 42 | Array.Set Table 3
+element Get: number, name > number | =${OUT}: {1}[${IN}]
+element Set: number, name, number | ={1}[{2}]: ${IN}

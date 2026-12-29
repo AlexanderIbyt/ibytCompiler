@@ -1,0 +1,720 @@
+// Fix.ibyt — writes the register lists of calls into the source (since 1.41)
+//
+// When a call or inline has a register list that differs from the declaration, the compiler takes the declaration
+// (RegCheck.NoteAdd remembers module, line and the declared list of every such place). At the end of the run this
+// module writes the declared list into the source file, in the fixed order (_, then admin, base, counter, ...).
+//
+//   - Only your own modules are changed, never the library (folder library/ or ibyt_library "Path").
+//   - A copy of every changed file is written to Debug/Backup/ first (the state before this run).
+//   - Not touched: a call with change_to in its list, a `core call`, a list that is already right, a call that cannot be
+//     found without doubt in its line (two calls of the same method in one line, a list that goes over several
+//     lines, a call that the compiler made itself, for example from an element chain). Those stay in Debug/Inferred.txt.
+//   - The directive ibyt_no_fix in Main.ibyt switches it off.
+//
+// Main calls Run after RegCheck.NoteFinish.
+
+public define FIX_IN_MAX: 2_000_000
+public define FIX_IN_LAST: 1_999_990
+public define FIX_OUT_MAX: 3_100_000
+public define FIX_LINE_MAX: 7000
+public define FIX_LINE_SAFE: 7400
+
+private byte FixIn[FIX_IN_MAX]
+private byte FixOut[FIX_OUT_MAX]
+private byte LineA[8192]
+private byte LineB[8192]
+private byte SegBuf[96]       // last part of the method name of the note (Print for Basic.Print)
+private byte ListBuf[760]     // declared list of the note, without the brackets
+private byte IdentTab[256]    // 1 = letter, digit, _   2 = point
+private bit1 FixMark[FIX_IN_MAX]
+private byte FixPath[200]
+public int32 FixPub32{ Fixed: 0, Skipped: 0, InLen: 0, OutLen: 0, LineLen: 0, NoteIdx: 0, Modul: 0, Edited: 0, CandCount: 0, CandOpen: 0, CandClose: 0, SegLen: 0, ListLen: 0, TmpOpen: 0, LineStart: 0, CurLine: 0, InPos: 0, OutPos: 0, NoteNo: 0, Mode: 0, TokEnd: 0, NeedParens: 0, Under: 0 }
+private int64 FixPri64{ PathAdr: 0, StoreBuf: 0, StoreFd: 0 }
+
+// Run: for every module of the program that has notes
+public methode Run(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    _: Data.DataPub8.NoFix
+    compare (_ != 0) goto_true Done
+    _: RegCheck.RegCheckPubN.Count
+    compare (_ = 0) goto_true Done
+
+    FixPub32.Fixed: 0
+    FixPub32.Skipped: 0
+    call InitIdent(_, index)
+
+    FixPub32.Modul: 0
+    ->ModLoop->
+        $work: FixPub32.Modul
+        $index: Data.DataPub8.ImportModulIndex
+        compare ($work > $index) goto_true Report
+        compare ($work >= IMPORT_MAX) goto_true Report
+        call FixModule(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+        FixPub32.Modul++
+        goto ModLoop↑
+
+    ->Report
+        _: FixPub32.Fixed
+        compare (_ = 0) goto_true Done
+        prepare $pBase: "ibyt: " call Basic.Print(keep base, item)
+        prepare $base: FixPub32.Fixed call Basic.PrintInt(keep base, item)
+        prepare $pBase: " register list(s) were written into your source, the originals are in Debug/Backup/ (switch off: ibyt_no_fix).\n" call Basic.Print(keep base, item)
+
+    ->Done
+}
+
+// Table of the characters of a name
+private methode InitIdent(_, index){
+    $index: '0'
+    ->Digits->
+        IdentTab[ $index ]: 1
+        $index++
+        compare ($index <= '9') goto_true Digits↑
+    $index: 'A'
+    ->Upper->
+        IdentTab[ $index ]: 1
+        $index++
+        compare ($index <= 'Z') goto_true Upper↑
+    $index: 'a'
+    ->Lower->
+        IdentTab[ $index ]: 1
+        $index++
+        compare ($index <= 'z') goto_true Lower↑
+    IdentTab[ '_' ]: 1
+    IdentTab[ '.' ]: 2
+}
+
+// One module: has it notes? is it your own module? read, change the lines, write
+private methode FixModule(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    // 1. mark the lines of the notes of this module
+    $work: FixPub32.Modul
+    $slot: RegCheck.RegCheckPubN.Count
+    if ($slot > NOTE_MAX){ $slot: NOTE_MAX }
+    $index: 0
+    $counter: 0
+    ->MarkLoop->
+        compare ($index >= $slot) goto_true MarkDone
+        _: RegCheck.RC_NoteModul[ $index ]
+        compare (_ != $work) goto_true MarkNext
+        $value: RegCheck.RC_NoteLine[ $index ]
+        compare ($value >= FIX_IN_MAX) goto_true MarkNext
+        FixMark[ $value ]: 1
+        $counter++
+        ->MarkNext
+        $index++
+        goto MarkLoop↑
+    ->MarkDone
+    compare ($counter = 0) goto_true Back
+
+    // 2. path of the module; the library is never changed
+    $temp: $work << 7
+    $pBase: Data.ImportModulPath_Pool[ $temp ]
+    _: $pBase[0]
+    compare (_ = 0) goto_true MainFile
+    $work: Data.DataPub8.LibraryRootLen
+    $pTemp: Data.LibraryRoot
+    compare ($work != 0) goto_true CmpLib
+    $pTemp: "library/"
+    $work: 8
+    ->CmpLib
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry Unmark
+    goto ReadIt
+
+    ->MainFile
+        $pBase: "./Main.ibyt"
+
+    // 3. read
+    ->ReadIt
+    FixPri64.PathAdr: $base
+    $pTemp: FixIn
+    $work: FIX_IN_MAX
+    prepare $base, $temp, $work call Sys.ReadFile(=)
+    goto_flag not_carry Unmark
+    compare ($counter >= FIX_IN_LAST) goto_true Unmark
+    FixPub32.InLen: $counter
+
+    // 4. change the lines
+    call ProcessFile(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    _: FixPub32.Edited
+    compare (_ = 0) goto_true Unmark
+
+    // 5. backup of the original, then the new text
+    call BackupPath(_, base, temp, work, index, counter, item, admin)
+    $pItem: DEBUG_DIR
+    IO.ioPub64.FilePathAdr: $item
+    call IO.MakeDir(_, item, admin)
+    $pItem: "Debug/Backup"
+    IO.ioPub64.FilePathAdr: $item
+    call IO.MakeDir(_, item, admin)
+
+    $pBase: FixPath
+    $pTemp: FixIn
+    $work: FixPub32.InLen
+    prepare $base, $temp, $work call StoreFile(_, base, temp, work, index, counter)
+    $base: FixPri64.PathAdr
+    $pTemp: FixOut
+    $work: FixPub32.OutLen
+    prepare $base, $temp, $work call StoreFile(_, base, temp, work, index, counter)
+
+    // 6. take the marks away again
+    ->Unmark
+    $work: FixPub32.Modul
+    $slot: RegCheck.RegCheckPubN.Count
+    if ($slot > NOTE_MAX){ $slot: NOTE_MAX }
+    $index: 0
+    ->UnmarkLoop->
+        compare ($index >= $slot) goto_true Back
+        _: RegCheck.RC_NoteModul[ $index ]
+        compare (_ != $work) goto_true UnmarkNext
+        $value: RegCheck.RC_NoteLine[ $index ]
+        compare ($value >= FIX_IN_MAX) goto_true UnmarkNext
+        FixMark[ $value ]: 0
+        ->UnmarkNext
+        $index++
+        goto UnmarkLoop↑
+
+    ->Back
+}
+
+// Debug/Backup/<name of the file>  ("./" is cut off, "/" becomes "_")
+private methode BackupPath(_, base, temp, work, index, counter, item, admin){
+    $pTemp: "Debug/Backup/"
+    $pBase: FixPath
+    $work: 13
+    prepare $base, $temp, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+    $counter: 13
+    $base: FixPri64.PathAdr
+    $index: 0
+    _: $pBase[0]
+    compare (_ != '.') goto_true NameLoop
+    _: $pBase[1]
+    compare (_ != '/') goto_true NameLoop
+    $index: 2
+    ->NameLoop->
+        $work: $pBase[$index]
+        compare ($work = 0) goto_true NameEnd
+        if ($work = '/'){ $work: '_' }
+        $pTemp: FixPath
+        $pTemp[$counter]: $work
+        $index++
+        $counter++
+        compare ($counter < 190) goto_true NameLoop↑
+    ->NameEnd
+    $pTemp: FixPath
+    $pTemp[$counter]: 0
+}
+
+// Writes $work bytes from $temp into the file with the path $base (a new file or the old one, replaced)
+prepare $base@Path, $temp@Buffer, $work@Size
+private methode StoreFile(_, base, temp, work, index, counter){
+    FixPri64.StoreBuf: $temp
+    $index: $work
+    prepare 577, 420, $pBase call Sys.Open(_, focus counter)
+    goto_flag not_carry Failed
+    FixPri64.StoreFd: $counter
+    prepare $base: $counter, $temp: FixPri64.StoreBuf, $work: $index call Sys.WriteFull(_, base, counter, index, temp, work)
+    prepare $base: FixPri64.StoreFd call Sys.Close(_, focus counter)
+    ->Failed
+}
+
+// Copies the text line by line to FixOut; the lines with notes are changed in between
+private methode ProcessFile(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    $pBase: FixIn
+    $pTemp: FixOut
+    $index: 0
+    $counter: 0
+    $slot: 1
+    FixPub32.Edited: 0
+
+    ->NextLine->
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Finished
+        _: FixMark[ $slot ]
+        compare (_ != 0) goto_true EditThis
+
+        // a line without note: copy it with its line end
+        ->CopyPlain->
+            $work: $pBase[$index]
+            compare ($work = 0) goto_true Finished
+            $pTemp[$counter]: $work
+            $index++
+            $counter++
+            compare ($work != '\n') goto_true CopyPlain↑
+        $slot++
+        goto NextLine↑
+
+    ->EditThis
+        FixPub32.LineStart: $index
+        $pItem: LineA
+        $unit: 0
+        ->CopyLine->
+            $work: $pBase[$index]
+            compare ($work = 0) goto_true LineCut
+            compare ($work = '\n') goto_true LineCut
+            compare ($unit >= FIX_LINE_MAX) goto_true TooLong
+            $pItem[$unit]: $work
+            $unit++
+            $index++
+            goto CopyLine↑
+        ->TooLong
+            $index: FixPub32.LineStart
+            goto CopyPlain
+
+        ->LineCut
+        FixPub32.LineLen: $unit
+        FixPub32.CurLine: $slot
+        FixPub32.InPos: $index
+        FixPub32.OutPos: $counter
+        FixPub32.NoteNo: 0
+
+        // every note of this line and this module
+        ->NoteLoop->
+            $index: FixPub32.NoteNo
+            $slot: RegCheck.RegCheckPubN.Count
+            if ($slot > NOTE_MAX){ $slot: NOTE_MAX }
+            compare ($index >= $slot) goto_true NotesDone
+            FixPub32.NoteNo++
+            _: RegCheck.RC_NoteModul[ $index ]
+            $work: FixPub32.Modul
+            compare (_ != $work) goto_true NoteLoop↑
+            $work: RegCheck.RC_NoteLine[ $index ]
+            $slot: FixPub32.CurLine
+            compare ($work != $slot) goto_true NoteLoop↑
+            FixPub32.NoteIdx: $index
+            call EditLine(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+            goto NoteLoop↑
+
+        ->NotesDone
+        $pBase: FixIn
+        $pTemp: FixOut
+        $index: FixPub32.InPos
+        $counter: FixPub32.OutPos
+        $slot: FixPub32.CurLine
+        $pItem: LineA
+        $unit: FixPub32.LineLen
+        $work: 0
+        ->PutLine->
+            compare ($work >= $unit) goto_true PutEnd
+            $value: $pItem[$work]
+            $pTemp[$counter]: $value
+            $counter++
+            $work++
+            goto PutLine↑
+        ->PutEnd
+        $work: $pBase[$index]
+        compare ($work != '\n') goto_true LineDone
+        $pTemp[$counter]: $work
+        $index++
+        $counter++
+        ->LineDone
+        $slot++
+        goto NextLine↑
+
+    ->Finished
+    FixPub32.OutLen: $counter
+    $pTemp[$counter]: 0
+}
+
+// One note on the line in LineA: find the one call of this method and put the declared list in its brackets
+private methode EditLine(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    // 1. the note "Module, line N: call Name(list)": the last part of the name (SegBuf) and the list (ListBuf)
+    $slot: FixPub32.NoteIdx
+    $temp: RegCheck.RC_NoteStart[ $slot ]
+    $pTemp: RegCheck.RC_NotePool[ $temp ]
+    $index: 0
+    ->FindColon->
+        $work: $pTemp[$index]
+        compare ($work = 0) goto_true NotApplied
+        $index++
+        compare ($work != ':') goto_true FindColon↑
+    $index++
+    FixPub32.Mode: 0
+    $work: $pTemp[$index]
+    compare ($work = 'c') goto_true ModeCall
+    FixPub32.Mode: 1                     // "methode Name(list)": a declaration
+    $index +: 8
+    goto NameStart
+    ->ModeCall
+    $index +: 5                          // "call Name(list)"
+    ->NameStart
+    $counter: $index
+    $value: $index
+    ->NameScan->
+        $work: $pTemp[$counter]
+        compare ($work = 0) goto_true NotApplied
+        compare ($work = '(') goto_true NameEnd
+        $counter++
+        compare ($work != '.') goto_true NameScan↑
+        $value: $counter
+        goto NameScan↑
+    ->NameEnd
+    // SegBuf = name from $value to $counter
+    $pBase: SegBuf
+    $peta: 0
+    ->SegCopy->
+        compare ($value >= $counter) goto_true SegDone
+        compare ($peta >= 90) goto_true NotApplied
+        $work: $pTemp[$value]
+        $pBase[$peta]: $work
+        $peta++
+        $value++
+        goto SegCopy↑
+    ->SegDone
+    $pBase[$peta]: 0
+    FixPub32.SegLen: $peta
+
+    // ListBuf = text behind the opening bracket up to the last bracket
+    $counter++
+    $peta: 0
+    $pBase: ListBuf
+    ->ListCopy->
+        $work: $pTemp[$counter]
+        compare ($work = 0) goto_true ListEnd
+        compare ($peta >= 740) goto_true NotApplied
+        $pBase[$peta]: $work
+        $peta++
+        $counter++
+        goto ListCopy↑
+    ->ListEnd
+    compare ($peta = 0) goto_true NotApplied
+    $peta--
+    $pBase[$peta]: 0
+    FixPub32.ListLen: $peta
+
+    // 2. look for the call in the line
+    $pBase: LineA
+    $unit: FixPub32.LineLen
+    $index: 0
+    FixPub32.CandCount: 0
+    ->Scan->
+        compare ($index >= $unit) goto_true ScanEnd
+        $work: $pBase[$index]
+        compare ($work = 'c') goto_true CheckBound
+        compare ($work = 'm') goto_true CheckBound
+        compare ($work != 'i') goto_true ScanNext
+
+        // the word must stand at the beginning of the line or behind a blank, a tab or a curly bracket
+        ->CheckBound
+        compare ($index = 0) goto_true BoundOk
+        $counter: $index
+        $counter--
+        $work: $pBase[$counter]
+        compare ($work = ' ') goto_true BoundBlank
+        compare ($work = '\t') goto_true BoundOk
+        compare ($work = '}') goto_true BoundOk
+        compare ($work = '{') goto_true BoundOk
+        goto ScanNext
+
+        // "core call" is not touched (its list stays empty)
+        ->BoundBlank
+        compare ($index < 5) goto_true BoundOk
+        $counter: $index
+        $counter -: 5
+        $pItem: LineA
+        $pItem +: $counter
+        $work: $pItem[0]
+        compare ($work != 'c') goto_true BoundOk
+        $work: $pItem[1]
+        compare ($work != 'o') goto_true BoundOk
+        $work: $pItem[2]
+        compare ($work != 'r') goto_true BoundOk
+        $work: $pItem[3]
+        compare ($work != 'e') goto_true BoundOk
+        goto ScanNext
+
+        ->BoundOk
+        $pItem: LineA
+        $pItem +: $index
+        $work: FixPub32.Mode
+        compare ($work != 0) goto_true TryDecl
+        $work: $pBase[$index]
+        compare ($work = 'i') goto_true TryInline
+
+        // "call "
+        $counter: $index
+        $counter +: 5
+        compare ($counter > $unit) goto_true ScanNext
+        $work: $pItem[1]
+        compare ($work != 'a') goto_true ScanNext
+        $work: $pItem[2]
+        compare ($work != 'l') goto_true ScanNext
+        $work: $pItem[3]
+        compare ($work != 'l') goto_true ScanNext
+        $work: $pItem[4]
+        compare ($work != ' ') goto_true ScanNext
+        goto KeywordFound
+
+
+        // "methode " or "codeblock " (a declaration)
+        ->TryDecl
+        $work: $pItem[0]
+        compare ($work = 'm') goto_true TryMethode
+        compare ($work != 'c') goto_true ScanNext
+        $counter: $index
+        $counter +: 10
+        compare ($counter > $unit) goto_true ScanNext
+        $work: $pItem[1]
+        compare ($work != 'o') goto_true ScanNext
+        $work: $pItem[2]
+        compare ($work != 'd') goto_true ScanNext
+        $work: $pItem[3]
+        compare ($work != 'e') goto_true ScanNext
+        $work: $pItem[4]
+        compare ($work != 'b') goto_true ScanNext
+        $work: $pItem[5]
+        compare ($work != 'l') goto_true ScanNext
+        $work: $pItem[6]
+        compare ($work != 'o') goto_true ScanNext
+        $work: $pItem[7]
+        compare ($work != 'c') goto_true ScanNext
+        $work: $pItem[8]
+        compare ($work != 'k') goto_true ScanNext
+        $work: $pItem[9]
+        compare ($work != ' ') goto_true ScanNext
+        goto KeywordFound
+
+        ->TryMethode
+        $counter: $index
+        $counter +: 8
+        compare ($counter > $unit) goto_true ScanNext
+        $work: $pItem[1]
+        compare ($work != 'e') goto_true ScanNext
+        $work: $pItem[2]
+        compare ($work != 't') goto_true ScanNext
+        $work: $pItem[3]
+        compare ($work != 'h') goto_true ScanNext
+        $work: $pItem[4]
+        compare ($work != 'o') goto_true ScanNext
+        $work: $pItem[5]
+        compare ($work != 'd') goto_true ScanNext
+        $work: $pItem[6]
+        compare ($work != 'e') goto_true ScanNext
+        $work: $pItem[7]
+        compare ($work != ' ') goto_true ScanNext
+        goto KeywordFound
+
+        // "inline "
+        ->TryInline
+        $counter: $index
+        $counter +: 7
+        compare ($counter > $unit) goto_true ScanNext
+        $work: $pItem[1]
+        compare ($work != 'n') goto_true ScanNext
+        $work: $pItem[2]
+        compare ($work != 'l') goto_true ScanNext
+        $work: $pItem[3]
+        compare ($work != 'i') goto_true ScanNext
+        $work: $pItem[4]
+        compare ($work != 'n') goto_true ScanNext
+        $work: $pItem[5]
+        compare ($work != 'e') goto_true ScanNext
+        $work: $pItem[6]
+        compare ($work != ' ') goto_true ScanNext
+
+        // $counter stands behind the word: blanks, then the name
+        ->KeywordFound
+        ->SkipSp1->
+            compare ($counter >= $unit) goto_true ScanNext
+            $work: $pBase[$counter]
+            compare ($work != ' ') goto_true TokStart
+            $counter++
+            goto SkipSp1↑
+        ->TokStart
+        $value: $counter
+        ->TokScan->
+            compare ($counter >= $unit) goto_true ScanNext
+            $work: $pBase[$counter]
+            $slot: IdentTab[ $work ]
+            compare ($slot = 0) goto_true TokEnd
+            $counter++
+            compare ($slot != 2) goto_true TokScan↑
+            $value: $counter
+            goto TokScan↑
+        ->TokEnd
+        FixPub32.TokEnd: $counter
+        // the last part of the name must be the same as in the note
+        $work: $counter
+        $work -: $value
+        compare ($work != FixPub32.SegLen) goto_true ScanNext
+        $pItem: LineA
+        $pItem +: $value
+        $pTemp: SegBuf
+        $peta: 0
+        ->CmpSeg->
+            compare ($peta >= FixPub32.SegLen) goto_true SegEqual
+            $work: $pItem[$peta]
+            $slot: $pTemp[$peta]
+            compare ($work != $slot) goto_true ScanNext
+            $peta++
+            goto CmpSeg↑
+        ->SegEqual
+        // blanks, then the opening bracket
+        ->SkipSp2->
+            compare ($counter >= $unit) goto_true ScanNext
+            $work: $pBase[$counter]
+            compare ($work != ' ') goto_true ParenCheck
+            $counter++
+            goto SkipSp2↑
+        ->ParenCheck
+        compare ($work = '(') goto_true ParenOpen
+        // a declaration without brackets: the list goes in right behind the name
+        $slot: FixPub32.Mode
+        compare ($slot = 0) goto_true ScanNext
+        compare ($work != '{') goto_true ScanNext
+        FixPub32.CandCount++
+        $work: FixPub32.TokEnd
+        FixPub32.CandOpen: $work
+        FixPub32.CandClose: $work
+        FixPub32.NeedParens: 1
+        $index: $counter
+        goto ScanNext
+
+        ->ParenOpen
+        $counter++
+        FixPub32.TmpOpen: $counter
+        ->FindClose->
+            compare ($counter >= $unit) goto_true ScanNext
+            $work: $pBase[$counter]
+            compare ($work = ')') goto_true CloseFound
+            compare ($work = '(') goto_true ScanNext
+            $counter++
+            goto FindClose↑
+        ->CloseFound
+        FixPub32.CandCount++
+        FixPub32.NeedParens: 0
+        $work: FixPub32.TmpOpen
+        FixPub32.CandOpen: $work
+        FixPub32.CandClose: $counter
+        $index: $counter
+
+        ->ScanNext
+        $index++
+        goto Scan↑
+
+    ->ScanEnd
+    $work: FixPub32.CandCount
+    compare ($work != 1) goto_true NotApplied
+
+    // 3. what stands in the brackets now
+    $index: FixPub32.CandOpen
+    $counter: FixPub32.CandClose
+    $value: $counter
+    $value -: $index
+    $work: FixPub32.ListLen
+    compare ($value != $work) goto_true Differs
+    $pItem: LineA
+    $pItem +: $index
+    $pTemp: ListBuf
+    $peta: 0
+    ->EqLoop->
+        compare ($peta >= $value) goto_true Back
+        $work: $pItem[$peta]
+        $slot: $pTemp[$peta]
+        compare ($work != $slot) goto_true Differs
+        $peta++
+        goto EqLoop↑
+
+    // a list with change_to stays as it is
+    ->Differs
+    $peta: 0
+    $slot: $value
+    compare ($slot < 9) goto_true BuildNew
+    $slot -: 8
+    ->CtLoop->
+        compare ($peta >= $slot) goto_true BuildNew
+        $pBase: LineA
+        $pBase +: $index
+        $pBase +: $peta
+        $pTemp: "change_to"
+        $work: 9
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry NotApplied
+        $peta++
+        goto CtLoop↑
+
+    // 4. LineB = start of the line + list + rest of the line
+    ->BuildNew
+    $pBase: LineA
+    $pTemp: LineB
+    $unit: FixPub32.LineLen
+    // an old list that starts with "_" keeps it (the new list is written with "_, " in front)
+    FixPub32.Under: 0
+    $peta: $index
+    ->UScan->
+        compare ($peta >= $counter) goto_true UDone
+        $work: $pBase[$peta]
+        $peta++
+        compare ($work = ' ') goto_true UScan↑
+        compare ($work != '_') goto_true UDone
+        $work: ListBuf[0]
+        compare ($work = '_') goto_true UDone
+        FixPub32.Under: 1
+    ->UDone
+    $slot: 0
+    $peta: 0
+    ->Part1->
+        compare ($peta >= $index) goto_true Part1End
+        $work: $pBase[$peta]
+        $pTemp[$slot]: $work
+        $peta++
+        $slot++
+        goto Part1↑
+    ->Part1End
+    $work: FixPub32.NeedParens
+    compare ($work = 0) goto_true NoOpen
+    $pTemp[$slot]: '('
+    $slot++
+    ->NoOpen
+    $work: FixPub32.Under
+    compare ($work = 0) goto_true NoUnder
+    $pTemp[$slot]: '_'
+    $slot++
+    $pTemp[$slot]: ','
+    $slot++
+    $pTemp[$slot]: ' '
+    $slot++
+    ->NoUnder
+    $pItem: ListBuf
+    $peta: 0
+    $value: FixPub32.ListLen
+    ->Part2->
+        compare ($peta >= $value) goto_true Part2End
+        $work: $pItem[$peta]
+        $pTemp[$slot]: $work
+        $peta++
+        $slot++
+        goto Part2↑
+    ->Part2End
+    $work: FixPub32.NeedParens
+    compare ($work = 0) goto_true NoClose
+    $pTemp[$slot]: ')'
+    $slot++
+    ->NoClose
+    $peta: $counter
+    ->Part3->
+        compare ($peta >= $unit) goto_true Part3End
+        $work: $pBase[$peta]
+        $pTemp[$slot]: $work
+        $peta++
+        $slot++
+        goto Part3↑
+    ->Part3End
+    compare ($slot > FIX_LINE_SAFE) goto_true NotApplied
+
+    // 5. LineB back to LineA
+    $peta: 0
+    ->Part4->
+        compare ($peta >= $slot) goto_true Part4End
+        $work: $pTemp[$peta]
+        $pBase[$peta]: $work
+        $peta++
+        goto Part4↑
+    ->Part4End
+    FixPub32.LineLen: $slot
+    FixPub32.Edited: 1
+    FixPub32.Fixed++
+    return
+
+    ->NotApplied
+        FixPub32.Skipped++
+
+    ->Back
+}

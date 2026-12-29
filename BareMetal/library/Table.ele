@@ -1,0 +1,27 @@
+// Table.ele — table elements (key -> number or text). The table is an int64 array, written as in ibyt: first argument.
+// Rule for templates: the flowing value goes into its own target register first ($work: ${IN}), then the prepare hands it over.
+//   element 4 | Table.Init Names 40                       rows, then bytes of text
+//   element "8086 Intel\n10DE NVIDIA\n" | Table.LoadText Names
+//   element 0x10DE | Table.Text Names | Console.Print
+//   element | Table.Count Names | Console.PrintInt
+needs <Table.ibyt>
+
+element Init: number, name, number | =$work: ${IN} prepare $pBase: {1}, $work, $value: {2} call Table.Init(keep base, keep work, keep value)
+element Clear: , name | =prepare $pBase: {1} call Table.Clear(keep base)
+element Sort: , name | =prepare $pBase: {1} call Table.Sort(keep base, focus _, item, admin)
+element Count: , name > number | =prepare $pBase: {1} call Table.Count(keep base, focus counter)
+
+// key, then the table and the value
+element Add: number, name, number | =$temp: ${IN} prepare $pBase: {1}, $temp, $value: {2} call Table.Add(keep base, keep temp, keep value, focus _, item)
+
+// a text with lines "key text"
+element LoadText: text, name | =$temp: ${IN} prepare $pBase: {1}, $temp call Table.LoadText(keep base, keep temp, focus _, item, admin)
+
+// key -> row number (the place for insertion when the key is not there)
+element Find: number, name > number | =$temp: ${IN} prepare $pBase: {1}, $temp call Table.Find(keep base, keep temp, focus counter, focus _, item)
+
+// key -> number value (unchanged flow value when the key is missing: 0)
+element Number: number, name > number | =$temp: ${IN} $value: 0 prepare $pBase: {1}, $temp call Table.Lookup(keep base, keep temp, focus counter, focus value, focus _, item) $counter: $value
+
+// key -> text value (a pointer to the text)
+element Text: number, name > text | =$temp: ${IN} $value: 0 prepare $pBase: {1}, $temp call Table.Lookup(keep base, keep temp, focus counter, focus value, focus _, item) $base: $value

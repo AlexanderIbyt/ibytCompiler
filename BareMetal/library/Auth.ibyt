@@ -1,0 +1,596 @@
+// Auth.ibyt - users, passwords and sessions for small web servers (version 0.1).
+//
+// Purpose:    Keeps up to 1000 users (e-mail, name, password) and the visitors that are logged in.
+//             Passwords are never stored: only a salted PBKDF2-HMAC-SHA256 key (Sha256.Pbkdf2) is kept.
+// Files:      users.dat in the working folder: one record of 160 bytes per user, new users are appended.
+//             Record: e-mail (64, lower case, 0 terminated), name (32), salt (16), key (32), registered (8, seconds since 1970), spare (8).
+// Using:      import <Auth.ibyt>      (it needs Sha256.ibyt and Sys.ibyt)
+//
+//             call Auth.Load(=)                                    at the start: reads users.dat (a missing file is fine)
+//             prepare $base@Email, $temp@Name, $work@Password call Auth.Register(=)
+//                 carry = 1: the user exists now, authPub64.User = its number
+//                 carry = 0: authPub64.Result tells why: 1 e-mail not usable, 2 password not 8..100 characters,
+//                            3 e-mail already registered, 4 user list full, 5 file could not be written
+//             prepare $base@Email, $work@Password call Auth.Login(=)
+//                 carry = 1: right, authPub64.User = its number
+//                 carry = 0: Result 1 = wrong, 6 = too many wrong attempts lately (20 per minute, for the whole server)
+//             prepare $base@User call Auth.NewSession(=)           the text for the cookie stands in Auth.Token (32 characters + 0)
+//             prepare $base@Cookie, $temp@Length call Auth.Check(=)   the value of the Cookie line: carry = 1 when it holds "sid=<token>"
+//                 of a logged in visitor (authPub64.User = its number)
+//             prepare $base@Cookie, $temp@Length call Auth.Logout(=)  ends that session
+//             The record of user N: Auth.Users + N * 160 (e-mail at 0, name at 64, registered at 144).
+// Limits:     Sessions live 24 hours and are forgotten when the program stops (everybody has to log in again).
+//             Up to 1024 visitors are logged in at the same time (the oldest session is replaced).
+
+public int64 authPub64{ Count: 0, User: 0, Result: 0 }
+public byte Token[40]                   // token of the newest session (text)
+public byte Users[160000]               // 1000 records of 160 bytes
+public byte Sess[49152]                 // 1024 sessions of 48 bytes: token (32), user + 1 (8), end of life in seconds (8)
+public int64 authPri64{ Next: 0, FailStart: 0, FailCount: 0 }
+public byte Mail[72]                    // the e-mail address in lower case
+public byte Rec[160]                    // the record that is being built
+public byte Rnd[32]                     // random bytes
+
+// PBKDF2 repetitions: 120000 (about 80 ms per password), written as a number in Register and Login
+
+// Fills [rdi] with rsi random bytes.
+public asm methode Rand(_, item, admin){
+    mov    eax, 318                 ; getrandom
+    xor    edx, edx
+    syscall
+    ret
+}
+
+// Seconds of a clock that never jumps back. rax = seconds.
+public asm methode NowSec(_, item, admin){
+    sub    rsp, 16
+    mov    eax, 228
+    mov    edi, 1
+    mov    rsi, rsp
+    syscall
+    mov    rax, [rsp]
+    add    rsp, 16
+    ret
+}
+
+// Copies the e-mail text at rsi into Mail in lower case and checks it: characters 33..126 without < > " ' & \, exactly one @,
+// a dot after the @ (not right behind it, not at the end), 5..63 characters. Carry = 1: ok.
+public asm methode Norm(_, item, admin){
+    lea    rdi, [Auth_Mail]
+    xor    ecx, ecx
+    xor    edx, edx                 ; position of the @ plus 1 (0 = none yet)
+    xor    r11d, r11d               ; position of the last dot behind the @ plus 1
+.Auth_Norm_loop:
+    movzx  eax, byte [rsi+rcx]
+    test   al, al
+    jz     .Auth_Norm_end
+    cmp    ecx, 63
+    jae    .Auth_Norm_bad
+    cmp    al, 33
+    jb     .Auth_Norm_bad
+    cmp    al, 126
+    ja     .Auth_Norm_bad
+    cmp    al, '<'
+    je     .Auth_Norm_bad
+    cmp    al, '>'
+    je     .Auth_Norm_bad
+    cmp    al, '"'
+    je     .Auth_Norm_bad
+    cmp    al, 39
+    je     .Auth_Norm_bad
+    cmp    al, '&'
+    je     .Auth_Norm_bad
+    cmp    al, 92
+    je     .Auth_Norm_bad
+    cmp    al, 'A'
+    jb     .Auth_Norm_low
+    cmp    al, 'Z'
+    ja     .Auth_Norm_low
+    add    al, 32
+.Auth_Norm_low:
+    cmp    al, '@'
+    jne    .Auth_Norm_notat
+    test   edx, edx
+    jnz    .Auth_Norm_bad
+    test   ecx, ecx
+    jz     .Auth_Norm_bad
+    lea    edx, [rcx+1]
+    jmp    .Auth_Norm_store
+.Auth_Norm_notat:
+    cmp    al, '.'
+    jne    .Auth_Norm_store
+    test   edx, edx
+    jz     .Auth_Norm_store
+    lea    r11d, [rcx+1]
+.Auth_Norm_store:
+    mov    [rdi+rcx], al
+    inc    ecx
+    jmp    .Auth_Norm_loop
+.Auth_Norm_end:
+    mov    byte [rdi+rcx], 0
+    cmp    ecx, 5
+    jb     .Auth_Norm_bad
+    test   edx, edx
+    jz     .Auth_Norm_bad
+    lea    eax, [rdx+1]
+    cmp    r11d, eax
+    jbe    .Auth_Norm_bad
+    cmp    r11d, ecx
+    je     .Auth_Norm_bad
+    stc
+    ret
+.Auth_Norm_bad:
+    clc
+    ret
+}
+
+// Looks for the e-mail in Mail. Carry = 1: rax = number of the user.
+public asm methode Find(_, item, admin){
+    lea    rsi, [Auth_Users]
+    xor    r11d, r11d
+.Auth_Find_next:
+    cmp    r11, [Auth_authPub64]
+    jae    .Auth_Find_none
+    lea    rax, [r11+r11*4]
+    add    rax, rax
+    shl    rax, 4                   ; * 160
+    lea    rdx, [rsi+rax]
+    lea    rdi, [Auth_Mail]
+    xor    ecx, ecx
+.Auth_Find_cmp:
+    mov    al, [rdi+rcx]
+    cmp    al, [rdx+rcx]
+    jne    .Auth_Find_skip
+    test   al, al
+    jz     .Auth_Find_yes
+    inc    ecx
+    jmp    .Auth_Find_cmp
+.Auth_Find_skip:
+    inc    r11
+    jmp    .Auth_Find_next
+.Auth_Find_yes:
+    mov    rax, r11
+    stc
+    ret
+.Auth_Find_none:
+    mov    rax, -1
+    clc
+    ret
+}
+
+// Length of the text at rsi (stops after 200). rax = length.
+public asm methode TextLen(_, item, admin){
+    xor    eax, eax
+.Auth_TextLen_next:
+    cmp    byte [rsi+rax], 0
+    je     .Auth_TextLen_done
+    inc    eax
+    cmp    eax, 200
+    jb     .Auth_TextLen_next
+.Auth_TextLen_done:
+    ret
+}
+
+// Reads users.dat. A missing file is fine (no users yet). Carry = 1 always.
+public asm methode Load(_, item, admin){
+    push   rbx
+    lea    rdi, [rel .Auth_Load_name]
+    xor    esi, esi                 ; O_RDONLY
+    xor    edx, edx
+    mov    eax, 2
+    syscall
+    cmp    rax, -4096
+    jae    .Auth_Load_none
+    mov    rbx, rax
+    mov    rdi, rbx
+    lea    rsi, [Auth_Users]
+    mov    edx, 160000
+    xor    eax, eax                 ; read
+    syscall
+    mov    r11, rax
+    mov    rdi, rbx
+    mov    eax, 3
+    syscall
+    cmp    r11, 0
+    jle    .Auth_Load_none
+    mov    rax, r11
+    xor    edx, edx
+    mov    ecx, 160
+    div    rcx
+    mov    [Auth_authPub64], rax
+.Auth_Load_none:
+    pop    rbx
+    stc
+    ret
+.Auth_Load_name:
+    db     "users.dat", 0
+}
+
+// Makes a new user. See the top of the file.
+prepare $base@Email, $temp@Name, $work@Password
+public asm methode Register(_, keep base, keep temp, keep work, item, admin){
+    push   rbx
+    push   rbp
+    push   r12
+    push   r13
+    push   r14
+    push   r15
+    mov    qword [Auth_authPub64+16], 1
+    mov    rsi, r14
+    call   Auth_Norm
+    jnc    .Auth_Register_fail
+    ; the password: 8 to 100 characters
+    mov    qword [Auth_authPub64+16], 2
+    mov    rsi, rbx
+    call   Auth_TextLen
+    mov    rbp, rax
+    cmp    rbp, 8
+    jb     .Auth_Register_fail
+    cmp    rbp, 100
+    ja     .Auth_Register_fail
+    ; already there?
+    mov    qword [Auth_authPub64+16], 3
+    call   Auth_Find
+    jc     .Auth_Register_fail
+    mov    qword [Auth_authPub64+16], 4
+    mov    r13, [Auth_authPub64]
+    cmp    r13, 1000
+    jae    .Auth_Register_fail
+    ; build the record
+    lea    rdi, [Auth_Rec]
+    xor    eax, eax
+    mov    ecx, 20
+    rep stosq
+    lea    rsi, [Auth_Mail]
+    lea    rdi, [Auth_Rec]
+    mov    ecx, 64
+    rep movsb
+    mov    eax, 201
+    xor    edi, edi
+    syscall
+    mov    [Auth_Rec+144], rax
+    xor    ecx, ecx
+.Auth_Register_name:
+    movzx  eax, byte [r15+rcx]
+    test   al, al
+    jz     .Auth_Register_named
+    lea    rdx, [Auth_Rec+64]
+    mov    [rdx+rcx], al
+    inc    ecx
+    cmp    ecx, 31
+    jb     .Auth_Register_name
+.Auth_Register_named:
+    lea    rdi, [Auth_Rec+96]
+    mov    esi, 16
+    call   Auth_Rand
+    mov    qword [Sha256_sha256Pub64], 16
+    mov    qword [Sha256_sha256Pub64+8], 120000
+    mov    r12, r14                 ; keep the callers registers: r14 = e-mail, r15 = name
+    mov    r14, rbx                 ; password
+    mov    rbx, rbp                 ; its length
+    mov    rbp, r15                 ; name
+    lea    r15, [Auth_Rec+96]
+    call   Sha256_Pbkdf2
+    lea    rsi, [Sha256_Key]
+    lea    rdi, [Auth_Rec+112]
+    mov    ecx, 32
+    rep movsb
+    mov    r14, r12
+    mov    r15, rbp
+    ; write it to the end of users.dat
+    mov    qword [Auth_authPub64+16], 5
+    lea    rdi, [rel .Auth_Register_file]
+    mov    esi, 0x441               ; write only, create, append
+    mov    edx, 384                 ; 0600
+    mov    eax, 2
+    syscall
+    cmp    rax, -4096
+    jae    .Auth_Register_fail
+    mov    rbp, rax
+    mov    rdi, rbp
+    lea    rsi, [Auth_Rec]
+    mov    edx, 160
+    mov    eax, 1
+    syscall
+    mov    r12, rax
+    mov    rdi, rbp
+    mov    eax, 74                  ; fsync
+    syscall
+    mov    rdi, rbp
+    mov    eax, 3
+    syscall
+    cmp    r12, 160
+    jne    .Auth_Register_fail
+    ; now in memory too
+    lea    rax, [r13+r13*4]
+    add    rax, rax
+    shl    rax, 4
+    lea    rdi, [Auth_Users]
+    add    rdi, rax
+    lea    rsi, [Auth_Rec]
+    mov    ecx, 160
+    rep movsb
+    inc    r13
+    mov    [Auth_authPub64], r13
+    dec    r13
+    mov    [Auth_authPub64+8], r13
+    mov    qword [Auth_authPub64+16], 0
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r12
+    pop    rbp
+    pop    rbx
+    stc
+    ret
+.Auth_Register_fail:
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r12
+    pop    rbp
+    pop    rbx
+    clc
+    ret
+.Auth_Register_file:
+    db     "users.dat", 0
+}
+
+// Checks e-mail and password. See the top of the file.
+prepare $base@Email, $work@Password
+public asm methode Login(_, keep base, keep work, item, admin){
+    push   rbx
+    push   rbp
+    push   r12
+    push   r13
+    push   r14
+    push   r15
+    ; too many wrong attempts lately?
+    call   Auth_NowSec
+    mov    r13, rax
+    mov    rax, [Auth_authPri64+8]
+    add    rax, 60
+    cmp    r13, rax
+    jbe    .Auth_Login_window
+    mov    qword [Auth_authPri64+16], 0
+.Auth_Login_window:
+    mov    qword [Auth_authPub64+16], 6
+    cmp    qword [Auth_authPri64+16], 20
+    jae    .Auth_Login_out
+    mov    qword [Auth_authPub64+16], 1
+    mov    rsi, r14
+    call   Auth_Norm
+    jnc    .Auth_Login_wrong
+    mov    rsi, rbx
+    call   Auth_TextLen
+    mov    rbp, rax
+    call   Auth_Find
+    mov    r12, rax                 ; number of the user, -1 = none
+    ; the key is computed in every case, so that the time does not tell whether the e-mail exists
+    lea    r15, [Auth_Rec+96]
+    test   r12, r12
+    js     .Auth_Login_dummy
+    lea    rax, [r12+r12*4]
+    add    rax, rax
+    shl    rax, 4
+    lea    r15, [Auth_Users]
+    add    r15, rax
+    add    r15, 96
+    jmp    .Auth_Login_key
+.Auth_Login_dummy:
+    lea    rdi, [Auth_Rec+96]
+    xor    eax, eax
+    mov    ecx, 2
+    rep stosq
+.Auth_Login_key:
+    mov    qword [Sha256_sha256Pub64], 16
+    mov    qword [Sha256_sha256Pub64+8], 120000
+    mov    r14, rbx
+    mov    rbx, rbp
+    call   Sha256_Pbkdf2
+    test   r12, r12
+    js     .Auth_Login_wrong
+    lea    rax, [r12+r12*4]
+    add    rax, rax
+    shl    rax, 4
+    lea    rsi, [Auth_Users]
+    add    rsi, rax
+    add    rsi, 112
+    lea    rdi, [Sha256_Key]
+    xor    eax, eax
+    xor    ecx, ecx
+.Auth_Login_cmp:
+    mov    dl, [rsi+rcx]
+    xor    dl, [rdi+rcx]
+    or     al, dl
+    inc    ecx
+    cmp    ecx, 32
+    jb     .Auth_Login_cmp
+    test   al, al
+    jnz    .Auth_Login_wrong
+    mov    [Auth_authPub64+8], r12
+    mov    qword [Auth_authPub64+16], 0
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r12
+    pop    rbp
+    pop    rbx
+    stc
+    ret
+.Auth_Login_wrong:
+    mov    qword [Auth_authPub64+16], 1
+    cmp    qword [Auth_authPri64+16], 0
+    jne    .Auth_Login_count
+    call   Auth_NowSec
+    mov    [Auth_authPri64+8], rax
+.Auth_Login_count:
+    inc    qword [Auth_authPri64+16]
+.Auth_Login_out:
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r12
+    pop    rbp
+    pop    rbx
+    clc
+    ret
+}
+
+// Starts a session for the user $base. The cookie text stands in Token.
+prepare $base@User
+public asm methode NewSession(_, keep base, item, admin){
+    push   rbx
+    lea    rdi, [Auth_Rnd]
+    mov    esi, 16
+    call   Auth_Rand
+    lea    rsi, [Auth_Rnd]
+    lea    rdi, [Auth_Token]
+    lea    r11, [rel .Auth_NewSession_hex]
+    xor    ecx, ecx
+.Auth_NewSession_hex_loop:
+    movzx  eax, byte [rsi]
+    inc    rsi
+    mov    edx, eax
+    shr    edx, 4
+    and    eax, 15
+    mov    dl, [r11+rdx]
+    mov    al, [r11+rax]
+    mov    [rdi], dl
+    mov    [rdi+1], al
+    add    rdi, 2
+    inc    ecx
+    cmp    ecx, 16
+    jb     .Auth_NewSession_hex_loop
+    mov    byte [rdi], 0
+    ; the place: the oldest session is replaced
+    mov    rax, [Auth_authPri64]
+    mov    rdx, rax
+    inc    rdx
+    and    edx, 1023
+    mov    [Auth_authPri64], rdx
+    lea    rdx, [rax+rax*2]
+    shl    rdx, 4                   ; * 48
+    lea    rbx, [Auth_Sess]
+    add    rbx, rdx
+    lea    rsi, [Auth_Token]
+    mov    rdi, rbx
+    mov    ecx, 32
+    rep movsb
+    lea    rax, [r14+1]
+    mov    [rbx+32], rax
+    call   Auth_NowSec
+    add    rax, 86400
+    mov    [rbx+40], rax
+    pop    rbx
+    stc
+    ret
+.Auth_NewSession_hex:
+    db     "0123456789abcdef"
+}
+
+// Looks for "sid=" + 32 characters in the cookie text (rsi = text, rdx = length). Result: rax = start of the 32 characters or 0.
+public asm methode CookieSid(_, item, admin){
+    xor    ecx, ecx
+.Auth_CookieSid_next:
+    lea    rax, [rcx+36]
+    cmp    rax, rdx
+    ja     .Auth_CookieSid_none
+    lea    rdi, [rsi+rcx]
+    cmp    dword [rdi], 0x3d646973      ; "sid="
+    jne    .Auth_CookieSid_step
+    test   ecx, ecx
+    jz     .Auth_CookieSid_found
+    cmp    byte [rdi-1], 32
+    je     .Auth_CookieSid_found
+    cmp    byte [rdi-1], ';'
+    je     .Auth_CookieSid_found
+.Auth_CookieSid_step:
+    inc    rcx
+    jmp    .Auth_CookieSid_next
+.Auth_CookieSid_found:
+    lea    rax, [rdi+4]
+    ret
+.Auth_CookieSid_none:
+    xor    eax, eax
+    ret
+}
+
+// Looks up the session for the 32 characters at rax. Carry = 1: rdi = the session record.
+public asm methode SessFind(_, item, admin){
+    push   r8
+    push   r9
+    mov    r8, rax
+    call   Auth_NowSec
+    mov    r9, rax
+    lea    rdi, [Auth_Sess]
+    xor    r11d, r11d
+.Auth_SessFind_next:
+    cmp    qword [rdi+32], 0
+    je     .Auth_SessFind_skip
+    cmp    [rdi+40], r9
+    jbe    .Auth_SessFind_skip
+    xor    ecx, ecx
+    xor    eax, eax
+.Auth_SessFind_cmp:
+    mov    dl, [rdi+rcx]
+    xor    dl, [r8+rcx]
+    or     al, dl
+    inc    ecx
+    cmp    ecx, 32
+    jb     .Auth_SessFind_cmp
+    test   al, al
+    jz     .Auth_SessFind_yes
+.Auth_SessFind_skip:
+    add    rdi, 48
+    inc    r11d
+    cmp    r11d, 1024
+    jb     .Auth_SessFind_next
+    pop    r9
+    pop    r8
+    clc
+    ret
+.Auth_SessFind_yes:
+    pop    r9
+    pop    r8
+    stc
+    ret
+}
+
+// Is the visitor logged in? $base = the text of the Cookie line, $temp = its length. Carry = 1: authPub64.User = the user.
+prepare $base@Cookie, $temp@Length
+public asm methode Check(_, keep base, keep temp, item, admin){
+    mov    rsi, r14
+    mov    rdx, r15
+    call   Auth_CookieSid
+    test   rax, rax
+    jz     .Auth_Check_no
+    call   Auth_SessFind
+    jnc    .Auth_Check_no
+    mov    rax, [rdi+32]
+    dec    rax
+    mov    [Auth_authPub64+8], rax
+    stc
+    ret
+.Auth_Check_no:
+    clc
+    ret
+}
+
+// Ends the session of the visitor. Same input as Check.
+prepare $base@Cookie, $temp@Length
+public asm methode Logout(_, keep base, keep temp, item, admin){
+    mov    rsi, r14
+    mov    rdx, r15
+    call   Auth_CookieSid
+    test   rax, rax
+    jz     .Auth_Logout_no
+    call   Auth_SessFind
+    jnc    .Auth_Logout_no
+    mov    qword [rdi+32], 0
+    stc
+    ret
+.Auth_Logout_no:
+    clc
+    ret
+}

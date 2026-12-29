@@ -1,32 +1,32 @@
-// Sound.ibyt — einfache Töne und Melodien (Linux, über den Player aplay)
+// Sound.ibyt — simple tones and melodies (Linux, through the player aplay)
 //
-// Aufgabe:    Rechteckton und Melodien auf der Soundkarte, 8000 Hz, 8 Bit, mono. Der Ton geht über eine Pipe an den
-//             Player-Prozess aplay, den die Methode Start startet.
-// Benutzung:  call Sound.Start(_, item, admin)   ...   call Sound.Beep(_, keep base, keep temp, item, admin) oder call Sound.Play(keep base, keep _, item, admin)   ...   call Sound.Stop(_, item, admin)
-//             Play spielt Paare (Ton, Länge) ab, Tempo steht in Sound.Tempo. Näheres bei den Methoden unten.
-// Hinweise:   Ob aplay vorhanden ist, merkt man erst beim Hören (Start meldet nur, ob der Prozess lief).
+// Purpose:    Square-wave tone and melodies on the sound card, 8000 Hz, 8 bit, mono. The sound goes through a pipe to the
+//             player process aplay, which the method Start starts.
+// Usage:      call Sound.Start(_, item, admin)   ...   call Sound.Beep(_, keep base, keep temp, item, admin) or call Sound.Play(keep base, keep _, item, admin)   ...   call Sound.Stop(_, item, admin)
+//             Play plays pairs (tone, length), the tempo is in Sound.Tempo. Details at the methods below.
+// Notes:      Whether aplay exists you only notice when listening (Start only reports whether the process ran).
 
 needs not ibyt_bare
 
-// Fd: Schreibende der Pipe, -1 = kein Player
+// Fd: write end of the pipe, -1 = no player
 private int64 SoundPri64{ Fd: -1 }
-private int64 SigIgn[]: {1, 0, 0, 0}     // sigaction fuer SIGPIPE: SIG_IGN, flags, restorer, mask
+private int64 SigIgn[]: {1, 0, 0, 0}     // sigaction for SIGPIPE: SIG_IGN, flags, restorer, mask
 
-// Der Player wird ueber die Shell gestartet: execve("/bin/sh", {"sh", "-c", Cmd, 0}, {0})
+// The player is started through the shell: execve("/bin/sh", {"sh", "-c", Cmd, 0}, {0})
 private byte Path[]:  "/bin/sh"
 private byte ArgSh[]: "sh"
 private byte ArgC[]:  "-c"
 private byte Cmd[]:   "XDG_RUNTIME_DIR=/run/user/$(/usr/bin/id -u) exec /usr/bin/aplay -q -t raw -f U8 -r 8000 -c 1 -B 60000 2>/dev/null"
 
-private int64 Argv[4]                    // Zeiger auf ArgSh, ArgC, Cmd, 0 (wird in Start gefuellt)
-private int64 Envp[1]                    // leere Umgebung (nur ein 0-Zeiger)
+private int64 Argv[4]                    // pointers to ArgSh, ArgC, Cmd, 0 (filled in Start)
+private int64 Envp[1]                    // empty environment (only a 0 pointer)
 
-private int32 Pipe[2]                    // [0] lesen, [1] schreiben
-private byte  Buf[8192]                  // Sample-Puffer, reicht fuer 1000 ms bei 8000 Hz
+private int32 Pipe[2]                    // [0] read, [1] write
+private byte  Buf[8192]                  // sample buffer, enough for 1000 ms at 8000 Hz
 
-// ---- Melodien ----
-// Tonhoehe: Halbtonschritte ab dem kleinen c (130,81 Hz). c1 = 261,63 Hz, a1 = 440 Hz. cis = c#, dis = d# usw., h = deutsches H.
-// Pause = 255. Die Zahl dient als Index in Step (Phasenschritt pro Sample).
+// ---- Melodies ----
+// Pitch: semitone steps from the small c (130.81 Hz). c1 = 261.63 Hz, a1 = 440 Hz. cis = c#, dis = d# and so on, h = German H (English B).
+// Rest = 255. The number serves as an index into Step (phase step per sample).
 public enum Tone{
     C,
     Cis,
@@ -80,7 +80,7 @@ public enum Tone{
     Pause: 255
 }
 
-// Notenwert in 1/64 einer ganzen Note. 0 beendet die Melodie, 1 springt an den Anfang (Wiederholung).
+// Note value in 1/64 of a whole note. 0 ends the melody, 1 jumps to the start (repeat).
 public enum Length{
     End,
     Repeat,
@@ -101,14 +101,14 @@ public enum Length{
 public int32 soundPub32{ Tempo: 120 }
 public byte soundPub8{ Halt }
 
-// Phasenschritt pro Sample (8000 Hz) = Frequenz * 2^32 / 8000 fuer die 12 Toene der kleinen Oktave (c..h).
-// Jede Oktave darueber ist genau eine Verdopplung: Schritt = Step[Ton mod 12] << (Ton / 12).
+// Phase step per sample (8000 Hz) = frequency * 2^32 / 8000 for the 12 tones of the small octave (c..h).
+// Each octave above is exactly a doubling: step = Step[tone mod 12] << (tone / 12).
 private int32 Step[]: {70229578, 74405646, 78830036, 83517514, 88483724, 93745240, 99319622, 105225474, 111482506, 118111601, 125134882, 132575789}
 
-// ---- Sound: Methoden ----
-// Rechteckton ueber einen Player-Prozess (aplay), 8000 Hz, 8 Bit, mono.
+// ---- Sound: methods ----
+// Square-wave tone through a player process (aplay), 8000 Hz, 8 bit, mono.
 
-// Startet den Player. Carry = Prozess gestartet (ob aplay existiert, merkt man erst beim Hoeren).
+// Starts the player. Carry = process started (whether aplay exists you only notice when listening).
 public asm methode Start(_, item, admin){
     push    r10
     mov     eax, 13                 ; rt_sigaction
@@ -116,7 +116,7 @@ public asm methode Start(_, item, admin){
     lea     rsi, [Sound_SigIgn]
     xor     edx, edx
     mov     r10d, 8
-    syscall                         ; SIGPIPE ignorieren: toter Player beendet uns nicht
+    syscall                         ; ignore SIGPIPE: a dead player does not end us
     pop     r10
     lea     rax, [Sound_ArgSh]      ; Argv 
     mov     [Sound_Argv], rax
@@ -134,7 +134,7 @@ public asm methode Start(_, item, admin){
     test    rax, rax
     js      .fail
     jnz     .parent
-    mov     edi, [Sound_Pipe]       ; Kind: Lesende der Pipe wird stdin
+    mov     edi, [Sound_Pipe]       ; child: read end of the pipe becomes stdin
     xor     esi, esi
     mov     eax, 33                 ; dup2
     syscall
@@ -149,11 +149,11 @@ public asm methode Start(_, item, admin){
     lea     rdx, [Sound_Envp]
     mov     eax, 59                 ; execve
     syscall
-    mov     eax, 60                 ; execve gescheitert: Kind beenden
+    mov     eax, 60                 ; execve failed: end the child
     mov     edi, 127
     syscall
 .parent:
-    mov     edi, [Sound_Pipe]       ; Lesende im Elternprozess schliessen
+    mov     edi, [Sound_Pipe]       ; close the read end in the parent process
     mov     eax, 3
     syscall
     mov     eax, [Sound_Pipe+4]
@@ -165,8 +165,8 @@ public asm methode Start(_, item, admin){
     ret
 }
 
-// Rechteckton. in: $base = Frequenz in Hz (0 = Pause), $temp = Dauer in ms (max. 1000).
-// Kehrt sofort zurueck, der Ton laeuft im Player weiter.
+// Square-wave tone. in: $base = frequency in Hz (0 = rest), $temp = duration in ms (max. 1000).
+// Returns at once, the sound keeps running in the player.
 prepare $base@Hz, $temp@Ms
 public asm methode Beep(_, keep base, keep temp, item, admin){
     mov     rax, r15
@@ -181,13 +181,13 @@ public asm methode Beep(_, keep base, keep temp, item, admin){
     jz      .silence
     mov     eax, 4000
     xor     edx, edx
-    div     r14                     ; halbe Periode in Samples = 4000 / Hz
+    div     r14                     ; half period in samples = 4000 / Hz
     test    rax, rax
     jnz     .half
     mov     eax, 1
 .half:
     mov     rdx, rax                ; Nachladewert
-    mov     rcx, rax                ; Zaehler
+    mov     rcx, rax                ; counter
     lea     rdi, [Sound_Buf]
     mov     rsi, r11
     mov     al, 168                 ; 128 + 40
@@ -217,7 +217,7 @@ public asm methode Beep(_, keep base, keep temp, item, admin){
     ret
 }
 
-// Beendet den Player und wartet, bis alles gespielt ist.
+// Ends the player and waits until everything has been played.
 public asm methode Stop(_, item, admin){
     push    r10
     mov     rdi, [Sound_SoundPri64]
@@ -234,12 +234,12 @@ public asm methode Stop(_, item, admin){
     ret
 }
 
-// Spielt eine Melodie. in: $pBase = Zeiger auf Paare (Tone, Length), je 1 Byte.
-// Die Melodie endet bei Length.End (0); Length.Repeat (1) springt an den Anfang zurueck.
-// Tempo steht in Sound.Tempo (Viertelnoten pro Minute). Sound.Halt ungleich 0 beendet Play nach der laufenden Note.
-// Jede Note klingt zu 15/16, das letzte 1/16 ist Stille, damit gleiche Toene hintereinander getrennt klingen.
-// Play kehrt erst zurueck, wenn alles in die Pipe geschrieben ist (die Pipe fasst etwa 8 Sekunden). Fuer Hintergrundmusik
-// in einem eigenen Thread als core-Methode aufrufen. Alle Register bleiben erhalten.
+// Plays a melody. in: $pBase = pointer to pairs (Tone, Length), 1 byte each.
+// The melody ends at Length.End (0); Length.Repeat (1) jumps back to the start.
+// The tempo is in Sound.Tempo (quarter notes per minute). Sound.Halt not equal to 0 ends Play after the current note.
+// Each note sounds for 15/16, the last 1/16 is silence, so that equal tones one after the other sound separate.
+// Play returns only when everything has been written into the pipe (the pipe holds about 8 seconds). For background music
+// call it as a core method in a thread of its own. All registers are preserved.
 prepare $base@Melody
 public asm methode Play(keep base, keep _, item, admin){
     push    rax
@@ -249,20 +249,20 @@ public asm methode Play(keep base, keep _, item, admin){
     push    r12
     push    r13
     push    r15
-    mov     r15, r14                ; Lesezeiger
-    mov     r12, r14                ; Anfang fuer Repeat
+    mov     r15, r14                ; read pointer
+    mov     r12, r14                ; start for Repeat
     xor     r8d, r8d                ; Phase
 .next:
     cmp     byte [Sound_soundPub8+0], 0
     jne     .end
-    movzx   edi, byte [r15]         ; Ton
-    movzx   eax, byte [r15+1]       ; Notenwert
+    movzx   edi, byte [r15]         ; tone
+    movzx   eax, byte [r15+1]       ; note value
     add     r15, 2
     test    eax, eax
     jz      .end
     cmp     eax, 1
     je      .repeat
-    imul    eax, eax, 30000         ; Samples = Wert * 30000 / Tempo  (Wert in 1/64, 8000 Hz)
+    imul    eax, eax, 30000         ; samples = value * 30000 / tempo  (value in 1/64, 8000 Hz)
     mov     ecx, [Sound_soundPub32+0]
     test    ecx, ecx
     jnz     .tempo
@@ -271,19 +271,19 @@ public asm methode Play(keep base, keep _, item, admin){
     xor     edx, edx
     div     ecx
     mov     r13d, eax
-    shr     r13d, 4                 ; Stille am Ende
+    shr     r13d, 4                 ; silence at the end
     sub     eax, r13d
-    mov     ebx, eax                ; Ton-Samples
+    mov     ebx, eax                ; tone samples
     cmp     edi, 48
-    ja      .rest                   ; Pause (255) oder ungueltig
+    ja      .rest                   ; rest (255) or invalid
     mov     eax, edi
     xor     edx, edx
     mov     ecx, 12
-    div     ecx                     ; eax = Oktave, edx = Ton in der Oktave
+    div     ecx                     ; eax = octave, edx = tone in the octave
     lea     rsi, [Sound_Step]
     mov     r9d, [rsi+rdx*4]
     mov     ecx, eax
-    shl     r9d, cl                 ; eine Verdopplung je Oktave
+    shl     r9d, cl                 ; one doubling per octave
     jmp     .tone_loop
 .rest:
     add     r13d, ebx
@@ -297,13 +297,13 @@ public asm methode Play(keep base, keep _, item, admin){
     mov     ecx, 8192
 .chunk:
     sub     ebx, ecx
-    mov     edx, ecx                ; Anzahl fuer write
+    mov     edx, ecx                ; count for write
     lea     rdi, [Sound_Buf]
 .gen:
     mov     eax, r8d
-    sar     eax, 31                 ; 0 oder -1 je nach oberstem Phasenbit
+    sar     eax, 31                 ; 0 or -1 depending on the top phase bit
     and     al, 80
-    add     al, 88                  ; 88 oder 168
+    add     al, 88                  ; 88 or 168
     mov     [rdi], al
     inc     rdi
     add     r8d, r9d
@@ -314,7 +314,7 @@ public asm methode Play(keep base, keep _, item, admin){
     mov     eax, 1                  ; write
     syscall
     test    rax, rax
-    js      .end                    ; Player weg oder nicht gestartet
+    js      .end                    ; player gone or not started
     jmp     .tone_loop
 .gap_loop:
     test    r13d, r13d
@@ -339,7 +339,7 @@ public asm methode Play(keep base, keep _, item, admin){
 .repeat:
     lea     rax, [r12+2]
     cmp     r15, rax
-    je      .end                    ; Melodie ohne Note: sonst Endlosschleife
+    je      .end                    ; melody without a note: otherwise an endless loop
     mov     r15, r12
     jmp     .next
 .end:

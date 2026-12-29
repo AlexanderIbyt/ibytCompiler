@@ -1,0 +1,349 @@
+// Rtl8139 - network cards Realtek RTL8139 (Fast Ethernet, PCI 10EC:8139) without an operating system (with ibyt_bare and ibyt_app).
+//
+// Purpose:    The old Realtek PCI card (many cheap cards and older boards) and the card that QEMU emulates with -nic user,model=rtl8139.
+//             Sends and receives raw Ethernet frames. IP, DHCP, TCP and the rest are other modules (Dhcp). The newer RTL8111/8168/810x are in Rtl.
+// Method:     Registers through the I/O port of BAR0, polling, no interrupt. Receive: one ring of 8192 bytes (+16 +2048 overflow room), the card writes
+//             frames behind each other, each with a 4 byte header (status, length). Send: 4 send slots, one frame at a time (Send waits until it is out).
+// Usage:      import <Pci.ibyt>  import <Rtl8139.ibyt>
+//             call Rtl8139.Need(focus counter)                              → $counter = bytes the room must have
+//             prepare $base: room call Rtl8139.Init(base, work, temp, value, unit, index, focus counter, item, admin)
+//                                                                            → Carry = 1: card is running, $counter = chip bits (see Chip). Carry = 0: $counter = error code
+//             prepare $base: buffer call Rtl8139.Mac(keep base)             → the 6 bytes of the own MAC address in the buffer
+//             call Rtl8139.Link(focus counter)                              → $counter = status (bit 1 = link up, bit 2 = 10, bit 3 = 100 Mbit/s; duplex is not reported)
+//             prepare $base: frame, $work: length call Rtl8139.Send(keep base, keep work, focus counter, item, admin)
+//                                                                            → Carry = 1: sent. Carry = 0: $counter = 1 length wrong, 2 the card did not send
+//             prepare $base: buffer, $work: size call Rtl8139.Recv(keep base, keep work, focus counter, item, admin)
+//                                                                            → Carry = 1: $counter = length of the frame (without CRC), copied. Carry = 0: no frame waiting
+//             call Rtl8139.Ids(focus counter)  /  call Rtl8139.Chip(focus counter)
+//             room: 4096-aligned address below 4 GiB, Need() bytes free, reserved for the driver afterwards.
+// Errors:     1 no RTL8139 card   2 Realtek card of another type (Ids shows it)   3 BAR0 is not an I/O port   4 reset hangs   5 room not 4096-aligned or not below 4 GiB
+// Cards:      10EC:8139 tested in QEMU (-nic user,model=rtl8139). Not tested on real hardware.
+
+needs ibyt_bare
+
+private int64 r39Pri64{ Port: 0, Room: 0, RxOff: 0, TxIdx: 0, Err: 0, Chip: 0, Pci: 0, Ids: 0 }
+private byte r39Mac[8]
+
+// Rd8 / Rd16 / Rd32 / Wr8 / Wr16 / Wr32 (internal): register at offset edx of the card; value in al / ax / eax. Change edx.
+private asm methode Rd8(_){
+    add  edx, dword [Rtl8139_r39Pri64]
+    xor  eax, eax
+    in   al, dx
+    ret
+}
+
+private asm methode Rd16(_){
+    add  edx, dword [Rtl8139_r39Pri64]
+    xor  eax, eax
+    in   ax, dx
+    ret
+}
+
+private asm methode Rd32(_){
+    add  edx, dword [Rtl8139_r39Pri64]
+    in   eax, dx
+    ret
+}
+
+private asm methode Wr8(_){
+    add  edx, dword [Rtl8139_r39Pri64]
+    out  dx, al
+    ret
+}
+
+private asm methode Wr16(_){
+    add  edx, dword [Rtl8139_r39Pri64]
+    out  dx, ax
+    ret
+}
+
+private asm methode Wr32(_){
+    add  edx, dword [Rtl8139_r39Pri64]
+    out  dx, eax
+    ret
+}
+
+// Need: receive ring at 0 (8192 + 16 + 2048 = 0x2810, reserved 0x3000), 4 send buffers of 2048 from 0x3000.
+public asm methode Need(focus counter){
+    mov  r12d, 0x5000
+    ret
+}
+
+// Init: finds the card, resets it, sets up receive and send, starts it.
+prepare $base@Room
+public asm methode Init(base, work, temp, value, unit, index, focus counter, item, admin){
+%define IBYT_NET 1                      ; the program uses the network: the compiler notes it, ibytBMS always protects it
+    test r14d, 0xFFF
+    jnz  .Rtl8139_Init_e5
+    mov  rax, 0xFFFF0000
+    sub  rax, 0x5000
+    cmp  r14, rax
+    ja   .Rtl8139_Init_e5
+    mov  [Rtl8139_r39Pri64 + 8], r14
+    xor  eax, eax
+    mov  [Rtl8139_r39Pri64 + 0], rax
+    mov  [Rtl8139_r39Pri64 + 16], rax
+    mov  [Rtl8139_r39Pri64 + 24], rax
+    mov  [Rtl8139_r39Pri64 + 40], rax
+    mov  [Rtl8139_r39Pri64 + 56], rax
+    mov  qword [Rtl8139_r39Pri64 + 32], 1  ; error 1 until a Realtek card is found
+    xor  r13d, r13d
+.Rtl8139_Init_next:
+    mov  r14d, 0x020000
+    mov  ebx, r13d
+    call Pci_Find
+    jnc  .Rtl8139_Init_end
+    mov  r15, r12
+    mov  r14, r15
+    call Pci_Read                          ; vendor and device
+    cmp  r12w, 0x10EC
+    jne  .Rtl8139_Init_cont
+    mov  [Rtl8139_r39Pri64 + 56], r12
+    mov  rax, r12
+    shr  eax, 16
+    cmp  eax, 0x8139
+    je   .Rtl8139_Init_setup
+    mov  qword [Rtl8139_r39Pri64 + 32], 2  ; a Realtek card, but not this type
+.Rtl8139_Init_cont:
+    inc  r13d
+    cmp  r13d, 8
+    jb   .Rtl8139_Init_next
+.Rtl8139_Init_end:
+    mov  r12, [Rtl8139_r39Pri64 + 32]
+    clc
+    ret
+.Rtl8139_Init_e5:
+    mov  r12d, 5
+    clc
+    ret
+.Rtl8139_Init_setup:
+    mov  [Rtl8139_r39Pri64 + 48], r15
+    lea  r14, [r15 + 0x10]                 ; BAR0
+    call Pci_Read
+    test r12d, 1
+    jnz  .Rtl8139_Init_io
+    mov  r12d, 3
+    clc
+    ret
+.Rtl8139_Init_io:
+    and  r12d, 0xFFFFFFFC
+    mov  [Rtl8139_r39Pri64 + 0], r12
+    lea  r14, [r15 + 4]                    ; command: I/O space and bus master on
+    call Pci_Read
+    and  r12d, 0xFFFF
+    or   r12d, 5
+    mov  ebx, r12d
+    call Pci_Write
+    mov  edx, 0x52                         ; CONFIG1: power on
+    xor  eax, eax
+    call Rtl8139_Wr8
+    mov  edx, 0x37                         ; reset
+    mov  eax, 0x10
+    call Rtl8139_Wr8
+    mov  ecx, 200000
+.Rtl8139_Init_rw:
+    mov  edx, 0x37
+    call Rtl8139_Rd8
+    test al, 0x10
+    jz   .Rtl8139_Init_reset_ok
+    dec  ecx
+    jnz  .Rtl8139_Init_rw
+    mov  r12d, 4
+    clc
+    ret
+.Rtl8139_Init_reset_ok:
+    xor  edx, edx                          ; MAC
+    call Rtl8139_Rd32
+    mov  [Rtl8139_r39Mac], eax
+    mov  edx, 4
+    call Rtl8139_Rd16
+    mov  [Rtl8139_r39Mac + 4], ax
+    mov  r14, [Rtl8139_r39Pri64 + 8]
+    mov  rdi, r14
+    xor  eax, eax
+    mov  ecx, 0x3000 / 4
+    rep  stosd                             ; receive ring clear
+    mov  eax, r14d
+    mov  edx, 0x30                         ; RBSTART
+    call Rtl8139_Wr32
+    mov  edx, 0x37                         ; receiver and sender on
+    mov  eax, 0x0C
+    call Rtl8139_Wr8
+    mov  edx, 0x44                         ; RCR: own MAC, multicast, broadcast, no wrap at the end, no FIFO threshold, unlimited DMA burst
+    mov  eax, 0xE78E
+    call Rtl8139_Wr32
+    mov  edx, 0x40                         ; TCR: standard inter-frame gap, DMA burst 1024
+    mov  eax, 0x03000600
+    call Rtl8139_Wr32
+    mov  edx, 0x38                         ; CAPR = read position - 16
+    mov  eax, 0xFFF0
+    call Rtl8139_Wr16
+    mov  edx, 0x3C                         ; no interrupts
+    xor  eax, eax
+    call Rtl8139_Wr16
+    mov  edx, 0x40
+    call Rtl8139_Rd32
+    shr  eax, 16
+    and  eax, 0x7CC                        ; chip version bits
+    mov  [Rtl8139_r39Pri64 + 40], rax
+    mov  r12, rax
+    stc
+    ret
+}
+
+// Mac: copies the 6 bytes of the own MAC address to $base.
+public asm methode Mac(keep base){
+    mov  eax, [Rtl8139_r39Mac]
+    mov  [r14], eax
+    mov  ax, [Rtl8139_r39Mac + 4]
+    mov  [r14 + 4], ax
+    ret
+}
+
+// Link: BMSR (0x64) bit 2 = link up → bit 1; media status (0x58) bit 3 = 10 Mbit/s → bit 2, else 100 Mbit/s → bit 3.
+public asm methode Link(focus counter){
+    xor  r12d, r12d
+    mov  edx, 0x64
+    call Rtl8139_Rd16
+    test al, 4
+    jz   .Rtl8139_Link_end
+    mov  r12d, 2
+    mov  edx, 0x58
+    call Rtl8139_Rd8
+    test al, 8
+    jz   .Rtl8139_Link_100
+    or   r12d, 4
+    ret
+.Rtl8139_Link_100:
+    or   r12d, 8
+.Rtl8139_Link_end:
+    ret
+}
+
+public asm methode Ids(focus counter){
+    mov  r12, [Rtl8139_r39Pri64 + 56]
+    ret
+}
+
+public asm methode Chip(focus counter){
+    mov  r12, [Rtl8139_r39Pri64 + 40]
+    ret
+}
+
+// Send: $base = frame (from the destination MAC on), $work = length (14 to 1514). Shorter than 60 bytes is filled with zeros.
+prepare $base@Frame, $work@Length
+public asm methode Send(keep base, keep work, focus counter, item, admin){
+    cmp  ebx, 14
+    jb   .Rtl8139_Send_e1
+    cmp  ebx, 1514
+    ja   .Rtl8139_Send_e1
+    mov  r8, [Rtl8139_r39Pri64 + 24]       ; number of the send slot
+    and  r8d, 3
+    mov  r9, [Rtl8139_r39Pri64 + 8]
+    mov  eax, r8d
+    shl  eax, 11
+    lea  rdi, [r9 + rax + 0x3000]          ; send buffer of this slot
+    mov  r9d, edi
+    mov  rsi, r14
+    mov  ecx, ebx
+    rep  movsb
+    mov  ecx, 60
+    sub  ecx, ebx
+    jbe  .Rtl8139_Send_nopad
+    xor  eax, eax
+    rep  stosb
+    mov  r10d, 60
+    jmp  .Rtl8139_Send_go
+.Rtl8139_Send_nopad:
+    mov  r10d, ebx
+.Rtl8139_Send_go:
+    mov  edx, r8d
+    shl  edx, 2
+    add  edx, 0x20                         ; TSAD: address of the buffer
+    mov  eax, r9d
+    call Rtl8139_Wr32
+    mov  edx, r8d
+    shl  edx, 2
+    add  edx, 0x10                         ; TSD: the length starts the sending
+    mov  eax, r10d
+    call Rtl8139_Wr32
+    mov  rax, [Rtl8139_r39Pri64 + 24]
+    inc  rax
+    mov  [Rtl8139_r39Pri64 + 24], rax
+    mov  ecx, 4000000
+.Rtl8139_Send_wait:
+    mov  edx, r8d
+    shl  edx, 2
+    add  edx, 0x10
+    call Rtl8139_Rd32
+    test eax, 0x8000                       ; TOK: sent
+    jnz  .Rtl8139_Send_ok
+    test eax, 0x40004000                   ; send error (FIFO underrun or abort)
+    jnz  .Rtl8139_Send_e2
+    pause
+    dec  ecx
+    jnz  .Rtl8139_Send_wait
+.Rtl8139_Send_e2:
+    mov  r12d, 2
+    clc
+    ret
+.Rtl8139_Send_e1:
+    mov  r12d, 1
+    clc
+    ret
+.Rtl8139_Send_ok:
+    xor  r12d, r12d
+    stc
+    ret
+}
+
+// Recv: $base = buffer, $work = size of the buffer. Carry = 1: a frame was copied, $counter = its length. Carry = 0: nothing waiting.
+prepare $base@Buffer, $work@Size
+public asm methode Recv(keep base, keep work, focus counter, item, admin){
+    mov  edx, 0x37
+    call Rtl8139_Rd8
+    test al, 1                             ; BUFE: receive ring empty
+    jnz  .Rtl8139_Recv_none
+    mov  r8, [Rtl8139_r39Pri64 + 16]       ; read position in the ring
+    mov  rsi, [Rtl8139_r39Pri64 + 8]
+    add  rsi, r8
+    movzx eax, word [rsi]                  ; status
+    movzx r9d, word [rsi + 2]              ; length with CRC
+    test al, 1                             ; ROK
+    jz   .Rtl8139_Recv_lost
+    cmp  r9d, 18
+    jb   .Rtl8139_Recv_lost
+    cmp  r9d, 1522
+    ja   .Rtl8139_Recv_lost
+    lea  ecx, [r9 - 4]                     ; length without CRC
+    mov  r12d, ecx
+    cmp  ecx, ebx
+    jbe  .Rtl8139_Recv_size
+    mov  ecx, ebx
+.Rtl8139_Recv_size:
+    add  rsi, 4
+    mov  rdi, r14
+    rep  movsb
+    lea  eax, [r8 + r9 + 4 + 3]            ; next frame: header + length, rounded up to 4
+    and  eax, 0xFFFFFFFC
+    and  eax, 0x1FFF                       ; ring of 8192
+    mov  [Rtl8139_r39Pri64 + 16], rax
+    lea  eax, [rax - 16]
+    mov  edx, 0x38
+    call Rtl8139_Wr16
+    stc
+    ret
+.Rtl8139_Recv_lost:
+    mov  edx, 0x3A                         ; damaged ring: go to the write position of the card
+    call Rtl8139_Rd16
+    and  eax, 0x1FFF
+    and  eax, 0xFFFFFFFC
+    mov  [Rtl8139_r39Pri64 + 16], rax
+    lea  eax, [rax - 16]
+    mov  edx, 0x38
+    call Rtl8139_Wr16
+.Rtl8139_Recv_none:
+    xor  r12d, r12d
+    clc
+    ret
+}

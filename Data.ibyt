@@ -22,7 +22,7 @@ public enum ModulTyp{
 
 
 // Interface variables
-public int16 DataPub16{ Value16: 0, PowerCount: 0, RodataIndex: 0, VariableArrayIndex: 0, HeapIndex: 0, FreeIndex: 0, OperatorIndex: 0, XuserValueArrayIdxIndex: 0, XuserTargetArrayIdxIndex: 0, XuserRegisterLabelIndex: 0, EnumTypeIndex: 0, EnumFieldIndex: 0, DefineIndex: 0, MethodeIndex: 0, MethodeDCIndex: 0, MethodeRegisterListIndex: 0, JumpIndex: 0, JumpRLIndex: 0, PrepareIndex: 0, CoreIndex: 0, ConditionIndex: 0, AsmMethodeIndex: 0, AsmCodeIndex: 0, LoopIndex: 0, CompareIndex: 0, IfIndex: 0, DebugIndex: 0, VariableIndex: 0, XuserIndex: 0, MethodePrepareIndex: 0, LabelIndex: 0 }
+public int16 DataPub16{ Value16: 0, PowerCount: 0, RodataIndex: 0, VariableArrayIndex: 0, HeapIndex: 0, FreeIndex: 0, OperatorIndex: 0, XuserValueArrayIdxIndex: 0, XuserTargetArrayIdxIndex: 0, XuserRegisterLabelIndex: 0, EnumTypeIndex: 0, EnumFieldIndex: 0, DefineIndex: 0, MethodeIndex: 0, MethodeDCIndex: 0, MethodeRegisterListIndex: 0, JumpIndex: 0, JumpRLIndex: 0, PrepareIndex: 0, CoreIndex: 0, ConditionIndex: 0, AsmMethodeIndex: 0, AsmCodeIndex: 0, LoopIndex: 0, CompareIndex: 0, IfIndex: 0, DebugIndex: 0, VariableIndex: 0, XuserIndex: 0, MethodePrepareIndex: 0, LabelIndex: 0, EnsureIndex: 0 }
 
 
 // Stream data for Compiler/ASM
@@ -33,6 +33,16 @@ public bit24 StreamSourceLine[STREAM_FILE_MAX]   // Line up to 16.7 million: 3 i
 public byte StreamSourceModulID[STREAM_FILE_MAX]
 
 // DebugSign-Modus On/Off
+// Second flag container (a container holds at most 16 flags)
+public flag Modus2{
+    isWatch,   // ibyt_watch: monitoring mode (Watch.ibyt)
+    isWatchPass,   // command line --watch-pass: one check run of the monitoring mode (started by the monitor itself)
+    isPerf,   // a BareMetal program imports Perf: Perf.FullSpeed is called at the start of Main and of the second core
+    isAsmLines,   // check run of the monitoring mode: the generator writes line marks (;@L module line) into Debug/Show.asm
+    isTrap,   // ibyt_trap: the bare-metal image gets an exception report (%define IBYT_TRAP for library/BootBare.inc)
+    isResolvePass   // ASM.ArrayIndex_Enum_Resolve runs: no source line yet, private variables are reported later, where they are used
+}
+
 public flag Modus{
     isDebugSign,
     isPrint,
@@ -47,7 +57,9 @@ public flag Modus{
     isBare,   // ibyt_bare: program without operating system (boot sector, flat image)
     isApp,   // ibyt_app: program for ibytBMS (flat image without boot code, loaded by ibytBMS); applies together with isBare
     isRegFree,   // ibyt_reglist_free
-    isBounds   // ibyt_bounds: pins before index accesses, trace in Debug/Bound.txt: do not enforce register lists (findings A/B do not abort)
+    isBounds,   // ibyt_bounds: pins before index accesses, trace in Debug/Bound.txt: do not enforce register lists (findings A/B do not abort)
+    isEfi,   // ibyt_efi: like ibyt_app, but the result is a UEFI program (MyProgram.efi: PE head and start stub in front of the image)
+    isCheck   // command line --check: translate and report all errors and warnings, but do not assemble or link
 }
 
 // Power regions (Iron-80): per region the registers that are transferred to the sibling
@@ -69,8 +81,8 @@ public define POWER_NONE: 65535        // Stream value: region without a table e
 // ibyt_print selection (module or Module.Method); length 0 = everything
 public define PRINT_FILTER_MAX: 63
 public byte PrintFilter[64]
-public byte DataPub8{ PrintFilterLen: 0, SourceBytesModul: 0, RegisterAliasIndex: 0, AsmCallIsJump: 0, ImportModulIndex: 0, AutoImportOn: 0, LibraryRootLen: 0, ExternCount: 0 }
-public int32 DataPub32{ SourceBytesMax: 0, AsmScanPos: 0, AsmCallNameStart: 0, AsmCallNameLen: 0, AsmCallMethodStart: 0, StreamIndex: 0 }
+public byte DataPub8{ PrintFilterLen: 0, SourceBytesModul: 0, RegisterAliasIndex: 0, AsmCallIsJump: 0, ImportModulIndex: 0, AutoImportOn: 0, AsmCallUnknownPrefix: 0, LibraryRootLen: 0, ExternCount: 0, NoFix: 0, HasContract: 0, EnsureOn: 0, EfiFw: 0 }   // NoFix: 1 = ibyt_no_fix (Fix.ibyt does not write register lists into the source)
+public int32 DataPub32{ SourceBytesMax: 0, AsmScanPos: 0, AsmCallNameStart: 0, AsmCallNameLen: 0, AsmCallMethodStart: 0, StreamIndex: 0, TrapLine: 0 }
 
 // Variables ***************************************************
 public byte VariableTokenID[VARIABLE_MODUL_MAX]
@@ -232,6 +244,8 @@ public bit1 EnumTypeHit[ENUM_MAX]           // at least one field of the type wa
 // Define ///////////////////////////////////////
 public byte DefineName_Pool[DEFINE_NAME_POOL]
 public byte DefineValue_Pool[DEFINE_VALUE_POOL]
+public byte TextPool[TEXT_POOL]             // long texts (254 characters or more); the 256-byte place holds the marker 1 and the start (3 bytes)
+public int32 TextPoolCtl{ Next: 0 }
 public bit1 DefineIsPublic[DEFINE_MAX]
 public byte DefineModulID[DEFINE_MAX]
 public bit1 DefineIsUsed[DEFINE_MAX]
@@ -258,6 +272,7 @@ public int16 MethodePrepareStartID[METH_MAX]
 public byte MethodePrepareCount[METH_MAX]
 
 public byte MethodePrepareName_Pool[METH_PREPARE_POOL]
+public byte MethodePrepareContract_Pool[200000]   // 32 bytes per prepare entry: the contract text ("in 0..99", "< 100"), 0 = none (Ensure.ibyt)
 
 // Duplicate check: hash table (open addressing), key = kind + ModulID + name
 // Kind: 0 = variable, 1 = define, 2 = enum/container, 3 = method
@@ -277,7 +292,7 @@ public byte MethodeDCCalled[METH_MAX]   // 1 = at least one call (or asm call): 
 
 // ASM body: search for "call Name" (dead code remover and output)
 public byte AsmCallBuf[VARIABLE_NAME_LENGTH]  // Name, 0-terminated
-private byte AsmModulBuf[VARIABLE_NAME_LENGTH]
+public byte AsmModulBuf[VARIABLE_NAME_LENGTH]
 
 // Register list declaration, own table
 public byte MethodeRegisterListTokenID[METH_RL_MAX]
@@ -313,6 +328,7 @@ public byte JumpIsParameter[JUMP_MAX]
 public int16 PrepareXuserID[JUMP_MAX]
 public int16 PrepareCallID[JUMP_MAX]
 public byte PrepareIsAssign[JUMP_MAX]      // 1 = assignment form: prepare $reg: value
+public int16 PrepareAssignXID[JUMP_MAX]   // assignment form: XUser entry of the assignment statement (its value is the register that is read)
 
 // Multi-core system
 public int16 CoreMethID[CORE_MAX]   // Method
@@ -327,10 +343,15 @@ public int32 LabelLine[LABEL_MAX]      // Line of the declaration
 
 // Importe Module *******************************
 public byte ImportModulTyp[MODULE_MAX]
+public int32 ImportModulLine[MODULE_MAX]   // line of the import statement that entered the module (0 = none, e.g. Main or an automatic import)
+public byte ImportModulFrom[MODULE_MAX]    // module that holds that import statement
 // Marker for AutoImport (AutoImportOn: only during PreProcess.General, i.e. as long as the modules are scanned)
 public byte ImportModulName_Pool[IMPORT_NAME_POOL]
 public byte ImportModulPath_Pool[IMPORT_PATH_POOL]
 public byte LibraryRoot[128]          // ibyt_library: folder of the library, always ends with "/" (empty = default "library/")
+public byte ImportHintBuf[256]   // ImportHint: help text for a module that is not imported
+private byte ImportProbe[192]
+private byte SmpName[32]    // ImportHint: path of the library file that is looked for
 public byte ExternLibs[1200]          // extern: names of the system libraries, each 0-terminated one after another, end = empty entry
 public byte ExternTmp[200]            // extern: the name just read
 
@@ -373,6 +394,7 @@ public int32 ConditionRightArrayStart[CONDITION_MAX]
 public byte AsmMethodeBody_Pool[ASM_BODY_POOL]
 public int32 AsmMethodeBodyStart[ASM_METHODE_MAX]
 public int16 AsmMethodeMeth[ASM_METHODE_MAX]     // Associated method number (for the dead code follow-up)
+public int32 AsmMethodeLine[ASM_METHODE_MAX]     // Source line of the body start (for the asm view of the monitoring mode)
 public byte AsmMethodeModul[ASM_METHODE_MAX]     // Module of the asm method
 public byte AsmMethodeScanned[ASM_METHODE_MAX]   // 1 = body already searched for calls
 
@@ -393,6 +415,9 @@ public int16 IfConditionID[IF_MAX]
 public byte IfFlagTokenID[IF_MAX] // Special for IfFlag
 
 // Debug
+public byte EnsureSiteText_Pool[65536]       // text of the contract per ensure site (128 bytes each), for ibyt_ensure
+public int32 EnsureSiteLine[512]
+public int32 EnsureSiteMod[512]
 public byte DebugName_Pool[100000]
 public byte DebugTokenID[DEBUG_MAX]
 public int32 DebugLine[DEBUG_MAX]
@@ -681,6 +706,7 @@ public methode FindVariable(_, keep base, temp, work, value, keep unit, focus co
         $work: _                                    // Home module of the variable
         _: VariableIsPublic[ $counter ]
         compare (_ = true) goto_true Done
+        compare (Data.Modus2.isResolvePass) goto_flag carry Done
         _: Lexer.LexerPub8.CurrentModulID                     // Module that is currently being translated
         compare (_ != $work) goto_true ErrorPrivate
 
@@ -941,8 +967,17 @@ public methode AutoImport(keep base, temp, work, focus counter, value, unit, ite
     $counter: DataPub8.ImportModulIndex
     compare ($counter >= IMPORT_MAX) goto_true Miss
     _: Lexer.LexerPub8.CurrentModulID
+    compare (_ = 0) goto_true FromMain
     _: ImportModulTyp[ _ ]
     compare (_ != ModulTyp.Library) goto_true Miss
+    goto Allowed
+
+    ->FromMain
+        // ibyt_efi: the directive in Main.ibyt loads EfiBare
+        if (Data.Modus.isEfi){ goto Allowed }
+        goto Miss
+
+    ->Allowed
 
     // Path = library folder (ibyt_library or "library/")
     $unit: $counter << 7
@@ -950,8 +985,8 @@ public methode AutoImport(keep base, temp, work, focus counter, value, unit, ite
     $pValue: LibraryRoot
     $work: DataPub8.LibraryRootLen
     compare ($work != 0) goto_true RootCopy
-    $pValue: "library/"
-    $work: 8
+    $pValue: Folder.DefaultLib
+    $work: Folder.folderPub64.LibLen
 
     ->RootCopy
         $unit: 0
@@ -1014,6 +1049,185 @@ public methode AutoImport(keep base, temp, work, focus counter, value, unit, ite
         unset_carry
 }
 
+
+// ImportHint: friendly help for a call to a module that is not imported.
+// $base points to the 0-terminated module name (is kept), $value to the name of the library module that makes the call (0 = the call is in the program itself).
+// Builds the hint text in ImportHintBuf: "Add this line at the top of Main.ibyt: import <Name.ibyt>" (with the caller named when it is a library module).
+// Result: carry = 1 the file library/<Name>.ibyt exists, carry = 0 it does not (the hint is then not built).
+// Appends the 0-terminated text $temp at position $unit of ImportHintBuf (the position moves on, $temp is kept).
+prepare $temp@Text, $unit@Pos
+private methode HintPut(keep base, keep temp, work, counter, keep value, focus unit, item, admin){
+    $pItem: ImportHintBuf
+    $work: 0
+    ->Loop->
+        _: $pTemp[$work]
+        compare (_ = 0) goto_true Done
+        compare ($unit >= 250) goto_true Done
+        $pItem[$unit]: _
+        $unit++
+        $work++
+        goto Loop
+    ->Done
+}
+
+// PerfCheck: a BareMetal program that imports Perf gets Perf.FullSpeed called at the start of Main (and on the second core). Sets PerfOn.
+public methode PerfCheck(_, base, temp, work, counter, value, unit, item, admin){
+    compare (Modus.isBare) goto_flag not_carry Done
+    $pBase: SmpName
+    $pItem: "Perf"
+    $unit: 0
+    loop ($unit < 5){
+        _: $pItem[$unit]
+        $pBase[$unit]: _
+        $unit++
+    }
+    prepare $base
+    call FindModulID(keep base, temp, work, focus counter, value, unit, admin, item)
+    goto_flag not_carry Done
+    Modus2.isPerf: true
+    $pItem: "FullSpeed"
+    prepare $item
+    call SmpMark(_, base, temp, work, counter, value, unit, item, admin)
+    ->Done
+}
+
+// SmpCheck: ibyt_multicore without an operating system (ibyt_img, ibyt_app, ibyt_efi) starts the second core with the library module Smp.
+// The program has to import it itself (nothing is loaded behind its back): a friendly error if it does not.
+public methode SmpCheck(_, base, temp, work, counter, value, unit, item, admin, peta){
+    compare (Modus.isMultiCore) goto_flag not_carry Done
+    compare (Modus.isBare) goto_flag not_carry Done
+    $pBase: SmpName
+    $pItem: "Smp"
+    $unit: 0
+    loop ($unit < 4){
+        _: $pItem[$unit]
+        $pBase[$unit]: _
+        $unit++
+    }
+    prepare $base
+    call FindModulID(keep base, temp, work, focus counter, value, unit, admin, item)
+    goto_flag carry Have
+    $pItem: Message.Multicore_NeedSmp
+    $pAdmin: Message.Multicore_NeedSmp_Hint
+    $pPeta: "ibyt_multicore"
+    prepare $item, $admin, $peta
+    call Error.Fatal(=)
+    ->Have
+    // the compiler writes the calls to Smp itself: so that the two methodes are not left out as unused
+    $pItem: "CoreStart"
+    prepare $item
+    call SmpMark(_, base, temp, work, counter, value, unit, item, admin)
+    $pItem: "CoreFail"
+    prepare $item
+    call SmpMark(_, base, temp, work, counter, value, unit, item, admin)
+    ->Done
+}
+
+// SmpMark: $item = name (0-terminated) → entered into the table of used methodes
+prepare $item@Name
+private methode SmpMark(_, base, temp, work, counter, value, unit, item, admin){
+    $pBase: SmpName
+    $unit: 0
+    loop ($unit < 32){
+        $pBase[$unit]: 0
+        $unit++
+    }
+    $unit: 0
+    loop ($unit < 31){
+        _: $pItem[$unit]
+        compare (_ = 0) goto_true Copied
+        $pBase[$unit]: _
+        $unit++
+    }
+    ->Copied
+    prepare $base
+    call FindMethUsed(keep base, temp, work, focus counter, value, unit, admin)
+    goto_flag not_carry NewEntry
+    MethodeDCCalled[ $counter ]: 1
+    return
+    ->NewEntry
+    $unit: DataPub16.MethodeDCIndex
+    MethodeDCCalled[ $unit ]: 1
+    MethodeDCModulID[ $unit ]: 0
+    $unit <<: 5
+    $pTemp: SmpName
+    $work: 32
+    prepare $pBase: MethodeDCName_Pool[ $unit ], $temp, $work call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
+    DataPub16.MethodeDCIndex +: 1
+}
+
+prepare $base@InBase, $value@Caller
+public methode ImportHint(keep base, temp, work, counter, keep value, unit, item, admin){
+    // library/<Name>.ibyt (the folder of ibyt_library when it is set)
+    $pTemp: ImportProbe
+    $pItem: LibraryRoot
+    $work: DataPub8.LibraryRootLen
+    compare ($work != 0) goto_true RootCopy
+    $pItem: Folder.DefaultLib
+    $work: Folder.folderPub64.LibLen
+    ->RootCopy
+        $unit: 0
+        loop ($unit < $work){
+            _: $pItem[$unit]
+            $pTemp[$unit]: _
+            $unit++
+        }
+    $work: 0
+    ->NameLoop->
+        _: $pBase[$work]
+        compare (_ = 0) goto_true NameDone
+        compare ($work >= 31) goto_true Miss
+        compare ($unit >= 150) goto_true Miss
+        $pTemp[$unit]: _
+        $unit++
+        $work++
+        goto NameLoop
+    ->NameDone
+        $pItem: ".ibyt"
+        $work: 0
+        loop ($work < 6){
+            _: $pItem[$work]
+            $pTemp[$unit]: _
+            $unit++
+            $work++
+        }
+    IO.ioPub64.FilePathAdr: $pTemp
+    IO.ioPub32.Flag: 0
+    IO.ioPub32.Mode: 0
+    call IO.Open(_, item, admin)
+    goto_flag carry Miss
+    call IO.Close(_, admin)
+
+    // the hint text
+    $unit: 0
+    compare ($value = 0) goto_true Plain
+    $pTemp: "Library module "
+    prepare $temp@Text, $unit@Pos
+    call HintPut(=)
+    $pTemp: $value
+    prepare $temp@Text, $unit@Pos
+    call HintPut(=)
+    $pTemp: " needs it. Add this line at the top of Main.ibyt: import <"
+    prepare $temp@Text, $unit@Pos
+    call HintPut(=)
+    goto Name
+    ->Plain
+        $pTemp: "Add this line at the top of Main.ibyt: import <"
+        prepare $temp@Text, $unit@Pos
+        call HintPut(=)
+    ->Name
+        $pTemp: $pBase
+        prepare $temp@Text, $unit@Pos
+        call HintPut(=)
+        $pTemp: ".ibyt>"
+        prepare $temp@Text, $unit@Pos
+        call HintPut(=)
+    set_carry
+    return
+
+    ->Miss
+        unset_carry
+}
 
 // ══════════════════════════════════════════════════════
 // FindEnumType
@@ -1223,7 +1437,7 @@ public methode Import_AddModul(_, base, temp, work, index, slot, value, unit, it
     ->ErrorLengthNull
         $pItem: Message.Import_TooShort
         $peta: IO.ioPub64.FilePathAdr
-        $admin: 0
+        $pAdmin: Message.Import_TooShort_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=) 
         
@@ -1231,7 +1445,7 @@ public methode Import_AddModul(_, base, temp, work, index, slot, value, unit, it
     ->ErrorLengthMax
         $pItem: Message.Import_TooLong
         $peta: IO.ioPub64.FilePathAdr
-        $admin: 0
+        $pAdmin: Message.Import_TooLong_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
         
@@ -1239,7 +1453,7 @@ public methode Import_AddModul(_, base, temp, work, index, slot, value, unit, it
     ->ErrorCounts     
         $pItem: Message.Import_TooMany
         $peta: IO.ioPub64.FilePathAdr
-        $admin: 0
+        $pAdmin: Message.Import_TooMany_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
         
@@ -1247,7 +1461,7 @@ public methode Import_AddModul(_, base, temp, work, index, slot, value, unit, it
     ->ErrorEnds
         $pItem: Message.Import_NoIron
         $peta: IO.ioPub64.FilePathAdr
-        $admin: 0
+        $pAdmin: Message.Import_NoIron_Hint
         prepare $item, $admin, $peta
         call Error.Fatal(=)
         
@@ -1481,6 +1695,7 @@ public methode AsmNextCall(_, base, temp, work, counter, value, unit, admin, ite
 
         // Prefix "Module_"?
         Modus.AsmCallHasModul: false
+        DataPub8.AsmCallUnknownPrefix: 0
         DataPub32.AsmCallMethodStart: 0
         $work: 0
 
@@ -1515,6 +1730,7 @@ public methode AsmNextCall(_, base, temp, work, counter, value, unit, admin, ite
         }
         else{
             DataPub32.AsmCallMethodStart: 0                       // no known module: the whole name is the method name
+            DataPub8.AsmCallUnknownPrefix: 1                      // AsmCallScan checks whether the prefix is a library module that was not imported (AsmModulBuf)
         }
 
     ->Found

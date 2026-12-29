@@ -1,60 +1,143 @@
 # Memmap
 
-**die Speicherkarte des BIOS lesen (nur mit ibyt_bare und ibyt_app).**
+**read the memory map of the BIOS (only with ibyt_bare and ibyt_app).**
 
-## Einbinden
+## Include
 
 ```
 import <Memmap.ibyt>
 ```
 
-Aufruf: `call Memmap.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Memmap.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Aufgabe:    sagt, welche Bereiche des Adressraums echter Arbeitsspeicher sind und welche das BIOS fuer sich oder fuer
-            Geraete reserviert hat. Ohne diese Karte weiss ein Programm nicht, wie viel RAM der Rechner hat.
-Verfahren:  Das BIOS kennt die Karte, aber nur im 16-Bit-Modus (INT 15h, E820h). Die Startstufe (BootBare.inc) holt sie
-            einmal, noch im Real Mode, und legt sie bei 0x4000 ab. Memmap liest nur diese Tabelle, es ruft das BIOS nicht
-            mehr auf. ibytBMS laesst die Tabelle stehen, deshalb sehen auch Programme (ibyt_app) sie.
-Tabelle:    0x4000 "E820" (0x30323845), +4 Anzahl, +8 Eintragsgroesse (24), +12 Flags (Bit 0 = das BIOS kann E820),
-            ab 0x4010 je Eintrag 24 Byte: Basis (8), Laenge (8), Art (4), erweiterte Attribute (4).
-            Art: 1 nutzbar, 2 reserviert, 3 ACPI-Tabellen (nach dem Lesen frei), 4 ACPI-NVS, 5 defekt, 6 deaktiviert, 7 persistent.
-            Bis zu 128 Eintraege, leere Eintraege fehlen.
-Benutzen:   call Memmap.Count(focus counter)                       → $counter = Anzahl (0: keine Karte)
-            prepare $base: Nummer call Memmap.Entry(focus base)        → $pBase zeigt auf den Eintrag, Carry = 0 wenn die Nummer zu gross ist
-            prepare $base: Nummer call Memmap.Get(base, focus counter, focus value, focus unit)          → $counter = Basis, $value = Laenge, $unit = Art; Carry wie bei Entry
-            call Memmap.UsableBytes(focus counter)                → $counter = Summe aller nutzbaren Bereiche in Byte
-            call Memmap.Top(focus counter)                        → $counter = hoechste Adresse (exklusiv) eines nutzbaren Bereichs
-            prepare $base: Adresse call Memmap.RegionEnd(keep base, focus counter)   → $counter = Ende (exklusiv) des nutzbaren Bereichs, der die Adresse
-                                                       enthaelt, sonst 0
-            prepare $base: Art call Memmap.TypeName(focus base)        → $pBase = Name der Art (0-terminiert)
-Hinweise:   Die Eintraege sind nicht sortiert und koennen sich bei sehr alten BIOS-Versionen ueberlappen (Summen sind dann zu
-            gross). Programme sehen zunächst nur das erste GiB (Identity-Mapping von ibytBMS); mit Paging.MapAll wird der Rest erreichbar. Speicher darueber ist gemeldet, aber
-            nicht erreichbar.
+Purpose:    says which areas of the address space are real main memory and which the BIOS has reserved for itself or for
+            devices. Without this map a program does not know how much RAM the computer has.
+Method:     The BIOS knows the map, but only in 16-bit mode (INT 15h, E820h). The boot stage (BootBare.inc) fetches it
+            once, still in real mode, and puts it at 0x4000. Memmap only reads this table, it does not call the BIOS
+            any more. ibytBMS leaves the table in place, so programs (ibyt_app) see it too.
+Table:      0x4000 "E820" (0x30323845), +4 count, +8 entry size (24), +12 flags (bit 0 = the BIOS can E820),
+            from 0x4010 one entry of 24 bytes each: base (8), length (8), type (4), extended attributes (4).
+            Type: 1 usable, 2 reserved, 3 ACPI tables (free after reading), 4 ACPI NVS, 5 defective, 6 disabled, 7 persistent.
+            Up to 128 entries, empty entries are missing.
+Usage:      call Memmap.Count(focus counter)                       → $counter = count (0: no map)
+            prepare $base: number call Memmap.Entry(focus base)        → $pBase points to the entry, Carry = 0 if the number is too large
+            prepare $base: number call Memmap.Get(base, focus counter, focus value, focus unit)          → $counter = base, $value = length, $unit = type; Carry as for Entry
+            call Memmap.UsableBytes(focus counter)                → $counter = sum of all usable areas in bytes
+            call Memmap.Top(focus counter)                        → $counter = highest address (exclusive) of a usable area
+            prepare $base: address call Memmap.RegionEnd(keep base, focus counter)   → $counter = end (exclusive) of the usable area that contains the address
+                                                       contains it, otherwise 0
+            call Memmap.Claim(focus base, focus counter)          → $pBase = start, $counter = size of the free memory behind the program (Carry = 0: none)
+            prepare $base: type call Memmap.TypeName(focus base)        → $pBase = name of the type (0-terminated)
+Notes:      The entries are not sorted and can overlap with very old BIOS versions (sums are then too
+            large). Programs at first see only the first GiB (identity mapping of ibytBMS); with Paging.MapAll the rest becomes reachable. Memory above that is reported but
+            not reachable.
 ```
 
-## Beispiel
+## Methods
 
-Alle Bereiche der Speicherkarte mit Anfang und Größe in KiB ausgeben (getestet in QEMU; auf echter Hardware noch nicht):
+### `Memmap.Count(focus counter)`
+
+*asm method*
+
+```text
+Count: number of entries → $counter (r12). 0 if the BIOS delivered no map. Changes: r12 only.
+```
+
+### `Memmap.Entry(focus base)`
+
+*asm method*  ·  prepare `$base@Index`
+
+```text
+Entry: $base = number (0-based) → $pBase = pointer to the entry (24 bytes). Carry = 1: ok, Carry = 0: no map or
+number too large ($base stays unchanged then). Changes: rax.
+```
+
+### `Memmap.Get(base, focus counter, focus value, focus unit)`
+
+*asm method*  ·  prepare `$base@Index`
+
+```text
+Get: $base = number (0-based) → $counter (r12) = base address, $value (r8) = length in bytes, $unit (r9) = type.
+Carry = 1: ok, Carry = 0: no map or number too large. Changes: rax.
+```
+
+### `Memmap.UsableBytes(focus counter)`
+
+*asm method*
+
+```text
+UsableBytes: sum of the lengths of all entries of type 1 → $counter (r12). Changes: rax, rcx, rdx.
+```
+
+### `Memmap.Top(focus counter)`
+
+*asm method*
+
+```text
+Top: highest end address (exclusive) of a usable entry → $counter (r12), 0 without a map. Changes: rax, rcx, rdx.
+```
+
+### `Memmap.RegionEnd(keep base, focus counter)`
+
+*asm method*  ·  prepare `$base@Address`
+
+```text
+RegionEnd: $base = address → $counter (r12) = end (exclusive) of the usable entry that contains the address; 0 if
+none contains it. Changes: rax, rcx, rdx.
+```
+
+### `Memmap.Claim(focus base, focus counter)`
+
+*asm method*
+
+```text
+Claim: the free memory behind the program, for the program alone. → $base = start (page aligned), $counter = size in
+bytes. Carry = 1: set. Carry = 0: nothing free ($counter = 0). Changes: rax, rcx, rdx.
+```
+
+A program (`ibyt_app`) never picks a memory area itself: ibytBMS 0.40 and later put start and end into the cells 0x4C20
+and 0x4C28 before the jump, `Claim` reads them. The area runs from the end of the program (including `.bss`, page
+aligned) to the end of the usable region of the BIOS that holds the program, at most the end of the mapped memory
+(0x4C18; `Paging.MapAll` raises it). The program divides the area itself (page tables for `Gfx.Open`, back buffer,
+sound work area, heap) and owns all of it. An `ibyt_bare` image has no cells (they are 0): `Claim` then works the same
+out from the end of the image, which gives the rest of the usable region that holds the image (below 640 KB).
+
+```ibyt-frag
+call Memmap.Claim(focus base, focus counter)
+goto_flag not_carry NoMemory
+// $pBase = start, $counter = size in bytes
+```
+
+### `Memmap.TypeName(focus base)`
+
+*asm method*  ·  prepare `$base@Type`
+
+```text
+TypeName: $base = type → $pBase = pointer to the name (0-terminated). Changes: rax.
+```
+
+## Example
+
+Print all areas of the memory map with start and size in KiB (tested in QEMU; not yet on real hardware):
 
 ```
 ibyt_bare
 import <BasicBare.ibyt>
 import <Memmap.ibyt>
 
-int64 Pos{ Index: 0 }
-
 Start{
     call Memmap.Count(focus counter)
-    compare($counter@Count = 0) goto_true Keine
+    compare($counter@Count = 0) goto_true NoMap
 
-    ->Weiter->
-        $base@Index: Pos.Index
+    $index: 0                                        // the number of the area (no call here lists index)
+    ->Next->
+        $base@Index: $index
         prepare $base@Index
         call Memmap.Get(base, focus counter, focus value, focus unit)
-        goto_flag not_carry Ende
+        goto_flag not_carry End
         $base@Number: $counter@Start
         $work@Digits: 12
         prepare $base@Number, $work@Digits
@@ -62,78 +145,47 @@ Start{
         $base@Char: 10
         prepare $base@Char
         call BasicBare.PutChar(keep base, item, admin)
-        Pos.Index++
-        goto Weiter↑
+        $index++
+        goto Next↑
 
-    ->Keine->
-        $pBase@Text: "keine Speicherkarte\n"
+    ->NoMap->
+        $pBase@Text: "no memory map\n"
         prepare $base@Text
         call BasicBare.Print(keep base, item)
 
-    ->Ende->
+    ->End->
 }
 ```
 
-Hinweis: Die Tabelle legt die Startstufe von ibyt_bare bei 0x4000 ab (siehe Kopf der Bibliothek). Wer den Bereich 0x4000 bis 0x4C0F überschreibt, zerstört die Karte.
+Note: the table is put at 0x4000 by the boot stage of ibyt_bare (see the header of the library). Anyone who overwrites the area 0x4000 to 0x4C0F destroys the map.
 
-## Methoden
+## Use in a program (how much memory do I own?)
 
-### `Memmap.Count(focus counter)`
+A program never picks a memory area itself. `Claim` hands over the free memory behind the program; the program shares it out itself (page tables for `Gfx`, back buffer, heap).
 
-*asm-Methode*
+```
+ibyt_bare
+import <BasicBare.ibyt>
+import <Memmap.ibyt>
 
-```text
-Count: Anzahl der Eintraege → $counter (r12). 0, wenn das BIOS keine Karte geliefert hat. Verändert: nur r12.
+// How much free memory does the program own? Claim gives start and size (the program shares them out itself).
+Start{
+    call Memmap.Claim(focus base, focus counter)
+    goto_flag not_carry NoMemory
+    $base@Size: $counter
+    $base /: 1024                                        // in KiB
+    prepare $base@Kib
+    call BasicBare.PrintInt(keep base, item)
+    $pBase@Text: " KiB free\n"
+    prepare $base@Text
+    call BasicBare.Print(keep base, item)
+    exit
+
+    ->NoMemory
+    $pBase@Text: "no free memory\n"
+    prepare $base@Text
+    call BasicBare.Print(keep base, item)
+}
 ```
 
-### `Memmap.Entry(focus base)`
-
-*asm-Methode*
-
-```text
-Entry: $base = Nummer (0-basiert) → $pBase = Zeiger auf den Eintrag (24 Byte). Carry = 1: ok, Carry = 0: keine Karte oder
-Nummer zu gross ($base bleibt dann unveraendert). Verändert: rax.
-```
-
-### `Memmap.Get(base, focus counter, focus value, focus unit)`
-
-*asm-Methode*
-
-```text
-Get: $base = Nummer (0-basiert) → $counter (r12) = Basisadresse, $value (r8) = Laenge in Byte, $unit (r9) = Art.
-Carry = 1: ok, Carry = 0: keine Karte oder Nummer zu gross. Verändert: rax.
-```
-
-### `Memmap.UsableBytes(focus counter)`
-
-*asm-Methode*
-
-```text
-UsableBytes: Summe der Laengen aller Eintraege der Art 1 → $counter (r12). Verändert: rax, rcx, rdx.
-```
-
-### `Memmap.Top(focus counter)`
-
-*asm-Methode*
-
-```text
-Top: hoechste Endadresse (exklusiv) eines nutzbaren Eintrags → $counter (r12), 0 ohne Karte. Verändert: rax, rcx, rdx.
-```
-
-### `Memmap.RegionEnd(keep base, focus counter)`
-
-*asm-Methode*
-
-```text
-RegionEnd: $base = Adresse → $counter (r12) = Ende (exklusiv) des nutzbaren Eintrags, der die Adresse enthaelt; 0, wenn
-keiner sie enthaelt. Verändert: rax, rcx, rdx.
-```
-
-### `Memmap.TypeName(focus base)`
-
-*asm-Methode*
-
-```text
-TypeName: $base = Art → $pBase = Zeiger auf den Namen (0-terminiert). Verändert: rax.
-```
-
+Tested in QEMU with 512 MB: `523136 KiB free`.

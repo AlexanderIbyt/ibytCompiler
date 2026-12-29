@@ -125,8 +125,13 @@ public methode Run(_, base, temp, work, index, counter, slot, value, unit, item,
             compare ($slot = 34) goto_true StartString
             compare ($slot = 39) goto_true StartChar
             compare ($slot = 47) goto_true MaybeComment
+            compare ($slot = 59) goto_true AsmComment       // ";" starts a comment in asm text: an "@" there is no alias
             compare ($slot = 64) goto_true At
             goto Copy
+
+            ->AsmComment
+                $work: 1
+                goto Copy
 
             ->StartString
                 $work: 3

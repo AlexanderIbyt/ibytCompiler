@@ -1,0 +1,20 @@
+// ConsoleGfx.ele — terminal graphics elements. Elements without a kind take no value; they start a chain
+// that begins with a bar:   element | ConsoleGfx.Clear | ConsoleGfx.CursorOff
+needs <ConsoleGfx.ibyt>
+
+element UpdateSize: | ConsoleGfx.UpdateSize(=)
+element Clear: | ConsoleGfx.Clear(=)
+element CursorOff: | ConsoleGfx.CursorOff(=)
+element CursorOn: | ConsoleGfx.CursorOn(=)
+element RawOn: | ConsoleGfx.RawOn(=)
+element RawOff: | ConsoleGfx.RawOff(=)
+element ClearPoint: | ConsoleGfx.ClearPoint(=)
+
+// text (the picture of one line), then line and sprite number
+element BuildSprite: text, number, number | ConsoleGfx.BuildSprite(_, keep base{CT}, keep temp, keep work)
+
+// sprite number, then x and y
+element DrawSprite: number, number, number | ConsoleGfx.DrawSprite(_, keep base{CT}, keep temp, keep work, admin, keep peta)
+
+// milliseconds
+element Sleep: number | ConsoleGfx.Sleep(keep base{CT}, item, admin)

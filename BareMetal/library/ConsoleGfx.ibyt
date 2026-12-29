@@ -1,0 +1,2246 @@
+// ConsoleGfx — console games: dot graphics (one dot = 2 characters wide), sprites, keyboard without waiting.
+// Meant for games and animations in the terminal. Everyday things (text, reading lines, colors) are in Console.
+//
+// What is in both modules (Clear, SetCursor, CursorOn/Off, RawOn/RawOff, GetKey, UpdateSize, Sleep, Color, KEY_*)
+// is a copy here, so that a game only needs ConsoleGfx. The copies each have their own state:
+// always call RawOn and RawOff from the same module. UpdateSize measures in dots here (Width = columns / 2, Height = rows - 1).
+//
+// Dot coordinates are 0-based. A dot is a cell with 2 spaces in the background color.
+
+needs not ibyt_bare
+
+private byte clearSeq[7]: {27, 91, 50, 74, 27, 91, 72}
+private byte CursorBuf[16]
+private byte curOn[]: {27, 91, 63, 50, 53, 104}
+private byte curOff[]: {27, 91, 63, 50, 53, 108}
+private byte stBeg[]: {27, 91, 48, 109, 27, 91}                              // ESC[0m ESC[
+private byte stMid[]: {59, 49, 72, 27, 91, 75}                               // ;1H ESC[K
+private byte bnBeg[]: {27, 91, 48, 109, 27, 91, 52, 49, 59, 49, 59, 51, 55, 109, 27, 91}   // ESC[0m ESC[41;1;37m ESC[
+private byte bnEnd[]: {27, 91, 48, 109}                                      // ESC[0m
+
+private byte  MoveBuf[128]
+private int64 consoleGfxPri64{ PointX: 0, PointY: 0, PointColor: 15, RowX, RowY, OutPos: 0, PRow: 0, PCol: 0, PCur: 0, OffX: 8, OffY: 8 }
+public int64 consoleGfxPub64{ Width: 40, Height: 20, Contact: 0, HitSprite: -1 }
+private byte  pfxColor[7]: {27, 91, 52, 56, 59, 53, 59}
+
+public define KEY_UP:    128
+public define KEY_DOWN:  129
+public define KEY_RIGHT: 130
+public define KEY_LEFT:  131
+
+private byte TermOrig[36]
+private byte TermRaw[36]
+private byte KeyBuf[8]
+private byte consoleGfxPri8{ RawActive: 0, Buffered: 0, Track: 0, ShadowMode: 0 }
+
+
+// horizontal (bits 0-1)
+public define LEFT:       0
+public define HCENTER:    1
+public define RIGHT:      2
+
+// senkrecht (Bits 2-3)
+public define TOP:        0
+public define VMIDDLE:    4
+public define BOTTOM:     8
+
+// finished combinations
+public define TOP_LEFT:       0
+public define TOP_CENTER:     1
+public define TOP_RIGHT:      2
+public define MIDDLE_LEFT:    4
+public define CENTER:         5
+public define MIDDLE_RIGHT:   6
+public define BOTTOM_LEFT:    8
+public define BOTTOM_CENTER:  9
+public define BOTTOM_RIGHT:   10
+
+public define SPRITE_MAX: 32       // number of sprites (number 0 .. SPRITE_MAX - 1); each up to 10 rows x 30 columns
+public define SPRITE_FRAMES: 5     // images (sequences) per sprite: 0 .. 4
+public define SPRITE_IMAGES: SPRITE_MAX * SPRITE_FRAMES   // all images
+public define SPRITE_BYTES: SPRITE_IMAGES * 300
+private byte  SpriteData[SPRITE_BYTES]   // frame (number*5+frame) x 10 rows x 30 columns (colors, 0 = transparent)
+private int64 SpriteW[SPRITE_MAX]         // width of the CURRENT image per sprite
+private int64 SpriteH[SPRITE_MAX]         // height of the current image
+private int64 FrameW[SPRITE_IMAGES]   // width per image
+private int64 FrameH[SPRITE_IMAGES]   // height per image
+private int64 FrameCount[SPRITE_MAX]      // number of images built
+private int64 SpriteFrame[SPRITE_MAX]     // current frame
+private int64 CycleLo[SPRITE_MAX]         // NextFrame: first image of the cycle
+private int64 CycleN[SPRITE_MAX]          // length of the cycle (0 = all images built)
+private int64 SpriteX[SPRITE_MAX]         // position on the screen (for MoveSprite)
+private int64 SpriteY[SPRITE_MAX]
+private int64 SpriteShown[SPRITE_MAX]     // 1 = drawn
+private byte  SprBuf[16384]      // output buffer: a sprite is drawn with a single write
+public define OUT_MAX: 32768         // frame buffer (BufferOn / Present)
+private byte  OutBuf[OUT_MAX]        // collected output while BufferOn is active
+public define FRAME_COLS: 512        // shadow buffer: screen columns (fixed, the access shifts by 9 / 10 bits)
+public define FRAME_ROWS: 128        // rows
+public define FRAME_BYTES: FRAME_COLS * 256        // 512 x 128 cells of 2 bytes
+public define FRAME_QWORDS: FRAME_COLS * 32
+private byte  Frame[FRAME_BYTES]    // wanted frame: 0 = empty, otherwise color + 1
+private byte  Shadow[FRAME_BYTES]   // what the terminal shows (0xFFFF = unknown)
+public define HIT_LEFT:   1
+public define HIT_RIGHT:  2
+public define HIT_TOP:    4
+public define HIT_BOTTOM: 8
+
+public enum Color{
+    Black, Red, Green, Yellow, Blue, Magenta, Cyan, White,
+    Gray, BrightRed, BrightGreen, BrightYellow,
+    BrightBlue, BrightMagenta, BrightCyan, BrightWhite
+}
+
+// ============================================================
+// frame buffer: BufferOn, Present, BufferOff
+// With BufferOn all drawing calls (Clear, SetCursor, SetPoint, MovePoint, ClearPoint, sprites,
+// CursorOn/Off) collect their output in OutBuf (OUT_MAX bytes). Present writes everything with one call: no flicker,
+// one syscall per image instead of one per dot. Without BufferOn (default) it is written at once, as before.
+// Sleep and RawOff write a full buffer first. Do not forget Present (or BufferOff) at the end of the program.
+// If the buffer is full, it is written before appending.
+// changes: rax, rcx, rdx, rsi, rdi, r11
+// ============================================================
+public asm methode BufferOn(_){
+    mov  byte [ConsoleGfx_consoleGfxPri8+1], 1
+    ret
+}
+
+public asm methode Present(_){
+    cmp  byte [ConsoleGfx_consoleGfxPri8+3], 0
+    jne  ConsoleGfx_ShadowFlush
+    jmp  ConsoleGfx_FlushOut
+}
+
+public asm methode BufferOff(_){
+    call ConsoleGfx_Present
+    mov  byte [ConsoleGfx_consoleGfxPri8+1], 0
+    ret
+}
+
+// internal: writes OutBuf (OutPos bytes) and empties it
+private asm methode FlushOut(_, item, admin){
+    mov  rdx, [ConsoleGfx_consoleGfxPri64+40]
+    test rdx, rdx
+    jz   .ConsoleGfx_FlushOut_done
+    lea  rsi, [ConsoleGfx_OutBuf]
+.ConsoleGfx_FlushOut_loop:
+    mov  eax, 1
+    mov  edi, 1
+    syscall
+    test rax, rax
+    jle  .ConsoleGfx_FlushOut_end
+    add  rsi, rax
+    sub  rdx, rax
+    jnz  .ConsoleGfx_FlushOut_loop
+.ConsoleGfx_FlushOut_end:
+    mov  qword [ConsoleGfx_consoleGfxPri64+40], 0
+.ConsoleGfx_FlushOut_done:
+    ret
+}
+
+// internal: writes rdx bytes from rsi: at once (default) or into the image buffer (BufferOn). rsi, rdi, rdx are kept.
+private asm methode Out(_, keep item, keep admin){
+    cmp  byte [ConsoleGfx_consoleGfxPri8+2], 0
+    je   .ConsoleGfx_Out_plain
+    call ConsoleGfx_Parse
+    cmp  byte [ConsoleGfx_consoleGfxPri8+3], 0
+    jne  .ConsoleGfx_Out_ret
+.ConsoleGfx_Out_plain:
+    cmp  byte [ConsoleGfx_consoleGfxPri8+1], 0
+    jne  .ConsoleGfx_Out_buf
+    mov  eax, 1
+    mov  edi, 1
+    syscall
+.ConsoleGfx_Out_ret:
+    ret
+.ConsoleGfx_Out_buf:
+    push rsi
+    push rdi
+    push rdx
+    mov  rax, [ConsoleGfx_consoleGfxPri64+40]
+    add  rax, rdx
+    cmp  rax, OUT_MAX
+    jbe  .ConsoleGfx_Out_copy
+    push rsi
+    push rdx
+    call ConsoleGfx_FlushOut
+    pop  rdx
+    pop  rsi
+    cmp  rdx, OUT_MAX
+    ja   .ConsoleGfx_Out_big
+.ConsoleGfx_Out_copy:
+    lea  rdi, [ConsoleGfx_OutBuf]
+    mov  rcx, [ConsoleGfx_consoleGfxPri64+40]
+    add  rdi, rcx
+    mov  rcx, rdx
+    rep movsb
+    lea  rax, [ConsoleGfx_OutBuf]
+    sub  rdi, rax
+    mov  [ConsoleGfx_consoleGfxPri64+40], rdi
+    jmp  .ConsoleGfx_Out_done
+.ConsoleGfx_Out_big:
+    mov  eax, 1
+    mov  edi, 1
+    syscall
+.ConsoleGfx_Out_done:
+    pop  rdx
+    pop  rdi
+    pop  rsi
+    ret
+}
+
+// ============================================================
+// Shadow buffer and tracking (Track / Shadow)
+// Track:  ConsoleGfx records everything that is drawn and keeps books in Frame (wanted image):
+//         per cell 0 = empty, else color+1. Precondition for GetPoint. Output continues normally.
+// Shadow: in addition nothing is written at once any more. Present compares Frame with Shadow (what the terminal
+//         shows) and writes only the changed cells, in a single write. The first Present after ShadowOn
+//         redraws the whole field.
+// Frame/Shadow: FRAME_COLS columns x FRAME_ROWS rows each, one cell = 16 bits (screen column, not dot).
+// ============================================================
+private asm methode Parse(keep value, keep unit, keep item, keep admin){
+    push rsi
+    push rdx
+    push rdi
+    push r8
+    push r9
+    push r10
+    lea  r9, [rsi+rdx]
+    mov  r8, rsi
+.loop:
+    cmp  r8, r9
+    jae  .done
+    movzx eax, byte [r8]
+    inc  r8
+    cmp  al, 27
+    je   .esc
+    cmp  al, ' '
+    jne  .loop
+    call .put
+    jmp  .loop
+.esc:
+    cmp  r8, r9
+    jae  .done
+    cmp  byte [r8], '['
+    jne  .loop
+    inc  r8
+    xor  ecx, ecx
+    xor  edx, edx
+    xor  esi, esi
+    xor  edi, edi
+    xor  r10d, r10d
+.param:
+    cmp  r8, r9
+    jae  .done
+    movzx eax, byte [r8]
+    inc  r8
+    cmp  al, '?'
+    je   .param
+    cmp  al, '0'
+    jb   .nodig
+    cmp  al, '9'
+    ja   .nodig
+    imul r10, r10, 10
+    sub  eax, '0'
+    add  r10, rax
+    jmp  .param
+.nodig:
+    test edi, edi
+    jnz  .s1
+    mov  rcx, r10
+    jmp  .sd
+.s1:
+    cmp  edi, 1
+    jne  .s2
+    mov  rdx, r10
+    jmp  .sd
+.s2:
+    cmp  edi, 2
+    jne  .sd
+    mov  rsi, r10
+.sd:
+    inc  edi
+    xor  r10d, r10d
+    cmp  al, ';'
+    je   .param
+    cmp  al, 'H'
+    je   .cup
+    cmp  al, 'J'
+    je   .clr
+    cmp  al, 'm'
+    je   .sgr
+    jmp  .loop
+.cup:
+    test rcx, rcx
+    jnz  .c1
+    mov  ecx, 1
+.c1:
+    test rdx, rdx
+    jnz  .c2
+    mov  edx, 1
+.c2:
+    dec  rcx
+    dec  rdx
+    mov  [ConsoleGfx_consoleGfxPri64+48], rcx
+    mov  [ConsoleGfx_consoleGfxPri64+56], rdx
+    jmp  .loop
+.clr:
+    cmp  rcx, 2
+    jne  .loop
+    lea  rdi, [ConsoleGfx_Frame]
+    mov  ecx, FRAME_QWORDS
+    xor  eax, eax
+    rep  stosq
+    jmp  .loop
+.sgr:
+    cmp  rcx, 48
+    jne  .g2
+    cmp  rdx, 5
+    jne  .loop
+    inc  rsi
+    mov  [ConsoleGfx_consoleGfxPri64+64], rsi
+    jmp  .loop
+.g2:
+    test rcx, rcx
+    jz   .g0
+    cmp  rcx, 49
+    jne  .loop
+.g0:
+    mov  qword [ConsoleGfx_consoleGfxPri64+64], 0
+    jmp  .loop
+.put:
+    mov  rax, [ConsoleGfx_consoleGfxPri64+48]
+    mov  rcx, [ConsoleGfx_consoleGfxPri64+56]
+    cmp  rax, FRAME_ROWS
+    jae  .pnext
+    cmp  rcx, FRAME_COLS
+    jae  .pnext
+    shl  rax, 10
+    lea  rax, [rax+rcx*2]
+    lea  rdx, [ConsoleGfx_Frame]
+    mov  rcx, [ConsoleGfx_consoleGfxPri64+64]
+    mov  [rdx+rax], cx
+.pnext:
+    inc  qword [ConsoleGfx_consoleGfxPri64+56]
+    ret
+.done:
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rdi
+    pop  rdx
+    pop  rsi
+    ret
+}
+
+// internal: compare Frame with Shadow, write only the differences
+private asm methode ShadowFlush(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, keep admin, keep peta){
+    push rbx
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r12
+    push r13
+    push r14
+    push r15
+    push rdi
+    call ConsoleGfx_FlushOut
+    lea  r10, [ConsoleGfx_OutBuf]
+    xor  r13d, r13d
+    mov  r9d, 0x10000               ; terminal color unknown
+    mov  r15, [ConsoleGfx_consoleGfxPub64+0]
+    add  r15, r15
+    cmp  r15, FRAME_COLS
+    jbe  .wok
+    mov  r15d, FRAME_COLS
+.wok:
+    xor  ebx, ebx
+.row:
+    cmp  rbx, [ConsoleGfx_consoleGfxPub64+8]
+    jae  .end
+    cmp  rbx, FRAME_ROWS
+    jae  .end
+    mov  rdi, rbx
+    shl  rdi, 10
+    lea  rax, [ConsoleGfx_Frame]
+    add  rdi, rax
+    mov  r8, -1                     ; cursor column unknown
+    xor  ebp, ebp
+.col:
+    cmp  rbp, r15
+    jae  .nextrow
+    movzx eax, word [rdi+rbp*2]
+    cmp  ax, [rdi+rbp*2 + ConsoleGfx_Shadow - ConsoleGfx_Frame]
+    je   .skip
+    mov  [rdi+rbp*2 + ConsoleGfx_Shadow - ConsoleGfx_Frame], ax
+    cmp  r8, rbp
+    je   .nocup
+    push rax
+    lea  r14, [rbx+1]
+    lea  r12, [rbp+1]
+    call ConsoleGfx_AppendCup
+    pop  rax
+.nocup:
+    cmp  eax, r9d
+    je   .put
+    mov  r9d, eax
+    test eax, eax
+    jnz  .bg
+    call ConsoleGfx_AppendReset
+    jmp  .put
+.bg:
+    lea  r14, [rax-1]
+    call ConsoleGfx_AppendBg
+.put:
+    mov  byte [r10+r13], ' '
+    inc  r13
+    lea  r8, [rbp+1]
+    cmp  r13, OUT_MAX - 64
+    jb   .skip
+    call .out
+.skip:
+    inc  rbp
+    jmp  .col
+.nextrow:
+    inc  rbx
+    jmp  .row
+.end:
+    cmp  r9d, 0x10000               ; nothing written: no reset either
+    je   .fin
+    test r9d, r9d
+    jz   .fin
+    call ConsoleGfx_AppendReset
+.fin:
+    call .out
+    pop  rdi
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbp
+    pop  rbx
+    ret
+.out:
+    test r13, r13
+    jz   .oret
+    push rdi
+    mov  rdx, r13
+    mov  rsi, r10
+.o1:
+    mov  eax, 1
+    mov  edi, 1
+    syscall
+    test rax, rax
+    jle  .o2
+    add  rsi, rax
+    sub  rdx, rax
+    jnz  .o1
+.o2:
+    xor  r13d, r13d
+    pop  rdi
+.oret:
+    ret
+}
+
+// tracking on/off (keep Frame, output continues normally)
+public asm methode TrackOn(_){
+    mov  byte [ConsoleGfx_consoleGfxPri8+2], 1
+    ret
+}
+
+public asm methode TrackOff(_){
+    mov  byte [ConsoleGfx_consoleGfxPri8+2], 0
+    ret
+}
+
+// shadow buffer on: from now on drawing goes only into Frame, Present writes the changes
+public asm methode ShadowOn(_, keep admin){
+    call ConsoleGfx_FlushOut
+    push rdi
+    lea  rdi, [ConsoleGfx_Shadow]
+    mov  ecx, FRAME_QWORDS
+    mov  rax, -1
+    rep  stosq
+    pop  rdi
+    mov  byte [ConsoleGfx_consoleGfxPri8+2], 1
+    mov  byte [ConsoleGfx_consoleGfxPri8+3], 1
+    ret
+}
+
+// back to writing at once (changes are written first); Track stays on
+public asm methode ShadowOff(_){
+    call ConsoleGfx_Present
+    mov  byte [ConsoleGfx_consoleGfxPri8+3], 0
+    ret
+}
+
+// ============================================================
+// GetPoint: color of the dot (x, y). Needs TrackOn or ShadowOn.
+// in: $base = x, $temp = y   out: $_ = color, Carry = dot set (no carry: empty / outside)
+// ============================================================
+prepare $base@X, $temp@Y
+public asm methode GetPoint(_, keep base, keep temp){
+    cmp  r14, [ConsoleGfx_consoleGfxPub64+0]
+    jae  .no
+    cmp  r15, [ConsoleGfx_consoleGfxPub64+8]
+    jae  .no
+    cmp  r14, FRAME_COLS / 2
+    jae  .no
+    cmp  r15, FRAME_ROWS
+    jae  .no
+    mov  rax, r15
+    shl  rax, 10
+    lea  rdx, [r14*4]               ; column = 2 * x, 2 bytes per cell
+    add  rax, rdx
+    lea  rdx, [ConsoleGfx_Frame]
+    movzx eax, word [rdx+rax]
+    test eax, eax
+    jz   .no
+    dec  eax
+    stc
+    ret
+.no:
+    xor  eax, eax
+    clc
+    ret
+}
+
+// ============================================================
+// Line, rectangle, filled rectangle (in the color of SetPointColor, cut off at the edge)
+// Line:     $base = x0, $temp = y0, $work = x1, $value = y1
+// Rect:     $base = x,  $temp = y,  $work = width, $value = height   (border only)
+// FillRect: $base = x,  $temp = y,  $work = width, $value = height
+// ============================================================
+prepare $base@X0, $temp@Y0, $work@X1, $value@Y1
+public asm methode Line(_, keep base, keep temp, keep work, keep value, keep peta){
+    push rbx
+    push r14
+    push r15
+    push r8
+    push r9
+    push r10
+    push r12
+    push r13
+    push rbp
+    sub  rsp, 32                    ; [rsp] = x, [rsp+8] = dy (negative), [rsp+16] = sx, [rsp+24] = sy
+    mov  [rsp], r14
+    mov  rax, rbx
+    sub  rax, r14
+    mov  ecx, 1
+    jge  .a
+    neg  rax
+    mov  rcx, -1
+.a:
+    mov  r9, rax                    ; dx
+    mov  [rsp+16], rcx
+    mov  rax, r8
+    sub  rax, r15
+    mov  ecx, 1
+    jge  .b
+    neg  rax
+    mov  rcx, -1
+.b:
+    neg  rax
+    mov  [rsp+8], rax
+    mov  [rsp+24], rcx
+    lea  rbp, [r9+rax]              ; err = dx + dy
+.loop:
+    mov  r14, [rsp]
+    call ConsoleGfx_SetPoint
+    mov  rax, [rsp]
+    cmp  rax, rbx
+    jne  .step
+    cmp  r15, r8
+    je   .end
+.step:
+    lea  rcx, [rbp+rbp]             ; e2
+    cmp  rcx, [rsp+8]
+    jl   .nox
+    add  rbp, [rsp+8]
+    mov  rdx, [rsp+16]
+    add  [rsp], rdx
+.nox:
+    cmp  rcx, r9
+    jg   .noy
+    add  rbp, r9
+    add  r15, [rsp+24]
+.noy:
+    jmp  .loop
+.end:
+    add  rsp, 32
+    pop  rbp
+    pop  r13
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+}
+
+prepare $base@X, $temp@Y, $work@Width, $value@Height
+public asm methode Rect(_, keep base, keep temp, keep work, keep value){
+    push rbx
+    push r14
+    push r15
+    push r8
+    push r9
+    push r10
+    push r12
+    push r13
+    test rbx, rbx
+    jle  .done
+    test r8, r8
+    jle  .done
+    mov  r12, r14                   ; x0
+    mov  r13, r15                   ; y0
+    lea  r10, [r14+rbx-1]           ; x1
+    lea  r9,  [r15+r8-1]            ; y1
+    mov  r14, r12
+    mov  r15, r13
+    mov  rbx, r10
+    mov  r8,  r13
+    call ConsoleGfx_Line
+    mov  r14, r10
+    mov  r15, r13
+    mov  rbx, r10
+    mov  r8,  r9
+    call ConsoleGfx_Line
+    mov  r14, r10
+    mov  r15, r9
+    mov  rbx, r12
+    mov  r8,  r9
+    call ConsoleGfx_Line
+    mov  r14, r12
+    mov  r15, r9
+    mov  rbx, r12
+    mov  r8,  r13
+    call ConsoleGfx_Line
+.done:
+    pop  r13
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+}
+
+prepare $base@X, $temp@Y, $work@Width, $value@Height
+public asm methode FillRect(_, keep base, keep temp, keep work, keep value, keep peta){
+    push rbx
+    push r14
+    push r15
+    push r8
+    push r9
+    push r10
+    push r12
+    push r13
+    push rbp
+    test rbx, rbx
+    jle  .done
+    test r8, r8
+    jle  .done
+    mov  r9, r14                    ; x0
+.rowl:
+    xor  ebp, ebp
+.coll:
+    lea  r14, [r9+rbp]
+    call ConsoleGfx_SetPoint
+    inc  rbp
+    cmp  rbp, rbx
+    jl   .coll
+    inc  r15
+    dec  r8
+    jnz  .rowl
+.done:
+    pop  rbp
+    pop  r13
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+}
+
+// ============================================================
+// Collider: do sprites touch? (frame of the sprites, touching counts: edges that lie against each other
+// or overlap). The result is in consoleGfxPub64.Contact (bits, read it with the module name ConsoleGfx.consoleGfxPub64.Contact):
+//   HIT_LEFT = 1   other sprite / edge on the left      HIT_RIGHT  = 2   right
+//   HIT_TOP  = 4   top                             HIT_BOTTOM = 8   bottom
+// With an overlap the side with the smallest penetration depth counts; corners set two bits.
+// HitSprite = number of the sprite that was hit (with CollideAny the first one, -1 = none).
+// Collide:     $base = sprite A, $temp = sprite B       out: Carry = contact
+// CollideAny:  $base = sprite A (against all others)    out: Carry = contact
+// CollideWall: $base = sprite A against the edge of the field      out: Carry = contact
+// Only drawn sprites (DrawSprite) are compared.
+// ============================================================
+prepare $base@SpriteA, $temp@SpriteB
+public asm methode Collide(_, keep base, keep temp){
+    push r8
+    push r9
+    push r10
+    push r12
+    push r13
+    mov  qword [ConsoleGfx_consoleGfxPub64+16], 0
+    mov  qword [ConsoleGfx_consoleGfxPub64+24], -1
+    cmp  r14, SPRITE_MAX
+    jae  .no
+    cmp  r15, SPRITE_MAX
+    jae  .no
+    cmp  r14, r15
+    je   .no
+    lea  rdx, [ConsoleGfx_SpriteShown]
+    cmp  qword [rdx+r14*8], 0
+    je   .no
+    cmp  qword [rdx+r15*8], 0
+    je   .no
+    lea  rdx, [ConsoleGfx_SpriteX]
+    mov  rax, [rdx+r14*8]
+    mov  rcx, [rdx+r15*8]
+    lea  rdx, [ConsoleGfx_SpriteW]
+    mov  r8,  [rdx+r14*8]
+    mov  r9,  [rdx+r15*8]
+    lea  r10, [rax+r8]
+    sub  r10, rcx                   ; pr = ax + aw - bx
+    lea  r12, [rcx+r9]
+    sub  r12, rax                   ; pl = bx + bw - ax
+    lea  rdx, [ConsoleGfx_SpriteY]
+    mov  rax, [rdx+r14*8]
+    mov  rcx, [rdx+r15*8]
+    lea  rdx, [ConsoleGfx_SpriteH]
+    mov  r8,  [rdx+r14*8]
+    mov  r9,  [rdx+r15*8]
+    lea  r13, [rax+r8]
+    sub  r13, rcx                   ; pb = ay + ah - by
+    lea  rdx, [rcx+r9]
+    sub  rdx, rax                   ; pt = by + bh - ay
+    test r10, r10
+    js   .no
+    test r12, r12
+    js   .no
+    test r13, r13
+    js   .no
+    test rdx, rdx
+    js   .no
+    mov  rax, r10                   ; smallest penetration depth
+    cmp  r12, rax
+    cmovl rax, r12
+    cmp  r13, rax
+    cmovl rax, r13
+    cmp  rdx, rax
+    cmovl rax, rdx
+    xor  ecx, ecx
+    cmp  r10, rax
+    jne  .m1
+    or   ecx, 2                     ; B is to the right of A
+.m1:
+    cmp  r12, rax
+    jne  .m2
+    or   ecx, 1                     ; left
+.m2:
+    cmp  r13, rax
+    jne  .m3
+    or   ecx, 8                     ; bottom
+.m3:
+    cmp  rdx, rax
+    jne  .m4
+    or   ecx, 4                     ; top
+.m4:
+    mov  [ConsoleGfx_consoleGfxPub64+16], rcx
+    mov  [ConsoleGfx_consoleGfxPub64+24], r15
+    pop  r13
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    stc
+    ret
+.no:
+    pop  r13
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    clc
+    ret
+}
+
+prepare $base@Sprite
+public asm methode CollideAny(_, keep base){
+    push r15
+    push r8
+    push r9
+    xor  r8d, r8d                   ; collected bits
+    mov  r9, -1                     ; first sprite hit
+    xor  r15d, r15d
+.l:
+    cmp  r15, SPRITE_MAX
+    jae  .end
+    call ConsoleGfx_Collide
+    jnc  .n
+    or   r8, [ConsoleGfx_consoleGfxPub64+16]
+    cmp  r9, -1
+    jne  .n
+    mov  r9, r15
+.n:
+    inc  r15
+    jmp  .l
+.end:
+    mov  [ConsoleGfx_consoleGfxPub64+16], r8
+    mov  [ConsoleGfx_consoleGfxPub64+24], r9
+    pop  r9
+    pop  r8
+    pop  r15
+    test r8, r8
+    jz   .none
+    stc
+    ret
+.none:
+    clc
+    ret
+}
+
+prepare $base@Sprite
+public asm methode CollideWall(_, keep base){
+    mov  qword [ConsoleGfx_consoleGfxPub64+16], 0
+    mov  qword [ConsoleGfx_consoleGfxPub64+24], -1
+    cmp  r14, SPRITE_MAX
+    jae  .no
+    lea  rdx, [ConsoleGfx_SpriteShown]
+    cmp  qword [rdx+r14*8], 0
+    je   .no
+    xor  eax, eax
+    lea  rdx, [ConsoleGfx_SpriteX]
+    mov  rcx, [rdx+r14*8]
+    test rcx, rcx
+    jg   .w1
+    or   eax, 1                     ; left
+.w1:
+    lea  rdx, [ConsoleGfx_SpriteW]
+    add  rcx, [rdx+r14*8]
+    cmp  rcx, [ConsoleGfx_consoleGfxPub64+0]
+    jl   .w2
+    or   eax, 2                     ; right
+.w2:
+    lea  rdx, [ConsoleGfx_SpriteY]
+    mov  rcx, [rdx+r14*8]
+    test rcx, rcx
+    jg   .w3
+    or   eax, 4                     ; top
+.w3:
+    lea  rdx, [ConsoleGfx_SpriteH]
+    add  rcx, [rdx+r14*8]
+    cmp  rcx, [ConsoleGfx_consoleGfxPub64+8]
+    jl   .w4
+    or   eax, 8                     ; bottom
+.w4:
+    mov  [ConsoleGfx_consoleGfxPub64+16], rax
+    test eax, eax
+    jz   .no2
+    stc
+    ret
+.no:
+    xor  eax, eax
+.no2:
+    clc
+    ret
+}
+
+// Clears the whole screen and puts the cursor at the top left.
+public methode Clear(base, item, admin){
+	
+	$pBase: clearSeq
+    prepare 7
+    call Write(keep base, item, admin)  
+}
+
+prepare rdx // rdx = number of bytes, $base(r14) pointer to what is to be written
+private asm methode Write(keep base, item, admin){
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r14
+    call ConsoleGfx_Out
+    ret
+}
+
+// in: $pBase = buffer, $index = length in bytes
+private asm methode WriteBuf(keep base, keep index, item, admin){
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r14
+    mov rdx, r13
+    call ConsoleGfx_Out
+    ret
+}
+
+
+prepare $base@Column, $temp@Row
+public methode SetCursor(base, keep temp, work, index, slot, item, admin){
+    $pSlot: CursorBuf
+    $pSlot[0]: 27
+    $pSlot[1]: 91
+    $index: 2
+
+    $work: $base           // remember x
+    $base: $temp           // first the row (y)
+    call AppendDec(keep base, item)
+    $pSlot[$index]: 59     // ;
+    $index++
+    $base: $work           // then the column (x)
+    call AppendDec(keep base, item)
+    $pSlot[$index]: 72     // H
+    $index++
+
+    $pBase: CursorBuf
+    
+    call WriteBuf(keep base, keep index, item, admin)
+}
+
+// ============================================================
+// ConsoleGfx - asm methods for dot graphics
+// Precondition (variables in the module Console):
+//   private byte  MoveBuf[128]
+//   private int64 PointX: 0
+//   private int64 PointY: 0
+//   private int64 PointColor: 15
+//   private int64 Width: 40
+//   private int64 Height: 20
+//   private byte  pfxColor[7]: {27, 91, 52, 56, 59, 53, 59}
+// ============================================================
+
+// in:  r10 = buffer, r13 = position, r14 = number (unsigned)
+// out: r13 = position behind the last digit
+// changes: rax, rcx, rdx, rsi, r11
+private asm methode AppendDec(keep base, item){
+    sub  rsp, 24                        ; digits first at the back of a small buffer, then copy (one multiplication per digit)
+    mov  rax, r14
+    lea  rsi, [rsp+24]
+    mov  rcx, 0xCCCCCCCCCCCCCCCD
+.ConsoleGfx_AppendDec_put:
+    mov  r11, rax
+    mul  rcx
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  r11, rax
+    add  r11b, '0'
+    dec  rsi
+    mov  [rsi], r11b
+    mov  rax, rdx
+    test rax, rax
+    jnz  .ConsoleGfx_AppendDec_put
+    lea  rcx, [rsp+24]
+    sub  rcx, rsi
+.ConsoleGfx_AppendDec_copy:
+    mov  al, [rsi]
+    mov  [r10 + r13], al
+    inc  rsi
+    inc  r13
+    dec  rcx
+    jnz  .ConsoleGfx_AppendDec_copy
+    add  rsp, 24
+    ret
+}
+
+// in:  r10 = buffer, r13 = position, r14 = row, r12 = column (1-based)
+// appends ESC[row;columnH
+private methode AppendCup(base, index, keep counter, keep slot, item){
+    // in: $pSlot = buffer, $index = position, $base = row, $counter = column (1-based)
+    $pSlot[$index]: 27       // ESC
+    $index++
+    $pSlot[$index]: 91       // [
+    $index++
+    call AppendDec(keep base, item)         // row from $base
+    $pSlot[$index]: 59       // ;
+    $index++
+    $base: $counter
+    call AppendDec(keep base, item)         // column
+    $pSlot[$index]: 72       // H
+    $index++
+}
+
+// in:  r14 = x, r15 = y (point coordinates, 0-based)
+private methode AppendBg(keep base, index, keep slot, item){
+    // writes ESC[48;5;<$base>m to $pSlot[$index]
+    $pSlot[$index]: 27       // ESC
+    $index++
+    $pSlot[$index]: 91       // [
+    $index++
+    $pSlot[$index]: 52       // 4
+    $index++
+    $pSlot[$index]: 56       // 8
+    $index++
+    $pSlot[$index]: 59       // ;
+    $index++
+    $pSlot[$index]: 53       // 5
+    $index++
+    $pSlot[$index]: 59       // ;
+    $index++
+    call AppendDec(keep base, item)         // Farbnummer
+    $pSlot[$index]: 109      // m
+    $index++
+}
+
+private methode AppendReset(index, keep slot){
+    $pSlot[$index]: 27       // ESC [ 0 m
+    $index++
+    $pSlot[$index]: 91
+    $index++
+    $pSlot[$index]: 48
+    $index++
+    $pSlot[$index]: 109
+    $index++
+}
+
+private methode AppendSpaces(index, keep slot){
+    $pSlot[$index]: 32       // one dot = 2 cells
+    $index++
+    $pSlot[$index]: 32
+    $index++
+}
+
+// in: $base = x, $temp = y  (point coordinates, 0-based)
+prepare $base@X, $temp@Y
+public methode SetPoint(base, keep temp, index, counter, slot, item, admin){
+    // outside of the field: draw nothing, remember nothing
+    compare($base >= consoleGfxPub64.Width) goto_true Outside
+    compare($temp >= consoleGfxPub64.Height) goto_true Outside
+
+    consoleGfxPri64.PointX: $base
+    consoleGfxPri64.PointY: $temp
+
+    $pSlot: MoveBuf
+    $index: 0
+
+    $counter: $base << 1       // column = x*2 + 1
+    $counter +: 1
+    $base: $temp + 1           // row = y + 1
+    call AppendCup(base, index, keep counter, keep slot, item)           // ESC[row;columnH
+
+    $base: consoleGfxPri64.PointColor
+    call AppendBg(keep base, index, keep slot, item)
+    call AppendSpaces(index, keep slot)
+    call AppendReset(index, keep slot)
+
+    $pBase: MoveBuf
+    
+    call WriteBuf(keep base, keep index, item, admin)
+    set_carry
+    return
+
+->Outside
+    unset_carry
+}
+
+// in:  r14 = dx, r15 = dy (-1 / 0 / +1)
+// out: Carry = 1 moved, Carry = 0 blocked (edge)
+prepare $base@Dx, $temp@Dy
+public asm methode MovePoint(focus base, keep temp, focus value, focus unit, focus counter, item, admin){
+    mov  r8, [ConsoleGfx_consoleGfxPri64+0]
+    add  r8, r14
+    cmp  r8, [ConsoleGfx_consoleGfxPub64+0]
+    jae  .ConsoleGfx_MovePoint_blocked
+    mov  r9, [ConsoleGfx_consoleGfxPri64+8]
+    add  r9, r15
+    cmp  r9, [ConsoleGfx_consoleGfxPub64+8]
+    jae  .ConsoleGfx_MovePoint_blocked
+    mov  r10, ConsoleGfx_MoveBuf
+    xor  r13d, r13d
+    mov  r14, [ConsoleGfx_consoleGfxPri64+8]
+    inc  r14
+    mov  r12, [ConsoleGfx_consoleGfxPri64+0]
+    lea  r12, [r12*2 + 1]
+    call ConsoleGfx_AppendCup
+    mov  dword [r10+r13], 0x6D305B1B
+    add  r13, 4
+    mov  word  [r10+r13], 0x2020
+    add  r13, 2
+    lea  r14, [r9 + 1]
+    lea  r12, [r8*2 + 1]
+    call ConsoleGfx_AppendCup
+    lea  rdi, [r10 + r13]
+    mov  rsi, ConsoleGfx_pfxColor
+    mov  ecx, 7
+    rep movsb
+    add  r13, 7
+    mov  r14, [ConsoleGfx_consoleGfxPri64+16]
+    call ConsoleGfx_PutDec
+    mov  byte [r10+r13], 'm'
+    inc  r13
+    mov  word  [r10+r13], 0x2020
+    add  r13, 2
+    mov  dword [r10+r13], 0x6D305B1B
+    add  r13, 4
+    mov  [ConsoleGfx_consoleGfxPri64+0], r8
+    mov  [ConsoleGfx_consoleGfxPri64+8], r9
+    mov  eax, 1
+    mov  edi, 1
+    mov  rsi, r10
+    mov  rdx, r13
+    call ConsoleGfx_Out
+    stc
+    ret
+.ConsoleGfx_MovePoint_blocked:
+    clc
+    ret
+}
+
+public asm methode ClearPoint(focus base, focus counter, item, admin){
+    mov  r10, ConsoleGfx_MoveBuf
+    xor  r13d, r13d
+    mov  r14, [ConsoleGfx_consoleGfxPri64+8]
+    inc  r14
+    mov  r12, [ConsoleGfx_consoleGfxPri64+0]
+    lea  r12, [r12*2 + 1]
+    call ConsoleGfx_AppendCup
+    mov  dword [r10+r13], 0x6D305B1B
+    add  r13, 4
+    mov  word  [r10+r13], 0x2020
+    add  r13, 2
+    mov  eax, 1
+    mov  edi, 1
+    mov  rsi, r10
+    mov  rdx, r13
+    call ConsoleGfx_Out
+    ret
+}
+
+// in: r14 = milliseconds
+prepare $base@Milliseconds
+public asm methode Sleep(keep base, item, admin){
+    call ConsoleGfx_Present        ; show the collected frame first
+    mov  rax, r14
+    xor  edx, edx
+    mov  r11d, 1000
+    div  r11
+    imul rdx, rdx, 1000000
+    push rdx
+    push rax
+    mov  rdi, rsp
+    xor  esi, esi
+    mov  eax, 35
+    syscall
+    add  rsp, 16
+    ret
+}
+
+// ============================================================
+// ConsoleGfx - keyboard (non-blocking)
+// Precondition (variables in the module Console):
+//   private byte TermOrig[36]
+//   private byte TermRaw[36]
+//   private byte KeyBuf[8]
+//   private byte RawActive: 0
+// Defines:
+//   public define KEY_UP:    128
+//   public define KEY_DOWN:  129
+//   public define KEY_RIGHT: 130
+//   public define KEY_LEFT:  131
+// ============================================================
+
+// Set the terminal to "immediate, no echo, no waiting".
+// out: Carry = 1 ok, Carry = 0 (stdin is not a terminal)
+// changes: rax, rcx, rdx, rsi, rdi, r11
+public asm methode RawOn(_, item, admin){
+    mov  eax, 16                    ; ioctl
+    xor  edi, edi                   ; stdin
+    mov  esi, 0x5401                ; TCGETS
+    mov  rdx, ConsoleGfx_TermOrig
+    syscall
+    test rax, rax
+    js   .ConsoleGfx_RawOn_fail
+    mov  rsi, ConsoleGfx_TermOrig
+    mov  rdi, ConsoleGfx_TermRaw
+    mov  ecx, 36
+    rep movsb
+    and  dword [ConsoleGfx_TermRaw + 12], 0xFFFFFFF4   ; ISIG, ICANON, ECHO off
+    mov  byte  [ConsoleGfx_TermRaw + 22], 0            ; VTIME = 0
+    mov  byte  [ConsoleGfx_TermRaw + 23], 0            ; VMIN  = 0
+    mov  eax, 16
+    xor  edi, edi
+    mov  esi, 0x5402                ; TCSETS
+    mov  rdx, ConsoleGfx_TermRaw
+    syscall
+    test rax, rax
+    js   .ConsoleGfx_RawOn_fail
+    mov  byte [ConsoleGfx_consoleGfxPri8+0], 1
+    stc
+    ret
+.ConsoleGfx_RawOn_fail:
+    clc
+    ret
+}
+
+// Restore the terminal. ALWAYS call at the end of the program!
+// changes: rax, rcx, rdx, rsi, rdi, r11
+public asm methode RawOff(_, item, admin){
+    call ConsoleGfx_Present        ; leave nothing in the buffer
+    cmp  byte [ConsoleGfx_consoleGfxPri8+0], 0
+    je   .ConsoleGfx_RawOff_done
+    mov  eax, 16
+    xor  edi, edi
+    mov  esi, 0x5402
+    mov  rdx, ConsoleGfx_TermOrig
+    syscall
+    mov  byte [ConsoleGfx_consoleGfxPri8+0], 0
+.ConsoleGfx_RawOff_done:
+    ret
+}
+
+// Get one key, does not wait.
+// out: Carry = 1 -> key in r14 ($base), Carry = 0 -> no key
+//      character = ASCII value, arrows: 128 up, 129 down, 130 right, 131 left
+// changes: rax, rcx, rdx, rsi, rdi, r11, r14
+public asm methode GetKey(focus base, item, admin){
+    xor  eax, eax                   ; read
+    xor  edi, edi
+    mov  rsi, ConsoleGfx_KeyBuf
+    mov  edx, 8
+    syscall
+    test rax, rax
+    jle  .ConsoleGfx_GetKey_none
+    movzx r14d, byte [ConsoleGfx_KeyBuf]
+    cmp  r14d, 27
+    jne  .ConsoleGfx_GetKey_key
+    cmp  rax, 3
+    jb   .ConsoleGfx_GetKey_key        ; only the ESC key
+    cmp  byte [ConsoleGfx_KeyBuf + 1], '['
+    jne  .ConsoleGfx_GetKey_key
+    movzx ecx, byte [ConsoleGfx_KeyBuf + 2]
+    mov  r14d, 128
+    cmp  ecx, 'A'
+    je   .ConsoleGfx_GetKey_key
+    inc  r14d
+    cmp  ecx, 'B'
+    je   .ConsoleGfx_GetKey_key
+    inc  r14d
+    cmp  ecx, 'C'
+    je   .ConsoleGfx_GetKey_key
+    inc  r14d
+    cmp  ecx, 'D'
+    je   .ConsoleGfx_GetKey_key
+    mov  r14d, 27                   ; unknown sequence
+.ConsoleGfx_GetKey_key:
+    stc
+    ret
+.ConsoleGfx_GetKey_none:
+    clc
+    ret
+}
+
+prepare $base@Color
+public methode SetPointColor(keep base){
+    consoleGfxPri64.PointColor: $base      // only remember, draw nothing
+}
+
+public asm methode CursorOff(_, item, admin){
+    mov     eax, 1              ; write
+    mov     edi, 1              ; stdout
+    lea     rsi, [ConsoleGfx_curOff]
+    mov     edx, 6
+    call ConsoleGfx_Out
+    ret
+}
+
+public asm methode CursorOn(_, item, admin){
+    mov     eax, 1
+    mov     edi, 1
+    lea     rsi, [ConsoleGfx_curOn]
+    mov     edx, 6
+    call ConsoleGfx_Out
+    ret
+}
+
+public asm methode UpdateSize(_, item, keep admin){
+    sub     rsp, 16
+    mov     eax, 16             ; ioctl
+    mov     edi, 1              ; stdout
+    mov     esi, 0x5413         ; TIOCGWINSZ
+    mov     rdx, rsp            ; struct winsize: rows, cols, xpix, ypix (16 bits each)
+    syscall
+    test    rax, rax
+    jnz     .fail
+    movzx   rax, word [rsp]     ; rows
+    movzx   rdx, word [rsp+2]   ; columns
+    test    rax, rax
+    jz      .fail
+    test    rdx, rdx
+    jz      .fail
+    shr     rdx, 1              ; 2 columns = 1 point
+    dec     rax                 ; leave the last row free
+    mov     [ConsoleGfx_consoleGfxPub64+0], rdx
+    mov     [ConsoleGfx_consoleGfxPub64+8], rax
+    add     rsp, 16
+    push    rdi                 ; terminal has changed: shadow invalid
+    push    rcx
+    lea     rdi, [ConsoleGfx_Shadow]
+    mov     ecx, FRAME_QWORDS
+    mov     rax, -1
+    rep     stosq
+    pop     rcx
+    pop     rdi
+    stc                         ; Carry = success
+    ret
+.fail:
+    add     rsp, 16
+    clc                         ; values stay at 40 x 20
+    ret
+}
+
+
+// in: $pBase = row (23 characters, '#' = dot), $temp = y position relative to OffY
+prepare $base@Row, $temp@Y
+public methode DrawRow(_, base, temp, index, counter, slot, item, admin, xmm2){
+    $xmm2: $base           // save the pointer of the row
+    consoleGfxPri64.RowY: $temp
+    consoleGfxPri64.RowX: 0
+
+    ->Col->
+        $base: $xmm2           // get the pointer back (SetPoint overwrites r14)
+        $index: consoleGfxPri64.RowX
+        _: $pBase[$index]
+        compare(_ = 35) goto_true Draw        // 35 = '#'
+        goto Next
+
+    ->Draw
+        $base: consoleGfxPri64.RowX
+        $base +: consoleGfxPri64.OffX
+        $temp: consoleGfxPri64.RowY
+        $temp +: consoleGfxPri64.OffY
+        prepare $base, $temp call ConsoleGfx.SetPoint(base, keep temp, index, counter, slot, item, admin)
+
+    ->Next
+        consoleGfxPri64.RowX++
+        $base: consoleGfxPri64.RowX
+        compare($base = 23) goto_true Done
+        goto Col↑
+
+    ->Done
+}
+
+// Sets OffX/OffY so that an object of size $temp x $work lies at position $base.
+// in:  $base = position (TOP_LEFT ... BOTTOM_RIGHT, see define), $temp = width in points, $work = height in rows
+// out: OffX, OffY (top left); needs UpdateSize (Width, Height)
+prepare $base@Anchor, $temp@Width, $work@Height
+public asm methode DrawAdjust(_, keep base, keep temp, keep work){
+    mov     rax, [ConsoleGfx_consoleGfxPub64+0]
+    sub     rax, r15                ; width of the field - width of the object
+    jae     .hok
+    xor     eax, eax                ; object wider than the field: left-aligned
+.hok:
+    mov     ecx, r14d
+    and     ecx, 3                  ; 0 left, 1 middle, 2 right
+    jz      .hleft
+    cmp     ecx, 1
+    jne     .hset                   ; right: whole rest
+    shr     rax, 1                  ; middle: halve the rest
+    jmp     .hset
+.hleft:
+    xor     eax, eax
+.hset:
+    mov     [ConsoleGfx_consoleGfxPri64+72], rax
+
+    mov     rax, [ConsoleGfx_consoleGfxPub64+8]
+    sub     rax, rbx                ; height of the field - height of the object
+    jae     .vok
+    xor     eax, eax
+.vok:
+    mov     ecx, r14d
+    shr     ecx, 2
+    and     ecx, 3                  ; 0 top, 1 middle, 2 bottom
+    jz      .vtop
+    cmp     ecx, 1
+    jne     .vset
+    shr     rax, 1
+    jmp     .vset
+.vtop:
+    xor     eax, eax
+.vset:
+    mov     [ConsoleGfx_consoleGfxPri64+80], rax
+    ret
+}
+
+// in:  $base = row as text ('.' transparent, '#' = PointColor, 1-9 / a-f = colors 1-15),
+//      $temp = row number 0..9, $work = sprite number 0 .. SPRITE_MAX - 1 (32)
+// out: Carry = valid; SpriteW/SpriteH grow along; row 0 begins a new sprite
+prepare $base@Row, $temp@Line, $work@Sprite
+public asm methode BuildSprite(_, keep base, keep temp, keep work){
+    xor     r8d, r8d                ; frame 0
+    jmp     ConsoleGfx_BuildFrame
+}
+
+// like BuildSprite, but for image $value (0 .. 4) of sprite $work. Row 0 begins a new image.
+// in:  $base = row as text, $temp = row number 0..9, $work = sprite number, $value = image 0..4
+// The first image built is the current one at once; DrawSprite always shows the current image.
+prepare $base@Row, $temp@Line, $work@Sprite, $value@Frame
+public asm methode BuildFrame(_, keep base, keep temp, keep work, keep value, item, keep admin){
+    cmp     rbx, SPRITE_MAX         ; id 0 .. SPRITE_MAX - 1
+    jae     .fail
+    cmp     r8, SPRITE_FRAMES
+    jae     .fail
+    cmp     r15, 10                 ; row 0..9
+    jae     .fail
+    lea     r9, [rbx+rbx*4]
+    add     r9, r8                  ; r9 = frame number id*5+frame
+    lea     rax, [ConsoleGfx_FrameCount]
+    lea     rdx, [r8+1]
+    cmp     rdx, [rax+rbx*8]
+    jbe     .cnt
+    mov     [rax+rbx*8], rdx
+.cnt:
+    test    r15, r15
+    jnz     .keep
+    lea     rax, [ConsoleGfx_FrameW]  ; row 0 begins a new image
+    mov     qword [rax+r9*8], 0
+    lea     rax, [ConsoleGfx_FrameH]
+    mov     qword [rax+r9*8], 0
+.keep:
+    imul    rax, r9, 300
+    imul    rdx, r15, 30
+    add     rax, rdx
+    lea     rdi, [ConsoleGfx_SpriteData]
+    add     rdi, rax                ; rdi = start of the row in the image
+    push    rdi
+    mov     ecx, 30
+    xor     eax, eax
+    rep stosb                       ; empty the row first
+    pop     rdi
+    mov     rsi, r14
+    xor     ecx, ecx                ; column
+.next:
+    movzx   edx, byte [rsi+rcx]
+    test    edx, edx
+    jz      .done                   ; end of the text
+    cmp     ecx, 30
+    jae     .done                   ; wider than 30: ignore the rest
+    cmp     dl, '.'
+    je      .zero
+    cmp     dl, ' '
+    je      .zero
+    lea     r11d, [rdx-'1']
+    cmp     r11d, 8
+    ja      .notdigit
+    lea     eax, [r11+1]            ; '1'..'9' = color 1..9
+    jmp     .store
+.notdigit:
+    or      dl, 0x20
+    lea     r11d, [rdx-'a']
+    cmp     r11d, 5
+    ja      .other
+    lea     eax, [r11+10]           ; 'a'..'f' = color 10..15
+    jmp     .store
+.other:
+    mov     rax, [ConsoleGfx_consoleGfxPri64+16] ; '#' and everything else = current color
+    jmp     .store
+.zero:
+    xor     eax, eax
+.store:
+    mov     [rdi+rcx], al
+    inc     ecx
+    jmp     .next
+.done:
+    lea     rax, [ConsoleGfx_FrameW]
+    cmp     rcx, [rax+r9*8]
+    jbe     .h
+    mov     [rax+r9*8], rcx
+.h:
+    lea     rax, [ConsoleGfx_FrameH]
+    lea     rdx, [r15+1]
+    cmp     rdx, [rax+r9*8]
+    jbe     .sync
+    mov     [rax+r9*8], rdx
+.sync:
+    lea     rax, [ConsoleGfx_SpriteFrame] ; is the current image: take over the dimensions
+    cmp     r8, [rax+rbx*8]
+    jne     .ok
+    lea     rax, [ConsoleGfx_FrameW]
+    mov     rdx, [rax+r9*8]
+    lea     rax, [ConsoleGfx_SpriteW]
+    mov     [rax+rbx*8], rdx
+    lea     rax, [ConsoleGfx_FrameH]
+    mov     rdx, [rax+r9*8]
+    lea     rax, [ConsoleGfx_SpriteH]
+    mov     [rax+rbx*8], rdx
+.ok:
+    stc
+    ret
+.fail:
+    clc
+    ret
+}
+
+// internal: makes image r15 the current image of sprite r14 (no drawing). destroys rax, rdx
+private asm methode FrameSwitch(_){
+    lea     rax, [ConsoleGfx_SpriteFrame]
+    mov     [rax+r14*8], r15
+    lea     rax, [r14+r14*4]
+    add     rax, r15                ; frame number
+    lea     rdx, [ConsoleGfx_FrameW]
+    mov     rdx, [rdx+rax*8]
+    lea     rcx, [ConsoleGfx_SpriteW]
+    mov     [rcx+r14*8], rdx
+    lea     rdx, [ConsoleGfx_FrameH]
+    mov     rdx, [rdx+rax*8]
+    lea     rcx, [ConsoleGfx_SpriteH]
+    mov     [rcx+r14*8], rdx
+    ret
+}
+
+// Switches to image $temp (0 .. FrameCount-1) of sprite $base. If the sprite is drawn,
+// the old image is erased and the new one is drawn at the same place (one write).
+// in: $base = sprite number, $temp = frame   out: Carry = valid
+prepare $base@Sprite, $temp@Frame
+public asm methode SetFrame(_, keep base, keep temp, admin, keep peta){
+    cmp     r14, SPRITE_MAX
+    jae     .fail
+    lea     rdx, [ConsoleGfx_FrameCount]
+    cmp     r15, [rdx+r14*8]
+    jae     .fail
+    lea     rdx, [ConsoleGfx_SpriteShown]
+    cmp     qword [rdx+r14*8], 0
+    jne     .shown
+    call    ConsoleGfx_FrameSwitch
+    stc
+    ret
+.shown:
+    push    rbx
+    push    r14
+    push    r15
+    push    r8
+    push    r9
+    push    r10
+    push    r12
+    push    r13
+    push    rbp
+    lea     rdx, [ConsoleGfx_SpriteX]
+    mov     r8, [rdx+r14*8]
+    lea     rdx, [ConsoleGfx_SpriteY]
+    mov     r9, [rdx+r14*8]
+    mov     rax, r14
+    mov     r13d, 1                 ; clear the old frame
+    lea     rdi, [ConsoleGfx_SprBuf]
+    call    ConsoleGfx_SpriteEmit
+    mov     r14, [rsp+7*8]
+    mov     r15, [rsp+6*8]
+    call    ConsoleGfx_FrameSwitch
+    lea     rdx, [ConsoleGfx_SpriteX]
+    mov     r8, [rdx+r14*8]
+    lea     rdx, [ConsoleGfx_SpriteY]
+    mov     r9, [rdx+r14*8]
+    mov     rax, r14
+    xor     r13d, r13d              ; draw the new frame
+    call    ConsoleGfx_SpriteEmit
+    call    ConsoleGfx_SpriteWrite
+    pop     rbp
+    pop     r13
+    pop     r12
+    pop     r10
+    pop     r9
+    pop     r8
+    pop     r15
+    pop     r14
+    pop     rbx
+    stc
+    ret
+.fail:
+    clc
+    ret
+}
+
+// Sets the cycle for NextFrame: $temp = first image, $work = count (0 = all images built).
+// in: $base = sprite number   out: Carry = valid
+prepare $base@Sprite, $temp@First, $work@Count
+public asm methode SetCycle(_, keep base, keep temp, keep work){
+    cmp     r14, SPRITE_MAX
+    jae     .fail
+    cmp     r15, SPRITE_FRAMES
+    jae     .fail
+    lea     rax, [r15+rbx]
+    cmp     rax, SPRITE_FRAMES
+    ja      .fail
+    lea     rdx, [ConsoleGfx_CycleLo]
+    mov     [rdx+r14*8], r15
+    lea     rdx, [ConsoleGfx_CycleN]
+    mov     [rdx+r14*8], rbx
+    stc
+    ret
+.fail:
+    clc
+    ret
+}
+
+// Switches to the next image in the cycle (at the end back to the first).
+// in: $base = sprite number   out: Carry = valid
+prepare $base@Sprite
+public asm methode NextFrame(_, keep base, item){
+    cmp     r14, SPRITE_MAX
+    jae     .fail
+    lea     rdx, [ConsoleGfx_CycleN]
+    mov     rcx, [rdx+r14*8]
+    lea     rdx, [ConsoleGfx_CycleLo]
+    mov     rsi, [rdx+r14*8]
+    test    rcx, rcx
+    jnz     .have
+    lea     rdx, [ConsoleGfx_FrameCount]
+    mov     rcx, [rdx+r14*8]
+.have:
+    test    rcx, rcx
+    jz      .fail
+    lea     rdx, [ConsoleGfx_SpriteFrame]
+    mov     rax, [rdx+r14*8]
+    sub     rax, rsi
+    inc     rax
+    cmp     rax, rcx
+    jb      .w
+    xor     eax, eax
+.w:
+    add     rax, rsi
+    push    r15
+    mov     r15, rax
+    call    ConsoleGfx_SetFrame
+    pop     r15
+    ret
+.fail:
+    clc
+    ret
+}
+
+// MoveSprite and, if the move succeeded, the next image at once: one step = one phase of the figure.
+// in: $base = number, $temp = dx, $work = dy   out: Carry = moved
+prepare $base@Sprite, $temp@Dx, $work@Dy
+public asm methode MoveAnim(_, keep base, keep temp, keep work){
+    call    ConsoleGfx_MoveSprite
+    jnc     .no
+    call    ConsoleGfx_NextFrame
+    stc
+    ret
+.no:
+    clc
+    ret
+}
+
+// internal: appends the sequences for a sprite to SprBuf (destroys all registers)
+// in: rax = number, $value = x, $unit = y (signed), $index = 0 draw / 1 erase, rdi = write pointer
+private asm methode SpriteEmit(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+
+    lea     rsi, [rax+rax*4]
+    lea     rdx, [ConsoleGfx_SpriteFrame]
+    add     rsi, [rdx+rax*8]        ; frame number id*5+frame
+    imul    rsi, rsi, 300
+    lea     rdx, [ConsoleGfx_SpriteData]
+    add     rsi, rdx
+    lea     rdx, [ConsoleGfx_SpriteW]
+    mov     r12, [rdx+rax*8]
+    lea     rdx, [ConsoleGfx_SpriteH]
+    mov     rbx, [rdx+rax*8]
+    mov     r14, [ConsoleGfx_consoleGfxPub64+0]
+    mov     r15, [ConsoleGfx_consoleGfxPub64+8]
+    xor     r10d, r10d
+.row:
+    cmp     r10, rbx
+    jae     .end
+    lea     rax, [r9+r10]
+    cmp     rax, r15
+    jae     .nextrow                ; row outside of the field
+    xor     ecx, ecx
+    xor     r11d, r11d              ; color of the current block, 0 = none
+    xor     edx, edx                ; start of the block
+.col:
+    cmp     rcx, r12
+    jae     .rowend
+    movzx   eax, byte [rsi+rcx]
+    test    eax, eax
+    jz      .cell
+    lea     rbp, [r8+rcx]
+    cmp     rbp, r14
+    jb      .cell
+    xor     eax, eax                ; column outside: like transparent
+.cell:
+    test    r13, r13
+    jz      .cmp
+    test    eax, eax
+    jz      .cmp
+    mov     eax, 1                  ; when erasing all colors are the same
+.cmp:
+    cmp     eax, r11d
+    je      .same
+    test    r11d, r11d
+    jz      .start
+    call    .flush
+.start:
+    mov     r11d, eax
+    mov     rdx, rcx
+.same:
+    inc     rcx
+    jmp     .col
+.rowend:
+    test    r11d, r11d
+    jz      .nextrow
+    call    .flush
+.nextrow:
+    add     rsi, 30
+    inc     r10
+    jmp     .row
+.end:
+    mov     dword [rdi], 0x6D305B1B ; ESC [ 0 m
+    add     rdi, 4
+    ret
+; output block [rdx, rcx) in color r11
+.flush:
+    push    rax                     ; new color of the cell is kept
+    push    rcx
+    push    rdx
+    sub     rcx, rdx
+    add     rcx, rcx                ; 2 spaces per point
+    push    rcx
+    mov     word [rdi], 0x5B1B      ; ESC [
+    add     rdi, 2
+    lea     rax, [r9+r10+1]         ; row
+    call    .dec
+    mov     byte [rdi], ';'
+    inc     rdi
+    mov     rax, [rsp+8]            ; start of the block
+    add     rax, r8
+    add     rax, rax
+    inc     rax                     ; column = x*2 + 1
+    call    .dec
+    mov     byte [rdi], 'H'
+    inc     rdi
+    test    r13, r13
+    jnz     .erase
+    mov     dword [rdi], 0x38345B1B ; ESC [ 4 8
+    add     rdi, 4
+    mov     byte [rdi], ';'
+    mov     byte [rdi+1], '5'
+    mov     byte [rdi+2], ';'
+    add     rdi, 3
+    mov     eax, r11d
+    call    .dec
+    mov     byte [rdi], 'm'
+    inc     rdi
+    jmp     .spaces
+.erase:
+    mov     dword [rdi], 0x39345B1B ; ESC [ 4 9
+    mov     byte [rdi+4], 'm'
+    add     rdi, 5
+.spaces:
+    pop     rcx
+    mov     al, ' '
+    rep stosb
+    pop     rdx
+    pop     rcx
+    pop     rax
+    ret
+; write rax as a decimal number
+.dec:
+    mov     ecx, 10
+    xor     ebp, ebp
+.d1:
+    xor     edx, edx
+    div     rcx
+    add     dl, '0'
+    push    rdx
+    inc     ebp
+    test    rax, rax
+    jnz     .d1
+.d2:
+    pop     rax
+    mov     [rdi], al
+    inc     rdi
+    dec     ebp
+    jnz     .d2
+    ret
+}
+
+// internal: writes SprBuf up to rdi to the screen
+private asm methode SpriteWrite(_, item, admin){
+ConsoleGfx_SprWrite:
+    lea     rsi, [ConsoleGfx_SprBuf]
+    mov     rdx, rdi
+    sub     rdx, rsi
+    mov     edi, 1
+    mov     eax, 1
+    call ConsoleGfx_Out
+    ret
+}
+
+// Draws a sprite (without erasing the old one). Parts outside of the field are cut off.
+// in: $base = number, $temp = x, $work = y (also negative)   out: Carry = valid number
+prepare $base@Sprite, $temp@X, $work@Y
+public asm methode DrawSprite(_, keep base, keep temp, keep work, admin, keep peta){
+    cmp     r14, SPRITE_MAX
+    jae     .fail
+    push    rbx
+    push    r14
+    push    r15
+    push    r8
+    push    r9
+    push    r10
+    push    r12
+    push    r13
+    push    rbp
+    lea     rdx, [ConsoleGfx_SpriteX]
+    mov     [rdx+r14*8], r15
+    lea     rdx, [ConsoleGfx_SpriteY]
+    mov     [rdx+r14*8], rbx
+    lea     rdx, [ConsoleGfx_SpriteShown]
+    mov     qword [rdx+r14*8], 1
+    mov     rax, r14
+    mov     r8, r15
+    mov     r9, rbx
+    xor     r13d, r13d
+    lea     rdi, [ConsoleGfx_SprBuf]
+    call    ConsoleGfx_SpriteEmit
+    call    ConsoleGfx_SpriteWrite
+    pop     rbp
+    pop     r13
+    pop     r12
+    pop     r10
+    pop     r9
+    pop     r8
+    pop     r15
+    pop     r14
+    pop     rbx
+    stc
+    ret
+.fail:
+    clc
+    ret
+}
+
+// Erases a drawn sprite. in: $base = number   out: Carry = it was drawn
+prepare $base@Sprite
+public asm methode ClearSprite(_, keep base, admin, keep peta){
+    cmp     r14, SPRITE_MAX
+    jae     .fail
+    lea     rdx, [ConsoleGfx_SpriteShown]
+    cmp     qword [rdx+r14*8], 0
+    je      .fail
+    push    rbx
+    push    r14
+    push    r15
+    push    r8
+    push    r9
+    push    r10
+    push    r12
+    push    r13
+    push    rbp
+    mov     qword [rdx+r14*8], 0
+    lea     rdx, [ConsoleGfx_SpriteX]
+    mov     r8, [rdx+r14*8]
+    lea     rdx, [ConsoleGfx_SpriteY]
+    mov     r9, [rdx+r14*8]
+    mov     rax, r14
+    mov     r13d, 1
+    lea     rdi, [ConsoleGfx_SprBuf]
+    call    ConsoleGfx_SpriteEmit
+    call    ConsoleGfx_SpriteWrite
+    pop     rbp
+    pop     r13
+    pop     r12
+    pop     r10
+    pop     r9
+    pop     r8
+    pop     r15
+    pop     r14
+    pop     rbx
+    stc
+    ret
+.fail:
+    clc
+    ret
+}
+
+// Moves a drawn sprite by ($temp, $work). The whole sprite must stay in the field.
+// in: $base = number, $temp = dx, $work = dy   out: Carry = moved, no carry = blocked
+prepare $base@Sprite, $temp@Dx, $work@Dy
+public asm methode MoveSprite(_, keep base, keep temp, keep work, admin, keep peta){
+    cmp     r14, SPRITE_MAX
+    jae     .fail
+    lea     rdx, [ConsoleGfx_SpriteShown]
+    cmp     qword [rdx+r14*8], 0
+    je      .fail
+    lea     rdx, [ConsoleGfx_SpriteX]
+    mov     rax, [rdx+r14*8]
+    add     rax, r15                ; new x
+    lea     rdx, [ConsoleGfx_SpriteY]
+    mov     rcx, [rdx+r14*8]
+    add     rcx, rbx                ; new y
+    lea     rdx, [ConsoleGfx_SpriteW]
+    mov     rdx, [rdx+r14*8]
+    mov     r11, [ConsoleGfx_consoleGfxPub64+0]
+    sub     r11, rdx
+    jb      .fail                   ; sprite wider than the field
+    cmp     rax, r11
+    ja      .fail                   ; out to the right or (as a large number) to the left
+    lea     rdx, [ConsoleGfx_SpriteH]
+    mov     rdx, [rdx+r14*8]
+    mov     r11, [ConsoleGfx_consoleGfxPub64+8]
+    sub     r11, rdx
+    jb      .fail
+    cmp     rcx, r11
+    ja      .fail
+    push    rbx
+    push    r14
+    push    r15
+    push    r8
+    push    r9
+    push    r10
+    push    r12
+    push    r13
+    push    rbp
+    push    rax                     ; new x
+    push    rcx                     ; new y
+    lea     rdx, [ConsoleGfx_SpriteX]
+    mov     r8, [rdx+r14*8]
+    lea     rdx, [ConsoleGfx_SpriteY]
+    mov     r9, [rdx+r14*8]
+    mov     rax, r14
+    mov     r13d, 1                 ; first erase the old position
+    lea     rdi, [ConsoleGfx_SprBuf]
+    call    ConsoleGfx_SpriteEmit
+    pop     r9                      ; new y
+    pop     r8                      ; new x
+    mov     rbx, [rsp+7*8]          ; id
+    lea     rdx, [ConsoleGfx_SpriteX]
+    mov     [rdx+rbx*8], r8
+    lea     rdx, [ConsoleGfx_SpriteY]
+    mov     [rdx+rbx*8], r9
+    mov     rax, rbx
+    xor     r13d, r13d              ; then draw at the new position
+    call    ConsoleGfx_SpriteEmit
+    call    ConsoleGfx_SpriteWrite
+    pop     rbp
+    pop     r13
+    pop     r12
+    pop     r10
+    pop     r9
+    pop     r8
+    pop     r15
+    pop     r14
+    pop     rbx
+    stc
+    ret
+.fail:
+    clc
+    ret
+}
+
+// Puts a sprite at an anchor (TOP_LEFT ... BOTTOM_RIGHT) and draws it.
+// in: $base = sprite number, $temp = anchor (e.g. 9 = BOTTOM_CENTER)   out: Carry = drawn
+prepare $base@Sprite, $temp@Anchor
+public asm methode PlaceSprite(_, keep base, keep temp){
+    cmp     r14, SPRITE_MAX
+    jae     .fail
+    push    r14
+    push    r15
+    push    rbx
+    lea     rdx, [ConsoleGfx_SpriteW]
+    mov     rax, [rdx+r14*8]        ; width
+    lea     rdx, [ConsoleGfx_SpriteH]
+    mov     rbx, [rdx+r14*8]        ; height
+    mov     rdx, r15                ; wanted position (anchor)
+    mov     r15, rax
+    mov     r14, rdx
+    call    ConsoleGfx_DrawAdjust      ; sets OffX/OffY
+    mov     rcx, [ConsoleGfx_consoleGfxPri64+72]
+    mov     rdx, [ConsoleGfx_consoleGfxPri64+80]
+    mov     r14, [rsp+16]           ; number
+    mov     r15, rcx
+    mov     rbx, rdx
+    call    ConsoleGfx_DrawSprite
+    pop     rbx
+    pop     r15
+    pop     r14
+    ret                             ; carry of DrawSprite
+.fail:
+    clc
+    ret
+}
+
+// ===== Game helpers: Rand, Plot, Erase, status line, banner, Fit =====
+
+// Random number from $base to $temp (both included), result in _ (rdrand). If $temp < $base, $base comes out.
+// in: $base = min, $temp = max   out: _ = random number
+prepare $base@Min, $temp@Max
+public asm methode Rand(_, keep base, keep temp){
+    mov     r11, r15
+    sub     r11, r14
+    jb      .one
+    inc     r11
+    jz      .full                   ; whole 64-bit range
+.retry:
+    rdrand  rax
+    jnc     .retry
+    xor     edx, edx
+    div     r11
+    lea     rax, [rdx+r14]
+    ret
+.full:
+    rdrand  rax
+    jnc     .full
+    ret
+.one:
+    mov     rax, r14
+    ret
+}
+
+// Sets a dot in color $work. The color then stays the current dot color (like SetPointColor).
+// Does not destroy $index, $counter and $slot, unlike SetPoint.
+// in: $base = x, $temp = y, $work = color   out: Carry = in the field
+prepare $base@X, $temp@Y, $work@Color
+public asm methode Plot(_, keep base, keep temp, keep work){
+    push    r14
+    push    r15
+    push    r10
+    push    r12
+    push    r13
+    mov     [ConsoleGfx_consoleGfxPri64+16], rbx
+    call    ConsoleGfx_SetPoint
+    pop     r13
+    pop     r12
+    pop     r10
+    pop     r15
+    pop     r14
+    ret
+}
+
+// Erases a dot (empty field, terminal background). Spares $index, $counter and $slot.
+// in: $base = x, $temp = y   out: Carry = in the field
+prepare $base@X, $temp@Y
+public asm methode Erase(_, keep base, keep temp){
+    push    r14
+    push    r15
+    push    r10
+    push    r12
+    push    r13
+    call    ConsoleGfx_SetPoint
+    jnc     .out
+    call    ConsoleGfx_ClearPoint
+    stc
+.out:
+    pop     r13
+    pop     r12
+    pop     r10
+    pop     r15
+    pop     r14
+    ret
+}
+
+// internal: writes rsi/rdx past the shadow and recording mode (status line, banner)
+private asm methode OutRaw(_, admin){
+    movzx   eax, byte [ConsoleGfx_consoleGfxPri8+2]
+    push    rax
+    movzx   eax, byte [ConsoleGfx_consoleGfxPri8+3]
+    push    rax
+    mov     byte [ConsoleGfx_consoleGfxPri8+2], 0
+    mov     byte [ConsoleGfx_consoleGfxPri8+3], 0
+    mov     eax, 1
+    mov     edi, 1
+    call    ConsoleGfx_Out
+    pop     rax
+    mov     [ConsoleGfx_consoleGfxPri8+3], al
+    pop     rax
+    mov     [ConsoleGfx_consoleGfxPri8+2], al
+    ret
+}
+
+// internal: rax (signed) as a decimal number to [rdi], rdi moves on
+private asm methode PutDec(_, item, admin){
+    test    rax, rax
+    jns     .pos
+    mov     byte [rdi], '-'
+    inc     rdi
+    neg     rax
+.pos:
+    push    r11                     ; r11 is the working register of the conversion, the caller gets it back
+    sub     rsp, 32
+    lea     rsi, [rsp+32]
+    mov     rcx, 0xCCCCCCCCCCCCCCCD
+.dig:
+    mov  r11, rax
+    mul  rcx
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  r11, rax
+    add  r11b, '0'
+    dec     rsi
+    mov     [rsi], r11b
+    mov  rax, rdx
+    test    rax, rax
+    jnz     .dig
+    lea     rcx, [rsp+32]
+    sub     rcx, rsi
+.cp:
+    mov     r11b, [rsi]
+    mov     [rdi], r11b
+    inc     rsi
+    inc     rdi
+    dec     rcx
+    jnz     .cp
+    add     rsp, 32
+    pop     r11
+    ret
+}
+
+// Begins the status line: cursor into the row below the field (row Height+1), empty the row, default colors.
+// Then append StatusText / StatusInt. Also works in shadow and buffer mode.
+public asm methode StatusBegin(_, item, admin){
+    lea     rdi, [ConsoleGfx_SprBuf]
+    lea     rsi, [ConsoleGfx_stBeg]
+    mov     ecx, 6
+    rep movsb
+    mov     rax, [ConsoleGfx_consoleGfxPub64+8]
+    inc     rax
+    call    ConsoleGfx_PutDec
+    lea     rsi, [ConsoleGfx_stMid]
+    mov     ecx, 6
+    rep movsb
+    lea     rsi, [ConsoleGfx_SprBuf]
+    mov     rdx, rdi
+    sub     rdx, rsi
+    call    ConsoleGfx_OutRaw
+    ret
+}
+
+// Appends a text (terminated by 0) to the status line. in: $base = pointer to the text
+prepare $base@Text
+public asm methode StatusText(_, keep base, item){
+    mov     rsi, r14
+    xor     edx, edx
+.len:
+    cmp     byte [rsi+rdx], 0
+    je      .go
+    inc     rdx
+    jmp     .len
+.go:
+    test    rdx, rdx
+    jz      .end
+    call    ConsoleGfx_OutRaw
+.end:
+    ret
+}
+
+// Appends a number (also negative) to the status line. in: $base = number
+prepare $base@Number
+public asm methode StatusInt(_, keep base, item, admin){
+    lea     rdi, [ConsoleGfx_SprBuf]
+    mov     rax, r14
+    call    ConsoleGfx_PutDec
+    lea     rsi, [ConsoleGfx_SprBuf]
+    mov     rdx, rdi
+    sub     rdx, rsi
+    call    ConsoleGfx_OutRaw
+    ret
+}
+
+// A text in the middle of the field: red text bar (white, bold on red) at half height, centered horizontally.
+// Is not recorded; in shadow mode the shadow becomes invalid, so that the next Present restores the image.
+// in: $base = pointer to the text (terminated by 0)
+prepare $base@Text
+public asm methode Banner(_, keep base, item, admin){
+    mov     rsi, r14
+    xor     r11d, r11d
+.len:
+    cmp     byte [rsi+r11], 0
+    je      .go
+    inc     r11
+    jmp     .len
+.go:
+    lea     rdi, [ConsoleGfx_SprBuf]
+    lea     rsi, [ConsoleGfx_bnBeg]
+    mov     ecx, 16
+    rep movsb
+    mov     rax, [ConsoleGfx_consoleGfxPub64+8]
+    shr     rax, 1
+    inc     rax
+    call    ConsoleGfx_PutDec    ; row
+    mov     byte [rdi], ';'
+    inc     rdi
+    mov     rax, [ConsoleGfx_consoleGfxPub64+0]  ; column = Width (= columns / 2) - text length / 2, at least 1
+    mov     rdx, r11
+    shr     rdx, 1
+    sub     rax, rdx
+    jg      .col
+    mov     eax, 1
+.col:
+    call    ConsoleGfx_PutDec
+    mov     byte [rdi], 'H'
+    inc     rdi
+    mov     rsi, r14
+    mov     rcx, r11
+    rep movsb
+    lea     rsi, [ConsoleGfx_bnEnd]
+    mov     ecx, 4
+    rep movsb
+    lea     rsi, [ConsoleGfx_SprBuf]
+    mov     rdx, rdi
+    sub     rdx, rsi
+    call    ConsoleGfx_OutRaw
+    cmp     byte [ConsoleGfx_consoleGfxPri8+3], 0
+    je      .done
+    lea     rdi, [ConsoleGfx_Shadow]
+    mov     ecx, FRAME_QWORDS
+    mov     rax, -1
+    rep     stosq
+.done:
+    ret
+}
+
+// Measures the terminal (UpdateSize), checks the minimum size and trims to the maximum size.
+// in: $base = min. width, $temp = min. height, $work = max. width, $value = max. height (each in points; 0 = unlimited)
+// out: Carry = terminal measured and large enough; Width / Height are set then
+prepare $base@MinWidth, $temp@MinHeight, $work@MaxWidth, $value@MaxHeight
+public asm methode Fit(_, keep base, keep temp, keep work, keep value){
+    push    r14
+    push    r15
+    push    rbx
+    push    r8
+    call    ConsoleGfx_UpdateSize
+    pop     r8
+    pop     rbx
+    pop     r15
+    pop     r14
+    jnc     .no
+    mov     rax, [ConsoleGfx_consoleGfxPub64+0]
+    mov     rdx, [ConsoleGfx_consoleGfxPub64+8]
+    cmp     rax, r14
+    jb      .no
+    cmp     rdx, r15
+    jb      .no
+    test    rbx, rbx
+    jz      .h
+    cmp     rax, rbx
+    jbe     .h
+    mov     rax, rbx
+.h:
+    test    r8, r8
+    jz      .set
+    cmp     rdx, r8
+    jbe     .set
+    mov     rdx, r8
+.set:
+    mov     [ConsoleGfx_consoleGfxPub64+0], rax
+    mov     [ConsoleGfx_consoleGfxPub64+8], rdx
+    stc
+    ret
+.no:
+    clc
+    ret
+}

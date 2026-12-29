@@ -1,28 +1,29 @@
-; BiosThunk.inc — BIOS-Aufrufe (beliebiger Interrupt, zum Beispiel INT 13h Platte, INT 10h VBE) aus dem 64-Bit-Modus.
-; Wird von BootBare.inc (ibyt_bare) und von AppBios.inc (ibyt_app, mit Disk oder Bios) eingebunden.
-; Braucht: _bare_drive, _bare_dap, _bare_gdt, _bare_gdtr (siehe dort).
+; BiosThunk.inc — BIOS calls (any interrupt, for example INT 13h disk, INT 10h VBE) from 64-bit mode.
+; Included by BootBare.inc (ibyt_bare) and by AppBios.inc (ibyt_app, with Disk or Bios).
+; Needs: _bare_drive, _bare_dap, _bare_gdt, _bare_gdtr (see there).
 ;
-; _bare_bios_int: ruft den Interrupt auf, dessen Nummer in _bare_regs+36 steht. Die Register werden aus dem Block _bare_regs
-;   geladen und nach dem Aufruf wieder dorthin geschrieben:
+; _bare_bios_int: calls the interrupt whose number is in _bare_regs+36. The registers are loaded from the block _bare_regs
+;   and written back there after the call:
 ;     +0 eax  +4 ebx  +8 ecx  +12 edx  +16 esi  +20 edi  +24 ebp  +28 es (Word)  +30 ds (Word)  +32 flags (Dword, Bit 0 = Carry)
-;     +36 Interruptnummer (Byte)
-;   Zeiger auf Daten sind Real-Mode-Adressen Segment:Offset und muessen unter 1 MiB liegen (zum Beispiel Puffer bei 0x70000
+;     +36 interrupt number (byte)
+;   Pointers to data are real-mode addresses segment:offset and must be below 1 MiB (for example buffer at 0x70000
 ;   = Segment 0x7000, Offset 0).
-; _bare_bios_call / _bare_bios_write: lesen/schreiben mit dem Disk Address Packet _bare_dap (LBA, Anzahl, Ziel Segment:Offset)
-;   auf dem Laufwerk _bare_drive (INT 13h, AH=42h / 43h). Ergebnis:
-;   _bare_bios_cf = 0: ok, 1: Fehler;   _bare_bios_status = Fehlercode des BIOS (AH).
-; _bare_boot_flag = 1 vor _bare_bios_int: statt des Interrupts springt der Real-Mode-Teil nach 0000:7C00 (dl aus _bare_regs). Kehrt nie zurueck.
-; Aufruf mit  call ...  aus 64-Bit-Code, ohne Parameter. Alle Register ausser rax, rcx, rdx, rsi, rdi, r11 bleiben erhalten;
-; Interrupts sind danach wieder aus.
-; Ablauf: 64 Bit -> 32 Bit (compat) -> Paging und Long Mode aus -> 16 Bit geschuetzt -> Real Mode -> INT
-;         -> wieder Protected Mode -> Paging und Long Mode an -> 64 Bit. Der Code liegt im unteren Speicher (Offset < 64 KB),
-;         weil der 16-Bit-Teil nur 16-Bit-Adressen kann. Die Bildschirmtastatur (IRQ 1) ist waehrend des Aufrufs maskiert,
-;         damit das BIOS dem Treiber keine Tasten wegliest.
+; _bare_bios_call / _bare_bios_write: read/write with the Disk Address Packet _bare_dap (LBA, count, target segment:offset)
+;   on the drive _bare_drive (INT 13h, AH=42h / 43h). Result:
+;   _bare_bios_cf = 0: ok, 1: error;   _bare_bios_status = error code of the BIOS (AH).
+; _bare_boot_flag = 1 before _bare_bios_int: instead of the interrupt the real-mode part jumps to 0000:7C00 (dl from _bare_regs). Never returns.
+; Call with  call ...  from 64-bit code, without parameters. All registers except rax, rcx, rdx, rsi, rdi, r11 are kept;
+; interrupts are off again afterwards.
+; Flow: 64 bit -> 32 bit (compat) -> paging and long mode off -> 16 bit protected -> real mode -> INT
+;         -> protected mode again -> paging and long mode on -> 64 bit. The code is in low memory (offset < 64 KB),
+;         because the 16-bit part can only use 16-bit addresses. The screen keyboard (IRQ 1) is masked during the call,
+;         so that the BIOS does not read keys away from the driver.
 _bare_bios_status: db 0
 _bare_bios_cf:     db 0
 _bare_save_rsp:    dq 0
 _bare_save_pic:    db 0
-_bare_boot_flag:   db 0                    ; 1: nicht INT aufrufen, sondern den Bootsektor bei 0x7C00 starten (Disk.Boot)
+_bare_save_idt:    times 10 db 0        ; exception table of the program (Guard), the BIOS needs its own
+_bare_boot_flag:   db 0                    ; 1: do not call INT, but start the boot sector at 0x7C00 (Disk.Boot)
 align 4
 _bare_regs:        times 36 db 0
                    db 0x13
@@ -31,10 +32,10 @@ _bare_rm_idtr:     dw 0x03FF
                    dd 0
 
 bits 64
-_bare_bios_call:                    ; Sektoren lesen
+_bare_bios_call:                    ; read sectors
     mov  eax, 0x4200
     jmp  _bare_bios_disk
-_bare_bios_write:                   ; Sektoren schreiben (ohne Pruefung)
+_bare_bios_write:                   ; write sectors (without check)
     mov  eax, 0x4300
 _bare_bios_disk:
     mov  [_bare_regs], eax
@@ -43,9 +44,9 @@ _bare_bios_disk:
     mov  [_bare_regs + 8], eax
     mov  [_bare_regs + 20], eax
     mov  [_bare_regs + 24], eax
-    mov  [_bare_regs + 28], eax     ; es und ds = 0
+    mov  [_bare_regs + 28], eax     ; es and ds = 0
     movzx eax, byte [_bare_drive]
-    mov  [_bare_regs + 12], eax     ; dl = Laufwerk
+    mov  [_bare_regs + 12], eax     ; dl = drive
     mov  dword [_bare_regs + 16], _bare_dap
     mov  byte [_bare_regs + 36], 0x13
     call _bare_bios_int
@@ -69,12 +70,14 @@ _bare_bios_int:
     push r15
     cli
     mov  al, [_bare_regs + 36]
-    mov  [_bare_bios_op + 1], al    ; Interruptnummer in den Befehl eintragen
+    mov  [_bare_bios_op + 1], al    ; put the interrupt number into the instruction
     mov  [_bare_save_rsp], rsp
+    mov  eax, _bare_save_idt
+    db   0x0F, 0x01, 0x08           ; sidt [rax] (as bytes: the own assembler has no name for it)
     push qword 0x08
     mov  eax, .pm32
     push rax
-    retfq                           ; in den 32-Bit-Kompatibilitaetsmodus
+    retfq                           ; into 32-bit compatibility mode
 
 bits 32
 .pm32:
@@ -85,11 +88,11 @@ bits 32
     mov  gs, ax
     mov  ss, ax
     mov  eax, cr0
-    and  eax, 0x7FFFFFFF           ; Paging aus
+    and  eax, 0x7FFFFFFF           ; paging off
     mov  cr0, eax
     mov  ecx, 0xC0000080
     rdmsr
-    and  eax, 0xFFFFFEFF           ; Long Mode aus
+    and  eax, 0xFFFFFEFF           ; long mode off
     wrmsr
     jmp  0x20:.pm16
 
@@ -102,7 +105,7 @@ bits 16
     mov  gs, ax
     mov  ss, ax
     mov  eax, cr0
-    and  eax, 0xFFFFFFFE           ; Protected Mode aus
+    and  eax, 0xFFFFFFFE           ; protected mode off
     mov  cr0, eax
     jmp  0x0000:.real
 
@@ -114,10 +117,10 @@ bits 16
     mov  gs, ax
     mov  ss, ax
     mov  sp, 0x6000
-    lidt [_bare_rm_idtr]            ; Interruptvektoren des BIOS (Adresse 0)
+    lidt [_bare_rm_idtr]            ; interrupt vectors of the BIOS (address 0)
     in   al, 0x21
     mov  [_bare_save_pic], al
-    or   al, 0x02                   ; IRQ 1 (Tastatur) sperren
+    or   al, 0x02                   ; block IRQ 1 (keyboard)
     out  0x21, al
     sti
     mov  es, [_bare_regs + 28]
@@ -129,7 +132,7 @@ bits 16
     mov  ebp, [_bare_regs + 24]
     cmp  byte [_bare_boot_flag], 0
     je   .notboot
-    mov  al, [_bare_save_pic]       ; Start eines anderen Bootsektors: PIC-Maske wie vorgefunden, dl = Laufwerk, ds = es = 0
+    mov  al, [_bare_save_pic]       ; start of another boot sector: PIC mask as found, dl = drive, ds = es = 0
     out  0x21, al
     mov  sp, 0x7C00
     jmp  0x0000:0x7C00
@@ -138,7 +141,7 @@ bits 16
     mov  eax, [_bare_regs]
     pop  ds
 _bare_bios_op:
-    db   0xCD, 0x13                 ; int N (die Nummer steht oben im Befehl)
+    db   0xCD, 0x13                 ; int N (the number is in the instruction above)
     pushfd
     push ds
     push eax
@@ -205,5 +208,9 @@ bits 64
     pop  r8
     pop  rbp
     pop  rbx
+    push rax
+    mov  eax, _bare_save_idt
+    db   0x0F, 0x01, 0x18           ; lidt [rax]: the program's table again
+    pop  rax
     ret
 bits 64

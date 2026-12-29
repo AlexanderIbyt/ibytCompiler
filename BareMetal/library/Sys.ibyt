@@ -1,0 +1,739 @@
+// Sys — file layer for the BareMetal compiler (ibyt_app under ibytBMS). Same module name and same calls as the Linux Sys,
+// so the compiler sources stay unchanged.
+//
+// Idea:     There is no kernel. Files live in RAM while the compiler works and are read / written through Bms (ibytBMS):
+//           - Open (read):  the whole file is read through Fat.Open / Fat.Read into the read pool (or taken from the write cache).
+//           - Open (write): the file grows in the write pool; Close saves it with FatWrite.Save and keeps it in the cache,
+//                           so that a later Open (read) of the same path (e.g. TinyLink reads MyProgram.asm) needs no disk.
+//           Only one file may be open for writing at a time (the compiler never needs more).
+// Paths:    "./" at the start is dropped. A path that does not start with "/" gets the folder Root in front (default "/").
+//           If "library/..." is not found under Root, "/library/..." is tried (the library may sit in the root of the partition).
+// Conventions are those of the Linux Sys: values come through prepare (rdi, rsi, rdx), result in $counter (r12),
+//           carry = 1 success, carry = 0 error with an errno-like number in $counter. All other ibyt registers stay untouched.
+// Not possible without an operating system: Stat, Seek, GetDents (carry = 0, error 38), sockets, ioctl.
+
+needs ibyt_bare
+
+public define O_RDONLY:     0
+public define O_WRONLY:     1
+public define O_RDWR:       2
+public define O_CREAT:      64
+public define O_TRUNC:      512
+public define O_DIRECTORY:  65536
+public define SEEK_SET:     0
+public define SEEK_CUR:     1
+public define SEEK_END:     2
+
+public define READ_POOL:    33554432     // 32 MiB for files that are read (stack-like, freed again on Close)
+public define WRITE_POOL:   50331648     // 48 MiB for files that are written (stay in the cache)
+
+// Text of FailWait: "\nPress a key to return to the editor."
+private byte TxtWait[]: {10, 80, 114, 101, 115, 115, 32, 97, 32, 107, 101, 121, 32, 116, 111, 32, 114, 101, 116, 117, 114, 110, 32, 116, 111, 32, 116, 104, 101, 32, 101, 100, 105, 116, 111, 114, 46, 0}
+
+// Temporary storage of ReadFull/WriteFull (the registers are overwritten by the call)
+public int64 sysPub64{ FullFd: 0, FullBuf: 0, FullCount: 0 }
+
+// Folder that is put before relative paths (0-terminated, ends with "/"). Empty = "/".
+public byte Root[128]
+
+private byte ReadPool[READ_POOL]
+private byte WritePool[WRITE_POOL]
+private byte PathBuf[256]
+private byte FdTab[2048]        // 8 entries of 256 bytes: +0 kind (0 free, 1 read, 2 write), +8 pos, +16 size/len, +24 buffer, +32 capacity, +40 owned, +64 path
+private byte CacheTab[4096]     // 16 entries of 256 bytes: +0 used, +16 len, +24 buffer, +64 path
+private int64 sysPri64{ ReadTop: 0, WriteTop: 0 }
+
+// ---------------------------------------------------------------------------------------------
+// Norm: path in rdi -> normalized path in PathBuf, rsi = PathBuf. carry = 0: path too long.
+private asm methode Norm(_){
+.Sys_Norm_skip:
+    cmp  byte [rdi], 46
+    jne  .Sys_Norm_chk
+    cmp  byte [rdi + 1], 47
+    jne  .Sys_Norm_chk
+    add  rdi, 2
+    jmp  .Sys_Norm_skip
+.Sys_Norm_chk:
+    lea  rsi, [Sys_PathBuf]
+    cmp  byte [rdi], 47
+    je   .Sys_Norm_copy
+    lea  rdx, [Sys_Root]
+    cmp  byte [rdx], 0
+    jne  .Sys_Norm_root
+    mov  byte [rsi], 47
+    inc  rsi
+    jmp  .Sys_Norm_copy
+.Sys_Norm_root:
+    mov  al, byte [rdx]
+    test al, al
+    jz   .Sys_Norm_copy
+    mov  byte [rsi], al
+    inc  rsi
+    inc  rdx
+    jmp  .Sys_Norm_root
+.Sys_Norm_copy:
+    lea  rcx, [Sys_PathBuf + 190]
+.Sys_Norm_loop:
+    cmp  rsi, rcx
+    jae  .Sys_Norm_long
+    mov  al, byte [rdi]
+    mov  byte [rsi], al
+    inc  rdi
+    inc  rsi
+    test al, al
+    jnz  .Sys_Norm_loop
+    lea  rsi, [Sys_PathBuf]
+    stc
+    ret
+.Sys_Norm_long:
+    mov  byte [Sys_PathBuf], 0
+    lea  rsi, [Sys_PathBuf]
+    clc
+    ret
+}
+
+// FindCache: path in rsi -> rax = cache entry with that path, or 0.
+private asm methode FindCache(_){
+    lea  rax, [Sys_CacheTab]
+    lea  r11, [Sys_CacheTab + 4096]
+.Sys_FindCache_next:
+    cmp  rax, r11
+    jae  .Sys_FindCache_none
+    cmp  qword [rax], 0
+    je   .Sys_FindCache_step
+    lea  rdi, [rax + 64]
+    xor  ecx, ecx
+.Sys_FindCache_cmp:
+    mov  dl, byte [rdi + rcx]
+    cmp  dl, byte [rsi + rcx]
+    jne  .Sys_FindCache_step
+    inc  rcx
+    test dl, dl
+    jnz  .Sys_FindCache_cmp
+    ret
+.Sys_FindCache_step:
+    add  rax, 256
+    jmp  .Sys_FindCache_next
+.Sys_FindCache_none:
+    xor  eax, eax
+    ret
+}
+
+// CopyPath: copies the 0-terminated text rsi to rdi (including the 0).
+private asm methode CopyPath(_){
+.Sys_CopyPath_loop:
+    mov  al, byte [rsi]
+    mov  byte [rdi], al
+    inc  rsi
+    inc  rdi
+    test al, al
+    jnz  .Sys_CopyPath_loop
+    ret
+}
+
+// EntryOf: fd in rdi -> rax = entry of the fd. carry = 0: fd is not open (error 9 in r12).
+private asm methode EntryOf(_, focus counter){
+    cmp  rdi, 8
+    jae  .Sys_EntryOf_bad
+    mov  rax, rdi
+    shl  rax, 8
+    lea  rcx, [Sys_FdTab]
+    add  rax, rcx
+    cmp  qword [rax], 0
+    je   .Sys_EntryOf_bad
+    stc
+    ret
+.Sys_EntryOf_bad:
+    mov  r12d, 9
+    clc
+    ret
+}
+
+// ---------------------------------------------------------------------------------------------
+// OpenCore: rdi = path, rsi = flags. Result: r12 = fd, carry = 1. Carry = 0: r12 = error.
+// Uses r10 = entry, r13 = flags, r15 = original path, rbx = size / count (the wrapper saves them).
+private asm methode OpenCore(_, focus counter){
+    mov  r13, rsi
+    mov  r15, rdi
+    call Sys_Norm
+    jb   .Sys_OpenCore_named
+    mov  r12d, 36
+    clc
+    ret
+.Sys_OpenCore_named:
+    ; free entry
+    lea  r10, [Sys_FdTab]
+    lea  rax, [Sys_FdTab + 2048]
+.Sys_OpenCore_free:
+    cmp  r10, rax
+    jae  .Sys_OpenCore_nofd
+    cmp  qword [r10], 0
+    je   .Sys_OpenCore_found
+    add  r10, 256
+    jmp  .Sys_OpenCore_free
+.Sys_OpenCore_nofd:
+    mov  r12d, 24
+    clc
+    ret
+.Sys_OpenCore_found:
+    test r13, 0x243                       ; O_WRONLY, O_RDWR, O_CREAT, O_TRUNC
+    jnz  .Sys_OpenCore_write
+
+    ; ---- read: from the write cache?
+    call Sys_FindCache
+    test rax, rax
+    jz   .Sys_OpenCore_disk
+    mov  qword [r10], 1
+    mov  qword [r10 + 8], 0
+    mov  rcx, [rax + 16]
+    mov  qword [r10 + 16], rcx
+    mov  rcx, [rax + 24]
+    mov  qword [r10 + 24], rcx
+    mov  qword [r10 + 40], 0
+    jmp  .Sys_OpenCore_done
+
+    ; ---- read: from the disk
+.Sys_OpenCore_disk:
+    mov  r14, rsi
+    call Fat_Open
+    jb   .Sys_OpenCore_sized
+    ; not found: "library/..." may be in the root of the partition
+    cmp  r12d, 2
+    jne  .Sys_OpenCore_fail
+    mov  rsi, r15
+    cmp  dword [rsi], 0x7262696C          ; "libr"
+    jne  .Sys_OpenCore_fail
+    cmp  dword [rsi + 4], 0x2F797261      ; "ary/"
+    jne  .Sys_OpenCore_fail
+    lea  rdi, [Sys_PathBuf]
+    mov  byte [rdi], 47
+    inc  rdi
+    call Sys_CopyPath
+    lea  r14, [Sys_PathBuf]
+    call Fat_Open
+    jae  .Sys_OpenCore_fail
+.Sys_OpenCore_sized:
+    mov  rbx, r12                         ; size
+    mov  rax, [Sys_sysPri64]
+    lea  rcx, [rbx + rax + 1]
+    cmp  rcx, 33554432
+    ja   .Sys_OpenCore_nomem
+    lea  r15, [Sys_ReadPool]
+    add  r15, rax                         ; target
+    mov  qword [r10 + 24], r15
+    mov  qword [r10 + 16], rbx
+    mov  [Sys_sysPri64], rcx
+    mov  qword [r10 + 8], 0
+    mov  qword [r10 + 40], 1
+    mov  qword [r10], 1
+    mov  r13, rbx                         ; remaining
+.Sys_OpenCore_rd:
+    test r13, r13
+    jz   .Sys_OpenCore_rdone
+    mov  rbx, r13
+    call Fat_Read
+    jae  .Sys_OpenCore_rderr
+    test r12, r12
+    jz   .Sys_OpenCore_rdone
+    add  r15, r12
+    sub  r13, r12
+    jmp  .Sys_OpenCore_rd
+.Sys_OpenCore_rdone:
+    mov  byte [r15], 0
+    ; the file may be shorter than announced
+    mov  rax, [r10 + 24]
+    mov  rcx, r15
+    sub  rcx, rax
+    mov  qword [r10 + 16], rcx
+    jmp  .Sys_OpenCore_pathcopy
+.Sys_OpenCore_rderr:
+    mov  qword [r10], 0
+    clc
+    ret
+.Sys_OpenCore_nomem:
+    mov  r12d, 12
+    clc
+    ret
+.Sys_OpenCore_fail:
+    clc
+    ret
+
+    ; ---- write: one writer at a time
+.Sys_OpenCore_write:
+    lea  rax, [Sys_FdTab]
+    lea  rcx, [Sys_FdTab + 2048]
+.Sys_OpenCore_busy:
+    cmp  rax, rcx
+    jae  .Sys_OpenCore_wok
+    cmp  qword [rax], 2
+    je   .Sys_OpenCore_wbusy
+    add  rax, 256
+    jmp  .Sys_OpenCore_busy
+.Sys_OpenCore_wbusy:
+    mov  r12d, 16
+    clc
+    ret
+.Sys_OpenCore_wok:
+    mov  rax, [Sys_sysPri64 + 8]
+    lea  rcx, [Sys_WritePool]
+    add  rcx, rax
+    mov  qword [r10 + 24], rcx
+    mov  rcx, 50331648
+    sub  rcx, rax
+    mov  qword [r10 + 32], rcx
+    mov  qword [r10 + 16], 0
+    mov  qword [r10 + 8], 0
+    mov  qword [r10 + 40], 1
+    mov  qword [r10], 2
+    jmp  .Sys_OpenCore_pathcopy
+
+.Sys_OpenCore_pathcopy:
+    lea  rsi, [Sys_PathBuf]
+    lea  rdi, [r10 + 64]
+    call Sys_CopyPath
+.Sys_OpenCore_done:
+    mov  rax, r10
+    lea  rcx, [Sys_FdTab]
+    sub  rax, rcx
+    shr  rax, 8
+    mov  r12, rax
+    stc
+    ret
+}
+
+// Open: opens a file. rdi = path, rsi = flags, rdx = permissions (ignored). Result: $counter = fd.
+prepare rsi, rdx, rdi
+public asm methode Open(_, focus counter){
+    push rbx
+    push r8
+    push r9
+    push r10
+    push r13
+    push r14
+    push r15
+    call Sys_OpenCore
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbx
+    ret
+}
+
+// Close: closes the file rdi (fd). A file that was written is saved (FatWrite.Save) and stays in the cache.
+prepare rdi
+public asm methode Close(_, focus counter){
+    push rbx
+    push r8
+    push r9
+    push r10
+    push r13
+    push r14
+    push r15
+    call Sys_EntryOf
+    jae  .Sys_Close_end
+    mov  r10, rax
+    cmp  qword [r10], 2
+    je   .Sys_Close_write
+
+    ; ---- read: give the memory back if it is on top of the pool
+    cmp  qword [r10 + 40], 1
+    jne  .Sys_Close_free
+    mov  rax, [r10 + 24]
+    mov  rcx, [r10 + 16]
+    lea  rdx, [rax + rcx + 1]
+    lea  rsi, [Sys_ReadPool]
+    mov  rdi, [Sys_sysPri64]
+    add  rdi, rsi
+    cmp  rdx, rdi
+    jne  .Sys_Close_free
+    sub  rax, rsi
+    mov  [Sys_sysPri64], rax
+.Sys_Close_free:
+    mov  qword [r10], 0
+    xor  r12d, r12d
+    stc
+    jmp  .Sys_Close_end
+
+    ; ---- write: save it, keep it in the cache
+.Sys_Close_write:
+    lea  r14, [r10 + 64]
+    mov  r15, [r10 + 24]
+    mov  rbx, [r10 + 16]
+    call FatWrite_Save
+    jae  .Sys_Close_werr
+    ; cache entry: the same path, else a free entry
+    lea  rsi, [r10 + 64]
+    call Sys_FindCache
+    test rax, rax
+    jnz  .Sys_Close_cache
+    lea  rax, [Sys_CacheTab]
+    lea  rcx, [Sys_CacheTab + 4096]
+.Sys_Close_cfree:
+    cmp  rax, rcx
+    jae  .Sys_Close_nocache
+    cmp  qword [rax], 0
+    je   .Sys_Close_cache
+    add  rax, 256
+    jmp  .Sys_Close_cfree
+.Sys_Close_cache:
+    mov  qword [rax], 1
+    mov  rcx, [r10 + 16]
+    mov  qword [rax + 16], rcx
+    mov  rcx, [r10 + 24]
+    mov  qword [rax + 24], rcx
+    lea  rsi, [r10 + 64]
+    lea  rdi, [rax + 64]
+    call Sys_CopyPath
+.Sys_Close_nocache:
+    mov  rax, [r10 + 16]
+    add  [Sys_sysPri64 + 8], rax
+    mov  qword [r10], 0
+    xor  r12d, r12d
+    stc
+    jmp  .Sys_Close_end
+.Sys_Close_werr:
+    mov  qword [r10], 0
+    clc
+.Sys_Close_end:
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbx
+    ret
+}
+
+// Read: reads rdx bytes of the file rdi (fd) into the buffer rsi. Result: $counter = bytes read (0 at the end).
+prepare rdx, rdi, rsi
+public asm methode Read(_, focus counter){
+    push r10
+    mov  r11, rsi
+    call Sys_EntryOf
+    jae  .Sys_Read_end
+    cmp  qword [rax], 1
+    jne  .Sys_Read_bad
+    mov  r10, [rax + 16]
+    sub  r10, [rax + 8]                   ; bytes left
+    cmp  rdx, r10
+    jbe  .Sys_Read_count
+    mov  rdx, r10
+.Sys_Read_count:
+    mov  rsi, [rax + 24]
+    add  rsi, [rax + 8]
+    add  [rax + 8], rdx
+    mov  rdi, r11
+    mov  rcx, rdx
+    mov  r12, rdx
+    rep  movsb
+    stc
+    jmp  .Sys_Read_end
+.Sys_Read_bad:
+    mov  r12d, 9
+    clc
+.Sys_Read_end:
+    pop  r10
+    ret
+}
+
+// See above
+prepare rdx, rdi, rsi
+public asm codeblock Read_Inline(_, focus counter){
+    call Sys_Read
+}
+
+// Write: writes rdx bytes from the buffer rsi to the file rdi (fd). Result: $counter = bytes written.
+prepare rdx, rdi, rsi
+public asm methode Write(_, focus counter){
+    mov  r11, rsi
+    call Sys_EntryOf
+    jae  .Sys_Write_end
+    cmp  qword [rax], 2
+    jne  .Sys_Write_bad
+    mov  rcx, [rax + 16]
+    add  rcx, rdx
+    cmp  rcx, [rax + 32]
+    ja   .Sys_Write_full
+    mov  rdi, [rax + 24]
+    add  rdi, [rax + 16]
+    mov  [rax + 16], rcx
+    mov  rsi, r11
+    mov  rcx, rdx
+    mov  r12, rdx
+    rep  movsb
+    stc
+    ret
+.Sys_Write_full:
+    mov  r12d, 28
+    clc
+    ret
+.Sys_Write_bad:
+    mov  r12d, 9
+    clc
+.Sys_Write_end:
+    ret
+}
+
+// Unlink: deletes the file rdi. Missing files are no error here (the compiler removes old output).
+prepare rdi
+public asm methode Unlink(_, focus counter){
+    push rbx
+    push r8
+    push r9
+    push r10
+    push r13
+    push r14
+    push r15
+    call Sys_Norm
+    jae  .Sys_Unlink_end
+    call Sys_FindCache
+    test rax, rax
+    jz   .Sys_Unlink_disk
+    mov  qword [rax], 0
+.Sys_Unlink_disk:
+    lea  r14, [Sys_PathBuf]
+    call FatWrite_Delete
+    xor  r12d, r12d
+    stc
+.Sys_Unlink_end:
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbx
+    ret
+}
+
+// Mkdir: creates the folder rdi. "Exists already" and every other error are ignored (carry = 1).
+prepare rsi, rdi
+public asm methode Mkdir(_, focus counter){
+    push rbx
+    push r8
+    push r9
+    push r10
+    push r13
+    push r14
+    push r15
+    call Sys_Norm
+    jae  .Sys_Mkdir_end
+    lea  r14, [Sys_PathBuf]
+    call FatWrite_Mkdir
+    xor  r12d, r12d
+    stc
+.Sys_Mkdir_end:
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rbx
+    ret
+}
+
+// Stat, Seek, GetDents: not possible without an operating system (carry = 0, error 38).
+prepare rdi, rsi
+public asm methode Stat(_, focus counter){
+    mov  r12d, 38
+    clc
+    ret
+}
+
+prepare rsi, rdx, rdi
+public asm methode Seek(_, focus counter){
+    mov  r12d, 38
+    clc
+    ret
+}
+
+prepare rdx, rdi, rsi
+public asm methode GetDents(_, focus counter){
+    mov  r12d, 38
+    clc
+    ret
+}
+
+// Exit: ends the program with the return value $base. Under ibytBMS the app returns to the system.
+prepare $base@Code
+// With a job block (Ibyt-109) the return value goes to 0x606, the editor reads it after the return.
+public asm methode Exit(keep base, admin){
+    cmp  dword [0x600], 0x31424F4A
+    jne  .Sys_Exit_go
+    mov  byte [0x606], r14b
+    test r14b, r14b
+    jz   .Sys_Exit_go
+    call Sys_FailWait                   ; error: the messages stay on the screen until a key is pressed
+.Sys_Exit_go:
+    jmp  _app_exit
+}
+
+// FailWait: only with an open job (the editor started the compiler): shows the text and waits for a key, so that the compiler
+// messages can be read before the editor comes back. Keyboard.Init takes over the keyboard (PS/2 and USB).
+// ErrInfo: for the editor (it started the compiler as a subprogram: hook "EXIT" at 0x5E0): the first error of a run is stored in the job block:
+// 0x60A = module number (0 = Main.ibyt), 0x60C = line, 0x650 = message (0-terminated, at most 200 characters).
+prepare $base@Line, $temp@Modul, $item@Msg
+public asm methode ErrInfo(keep base, keep temp, keep item){
+    cmp  dword [0x5E0], 0x54495845
+    jne  .Sys_ErrInfo_d
+    cmp  byte [0x650], 0
+    jne  .Sys_ErrInfo_d
+    mov  [0x60C], r14d
+    mov  [0x60A], r15b
+    mov  edx, 0x650
+    xor  ecx, ecx
+.Sys_ErrInfo_l:
+    mov  al, [rsi + rcx]
+    mov  [rdx + rcx], al
+    test al, al
+    jz   .Sys_ErrInfo_d
+    inc  ecx
+    cmp  ecx, 200
+    jb   .Sys_ErrInfo_l
+    mov  byte [rdx + rcx], 0
+.Sys_ErrInfo_d:
+    ret
+}
+
+private asm methode FailWait{
+    push r14
+    lea  r14, [Sys_TxtWait]
+    call Basic_Print
+    call Keyboard_Init
+    call Keyboard_GetKey
+    pop  r14
+    ret
+}
+
+// ReadFile: reads a whole small file.
+// $base = path, $temp = buffer, $work = buffer size (at least 2; the end gets a 0, at most work - 1 bytes are read).
+// Result: carry = 1: $counter = bytes read, buffer 0-terminated.  carry = 0: $counter = errno.
+prepare $base@Path, $temp@Buffer, $work@Size
+public methode ReadFile(_, base, temp, work, focus counter){
+    prepare 0, 0, $base
+    call Open(_, focus counter)
+    goto_flag not_carry Fail
+
+    $base: $counter                      // fd
+    $work--                              // room for the 0
+    prepare $work, $base, $temp
+    call Read(_, focus counter)
+    goto_flag not_carry CloseFail
+
+    $work: $counter                      // bytes read
+    prepare $base
+    call Close(_, focus counter)
+
+    $pTemp[$work]: 0
+    $counter: $work
+    set_carry
+    return
+
+    ->CloseFail
+        $work: $counter                      // remember errno
+        prepare $base
+        call Close(_, focus counter)
+
+        $counter: $work
+
+    ->Fail
+        unset_carry
+}
+
+// ReadFull: reads up to $work bytes from $base (fd) into the buffer $temp; repeats until everything is there or the file ends.
+// Result: carry = 1: $counter = bytes read (smaller than $work only at the end of the file).  carry = 0: $counter = errno.
+prepare $base@Fd, $temp@Buffer, $work@Size
+public methode ReadFull(_, base, temp, work, index, focus counter){
+    sysPub64.FullFd: $base
+    sysPub64.FullBuf: $temp
+    sysPub64.FullCount: $work
+    $index: 0
+
+    ->Loop->
+		compare($index >= sysPub64.FullCount) goto_true Done
+		$base: sysPub64.FullFd
+		$temp: sysPub64.FullBuf
+		$temp +: $index
+		$work: sysPub64.FullCount
+		$work -: $index
+
+		prepare $work, $base, $temp
+		call Read(_, focus counter)
+		goto_flag not_carry Fail
+		compare($counter = 0) goto_true Done
+		$index +: $counter
+    goto Loop↑
+
+    ->Done
+    	$counter: $index
+    	set_carry
+    	return
+
+    ->Fail
+    	unset_carry
+}
+
+public codeblock ReadFull_Inline(_, base, temp, work, index, focus counter){
+    $index: 0
+    compare($work = 0) goto_true Done
+    ->Loop->
+        prepare $work, $base, $temp
+        inline Read_Inline(_, focus counter)
+        goto_flag not_carry Fail
+        compare($counter = 0) goto_true Done
+        $index +: $counter
+        $temp +: $counter
+        $work -: $counter
+        goto_flag not_zero Loop↑
+    ->Done
+        $counter: $index
+        set_carry
+        end
+
+    ->Fail
+        unset_carry
+}
+
+// WriteFull: writes exactly $work bytes from the buffer $temp to $base (fd).
+// Result: carry = 1: $counter = $work.  carry = 0: $counter = errno (5 = EIO, if the storage device accepts nothing more).
+prepare $base@Fd, $temp@Buffer, $work@Size
+public methode WriteFull(_, base, temp, work, index, counter){
+    sysPub64.FullFd: $base
+    sysPub64.FullBuf: $temp
+    sysPub64.FullCount: $work
+    $index: 0
+
+    ->Loop->
+        compare($index >= sysPub64.FullCount) goto_true Done
+
+        $base: sysPub64.FullFd
+        $temp: sysPub64.FullBuf
+        $temp +: $index
+        $work: sysPub64.FullCount
+        $work -: $index
+
+        prepare $work, $base, $temp
+        call Write(_, focus counter)
+        goto_flag not_carry Fail
+
+        compare($counter = 0) goto_true Stuck
+
+        $index +: $counter
+        goto Loop↑
+
+    ->Done
+        $counter: $index
+        set_carry
+        return
+
+    ->Stuck
+        $counter: 5
+
+    ->Fail
+        unset_carry
+}

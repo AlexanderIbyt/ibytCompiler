@@ -1,0 +1,1008 @@
+// Net — networking: TCP and UDP, client and server, IPv4 and IPv6 (Linux only, through the system calls, without libc).
+//
+// Addresses: a buffer "Addr" of 32 bytes (sockaddr). It is filled by ParseIP and can go straight into the calls.
+//     IPv4: bytes 0-1 = 2, bytes 2-3 = port (network order), bytes 4-7 = address.
+//     IPv6: bytes 0-1 = 10, bytes 2-3 = port, bytes 8-23 = address.
+//   The length the kernel needs is returned by AddrLen (16 or 28).
+// Names like "example.org" are resolved by the module Dns (Dns.Resolve fills the same Addr buffer).
+//
+// Result: carry = 1 success, carry = 0: $counter = error number (errno, see Sys: 111 refused, 110 timed out, 11 timed out while reading, 98 port in use, 97 family not supported).
+// Time limit: Timeout (milliseconds, default 10000, 0 = unlimited) applies to new connections, send, receive and connect.
+// All registers except the listed ones (and rax, rcx, rdx, rsi, rdi, r11) are preserved.
+
+needs not ibyt_bare
+
+public define AF_INET:  2
+public define AF_INET6: 10
+
+public int64 netPub64{ Timeout: 10000 }
+private byte TvBuf[16]
+private int64 netPri64{ OptOne: 1, OptZero: 0 }
+private byte Hex[]: "0123456789abcdef"
+
+// ============================================================
+// Addresses
+// ============================================================
+
+// ParseIP: reads an IP address from the text $base ("192.168.0.1", "::1", "2001:db8::ff00:42:8329", "::ffff:1.2.3.4")
+// and fills the Addr buffer $temp (32 bytes, cleared first). The port is 0.
+// Result: carry = 1: $counter = 2 (IPv4) or 10 (IPv6). carry = 0: not a valid text (for example a host name), $counter = 0.
+prepare $base@Text, $temp@Address
+public asm methode ParseIP(_, keep base, keep temp, focus counter, item, admin){
+    push   r8
+    push   r9
+    push   r10
+    push   r13
+    mov    rsi, r14
+    mov    rdi, r15
+    xor    eax, eax
+    mov    [rdi], rax
+    mov    [rdi+8], rax
+    mov    [rdi+16], rax
+    mov    [rdi+24], rax
+    mov    rdx, rsi
+.Net_ParseIP_find:
+    movzx  eax, byte [rdx]
+    test   eax, eax
+    jz     .Net_ParseIP_v4
+    cmp    eax, ':'
+    je     .Net_ParseIP_v6
+    inc    rdx
+    jmp    .Net_ParseIP_find
+.Net_ParseIP_v4:
+    lea    r10, [rdi+4]
+    call   .Net_ParseIP_oct4
+    jnc    .Net_ParseIP_fail
+    mov    word [rdi], 2
+    mov    r12d, 2
+    stc
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+.Net_ParseIP_fail:
+    xor    eax, eax                   ; on error the buffer stays empty
+    mov    [rdi], rax
+    mov    [rdi+8], rax
+    mov    [rdi+16], rax
+    mov    [rdi+24], rax
+    xor    r12d, r12d
+    clc
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+; subroutine: read four numbers with dots from rsi, up to the end of the text. r10 = target (4 bytes). CF = 1 ok. Changes rax, rcx, rdx, r11, rsi.
+.Net_ParseIP_oct4:
+    xor    r11d, r11d
+.Net_ParseIP_oct:
+    movzx  edx, byte [rsi]
+    sub    edx, '0'
+    cmp    edx, 9
+    ja     .Net_ParseIP_bad
+    inc    rsi
+    mov    ecx, edx
+    test   edx, edx
+    jnz    .Net_ParseIP_more
+    movzx  edx, byte [rsi]            ; "0" must not have another digit (no leading zeros)
+    sub    edx, '0'
+    cmp    edx, 9
+    jbe    .Net_ParseIP_bad
+    jmp    .Net_ParseIP_got
+.Net_ParseIP_more:
+    movzx  edx, byte [rsi]
+    sub    edx, '0'
+    cmp    edx, 9
+    ja     .Net_ParseIP_got
+    lea    ecx, [rcx*5]
+    lea    ecx, [rdx+rcx*2]
+    inc    rsi
+    movzx  edx, byte [rsi]
+    sub    edx, '0'
+    cmp    edx, 9
+    ja     .Net_ParseIP_got
+    lea    ecx, [rcx*5]
+    lea    ecx, [rdx+rcx*2]
+    inc    rsi
+    movzx  edx, byte [rsi]
+    sub    edx, '0'
+    cmp    edx, 9
+    jbe    .Net_ParseIP_bad           ; fourth digit
+.Net_ParseIP_got:
+    cmp    ecx, 255
+    ja     .Net_ParseIP_bad
+    mov    [r10+r11], cl
+    inc    r11d
+    cmp    r11d, 4
+    je     .Net_ParseIP_end4
+    cmp    byte [rsi], '.'
+    jne    .Net_ParseIP_bad
+    inc    rsi
+    jmp    .Net_ParseIP_oct
+.Net_ParseIP_end4:
+    cmp    byte [rsi], 0
+    jne    .Net_ParseIP_bad
+    stc
+    ret
+.Net_ParseIP_bad:
+    clc
+    ret
+
+; IPv6: groups of 1 to 4 hex digits, one "::", an IPv4 address may stand at the end
+.Net_ParseIP_v6:
+    sub    rsp, 48                    ; [rsp] = up to 8 groups (16 bits each), [rsp+32] = 4 bytes for an embedded IPv4
+    xor    r8d, r8d                   ; r8 = number of groups
+    mov    r9, -1                     ; r9 = position of "::" (number of groups before it), -1 = not seen
+    cmp    byte [rsi], ':'
+    jne    .Net_ParseIP_loop
+    cmp    byte [rsi+1], ':'
+    jne    .Net_ParseIP_v6fail
+    xor    r9d, r9d
+    add    rsi, 2
+    cmp    byte [rsi], 0
+    je     .Net_ParseIP_v6end
+.Net_ParseIP_loop:
+    mov    r13, rsi                   ; start of this group
+    xor    edx, edx
+    xor    ecx, ecx
+.Net_ParseIP_dig:
+    movzx  eax, byte [rsi]
+    lea    r11d, [rax-'0']
+    cmp    r11d, 9
+    jbe    .Net_ParseIP_hex
+    or     eax, 0x20
+    lea    r11d, [rax-'a']
+    cmp    r11d, 5
+    ja     .Net_ParseIP_nothex
+    add    r11d, 10
+.Net_ParseIP_hex:
+    shl    edx, 4
+    add    edx, r11d
+    inc    ecx
+    cmp    ecx, 4
+    ja     .Net_ParseIP_v6fail
+    inc    rsi
+    jmp    .Net_ParseIP_dig
+.Net_ParseIP_nothex:
+    test   ecx, ecx
+    jz     .Net_ParseIP_v6fail
+    movzx  eax, byte [rsi]
+    cmp    eax, '.'
+    je     .Net_ParseIP_embed
+    mov    [rsp+r8*2], dx
+    inc    r8d
+    cmp    r8d, 8
+    ja     .Net_ParseIP_v6fail
+    test   eax, eax
+    jz     .Net_ParseIP_v6end
+    cmp    eax, ':'
+    jne    .Net_ParseIP_v6fail
+    inc    rsi
+    cmp    byte [rsi], ':'
+    jne    .Net_ParseIP_single
+    cmp    r9, -1
+    jne    .Net_ParseIP_v6fail        ; second "::"
+    mov    r9, r8
+    inc    rsi
+    cmp    byte [rsi], 0
+    je     .Net_ParseIP_v6end
+    jmp    .Net_ParseIP_loop
+.Net_ParseIP_single:
+    cmp    byte [rsi], 0
+    je     .Net_ParseIP_v6fail        ; colon at the end
+    jmp    .Net_ParseIP_loop
+.Net_ParseIP_embed:
+    cmp    r8d, 6
+    ja     .Net_ParseIP_v6fail
+    mov    rsi, r13
+    lea    r10, [rsp+32]
+    call   .Net_ParseIP_oct4
+    jnc    .Net_ParseIP_v6fail
+    movzx  eax, byte [rsp+32]
+    shl    eax, 8
+    mov    al, [rsp+33]
+    mov    [rsp+r8*2], ax
+    movzx  eax, byte [rsp+34]
+    shl    eax, 8
+    mov    al, [rsp+35]
+    mov    [rsp+r8*2+2], ax
+    add    r8d, 2
+.Net_ParseIP_v6end:
+    cmp    r9, -1
+    jne    .Net_ParseIP_gap
+    cmp    r8d, 8
+    jne    .Net_ParseIP_v6fail
+    mov    r9, r8
+    jmp    .Net_ParseIP_build
+.Net_ParseIP_gap:
+    cmp    r8d, 7
+    ja     .Net_ParseIP_v6fail        ; "::" must replace at least one group
+.Net_ParseIP_build:
+    lea    r10, [rdi+8]
+    xor    ecx, ecx
+.Net_ParseIP_first:
+    cmp    rcx, r9
+    jae    .Net_ParseIP_zeros
+    movzx  eax, word [rsp+rcx*2]
+    mov    edx, eax
+    shr    edx, 8
+    mov    [r10], dl
+    mov    [r10+1], al
+    add    r10, 2
+    inc    rcx
+    jmp    .Net_ParseIP_first
+.Net_ParseIP_zeros:
+    mov    edx, 8
+    sub    edx, r8d
+    lea    r10, [r10+rdx*2]
+.Net_ParseIP_rest:
+    cmp    rcx, r8
+    jae    .Net_ParseIP_v6ok
+    movzx  eax, word [rsp+rcx*2]
+    mov    edx, eax
+    shr    edx, 8
+    mov    [r10], dl
+    mov    [r10+1], al
+    add    r10, 2
+    inc    rcx
+    jmp    .Net_ParseIP_rest
+.Net_ParseIP_v6ok:
+    add    rsp, 48
+    mov    word [rdi], 10
+    mov    r12d, 10
+    stc
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+.Net_ParseIP_v6fail:
+    add    rsp, 48
+    xor    r12d, r12d
+    clc
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+}
+
+// FormatIP: writes the address in the Addr buffer $base as text to $temp (at least 46 bytes, 0-terminated).
+// IPv6 is shortened according to RFC 5952 (shortest notation: the longest run of zero groups becomes "::").
+// Result: carry = 1: $counter = length of the text. carry = 0: unknown family.
+prepare $base@Address, $temp@Text
+public asm methode FormatIP(_, keep base, keep temp, focus counter, item, admin){
+    push   rbx
+    push   r8
+    push   r9
+    push   r10
+    push   r13
+    mov    rsi, r14
+    mov    rdi, r15
+    mov    r13, rdi
+    movzx  eax, word [rsi]
+    cmp    eax, 2
+    je     .Net_FormatIP_f4
+    cmp    eax, 10
+    je     .Net_FormatIP_f6
+    xor    r12d, r12d
+    clc
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    pop    rbx
+    ret
+.Net_FormatIP_f4:
+    lea    r10, [rsi+4]
+    call   .Net_FormatIP_v4
+    jmp    .Net_FormatIP_end
+.Net_FormatIP_end:
+    mov    byte [rdi], 0
+    mov    r12, rdi
+    sub    r12, r13
+    stc
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    pop    rbx
+    ret
+; subroutine: r10 points to 4 bytes, rdi = output (is advanced)
+.Net_FormatIP_v4:
+    xor    ebx, ebx
+.Net_FormatIP_v4loop:
+    movzx  eax, byte [r10+rbx]
+    call   .Net_FormatIP_dec
+    inc    ebx
+    cmp    ebx, 4
+    je     .Net_FormatIP_v4done
+    mov    byte [rdi], '.'
+    inc    rdi
+    jmp    .Net_FormatIP_v4loop
+.Net_FormatIP_v4done:
+    ret
+
+; subroutine: eax = 0..255 as a decimal number to rdi
+.Net_FormatIP_dec:
+    cmp    eax, 10
+    jb     .Net_FormatIP_d1
+    cmp    eax, 100
+    jb     .Net_FormatIP_d2
+    xor    edx, edx
+    mov    ecx, 100
+    div    ecx
+    add    al, '0'
+    mov    [rdi], al
+    inc    rdi
+    mov    eax, edx
+.Net_FormatIP_d2:
+    xor    edx, edx
+    mov    ecx, 10
+    div    ecx
+    add    al, '0'
+    mov    [rdi], al
+    inc    rdi
+    add    dl, '0'
+    mov    [rdi], dl
+    inc    rdi
+    ret
+.Net_FormatIP_d1:
+    add    al, '0'
+    mov    [rdi], al
+    inc    rdi
+    ret
+
+.Net_FormatIP_f6:
+    sub    rsp, 16                    ; eight groups
+    xor    ecx, ecx
+.Net_FormatIP_load:
+    movzx  eax, byte [rsi+8+rcx*2]
+    shl    eax, 8
+    mov    al, [rsi+9+rcx*2]
+    mov    [rsp+rcx*2], ax
+    inc    ecx
+    cmp    ecx, 8
+    jb     .Net_FormatIP_load
+    ; look for the longest run of zero groups (at least 2, the first one on a tie)
+    mov    r8, -1                     ; start of the best run
+    xor    r9d, r9d                   ; length of the best run
+    mov    r10, -1                    ; start of the current run
+    xor    ebx, ebx                   ; length of the current run
+    xor    ecx, ecx
+.Net_FormatIP_scan:
+    cmp    word [rsp+rcx*2], 0
+    jne    .Net_FormatIP_nz
+    test   rbx, rbx
+    jnz    .Net_FormatIP_run
+    mov    r10, rcx
+.Net_FormatIP_run:
+    inc    rbx
+    cmp    rbx, r9
+    jbe    .Net_FormatIP_next
+    mov    r9, rbx
+    mov    r8, r10
+    jmp    .Net_FormatIP_next
+.Net_FormatIP_nz:
+    xor    ebx, ebx
+.Net_FormatIP_next:
+    inc    ecx
+    cmp    ecx, 8
+    jb     .Net_FormatIP_scan
+    cmp    r9, 2
+    jae    .Net_FormatIP_have
+    mov    r8, -1
+.Net_FormatIP_have:
+    xor    ecx, ecx                   ; group
+    xor    r10d, r10d                 ; r10 = 1: separator needed before the next group
+.Net_FormatIP_out:
+    cmp    ecx, 8
+    jae    .Net_FormatIP_f6done
+    cmp    rcx, r8
+    jne    .Net_FormatIP_group
+    mov    word [rdi], 0x3A3A         ; "::"
+    add    rdi, 2
+    add    ecx, r9d
+    xor    r10d, r10d
+    jmp    .Net_FormatIP_out
+.Net_FormatIP_group:
+    test   r10d, r10d
+    jz     .Net_FormatIP_nosep
+    mov    byte [rdi], ':'
+    inc    rdi
+.Net_FormatIP_nosep:
+    movzx  eax, word [rsp+rcx*2]
+    lea    rbx, [Net_Hex]
+    mov    edx, eax
+    shr    edx, 12                    ; first digit (leave out leading zeros)
+    jz     .Net_FormatIP_g2
+    mov    dl, [rbx+rdx]
+    mov    [rdi], dl
+    inc    rdi
+    mov    edx, eax
+    shr    edx, 8
+    and    edx, 15
+    mov    dl, [rbx+rdx]
+    mov    [rdi], dl
+    inc    rdi
+    jmp    .Net_FormatIP_g3b
+.Net_FormatIP_g2:
+    mov    edx, eax
+    shr    edx, 8
+    and    edx, 15
+    jz     .Net_FormatIP_g3
+    mov    dl, [rbx+rdx]
+    mov    [rdi], dl
+    inc    rdi
+.Net_FormatIP_g3b:
+    mov    edx, eax
+    shr    edx, 4
+    and    edx, 15
+    mov    dl, [rbx+rdx]
+    mov    [rdi], dl
+    inc    rdi
+    jmp    .Net_FormatIP_g4
+.Net_FormatIP_g3:
+    mov    edx, eax
+    shr    edx, 4
+    and    edx, 15
+    jz     .Net_FormatIP_g4
+    mov    dl, [rbx+rdx]
+    mov    [rdi], dl
+    inc    rdi
+.Net_FormatIP_g4:
+    and    eax, 15
+    mov    al, [rbx+rax]
+    mov    [rdi], al
+    inc    rdi
+    mov    r10d, 1
+    inc    ecx
+    jmp    .Net_FormatIP_out
+.Net_FormatIP_f6done:
+    add    rsp, 16
+    jmp    .Net_FormatIP_end
+}
+
+// SetPort: writes the port $value (0..65535) into the Addr buffer $base.
+prepare $base@Address, $value@Port
+public asm methode SetPort(_, keep base, keep value){
+    mov    eax, r8d
+    xchg   al, ah
+    mov    [r14+2], ax
+    stc
+    ret
+}
+
+// GetPort: reads the port from the Addr buffer $base. Result: $counter.
+prepare $base@Address
+public asm methode GetPort(_, keep base, focus counter){
+    movzx  eax, word [r14+2]
+    xchg   al, ah
+    movzx  r12d, ax
+    stc
+    ret
+}
+
+// AddrLen: length of the address in the buffer $base, as the kernel needs it. Result: $counter = 16 (IPv4) or 28 (IPv6).
+// carry = 0: unknown family, $counter = 0.
+prepare $base@Address
+public asm methode AddrLen(_, keep base, focus counter){
+    movzx  eax, word [r14]
+    cmp    eax, 2
+    je     .Net_AddrLen_4
+    cmp    eax, 10
+    je     .Net_AddrLen_6
+    xor    r12d, r12d
+    clc
+    ret
+.Net_AddrLen_4:
+    mov    r12d, 16
+    stc
+    ret
+.Net_AddrLen_6:
+    mov    r12d, 28
+    stc
+    ret
+}
+
+// ============================================================
+// Connections
+// ============================================================
+
+// internal: sets time limits (Timeout) and TCP_NODELAY for the socket in r13. Errors are ignored (UDP has no NODELAY).
+// changes rax, rcx, rdx, rsi, rdi, r11, r12
+private asm methode ApplyTimeout(keep base, keep temp, item){
+    push   r14
+    push   r15
+    mov    r14, r13
+    mov    rax, [Net_netPub64+0]
+    test   rax, rax
+    jz     .Net_ApplyTimeout_nodelay
+    xor    edx, edx
+    mov    ecx, 1000
+    div    rcx
+    mov    [Net_TvBuf], rax           ; seconds
+    imul   rdx, rdx, 1000
+    mov    [Net_TvBuf+8], rdx         ; Mikrosekunden
+    lea    r15, [Net_TvBuf]
+    mov    esi, 1
+    mov    edx, 20                    ; SO_RCVTIMEO
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
+    call   Sys_SetSockOpt
+    pop    r14
+    mov    esi, 1
+    mov    edx, 21                    ; SO_SNDTIMEO
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
+    call   Sys_SetSockOpt
+    pop    r14
+.Net_ApplyTimeout_nodelay:
+    lea    r15, [Net_netPri64+0]
+    mov    esi, 6
+    mov    edx, 1                     ; TCP_NODELAY
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
+    call   Sys_SetSockOpt
+    pop    r14
+    pop    r15
+    pop    r14
+    ret
+}
+
+// SetTimeout: sets the time limit of the socket $base (fd) to $value milliseconds (0 = unlimited).
+prepare $base@Fd, $value@Milliseconds
+public asm methode SetTimeout(_, keep base, keep value, focus counter, item){
+    push   r13
+    push   r14
+    push   r15
+    mov    rax, [Net_netPub64+0]
+    push   rax
+    mov    [Net_netPub64+0], r8
+    mov    r13, r14
+    test   r8, r8
+    jnz    .Net_SetTimeout_go
+    ; 0 = unlimited: set time limit 0
+    xor    eax, eax
+    mov    [Net_TvBuf], rax
+    mov    [Net_TvBuf+8], rax
+    lea    r15, [Net_TvBuf]
+    mov    esi, 1
+    mov    edx, 20
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
+    call   Sys_SetSockOpt
+    pop    r14
+    mov    esi, 1
+    mov    edx, 21
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
+    call   Sys_SetSockOpt
+    pop    r14
+    jmp    .Net_SetTimeout_done
+.Net_SetTimeout_go:
+    call   Net_ApplyTimeout
+    stc
+.Net_SetTimeout_done:
+    pop    rax
+    mov    [Net_netPub64+0], rax
+    xor    r12d, r12d
+    stc
+    pop    r15
+    pop    r14
+    pop    r13
+    ret
+}
+
+// TcpConnect: connects to the address in the Addr buffer $base (port set, IPv4 or IPv6). Result: $counter = fd.
+prepare $base@Address
+public asm methode TcpConnect(_, keep base, focus counter, item, admin){
+    push   r13
+    push   r14
+    push   r15
+    movzx  edi, word [r14]
+    cmp    edi, 2
+    je     .Net_TcpConnect_fam
+    cmp    edi, 10
+    je     .Net_TcpConnect_fam
+    mov    r12d, 97                   ; EAFNOSUPPORT
+    clc
+    pop    r15
+    pop    r14
+    pop    r13
+    ret
+.Net_TcpConnect_fam:
+    push   r14                        ; remember the address
+    mov    esi, 1
+    xor    edx, edx
+    call   Sys_Socket
+    jnc    .Net_TcpConnect_sockfail
+    mov    r13, r12                   ; fd
+    call   Net_ApplyTimeout
+    pop    r15                        ; address -> $temp
+    push   r15
+    mov    r14, r13
+    mov    edx, 16
+    cmp    word [r15], 10
+    jne    .Net_TcpConnect_len
+    mov    edx, 28
+.Net_TcpConnect_len:
+    mov    rdi, r14
+    mov    rsi, r15
+    call   Sys_Connect
+    jnc    .Net_TcpConnect_fail
+    pop    r14                        ; $base back
+    mov    r12, r13
+    stc
+    pop    r15
+    pop    r14
+    pop    r13
+    ret
+.Net_TcpConnect_fail:
+    push   r12                        ; save the error number, close the socket
+    mov    r14, r13
+    mov    rdi, r14
+    call   Sys_Close
+    pop    r12
+    add    rsp, 8                     ; remembered address
+    clc
+    pop    r15
+    pop    r14
+    pop    r13
+    ret
+.Net_TcpConnect_sockfail:
+    add    rsp, 8
+    clc
+    pop    r15
+    pop    r14
+    pop    r13
+    ret
+}
+
+// TcpListen: creates a server socket: address in the Addr buffer $base (port set; "0.0.0.0" or "::" = all network cards).
+// The port may be reused immediately (SO_REUSEADDR). With IPv6 the socket also accepts IPv4 (V6ONLY off).
+// Result: $counter = fd.
+prepare $base@Address
+public asm methode TcpListen(_, keep base, focus counter, item, admin){
+    push   r13
+    push   r14
+    push   r15
+    movzx  edi, word [r14]
+    cmp    edi, 2
+    je     .Net_TcpListen_fam
+    cmp    edi, 10
+    je     .Net_TcpListen_fam
+    mov    r12d, 97
+    clc
+    pop    r15
+    pop    r14
+    pop    r13
+    ret
+.Net_TcpListen_fam:
+    push   r14
+    mov    esi, 1
+    xor    edx, edx
+    call   Sys_Socket
+    jnc    .Net_TcpListen_sockfail
+    mov    r13, r12
+    mov    r14, r13
+    lea    r15, [Net_netPri64+0]
+    mov    esi, 1
+    mov    edx, 2                     ; SO_REUSEADDR
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
+    call   Sys_SetSockOpt
+    pop    r14
+    pop    r15
+    push   r15
+    cmp    word [r15], 10
+    jne    .Net_TcpListen_bind
+    mov    r14, r13
+    push   r15
+    lea    r15, [Net_netPri64+8]
+    mov    esi, 41
+    mov    edx, 26                    ; IPV6_V6ONLY = 0
+    push   r14
+    mov    rdi, r14
+    mov    r14, r15
+    call   Sys_SetSockOpt
+    pop    r14
+    pop    r15
+.Net_TcpListen_bind:
+    mov    r14, r13
+    mov    edx, 16
+    cmp    word [r15], 10
+    jne    .Net_TcpListen_len
+    mov    edx, 28
+.Net_TcpListen_len:
+    mov    rdi, r14
+    mov    rsi, r15
+    call   Sys_Bind
+    jnc    .Net_TcpListen_fail
+    mov    r14, r13
+    mov    esi, 128
+    mov    rdi, r14
+    call   Sys_Listen
+    jnc    .Net_TcpListen_fail
+    pop    r14
+    mov    r12, r13
+    stc
+    pop    r15
+    pop    r14
+    pop    r13
+    ret
+.Net_TcpListen_fail:
+    push   r12
+    mov    r14, r13
+    mov    rdi, r14
+    call   Sys_Close
+    pop    r12
+    add    rsp, 8
+    clc
+    pop    r15
+    pop    r14
+    pop    r13
+    ret
+.Net_TcpListen_sockfail:
+    add    rsp, 8
+    clc
+    pop    r15
+    pop    r14
+    pop    r13
+    ret
+}
+
+// Accept: waits for a connection at the server socket $base. Result: $counter = fd of the new connection (with time limit and NODELAY).
+// $temp = Addr buffer (at least 28 bytes) for the address of the peer, or 0.
+prepare $base@Server, $temp@Address
+public asm methode Accept(_, keep base, keep temp, focus counter){
+    push   r13
+    mov    rdi, r14
+    mov    rsi, r15
+    call   Sys_Accept
+    jnc    .Net_Accept_fail
+    mov    r13, r12
+    call   Net_ApplyTimeout
+    mov    r12, r13
+    stc
+    pop    r13
+    ret
+.Net_Accept_fail:
+    clc
+    pop    r13
+    ret
+}
+
+// Send: sends exactly $work bytes from $temp over $base (fd), repeats on partial sends.
+// Result: $counter = $work. Errors: for example 32 EPIPE (peer has closed), 11 timed out.
+prepare $base@Fd, $temp@Data, $work@Count
+public asm methode Send(_, keep base, keep temp, keep work, focus counter){
+    push   r13
+    push   r15
+    xor    r13d, r13d                 ; already sent
+.Net_Send_loop:
+    cmp    r13, rbx
+    jae    .Net_Send_done
+    mov    rdx, rbx
+    sub    rdx, r13
+    mov    rdi, r14
+    mov    rsi, r15
+    call   Sys_Send
+    jnc    .Net_Send_err
+    test   r12, r12
+    jz     .Net_Send_stuck
+    add    r13, r12
+    add    r15, r12
+    jmp    .Net_Send_loop
+.Net_Send_err:
+    cmp    r12, 4                     ; EINTR: again
+    je     .Net_Send_loop
+    sub    r15, r13
+    clc
+    pop    r15
+    pop    r13
+    ret
+.Net_Send_stuck:
+    sub    r15, r13
+    mov    r12d, 32
+    clc
+    pop    r15
+    pop    r13
+    ret
+.Net_Send_done:
+    sub    r15, r13
+    mov    r12, r13
+    stc
+    pop    r15
+    pop    r13
+    ret
+}
+
+// Recv: receives at most $work bytes from $base (fd) to $temp. Result: $counter = bytes received (0 = peer has closed).
+// On timeout: carry = 0, $counter = 11.
+prepare $base@Fd, $temp@Buffer, $work@Count
+public asm methode Recv(_, keep base, keep temp, keep work, focus counter){
+.Net_Recv_again:
+    mov    rdx, rbx
+    mov    rdi, r14
+    mov    rsi, r15
+    call   Sys_Recv
+    jc     .Net_Recv_ok
+    cmp    r12, 4
+    je     .Net_Recv_again
+    clc
+    ret
+.Net_Recv_ok:
+    stc
+    ret
+}
+
+// RecvFull: receives exactly $work bytes (waits for the rest), aborts if the peer closes before that.
+// Result: carry = 1: $counter = $work. carry = 0: $counter = error number, or 0 if the peer closed too early (the data received until then is in the buffer, the caller does not know how much: use Recv for that).
+prepare $base@Fd, $temp@Buffer, $work@Count
+public asm methode RecvFull(_, keep base, keep temp, keep work, focus counter){
+    push   r13
+    push   r15
+    xor    r13d, r13d
+.Net_RecvFull_loop:
+    cmp    r13, rbx
+    jae    .Net_RecvFull_done
+    mov    rdx, rbx
+    sub    rdx, r13
+    mov    rdi, r14
+    mov    rsi, r15
+    call   Sys_Recv
+    jnc    .Net_RecvFull_err
+    test   r12, r12
+    jz     .Net_RecvFull_closed
+    add    r13, r12
+    add    r15, r12
+    jmp    .Net_RecvFull_loop
+.Net_RecvFull_err:
+    cmp    r12, 4
+    je     .Net_RecvFull_loop
+    sub    r15, r13
+    clc
+    pop    r15
+    pop    r13
+    ret
+.Net_RecvFull_closed:
+    sub    r15, r13
+    xor    r12d, r12d
+    clc
+    pop    r15
+    pop    r13
+    ret
+.Net_RecvFull_done:
+    sub    r15, r13
+    mov    r12, r13
+    stc
+    pop    r15
+    pop    r13
+    ret
+}
+
+// Close: closes the socket $base (fd).
+prepare $base@Fd
+public asm methode Close(_, keep base, focus counter){
+    mov    rdi, r14
+    call   Sys_Close
+    ret
+}
+
+// Shutdown: ends sending ($value = 1) or receiving (0) or both (2) on the socket $base; the peer sees "end of data".
+prepare $base@Fd, $value@How
+public asm methode Shutdown(_, keep base, keep value, focus counter, item){
+    mov    rsi, r8
+    mov    rdi, r14
+    call   Sys_Shutdown
+    ret
+}
+
+// ============================================================
+// UDP
+// ============================================================
+
+// UdpSocket: creates a UDP socket. $base = family (2 = IPv4, 10 = IPv6). Result: $counter = fd (with time limit).
+prepare $base@Family
+public asm methode UdpSocket(_, keep base, focus counter, item, admin){
+    push   r13
+    mov    edi, r14d
+    mov    esi, 2
+    xor    edx, edx
+    call   Sys_Socket
+    jnc    .Net_UdpSocket_fail
+    mov    r13, r12
+    call   Net_ApplyTimeout
+    mov    r12, r13
+    stc
+    pop    r13
+    ret
+.Net_UdpSocket_fail:
+    clc
+    pop    r13
+    ret
+}
+
+// Bind: binds the socket $base (UDP or TCP) to the address in the Addr buffer $temp (port set).
+prepare $base@Fd, $temp@Address
+public asm methode Bind(_, keep base, keep temp, focus counter){
+    mov    edx, 16
+    cmp    word [r15], 10
+    jne    .Net_Bind_go
+    mov    edx, 28
+.Net_Bind_go:
+    mov    rdi, r14
+    mov    rsi, r15
+    call   Sys_Bind
+    ret
+}
+
+// Connect: connects the socket $base to the address $temp. With UDP this only sets the default receiver (afterwards Send and Recv are enough).
+prepare $base@Fd, $temp@Address
+public asm methode Connect(_, keep base, keep temp, focus counter){
+    mov    edx, 16
+    cmp    word [r15], 10
+    jne    .Net_Connect_go
+    mov    edx, 28
+.Net_Connect_go:
+    mov    rdi, r14
+    mov    rsi, r15
+    call   Sys_Connect
+    ret
+}
+
+// SendTo: sends $work bytes from $temp over the UDP socket $base to the address in the Addr buffer $value. Result: $counter = bytes sent.
+prepare $base@Fd, $temp@Data, $work@Count, $value@Address
+public asm methode SendTo(_, keep base, keep temp, keep work, keep value, focus counter){
+    mov    rdx, rbx
+    mov    rdi, r14
+    mov    rsi, r15
+    call   Sys_SendTo
+    ret
+}
+
+// RecvFrom: receives at most $work bytes from the UDP socket $base to $temp; the address of the sender goes into the Addr buffer $value (at least 28 bytes, or 0).
+// Result: $counter = bytes received.
+prepare $base@Fd, $temp@Buffer, $work@Count, $value@Address
+public asm methode RecvFrom(_, keep base, keep temp, keep work, keep value, focus counter){
+    mov    rdx, rbx
+    mov    rdi, r14
+    mov    rsi, r15
+    call   Sys_RecvFrom
+    ret
+}
+
+// Wait: waits up to $value milliseconds to see whether there is something to read at the socket $base (new connection, data or end).
+// carry = 1: yes. carry = 0: no ($counter = 0: time expired).
+prepare $base@Fd, $value@Milliseconds
+public asm methode Wait(_, keep base, keep value, focus counter, item){
+    push   r15
+    sub    rsp, 16
+    mov    [rsp], r14d                ; fd
+    mov    dword [rsp+4], 1           ; events = POLLIN, revents = 0
+    mov    r15, rsp
+    mov    esi, 1
+    mov    rdx, r8
+    mov    rdi, r15
+    call   Sys_Poll
+    lea    rsp, [rsp+16]              ; lea instead of add: add would clear the carry flag of the call
+    jnc    .Net_Wait_no
+    test   r12, r12
+    jz     .Net_Wait_no
+    stc
+    pop    r15
+    ret
+.Net_Wait_no:
+    clc
+    pop    r15
+    ret
+}

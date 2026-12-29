@@ -1,184 +1,184 @@
 # BasicBare
 
-**wie Basic, aber fuer ibyt_bare (kein Betriebssystem, keine Syscalls).**
+**like Basic, but for ibyt_bare (no operating system, no syscalls).**
 
-## Einbinden
+## Include
 
 ```
 import <BasicBare.ibyt>
 ```
 
-Aufruf: `call BasicBare.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call BasicBare.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Alle Ausgaben gehen auf den Bildschirm (VGA-Text 80x25 bei 0xB8000) und auf die serielle
-Schnittstelle COM1 (Port 0x3F8, 115200 8N1). Gleiche Methodennamen wie Basic:
-Out, OutLine, Print, PrintChar, PrintInt, PrintFl, PrintFlSigned. Neu: PutChar, WriteBuf, SetColor, Clear.
-Der Rest (CopyByteMini, CompareByteMini, AtoI, ItoA, ...) ist unveraendert uebernommen.
-Benutzen:  import <BasicBare.ibyt>   und   call BasicBare.Print(keep base, item)
+All output goes to the screen (VGA text 80x25 at 0xB8000) and to the serial
+port COM1 (port 0x3F8, 115200 8N1). Same method names as Basic:
+Out, OutLine, Print, PrintChar, PrintInt, PrintFl, PrintFlSigned. New: PutChar, WriteBuf, SetColor, Clear.
+The rest (CopyByteMini, CompareByteMini, AtoI, ItoA, ...) is taken over unchanged.
+Usage:  import <BasicBare.ibyt>   and   call BasicBare.Print(keep base, item)
 ```
 
-## Methoden
+## Methods
 
 ### `BasicBare.PutChar(keep base, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-r14 = Zeichen (unterstes Byte). Schreibt auf Bildschirm und COM1. r14 bleibt erhalten,
-verändert: rax, rcx, rdx, rsi, rdi, r11. Steuerzeichen: 10 (Zeilenumbruch), 13, 9 (Tab), 8 (Rückschritt: Cursor ein Feld zurück und Zeichen löschen), 7 und 27 werden nicht gezeigt.
+r14 = character (lowest byte). Writes to the screen and COM1. r14 is kept,
+changes: rax, rcx, rdx, rsi, rdi, r11. Control characters: 10 (line break), 13, 9 (tab), 8 (backspace: cursor one cell back and delete the character), 7 and 27 are not shown.
 ```
 
 ### `BasicBare.WriteBuf(keep base, keep item)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-rsi = Zeiger, rdx = Laenge: gibt die Bytes aus (ersetzt write(1, rsi, rdx)). r14 bleibt erhalten.
+rsi = pointer, rdx = length: writes the bytes (replaces write(1, rsi, rdx)). r14 is kept.
 ```
 
 ### `BasicBare.SetColor(keep work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-$work (rbx) = Attribut: Vordergrund im unteren, Hintergrund im oberen Halbbyte (z. B. 0x1F = weiss auf blau)
+$work (rbx) = attribute: foreground in the lower, background in the upper nibble (e.g. 0x1F = white on blue)
 ```
 
 Farbnamen: `BasicBare.Vga` (Black, Blue, Green, Cyan, Red, Magenta, Brown, LightGray, DarkGray, LightBlue, LightGreen, LightCyan,
-LightRed, LightMagenta, Yellow, White = 0..15, Reihenfolge der VGA-Palette, nicht die der ANSI-Konsole `Console.Color`).
+LightRed, LightMagenta, Yellow, White = 0..15, order of the VGA palette, not that of the ANSI console `Console.Color`).
 
 ```
-$work: BasicBare.Vga.Yellow                 // gelb auf schwarz
+$work: BasicBare.Vga.Yellow                 // yellow on black
 call BasicBare.SetColor(keep work)
 ```
 
 ### `BasicBare.Clear(_, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Bildschirm loeschen, Schreibposition oben links
+clear the screen, write position top left
 ```
 
 ### `BasicBare.ShowCursor(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Setzt den blinkenden Hardware-Cursor des Bildschirms an die Schreibposition. PutChar ruft das nicht selbst auf
-(4 Portzugriffe pro Zeichen waeren Verschwendung): vor dem Warten auf eine Eingabe aufrufen.
-Verändert: rax, rcx, rdx.
+Moves the blinking hardware cursor of the screen to the write position. PutChar does not call this itself
+(4 port accesses per character would be a waste): call it before waiting for input.
+Changes: rax, rcx, rdx.
 ```
 
 ### `BasicBare.Out(_, item)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare r11`
+*asm method*  ·  Preparation: `prepare r11`
 
 ```text
-r11 = Zeiger auf den 0-terminierten String, ohne Steuerzeichen-Uebersetzung (dafuer gibt es Print)
+r11 = pointer to the 0-terminated string, without control-character translation (Print does that)
 ```
 
 ### `BasicBare.OutLine(keep base, item)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare r11`
+*asm method*  ·  Preparation: `prepare r11`
 
 ```text
-r11 = Zeiger auf den 0-terminierten String (wie Out), danach wird ein Zeilenumbruch ausgegeben
-Keine Steuerzeichen-Übersetzung (dafür gibt es Print)
+r11 = pointer to the 0-terminated string (like Out), then a line break is written
+No control-character translation (Print does that)
 ```
 
 ### `BasicBare.Print(keep base, item)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-$pBase muss auf einen 0-terminierten String zeigen
-Escapes (\n \t \r \e \a \\ \xHH) wandelt der Compiler beim Übersetzen des Strings um; Print gibt die Bytes unverändert aus.
+$pBase must point to a 0-terminated string
+Escapes (\n \t \r \e \a \\ \xHH) are converted by the compiler when it translates the string; Print writes the bytes unchanged.
 ```
 
 ### `BasicBare.PrintChar(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-$base (r14) = Zeichen (unterstes Byte). r14 bleibt erhalten, verändert: rax, rcx, rdx, rsi, rdi, r11
+$base (r14) = character (lowest byte). r14 is kept, changes: rax, rcx, rdx, rsi, rdi, r11
 ```
 
 ### `BasicBare.PrintInt(keep base, item)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-PrintInt: schreibt $base als Dezimalzahl mit Vorzeichen auf die Standardausgabe, ohne Zeilenumbruch. $base bleibt erhalten.
-Beispiel:  $base@Number: -45  prepare $base@Number  call BasicBare.PrintInt(keep base, item)
+PrintInt: writes $base as a signed decimal number to standard output, without line break. $base is kept.
+Example:  $base@Number: -45  prepare $base@Number  call BasicBare.PrintInt(keep base, item)
 ```
 
 ### `BasicBare.PrintHex(keep base, item)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-PrintHex: schreibt $base als Hexzahl mit Vorsatz 0x, Großbuchstaben, ohne führende Nullen (0 ergibt 0x0).
-Beispiel:  prepare $base: 31500 call BasicBare.PrintHex(keep base, item)   ergibt   0x7B0C
+PrintHex: writes $base as a hex number with prefix 0x, capital letters, without leading zeros (0 gives 0x0).
+Example:  prepare $base: 31500 call BasicBare.PrintHex(keep base, item)   gives   0x7B0C
 ```
 
 ### `BasicBare.PrintHexFix(keep base, keep work, item)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-PrintHexFix: wie PrintHex, aber mit fester Stellenzahl $work (1 bis 16), vorn mit Nullen aufgefüllt.
-Zu große Werte werden vorn abgeschnitten. Beispiel:  prepare $base: 31500, $work: 8 call BasicBare.PrintHexFix(keep base, keep work, item)   ergibt   0x00007B0C
+PrintHexFix: like PrintHex, but with a fixed number of digits $work (1 to 16), padded with zeros at the front.
+Values that are too large are cut off at the front. Example:  prepare $base: 31500, $work: 8 call BasicBare.PrintHexFix(keep base, keep work, item)   gives   0x00007B0C
 ```
 
 ### `BasicBare.PrintFl(_, base, item, admin)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare r11`
+*asm method*  ·  Preparation: `prepare r11`
 
 ```text
-PrintFl: gibt eine Festkommazahl aus. $base = Wert (ohne Vorzeichen gelesen), r11 = Nachkommastellen (0..60): der Wert wird durch 10^r11 geteilt.
-Carry = 1: r11 war größer als 60, nichts wurde ausgegeben. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+PrintFl: writes a fixed-point number. $base = value (read as unsigned), r11 = decimal places (0..60): the value is divided by 10^r11.
+Carry = 1: r11 was greater than 60, nothing was written. Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `BasicBare.PrintFlSigned(_, base, item)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare r11`
+*asm method*  ·  Preparation: `prepare r11`
 
 ```text
-PrintFlSigned: wie PrintFl, aber $base wird als Zahl mit Vorzeichen gelesen (bei negativen Werten steht ein '-' davor).
+PrintFlSigned: like PrintFl, but $base is read as a signed number (negative values get a '-' in front).
 ```
 
 ### `BasicBare.CopyByteMini(keep base, keep temp, keep work, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-r14 = Ziel (destination), r15 = Quelle (source), rbx = Länge
+r14 = destination, r15 = source, rbx = length
 ```
 
 ### `BasicBare.GetByteRegion(_, keep base, keep temp, focus work, focus counter, item, admin)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare r11 // Maximal Lesezeichen`
+*asm method*  ·  Preparation: `prepare r11 // Maximal Lesezeichen`
 
 ```text
-Base Target, Temp Quelle, Counter Counts, work = Zeichen
+Base target, Temp source, Counter counts, work = character
 ```
 
 ### `BasicBare.GetByteRegionMulti(_, keep base, keep temp, keep work, keep value, focus counter, item)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare rcx`
+*asm method*  ·  Preparation: `prepare rcx`
 
 ```text
-GetByteRegionMulti: kopiert Bytes von $temp (Quelle) nach $base (Ziel), bis eines der Zeichen in $value (Stoppzeichen, 0-terminierter Text) vorkommt, die Quelle endet (0) oder $work Bytes kopiert sind.
-Ergebnis: $counter = Zahl der kopierten Bytes.
+GetByteRegionMulti: copies bytes from $temp (source) to $base (target) until one of the characters in $value (stop characters, 0-terminated text) occurs, the source ends (0) or $work bytes are copied.
+Result: $counter = number of copied bytes.
 ```
 
 ### `BasicBare.HashStringMini(keep base, focus work, focus value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
 r14 - $þBase , out $result
@@ -186,15 +186,15 @@ r14 - $þBase , out $result
 
 ### `BasicBare.HashString(keep base, focus value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
 ══════════════════════════════════════════════════════
-HashString — schneller Hash (h = h*31 + Byte) fuer Namen, einfach und ohne Konstantenladung
-in:  r14 ($pBase) = Pointer auf den Text (0-terminiert), r8 ($value) = Startwert (Seed)
+HashString — fast hash (h = h*31 + byte) for names, simple and without loading a constant
+in:  r14 ($pBase) = pointer to the text (0-terminated), r8 ($value) = start value (seed)
 out: r8 ($value)  = Hash (64 Bit)
-veraendert: rax, r11, r8
-Es gibt zwei Varianten: HashString (call) und HashString_Inline (inline, ohne call/ret)
+changes: rax, r11, r8
+There are two variants: HashString (call) and HashString_Inline (inline, without call/ret)
 ══════════════════════════════════════════════════════
 ```
 
@@ -203,7 +203,7 @@ Es gibt zwei Varianten: HashString (call) und HashString_Inline (inline, ohne ca
 *asm-Codeblock*
 
 ```text
-Inline-Variante von HashString:  inline Basic.HashString_Inline()
+Inline variant of HashString:  inline Basic.HashString_Inline()
 ```
 
 ### `BasicBare.HashStringMini_Inline`
@@ -211,25 +211,25 @@ Inline-Variante von HashString:  inline Basic.HashString_Inline()
 *asm-Codeblock*
 
 ```text
-Inline-Variante von HashStringMini (ohne call/ret):  inline Basic.HashStringMini_Inline()
-r14 = Pointer auf den Namen (0-terminiert), Ergebnis in rbx. Veraendert: rax, rbx, r8, r11
+Inline variant of HashStringMini (without call/ret):  inline Basic.HashStringMini_Inline()
+r14 = pointer to the name (0-terminated), result in rbx. Changes: rax, rbx, r8, r11
 ```
 
 ### `BasicBare.HashStringHW(keep base, keep work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
 ══════════════════════════════════════════════════════
 $HashStringHW — Hardware-beschleunigter Hash via CRC32
-$base (r14) = Pointer auf String, $work (rbx) = Länge
-Ergebnis: rax
+$base (r14) = pointer to the string, $work (rbx) = length
+Result: rax
 ══════════════════════════════════════════════════════
 ```
 
 ### `BasicBare.IsDigit(keep base)`
 
-*asm-Methode*
+*asm method*
 
 ```text
 r14, $þBase
@@ -237,54 +237,54 @@ r14, $þBase
 
 ### `BasicBare.AtoI(_, keep base, focus work)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Text -> Zahl ohne Vorzeichen. Formate: 123, 3_000_000, 0xDEAD_BEEF, 0b1010_0101
-Der Unterstrich ist ein Trenner und wird überlesen. Stoppt beim ersten ungültigen Zeichen.
-$þBase = Text, Ergebnis in $work
+Text -> number without sign. Formats: 123, 3_000_000, 0xDEAD_BEEF, 0b1010_0101
+The underscore is a separator and is skipped. Stops at the first invalid character.
+$þBase = text, result in $work
 ```
 
 ### `BasicBare.CompareByteMini(keep base, keep temp, keep work, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-$þBase 1 keep, $þTemp 2 keep, rbx = Anzahl Vergleich Zeichen keep
+$þBase 1 keep, $þTemp 2 keep, rbx = number of characters to compare keep
 ```
 
 ### `BasicBare.CopyByteRegionCount(keep base, keep temp, keep value, keep work, focus counter, focus _)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Kopiert einen byte Block in ein anderes, bis Stopzeichen. Zählt dabei darin vorkommenden Zeichen
-base = Target, Temp = Source, value = Zeichen, welches gezählt werden soll, work = GesamtLänge Max
-Counter = Gesamt geschriebene bytes, _ = Anzahl gefundener Zeichen
+Copies a byte block into another one until the stop character. Counts a given character that occurs in it
+base = target, Temp = source, value = character to be counted, work = maximum total length
+Counter = total bytes written, _ = number of characters found
 ```
 
 ### `BasicBare.Random(keep base, keep temp, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Echter Hardware-Zufall (rdrand), nicht vorhersagbar. Die CPU muss rdrand können.
-MIN = $base, MAX = $temp  ->  $counter = Zahl von MIN bis MAX (beide eingeschlossen).
-Der Bereich wird mit mul statt div gebildet. Der volle 64-Bit-Bereich (MIN = 0, MAX = 2^64-1) geht auch.
-Verändert: rax, rdx, r11.
+Real hardware randomness (rdrand), not predictable. The CPU must support rdrand.
+MIN = $base, MAX = $temp  ->  $counter = number from MIN to MAX (both included).
+The range is formed with mul instead of div. The full 64-bit range (MIN = 0, MAX = 2^64-1) works too.
+Changes: rax, rdx, r11.
 ```
 
 ### `BasicBare.RandomFast(keep base, keep temp, focus value, focus counter)`
 
-*asm-Methode* · Inline: `inline BasicBare.RandomFast_Inline(_, keep base, keep temp, value, focus counter)`
+*asm method* · Inline: `inline BasicBare.RandomFast_Inline(_, keep base, keep temp, value, focus counter)`
 
 ```text
-Schneller Zufall (xorshift64), etwa 5x schneller als Random. NICHT kryptografisch.
-MIN = $base, MAX = $temp  ->  $counter = Zahl von MIN bis MAX (beide eingeschlossen).
-$value (r8) = Zustand, bleibt zwischen den Aufrufen erhalten (nicht überschreiben).
-  $value: 0   beim ersten Aufruf: Startwert aus dem Zeitzähler (rdtsc)
-  $value: 42  feste Zahl: immer dieselbe Folge (für Tests)
-Verändert: rax, rdx, r11, $value.
+Fast random numbers (xorshift64), about 5x faster than Random. NOT cryptographic.
+MIN = $base, MAX = $temp  ->  $counter = number from MIN to MAX (both included).
+$value (r8) = state, is preserved between the calls (do not overwrite).
+  $value: 0   at the first call: start value from the time counter (rdtsc)
+  $value: 42  fixed number: always the same sequence (for tests)
+Changes: rax, rdx, r11, $value.
 ```
 
 ### `BasicBare.RandomFast_Inline(_, keep base, keep temp, value, focus counter)`
@@ -292,48 +292,48 @@ Verändert: rax, rdx, r11, $value.
 *asm-Codeblock*
 
 ```text
-Inline-Variante von RandomFast (ohne call/ret). Die Registerliste am Aufruf muss stimmen.
+Inline variant of RandomFast (without call/ret). The register list at the call must be right.
 ```
 
 ### `BasicBare.GetCoreID(focus base)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Gibt den CPI-Core, wo das Program läuft
-Rückgabe $base
+Gives the CPU core the program is running on
+Return $base
 ```
 
 ### `BasicBare.FillByte(keep base, keep work, keep value, keep _, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-FillByte: füllt einen Speicherbereich mit einem Byte (rep stosb).
-$pBase = Zieladresse, $work = Anzahl Bytes, $value = Füllwert (unterstes Byte)
-Alle Register bleiben erhalten (rax wird über r11 gesichert, rcx/rdi sind Scratch). Richtungsflag = vorwärts.
-Beispiel:  prepare $pBase: Puffer, $work: 256, $value: 0 call Basic.FillByte(keep base, keep work, keep value, keep _, admin)
+FillByte: fills a memory area with one byte (rep stosb).
+$pBase = target address, $work = number of bytes, $value = fill value (lowest byte)
+All registers are kept (rax is saved via r11, rcx/rdi are scratch). Direction flag = forward.
+Example:  prepare $pBase: buffer, $work: 256, $value: 0 call Basic.FillByte(keep base, keep work, keep value, keep _, admin)
 ```
 
 ### `BasicBare.ItoA(_, keep base, keep value, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-ItoA: schreibt eine vorzeichenbehaftete 64-Bit-Zahl als Dezimaltext mit abschließender 0.
-$value = Zahl, $pBase = Zielpuffer (mindestens 21 Byte: '-' + 19 Ziffern + 0), Rückgabe _ = Länge ohne 0.
-base und value bleiben erhalten. Wert -9223372036854775808 funktioniert.
-Beispiel:  prepare $pBase: Puffer, $value: -45 call Basic.ItoA(_, keep base, keep value, item, admin)
+ItoA: writes a signed 64-bit number as decimal text with a terminating 0.
+$value = number, $pBase = target buffer (at least 21 bytes: '-' + 19 digits + 0), return _ = length without the 0.
+base and value are kept. The value -9223372036854775808 works.
+Example:  prepare $pBase: buffer, $value: -45 call Basic.ItoA(_, keep base, keep value, item, admin)
 ```
 
-## Beispiel
+## Example
 
 ```
 ibyt_bare
 import <BasicBare.ibyt>
 
 Start{
-    $pBase@Text: "Hallo ibytBMS\n"
+    $pBase@Text: "Hello ibytBMS\n"
     prepare $base@Text
     call BasicBare.Print(keep base, item)
 

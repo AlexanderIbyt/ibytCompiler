@@ -1,30 +1,30 @@
-// Table — kleine Schlüssel-Wert-Tabelle im Speicher: aufbauen, sortieren, suchen (Heapsort + binäre Suche).
+// Table — small key-value table in memory: build, sort, search (heapsort + binary search).
 //
-// Eine Zeile hat 16 Byte: Schlüssel (int64, vorzeichenbehaftet) und Wert (int64: Zahl oder Zeiger auf Text).
-// Der Speicher gehört dem Programmierer: ein int64-Feld mit  6 + 2 * Zeilen + Text / 8  Einträgen (100 Zeilen, 800 Byte Text: int64 Namen[306]).
-// Die ersten 48 Byte sind der Kopf (Anzahl, Reserve, Sortiert-Flag, Text belegt, Text Reserve), dann folgen die Zeilen, dann der Textblock.
-// Kein Heap, kein Betriebssystem: läuft auch auf BareMetal.
+// A row has 16 bytes: key (int64, signed) and value (int64: number or pointer to text).
+// The memory belongs to the programmer: an int64 array with  6 + 2 * rows + text / 8  entries (100 rows, 800 bytes of text: int64 Names[306]).
+// The first 48 bytes are the header (count, reserve, sorted flag, text used, text reserve), then come the rows, then the text block.
+// No heap, no operating system: also runs on BareMetal.
 //
-// Aufbauen:  Init, Add oder LoadText, (Sort)        Suchen: Find, Lookup        Lesen: At, Count        Leeren: Clear
-// Find sucht binär, wenn die Tabelle sortiert ist (Add in aufsteigender Reihenfolge hält sie sortiert, sonst Sort aufrufen),
-// und linear, wenn nicht. Doppelte Schlüssel sind erlaubt, Find liefert dann irgendeinen davon.
-// Alle Methoden lassen die Registerwerte außer den gelisteten (und den Scratch-Registern) unverändert.
+// Build:  Init, Add or LoadText, (Sort)        Search: Find, Lookup        Read: At, Count        Empty: Clear
+// Find searches binary if the table is sorted (Add in ascending order keeps it sorted, otherwise call Sort),
+// and linear if not. Duplicate keys are allowed, Find then returns any one of them.
+// All methods leave the register values unchanged except the listed ones (and the scratch registers).
 
-// Init: macht aus dem Feld ab $base eine leere Tabelle mit Platz für $work Zeilen und $value Byte Text (für LoadText).
-// Größe des Felds in int64-Einträgen:  6 + 2 * Zeilen + Text / 8 (aufgerundet).
-// Beispiel:  prepare $pBase: Namen, $work: 100, $value: 800 call Table.Init(keep base, keep work, keep value)
+// Init: turns the array at $base into an empty table with room for $work rows and $value bytes of text (for LoadText).
+// Size of the array in int64 entries:  6 + 2 * rows + text / 8 (rounded up).
+// Example:  prepare $pBase: Names, $work: 100, $value: 800 call Table.Init(keep base, keep work, keep value)
 prepare $base@Table, $work@Rows, $value@TextBytes
 public asm methode Init(keep base, keep work, keep value){
     mov    qword [r14], 0
     mov    [r14 + 8], rbx
     mov    qword [r14 + 16], 1
-    mov    qword [r14 + 24], 0      ; Text belegt
+    mov    qword [r14 + 24], 0      ; text used
     mov    [r14 + 32], r8           ; Text Reserve
     mov    qword [r14 + 40], 0
     ret
 }
 
-// Clear: leert die Tabelle (Reserve bleibt).
+// Clear: empties the table (reserve stays).
 prepare $base@Table
 public asm methode Clear(keep base){
     mov    qword [r14], 0
@@ -33,16 +33,16 @@ public asm methode Clear(keep base){
     ret
 }
 
-// Count: $counter = Anzahl der Zeilen.
+// Count: $counter = number of rows.
 prepare $base@Table
 public asm methode Count(keep base, focus counter){
     mov    r12, [r14]
     ret
 }
 
-// Add: hängt die Zeile ($temp = Schlüssel, $value = Wert) an. carry = 1: ok, carry = 0: die Tabelle ist voll.
-// Kommt der Schlüssel nicht größer als der letzte, ist die Tabelle danach nicht mehr sortiert (Sort holt das nach).
-// Beispiel:  prepare $pBase: Namen, $temp: 0x8086, $value: adr "Intel" call Table.Add(keep base, keep temp, keep value, focus _, item)
+// Add: appends the row ($temp = key, $value = value). carry = 1: ok, carry = 0: the table is full.
+// If the key is not greater than the last one, the table is no longer sorted afterwards (Sort fixes that).
+// Example:  prepare $pBase: Names, $temp: 0x8086, $value: adr "Intel" call Table.Add(keep base, keep temp, keep value, focus _, item)
 prepare $base@Table, $temp@Key, $value@Val
 public asm methode Add(keep base, keep temp, keep value, focus _, item){
     mov    rax, [r14]
@@ -52,7 +52,7 @@ public asm methode Add(keep base, keep temp, keep value, focus _, item){
     shl    rsi, 4
     test   rax, rax
     jz     .Table_Add_store
-    cmp    r15, [r14 + rsi + 32]    ; letzter Schlüssel
+    cmp    r15, [r14 + rsi + 32]    ; last key
     jg     .Table_Add_store
     mov    qword [r14 + 16], 0
 .Table_Add_store:
@@ -67,12 +67,12 @@ public asm methode Add(keep base, keep temp, keep value, focus _, item){
     ret
 }
 
-// LoadText: liest Zeilen der Form  "8086 Intel"  aus dem 0-terminierten Text $temp und fügt sie als Zeilen an.
-// Schlüssel = Hexzahl (ohne 0x, ohne Vorzeichen), dann ein Leerzeichen, dann der Name bis zum Zeilenende (Zeichen 10) oder zum Textende.
-// Die Namen werden in den Textblock der Tabelle kopiert (der Wert der Zeile zeigt dorthin). Leere Zeilen sind erlaubt.
-// carry = 1: alles gelesen. carry = 0: eine Zeile ist ungültig oder Zeilen/Textblock sind voll (die Zeilen davor bleiben).
-// Mehrere Aufrufe nacheinander sind möglich (ein Text in ibyt darf höchstens 253 Zeichen haben, eine Zeile darf nicht über zwei Texte gehen).
-// Beispiel:  prepare $pBase: Namen, $pTemp: "8086 Intel\n10DE NVIDIA\n" call Table.LoadText(keep base, keep temp, focus _, item, admin)
+// LoadText: reads rows of the form  "8086 Intel"  from the 0-terminated text $temp and appends them as rows.
+// key = hex number (without 0x, unsigned), then a space, then the name up to the end of the line (character 10) or the end of the text.
+// The names are copied into the text block of the table (the value of the row points there). Empty lines are allowed.
+// carry = 1: everything read. carry = 0: a line is invalid or rows/text block are full (the rows before it stay).
+// Several calls one after the other are possible (a text in ibyt may have at most 253 characters, a line must not span two texts).
+// Example:  prepare $pBase: Names, $pTemp: "8086 Intel\n10DE NVIDIA\n" call Table.LoadText(keep base, keep temp, focus _, item, admin)
 prepare $base@Table, $temp@Text
 public asm methode LoadText(keep base, keep temp, focus _, item, admin){
     push   r8
@@ -87,8 +87,8 @@ public asm methode LoadText(keep base, keep temp, focus _, item, admin){
     je     .Table_LoadText_skip
     cmp    al, 32
     je     .Table_LoadText_skip
-    xor    r11d, r11d               ; Schlüssel
-    xor    ecx, ecx                 ; Anzahl Hexziffern
+    xor    r11d, r11d               ; key
+    xor    ecx, ecx                 ; number of hex digits
 .Table_LoadText_hex:
     movzx  eax, byte [rsi]
     cmp    al, '0'
@@ -123,10 +123,10 @@ public asm methode LoadText(keep base, keep temp, focus _, item, admin){
 .Table_LoadText_txt:
     mov    rdx, [r14 + 8]
     shl    rdx, 4
-    lea    rdx, [r14 + rdx + 48]    ; rdx = Anfang des Textblocks
+    lea    rdx, [r14 + rdx + 48]    ; rdx = start of the text block
     mov    rdi, rdx
-    add    rdi, [r14 + 24]          ; rdi = nächste freie Stelle
-    mov    r8, rdi                  ; Wert der Zeile = Zeiger auf den Namen
+    add    rdi, [r14 + 24]          ; rdi = next free place
+    mov    r8, rdi                  ; value of the row = pointer to the name
 .Table_LoadText_cp:
     movzx  eax, byte [rsi]
     test   al, al
@@ -135,7 +135,7 @@ public asm methode LoadText(keep base, keep temp, focus _, item, admin){
     je     .Table_LoadText_cpend
     cmp    al, 13
     je     .Table_LoadText_cpend
-    lea    rcx, [rdi + 2]           ; Zeichen + 0-Byte müssen noch passen
+    lea    rcx, [rdi + 2]           ; character + 0 byte must still fit
     sub    rcx, rdx
     cmp    rcx, [r14 + 32]
     ja     .Table_LoadText_bad
@@ -151,7 +151,7 @@ public asm methode LoadText(keep base, keep temp, focus _, item, admin){
     mov    byte [rdi], 0
     inc    rdi
     sub    rdi, rdx
-    mov    [r14 + 24], rdi          ; Textblock belegt
+    mov    [r14 + 24], rdi          ; text block used
     mov    rax, [r14]
     cmp    rax, [r14 + 8]
     jae    .Table_LoadText_bad
@@ -159,7 +159,7 @@ public asm methode LoadText(keep base, keep temp, focus _, item, admin){
     shl    rcx, 4
     test   rax, rax
     jz     .Table_LoadText_store
-    cmp    r11, [r14 + rcx + 32]    ; letzter Schlüssel
+    cmp    r11, [r14 + rcx + 32]    ; last key
     jg     .Table_LoadText_store
     mov    qword [r14 + 16], 0
 .Table_LoadText_store:
@@ -181,8 +181,8 @@ public asm methode LoadText(keep base, keep temp, focus _, item, admin){
     ret
 }
 
-// Sort: sortiert die Zeilen nach dem Schlüssel aufsteigend (Heapsort, ohne Zusatzspeicher, nicht stabil).
-// Ist die Tabelle schon sortiert, geschieht nichts.
+// Sort: sorts the rows by key in ascending order (heapsort, without extra memory, not stable).
+// If the table is already sorted, nothing happens.
 prepare $base@Table
 public asm methode Sort(keep base, focus _, item, admin){
     cmp    qword [r14 + 16], 0
@@ -194,9 +194,9 @@ public asm methode Sort(keep base, focus _, item, admin){
     push   r9
     push   r10
     lea    rsi, [r14 + 48]
-    mov    r9, rax                  ; r9 = Größe des Heaps
+    mov    r9, rax                  ; r9 = size of the heap
     mov    rdi, rax
-    shr    rdi, 1                   ; Heap von der Mitte nach vorn aufbauen
+    shr    rdi, 1                   ; build the heap from the middle towards the front
 .Table_Sort_build:
     test   rdi, rdi
     jz     .Table_Sort_extract
@@ -205,7 +205,7 @@ public asm methode Sort(keep base, focus _, item, admin){
     call   .Table_Sort_sift
     jmp    .Table_Sort_build
 .Table_Sort_extract:
-    dec    r9                       ; Wurzel (Größtes) ans Ende, Heap um 1 kleiner
+    dec    r9                       ; root (largest) to the end, heap smaller by 1
     jz     .Table_Sort_end
     mov    rdx, r9
     shl    rdx, 4
@@ -226,7 +226,7 @@ public asm methode Sort(keep base, focus _, item, admin){
     mov    qword [r14 + 16], 1
 .Table_Sort_ret:
     ret
-.Table_Sort_sift:                   ; r8 = Wurzel, r9 = Heapgröße, rsi = erste Zeile
+.Table_Sort_sift:                   ; r8 = root, r9 = heap size, rsi = first row
     lea    r10, [r8*2 + 1]
     cmp    r10, r9
     jge    .Table_Sort_siftdone
@@ -240,19 +240,19 @@ public asm methode Sort(keep base, focus _, item, admin){
     shl    rdx, 4
     cmp    rax, [rsi + rdx]
     jge    .Table_Sort_one
-    mov    r10, r11                 ; rechtes Kind ist größer
+    mov    r10, r11                 ; right child is larger
 .Table_Sort_one:
     mov    r11, r8
-    shl    r11, 4                   ; Offset der Wurzel
+    shl    r11, 4                   ; offset of the root
     mov    rax, [rsi + r11]
     mov    rdx, r10
-    shl    rdx, 4                   ; Offset des Kindes
+    shl    rdx, 4                   ; offset of the child
     cmp    rax, [rsi + rdx]
     jge    .Table_Sort_siftdone
-    xchg   rax, [rsi + rdx]         ; Schlüssel tauschen
+    xchg   rax, [rsi + rdx]         ; swap keys
     mov    [rsi + r11], rax
     mov    rax, [rsi + r11 + 8]
-    xchg   rax, [rsi + rdx + 8]     ; Werte tauschen
+    xchg   rax, [rsi + rdx + 8]     ; swap values
     mov    [rsi + r11 + 8], rax
     mov    r8, r10
     jmp    .Table_Sort_sift
@@ -260,14 +260,14 @@ public asm methode Sort(keep base, focus _, item, admin){
     ret
 }
 
-// Find: sucht den Schlüssel $temp. carry = 1: gefunden, $counter = Nummer der Zeile (0 beginnend).
-// carry = 0: nicht da. $counter = Stelle zum Einsortieren (sortiert) oder die Anzahl der Zeilen (unsortiert).
+// Find: looks for the key $temp. carry = 1: found, $counter = number of the row (starting at 0).
+// carry = 0: not there. $counter = place for insertion (sorted) or the number of rows (unsorted).
 prepare $base@Table, $temp@Key
 public asm methode Find(keep base, keep temp, focus counter, focus _, item){
     cmp    qword [r14 + 16], 0
     je     .Table_Find_linear
-    xor    ecx, ecx                 ; unten (inklusive)
-    mov    rdx, [r14]               ; oben (exklusive)
+    xor    ecx, ecx                 ; bottom (inclusive)
+    mov    rdx, [r14]               ; top (exclusive)
 .Table_Find_loop:
     cmp    rcx, rdx
     jae    .Table_Find_no
@@ -314,7 +314,7 @@ public asm methode Find(keep base, keep temp, focus counter, focus _, item){
     ret
 }
 
-// At: liest die Zeile Nr. $counter. carry = 1: $temp = Schlüssel, $value = Wert. carry = 0: es gibt die Zeile nicht.
+// At: reads row no. $counter. carry = 1: $temp = key, $value = value. carry = 0: the row does not exist.
 prepare $base@Table, $counter@Row
 public asm methode At(keep base, keep counter, focus temp, focus value, focus _){
     cmp    r12, [r14]
@@ -330,8 +330,8 @@ public asm methode At(keep base, keep counter, focus temp, focus value, focus _)
     ret
 }
 
-// Lookup: Find und gleich den Wert holen. carry = 1: $value = Wert, $counter = Nummer der Zeile. carry = 0: nicht da, $value unverändert.
-// Beispiel:  prepare $pBase: Namen, $temp: 0x10DE call Table.Lookup(keep base, keep temp, focus counter, focus value, focus _, item)
+// Lookup: Find and fetch the value at once. carry = 1: $value = value, $counter = number of the row. carry = 0: not there, $value unchanged.
+// Example:  prepare $pBase: Names, $temp: 0x10DE call Table.Lookup(keep base, keep temp, focus counter, focus value, focus _, item)
 prepare $base@Table, $temp@Key
 public asm methode Lookup(keep base, keep temp, focus counter, focus value, focus _, item){
     call   Table_Find

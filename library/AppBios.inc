@@ -1,14 +1,14 @@
 ; ══════════════════════════════════════════════════════════════════════════
-; AppBios.inc — BIOS-Aufruf (INT 13h) fuer ibyt_app-Programme, die Disk benutzen
-; Der Compiler bindet diese Datei am Ende der asm-Datei ein, wenn Disk.Read im Programm steht (%define DISK_NEEDS_THUNK).
-; Jedes Programm bringt den Umschaltcode selbst mit (BMS-Grundsatz): er liegt hinter dem Programm in der Sektion .biosrm
-; (Ladeadresse im Image, Laufadresse 0x8000). _appbios_init kopiert ihn beim Start nach 0x8000, denn der 16-Bit-Teil
-; erreicht nur Adressen unter 64 KB. Dort liegen auch Disk Address Packet und GDT.
-; Gelesen wird vom Bootlaufwerk; die Startstufe von ibytBMS hat die Nummer bei 0x4C10 hinterlassen.
+; AppBios.inc — BIOS call (INT 13h) for ibyt_app programs that use Disk
+; The compiler adds this file at the end of the asm file when Disk.Read is in the program (%define DISK_NEEDS_THUNK).
+; Every program brings the switching code with it (BMS principle): it sits behind the program in the section .biosrm
+; (load address in the image, run address 0x8000). _appbios_init copies it to 0x8000 at start, because the 16-bit part
+; only reaches addresses below 64 KB. The Disk Address Packet and the GDT are there too.
+; Reading is done from the boot drive; the start stage of ibytBMS left the number at 0x4C10.
 ; ══════════════════════════════════════════════════════════════════════════
 section .text
 bits 64
-_appbios_init:                          ; vom Programmeinstieg aufgerufen; Register bleiben erhalten
+_appbios_init:                          ; called from the program entry; registers are kept
     push rax
     push rcx
     push rsi
@@ -43,21 +43,21 @@ align 8
 _bare_gdt:
     dq 0
     dq 0x00CF9A000000FFFF           ; 0x08: 32-Bit-Code
-    dq 0x00CF92000000FFFF           ; 0x10: Daten
+    dq 0x00CF92000000FFFF           ; 0x10: data
     dq 0x00AF9A000000FFFF           ; 0x18: 64-Bit-Code
     dq 0x00009A000000FFFF           ; 0x20: 16-Bit-Code
-    dq 0x000092000000FFFF           ; 0x28: 16-Bit-Daten
+    dq 0x000092000000FFFF           ; 0x28: 16-bit data
 _bare_gdt_end:
 _bare_gdtr:
     dw _bare_gdt_end - _bare_gdt - 1
     dd _bare_gdt
-    dd 0                                ; lgdt liest im 64-Bit-Modus 10 Byte: die oberen 4 Byte der Basis muessen 0 sein
+    dd 0                                ; in 64-bit mode lgdt reads 10 bytes: the upper 4 bytes of the base must be 0
 
-; _app_job: wird vom Programmende (_app_exit) aufgerufen. Liegt ein offener Auftrag im Auftragsblock (0x600, Ibyt-109), startet es
-; ibytBMS vom Bootlaufwerk neu (wie Disk.Boot); die Shell fuehrt den Auftrag dann aus. Kehrt nur zurueck, wenn es keinen Auftrag gibt
-; oder das Starten nicht klappt. Der Code liegt im BIOS-Teil (Laufadresse 0x8000), damit Tiny ihn vorübersetzt einbinden kann.
+; _app_job: called at the end of the program (_app_exit). If there is an open job in the job block (0x600, Ibyt-109), it restarts
+; ibytBMS from the boot drive (like Disk.Boot); the shell then runs the job. Returns only if there is no job
+; or starting fails. The code is in the BIOS part (run address 0x8000) so that Tiny can include it precompiled.
 _app_job:
-    cmp  dword [0x5E0], 0x54495845      ; "EXIT": ein Programm (Tiny-Editor) hat per Edit.Guard einen Ruecksprung gesetzt
+    cmp  dword [0x5E0], 0x54495845      ; "EXIT": a program (Tiny editor) has set a return jump with Edit.Guard
     jne  .nohook
     mov  dword [0x5E0], 0
     mov  rsp, [0x5E8]
@@ -67,10 +67,10 @@ _app_job:
 .nohook:
     cmp  dword [0x600], 0x31424F4A      ; 'JOB1'
     jne  .no
-    mov  al, [0x605]                    ; naechster Schritt
-    cmp  al, [0x604]                    ; Anzahl Schritte
+    mov  al, [0x605]                    ; next step
+    cmp  al, [0x604]                    ; number of steps
     jae  .no
-    movzx r14d, byte [0x4C10]           ; Bootlaufwerk
+    movzx r14d, byte [0x4C10]           ; boot drive
     mov  [_bare_drive], r14b
     mov  word [_bare_dap + 2], 1
     mov  word [_bare_dap_off], 0
@@ -92,7 +92,7 @@ _app_job:
     rep  stosd
     mov  [_bare_regs + 12], r14d
     mov  byte [_bare_boot_flag], 1
-    call _bare_bios_int                 ; kehrt nicht zurueck
+    call _bare_bios_int                 ; does not return
 .no:
     ret
 

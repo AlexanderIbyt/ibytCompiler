@@ -1,0 +1,393 @@
+// Vbe — set the graphics mode of the graphics card (VESA BIOS Extensions; only with ibyt_bare and ibyt_app).
+//
+// Purpose:    List modes, find and switch on a mode with a linear frame buffer (framebuffer), go back to
+//             text mode. Afterwards drawing is done with the library Gfx (or yourself: pixel = address Frame + y * Pitch + x * 4).
+// Method:     The BIOS of the graphics card knows the modes, but only in 16-bit mode. Vbe calls it through Bios (INT 10h, AX=4F00h to 4F02h).
+//             The frame buffer is usually above 1 GiB (for example 0xFD000000); to make it reachable,
+//             Paging.MapAll must have been called (Gfx.Open does that itself).
+// Usage:      call Vbe.Detect(keep work, focus counter, item, admin)                      → Carry = 1: VBE there, $counter = version (0x0200 = 2.0, 0x0300 = 3.0)
+//             prepare $base: no. call Vbe.ListMode(keep base, focus counter)          → Carry = 1: $counter = mode number no. (0-based). Carry = 0: list at its end
+//             prepare $base: mode call Vbe.ModeInfo(keep base, keep work, focus value, focus unit, focus counter, admin)       → Carry = 1: graphics mode with linear frame buffer; $counter = width,
+//                                                      $value = height, $unit = bits per pixel. Carry = 0: no such mode
+//             prepare $base: width, $work: height, $temp: bits call Vbe.FindMode(keep base, keep work, keep temp, keep value, keep unit, focus counter)
+//                                                    → Carry = 1: $counter = mode number; 0: there is no such mode
+//             prepare $base: mode call Vbe.SetMode(keep base, keep work, admin)        → Carry = 1: mode is on. Afterwards Frame, Pitch, Width, Height, Bpp, Shifts return the values
+//             call Vbe.Frame(focus counter)                       → $counter = address of the frame buffer
+//             call Vbe.Pitch(focus counter)  /  Width()  /  Height()  /  Bpp()      → $counter
+//             call Vbe.Shifts(focus value, focus unit, focus counter)                      → $counter = bit position red, $value = green, $unit = blue
+//             call Vbe.Font(keep work, focus counter, admin)                        → $counter = address of the BIOS 8x16 font (256 * 16 bytes), 0 = none
+//             call Vbe.TextMode(keep work, admin)                    → back to text mode 80x25 (clears the screen)
+// Notes:      A program must call Vbe.TextMode before it ends, otherwise the screen stays in graphics mode and the
+//             final message cannot be seen. Modern computers with UEFI without BIOS compatibility (CSM) have no VBE.
+//             Vbe uses the first 1024 bytes of the exchange buffer of Bios (0x70000): answer block 0x70000, mode info
+//             0x70200, copy of the mode list 0x70400. A mode counts as usable only with bit 0 (supported), bit 4 (graphics), bit 7 (linear
+//             frame buffer) and, with more than 8 bits per pixel, with the memory model "direct color".
+
+needs ibyt_bare
+
+private int64 vbePri64{ CurFb: 0, CurPitch: 0, CurW: 0, CurH: 0, CurBpp: 0, CurRed: 0, CurGreen: 0, CurBlue: 0, Adopted: 0, FontAt: 0 }
+
+// Int10: helper for the methods: calls INT 10h with eax, ebx, ecx, edx, edi; es = 0x7000, ds = 0, esi and ebp = 0. Answer: eax.
+// Changes: rax, rcx, rdx, rsi, rdi, r11.
+private asm methode Int10(keep work, admin){
+%define DISK_NEEDS_THUNK 1
+    mov  [_bare_regs], eax
+    mov  [_bare_regs + 4], ebx
+    mov  [_bare_regs + 8], ecx
+    mov  [_bare_regs + 12], edx
+    mov  [_bare_regs + 20], edi
+    xor  eax, eax
+    mov  [_bare_regs + 16], eax
+    mov  [_bare_regs + 24], eax
+    mov  word [_bare_regs + 28], 0x7000
+    mov  word [_bare_regs + 30], 0
+    mov  byte [_bare_regs + 36], 0x10
+    call _bare_bios_int
+    mov  eax, [_bare_regs]
+    ret
+}
+
+// Detect: asks the graphics card for VBE → Carry = 1: there, $counter (r12) = version. Copies the mode list to 0x70400.
+// Under ibyt_efi (adopted screen) the answer is made up: version 2.0, memory = the screen, one mode 0x4FFF = the screen as the firmware set it.
+public asm methode Detect(keep work, focus counter, item, admin){
+%define DISK_NEEDS_THUNK 1
+    cmp  qword [Vbe_vbePri64+64], 0     ; adopted screen (UEFI): no BIOS, the answer is made up from the screen that the firmware set
+    je   .Vbe_Detect_bios
+    mov  rdi, 0x70000
+    xor  eax, eax
+    mov  ecx, 128
+    rep  stosq                          ; clear 1024 bytes
+    mov  dword [0x70000], 0x41534556    ; "VESA"
+    mov  word [0x70004], 0x0200         ; version 2.0
+    mov  rax, [Vbe_vbePri64+8]          ; pitch * height = bytes of the screen
+    imul rax, [Vbe_vbePri64+24]
+    add  rax, 0xFFFF
+    shr  rax, 16
+    mov  [0x70012], ax                  ; memory in blocks of 64 KiB, like the BIOS reports it
+    mov  word [0x70400], 0x4FFF         ; one made-up mode: the screen as it is (ModeInfo knows it)
+    mov  word [0x70402], 0xFFFF
+    mov  r12d, 0x0200
+    stc
+    ret
+.Vbe_Detect_bios:
+    mov  rdi, 0x70000
+    xor  eax, eax
+    mov  ecx, 128
+    rep  stosq                          ; clear 1024 bytes
+    mov  dword [0x70000], 0x32454256    ; "VBE2": ask for a VBE 2.0 answer block
+    mov  eax, 0x4F00
+    push rbx
+    xor  ebx, ebx
+    xor  ecx, ecx
+    xor  edx, edx
+    xor  edi, edi
+    call Vbe_Int10
+    pop  rbx
+    cmp  ax, 0x004F
+    jne  .Vbe_Detect_fail
+    cmp  dword [0x70000], 0x41534556    ; "VESA"
+    jne  .Vbe_Detect_fail
+    movzx esi, word [0x70010]           ; pointer to the mode list: segment
+    shl  esi, 4
+    movzx eax, word [0x7000E]           ; Offset
+    add  esi, eax
+    mov  edi, 0x70400
+    mov  ecx, 127
+.Vbe_Detect_copy:
+    mov  ax, [rsi]
+    mov  [rdi], ax
+    cmp  ax, 0xFFFF
+    je   .Vbe_Detect_ok
+    add  rsi, 2
+    add  rdi, 2
+    dec  ecx
+    jnz  .Vbe_Detect_copy
+    mov  word [rdi], 0xFFFF             ; list too long: cut off
+.Vbe_Detect_ok:
+    movzx r12d, word [0x70004]
+    stc
+    ret
+.Vbe_Detect_fail:
+    xor  r12d, r12d
+    clc
+    ret
+}
+
+// ListMode: $base = no. (0-based) → Carry = 1: $counter (r12) = mode number. Carry = 0: list at its end (or Detect missing).
+// Changes: rax, r12.
+prepare $base@Number
+public asm methode ListMode(keep base, focus counter){
+    cmp  r14, 126
+    ja   .Vbe_ListMode_end
+    movzx eax, word [0x70400 + r14*2]
+    cmp  ax, 0xFFFF
+    je   .Vbe_ListMode_end
+    test ax, ax
+    jz   .Vbe_ListMode_end
+    mov  r12d, eax
+    stc
+    ret
+.Vbe_ListMode_end:
+    xor  r12d, r12d
+    clc
+    ret
+}
+
+// ModeInfo: $base = mode → Carry = 1: usable graphics mode; $counter (r12) = width, $value (r8) = height, $unit (r9) = bits
+// per pixel. Carry = 0: not usable. Afterwards the mode info is at 0x70200. Changes: rax, rcx, rdx, rsi, rdi, r11, r8, r9, r12.
+prepare $base@Mode
+public asm methode ModeInfo(keep base, keep work, focus value, focus unit, focus counter, admin){
+%define DISK_NEEDS_THUNK 1
+    cmp  qword [Vbe_vbePri64+64], 0     ; adopted screen (UEFI): only the made-up mode 0x4FFF exists, no BIOS call
+    je   .Vbe_ModeInfo_bios
+    cmp  r14d, 0x4FFF
+    jne  .Vbe_ModeInfo_fail
+    mov  r12, [Vbe_vbePri64+16]
+    mov  r8, [Vbe_vbePri64+24]
+    mov  r9, [Vbe_vbePri64+32]
+    stc
+    ret
+.Vbe_ModeInfo_bios:
+    mov  rdi, 0x70200
+    xor  eax, eax
+    mov  ecx, 32
+    rep  stosq                          ; clear 256 bytes
+    mov  eax, 0x4F01
+    push rbx                            ; $work is preserved (FindMode needs it)
+    xor  ebx, ebx
+    mov  ecx, r14d
+    xor  edx, edx
+    mov  edi, 0x200
+    call Vbe_Int10
+    pop  rbx
+    cmp  ax, 0x004F
+    jne  .Vbe_ModeInfo_fail
+    movzx eax, word [0x70200]
+    and  eax, 0x91                      ; bit 0 supported, bit 4 graphics, bit 7 linear frame buffer
+    cmp  eax, 0x91
+    jne  .Vbe_ModeInfo_fail
+    movzx r9d, byte [0x70219]           ; bits per pixel
+    cmp  r9d, 8
+    jbe  .Vbe_ModeInfo_ok
+    cmp  byte [0x7021B], 6              ; memory model direct color
+    jne  .Vbe_ModeInfo_fail
+.Vbe_ModeInfo_ok:
+    movzx r12d, word [0x70212]
+    movzx r8d, word [0x70214]
+    stc
+    ret
+.Vbe_ModeInfo_fail:
+    xor  r12d, r12d
+    xor  r8d, r8d
+    xor  r9d, r9d
+    clc
+    ret
+}
+
+// FindMode: $base = width, $work = height, $temp = bits per pixel → Carry = 1: $counter (r12) = mode number.
+// Carry = 0: no mode with exactly these values (after Detect). Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
+prepare $base@Width, $work@Height, $temp@Bits
+public asm methode FindMode(keep base, keep work, keep temp, keep value, keep unit, focus counter){
+%define DISK_NEEDS_THUNK 1
+    cmp  qword [Vbe_vbePri64+64], 0     ; adopted screen (UEFI): the size is given, any request is answered with the adopted mode
+    jne  .Vbe_FindMode_adopted
+    jmp  .Vbe_FindMode_bios
+.Vbe_FindMode_adopted:
+    mov  r12d, 0x1000
+    stc
+    ret
+.Vbe_FindMode_bios:
+    push r8                             ; value and unit are preserved (ModeInfo changes r8, r9)
+    push r9
+    push r14
+    push r13
+    push r10
+    mov  r13, r14                       ; r13 = width searched for
+    xor  r10d, r10d                     ; r10 = number in the mode list
+.Vbe_FindMode_next:
+    cmp  r10, 126
+    ja   .Vbe_FindMode_none
+    movzx eax, word [0x70400 + r10*2]
+    cmp  ax, 0xFFFF
+    je   .Vbe_FindMode_none
+    mov  r14d, eax                      ; ModeInfo gets the mode number in r14
+    call Vbe_ModeInfo
+    jnc  .Vbe_FindMode_step
+    cmp  r12, r13
+    jne  .Vbe_FindMode_step
+    cmp  r8, rbx
+    jne  .Vbe_FindMode_step
+    cmp  r9, r15
+    jne  .Vbe_FindMode_step
+    mov  r12d, r14d                     ; mode number
+    pop  r10
+    pop  r13
+    pop  r14
+    pop  r9
+    pop  r8
+    stc
+    ret
+.Vbe_FindMode_step:
+    inc  r10
+    jmp  .Vbe_FindMode_next
+.Vbe_FindMode_none:
+    xor  r12d, r12d
+    pop  r10
+    pop  r13
+    pop  r14
+    pop  r9
+    pop  r8
+    clc
+    ret
+}
+
+// SetMode: $base = mode → switches on the mode with a linear frame buffer. Carry = 1: on, the values are ready (Frame, Pitch,
+// Width, Height, Bpp, Shifts). Carry = 0: not usable or rejected by the card; the screen stays in the old mode.
+// Changes: rax, rcx, rdx, rsi, rdi, r11, r8, r9, r12.
+prepare $base@Mode
+public asm methode SetMode(keep base, keep work, admin){
+%define DISK_NEEDS_THUNK 1
+    cmp  qword [Vbe_vbePri64+64], 0     ; adopted screen (UEFI): already on, no mode switch
+    je   .Vbe_SetMode_bios
+    cmp  qword [Vbe_vbePri64+0], 0
+    je   .Vbe_SetMode_fail
+    stc
+    ret
+.Vbe_SetMode_bios:
+    call Vbe_ModeInfo
+    jnc  .Vbe_SetMode_fail
+    mov  eax, 0x4F02
+    push rbx
+    mov  ebx, r14d
+    or   ebx, 0x4000                    ; bit 14: linear frame buffer
+    xor  ecx, ecx
+    xor  edx, edx
+    xor  edi, edi
+    call Vbe_Int10
+    pop  rbx
+    cmp  ax, 0x004F
+    jne  .Vbe_SetMode_fail
+    mov  eax, [0x70228]                 ; PhysBasePtr
+    mov  [Vbe_vbePri64+0], rax
+    movzx eax, word [0x70210]
+    mov  [Vbe_vbePri64+8], rax
+    movzx eax, word [0x70212]
+    mov  [Vbe_vbePri64+16], rax
+    movzx eax, word [0x70214]
+    mov  [Vbe_vbePri64+24], rax
+    movzx eax, byte [0x70219]
+    mov  [Vbe_vbePri64+32], rax
+    movzx eax, byte [0x70220]
+    mov  [Vbe_vbePri64+40], rax
+    movzx eax, byte [0x70222]
+    mov  [Vbe_vbePri64+48], rax
+    movzx eax, byte [0x70224]
+    mov  [Vbe_vbePri64+56], rax
+    stc
+    ret
+.Vbe_SetMode_fail:
+    clc
+    ret
+}
+
+// TextMode: back to text mode 80x25 (BIOS mode 3). The screen is cleared. Changes: rax, rcx, rdx, rsi, rdi, r11.
+public asm methode TextMode(keep work, admin){
+%define DISK_NEEDS_THUNK 1
+    cmp  qword [Vbe_vbePri64+64], 0     ; adopted screen (UEFI): no BIOS mode switch, only forget the frame buffer
+    je   .Vbe_TextMode_bios
+    xor  eax, eax
+    mov  [Vbe_vbePri64+0], rax
+    ret
+.Vbe_TextMode_bios:
+    mov  eax, 0x0003
+    push rbx
+    xor  ebx, ebx
+    xor  ecx, ecx
+    xor  edx, edx
+    xor  edi, edi
+    call Vbe_Int10
+    pop  rbx
+    xor  eax, eax
+    mov  [Vbe_vbePri64+0], rax
+    ret
+}
+
+// Font: asks the BIOS for the built-in 8x16 font → $counter (r12) = address of the 256 characters of 16 bytes each (one byte per
+// row, bit 7 = left pixel), 0 if the BIOS does not deliver it. The table is in ROM below 1 MiB. Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
+public asm methode Font(keep work, focus counter, admin){
+%define DISK_NEEDS_THUNK 1
+    mov  r12, [Vbe_vbePri64+72]         ; own font (adopted screen)
+    test r12, r12
+    jnz  .Vbe_Font_end
+    mov  eax, 0x1130
+    push rbx
+    mov  ebx, 0x0600                    ; BH = 6: 8x16 font
+    xor  ecx, ecx
+    xor  edx, edx
+    xor  edi, edi
+    call Vbe_Int10
+    pop  rbx
+    movzx eax, word [_bare_regs + 28]   ; es
+    shl  eax, 4
+    movzx r12d, word [_bare_regs + 24]  ; bp
+    add  r12d, eax
+    movzx eax, word [_bare_regs + 28]
+    test eax, eax
+    jnz  .Vbe_Font_ok
+    xor  r12d, r12d
+.Vbe_Font_ok:
+.Vbe_Font_end:
+    ret
+}
+
+// Adopt: for a loader that has already switched the screen on (UEFI: Efi.Gop): $base = address of 8 int64 numbers (frame buffer, bytes per row, width,
+// height, bits per pixel, bit position red, green, blue; the same order as the values of Frame, Pitch, Width, Height, Bpp, Shifts). Takes them over;
+// Gfx then works as after SetMode, without BIOS (and without Paging.MapAll: the firmware has mapped the frame buffer already).
+// FontAt = address of the 256 * 16 bytes font (the BIOS font is not there under UEFI), 0 = ask the BIOS. Changes: rax, rcx, rsi, rdi.
+prepare $base@Block
+public asm methode Adopt(keep base, keep work, admin){
+    mov  rsi, r14
+    lea  rdi, [Vbe_vbePri64]
+    mov  ecx, 8
+    rep  movsq
+    mov  qword [Vbe_vbePri64+64], 1
+    ret
+}
+
+// Frame: → $counter (r12) = address of the frame buffer (0: no graphics mode). Changes: r12 only.
+public asm methode Frame(focus counter){
+    mov  r12, [Vbe_vbePri64+0]
+    ret
+}
+
+// Pitch: → $counter (r12) = bytes per screen row. Changes: r12 only.
+public asm methode Pitch(focus counter){
+    mov  r12, [Vbe_vbePri64+8]
+    ret
+}
+
+// Width: → $counter (r12) = width in pixels. Changes: r12 only.
+public asm methode Width(focus counter){
+    mov  r12, [Vbe_vbePri64+16]
+    ret
+}
+
+// Height: → $counter (r12) = height in pixels. Changes: r12 only.
+public asm methode Height(focus counter){
+    mov  r12, [Vbe_vbePri64+24]
+    ret
+}
+
+// Bpp: → $counter (r12) = bits per pixel. Changes: r12 only.
+public asm methode Bpp(focus counter){
+    mov  r12, [Vbe_vbePri64+32]
+    ret
+}
+
+// Shifts: → $counter (r12) = bit position of red, $value (r8) = green, $unit (r9) = blue in the pixel. Changes: r8, r9, r12.
+public asm methode Shifts(focus value, focus unit, focus counter){
+    mov  r12, [Vbe_vbePri64+40]
+    mov  r8, [Vbe_vbePri64+48]
+    mov  r9, [Vbe_vbePri64+56]
+    ret
+}

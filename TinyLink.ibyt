@@ -6,13 +6,94 @@
 
 needs not ibyt_bare
 
-private int64 TinyLinkPri64{ AsmP: 0, OutP: 0, Inited: 0 }
+private int64 TinyLinkPri64{ AsmP: 0, OutP: 0, Inited: 0, Fd: 0, Why: 0 }
+public int64 TinyLinkPub64{ Reason: 0 }
 private byte ImgName[1100]
 
 prepare $base@InBase
 private methode Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin){
     prepare $base call Basic.Print(keep base, item, admin)
     prepare $pBase: "\n" call Basic.Print(keep base, item, admin)
+}
+
+// Probe: can the own assembler encode the whole asm file $pBase (the same steps as Run, but nothing is written, nasm is never started)?
+// carry = 1: yes. carry = 0: no. Then $counter = 1: Asm2.ErrBuf holds the instruction that nasm would have to take; $counter = 2: another reason
+// (preprocessor or flat image), TinyLinkPub64.Reason points to its text. Used by the monitoring mode (Watch.ibyt).
+prepare $base@AsmP
+public methode Probe(_, base, temp, work, index, focus counter, slot, value, unit, item, admin){
+    prepare 0, 0, $base
+    call Sys.Open(_, focus counter)
+    goto_flag carry Opened
+    $pBase: "cannot open the assembler file"
+    TinyLinkPub64.Reason: $base
+    $counter: 2
+    unset_carry
+    return
+
+    ->Opened
+    $base: $counter
+    $pTemp: Asm2.Src
+    prepare $base, $temp, $work: SRC_MAX call Sys.ReadFull(_, base, temp, work, index, focus counter)
+    Asm2.Asm2Pub64.SrcLen: $counter
+    call Pre.Run(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry PreOk
+    $pBase: Pre.ErrMsg
+    TinyLinkPub64.Reason: $base
+    $counter: 2
+    unset_carry
+    return
+
+    ->PreOk
+    $work: TinyLinkPri64.Inited
+    compare ($work != 0) goto_true InitDone
+    call EncRows.Init(_, base, temp, work, index, counter, slot, value, unit)
+    TinyLinkPri64.Inited: 1
+    ->InitDone
+    $work: Build.buildPub8.Bare
+    compare ($work != 0) goto_true BareGo
+
+    // Linux program
+    Dyn.DynPub64.N: 0
+    $work: Build.buildPub8.LibCount
+    compare ($work = 0) goto_true Ready
+    call Dyn.Prepare(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry Ready
+    $pBase: "the names of the extern libraries"
+    TinyLinkPub64.Reason: $base
+    $counter: 2
+    unset_carry
+    return
+
+    ->Ready
+    Asm2.Asm2Pub64.Opt: 1
+    call Elf.Build(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry Fine
+    call Asm2.ErrText(_, base, temp, work, index, counter, slot, value, unit)
+    $counter: 1
+    unset_carry
+    return
+
+    // Flat image
+    ->BareGo
+    call Flat.Transform(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry FlatOk
+    $pBase: Flat.ErrMsg
+    TinyLinkPub64.Reason: $base
+    $counter: 2
+    unset_carry
+    return
+
+    ->FlatOk
+    Asm2.Asm2Pub64.Opt: 0
+    call Flat.Build(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry Fine
+    call Asm2.ErrText(_, base, temp, work, index, counter, slot, value, unit)
+    $counter: 1
+    unset_carry
+    return
+
+    ->Fine
+    set_carry
 }
 
 prepare $base@AsmP, $temp@OutP
@@ -115,8 +196,10 @@ public methode Run(_, base, temp, work, index, counter, slot, value, unit, item,
     goto Old
     ->FlatOk
     Asm2.Asm2Pub64.Opt: 0
+    TinyLinkPri64.Why: 0
     call Flat.Build(_, base, temp, work, index, counter, slot, value, unit)
     goto_flag carry ImgBuilt
+    TinyLinkPri64.Why: 1
     compare (Data.Modus.isPrint) goto_flag not_carry Old
     prepare $pBase: "ibyt: tiny: falling back to nasm, the assembler cannot encode: " call Basic.Print(keep base, item, admin)
     call Asm2.ErrText(_, base, temp, work, index, counter, slot, value, unit)
@@ -126,6 +209,18 @@ public methode Run(_, base, temp, work, index, counter, slot, value, unit, item,
     goto Old
 
     ->ImgBuilt
+    // ibyt_app: relocation list behind the image (ibytBMS decides where the program is loaded)
+    $work: Build.buildPub8.Bare
+    compare ($work != 2) goto_true NoReloc
+    call Flat.Reloc(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry NoReloc
+    prepare $pBase: "ibyt: tiny link: ibyt_app needs a relocation list: " call Basic.Print(keep base, item, admin)
+    $pBase: Flat.ErrMsg
+    prepare $base
+    call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    unset_carry
+    return
+    ->NoReloc
     // File name <name>.img (ibyt_bare) or <name>.app (ibyt_app)
     $base: TinyLinkPri64.OutP
     $index: 0
@@ -140,12 +235,20 @@ public methode Run(_, base, temp, work, index, counter, slot, value, unit, item,
     ImgName[$index]: 46
     $index++
     $work: Build.buildPub8.Bare
+    if (Data.Modus.isEfi){ goto NmEfi }
     compare ($work = 2) goto_true NmApp
     ImgName[$index]: 105
     $index++
     ImgName[$index]: 109
     $index++
     ImgName[$index]: 103
+    goto NmDone
+    ->NmEfi
+    ImgName[$index]: 101
+    $index++
+    ImgName[$index]: 102
+    $index++
+    ImgName[$index]: 105
     goto NmDone
     ->NmApp
     ImgName[$index]: 97
@@ -170,10 +273,29 @@ public methode Run(_, base, temp, work, index, counter, slot, value, unit, item,
     return
 
     ->ImgWr
-    $base: $counter
+    TinyLinkPri64.Fd: $counter
+    if (Data.Modus.isEfi){
+        // UEFI: the PE head with the start stub first, the zero padding after the image
+        $pBase: Enc.Out
+        $temp: Enc.EncPub64.OutLen
+        prepare $pBase, $temp call EfiPack.Head(_, base, temp, work, index, counter, slot, value, unit)
+        $base: TinyLinkPri64.Fd
+        $pTemp: EfiPack.EfiHead
+        prepare $base, $temp, $work: EfiPack.EfiPub64.HeadLen call Sys.WriteFull(_, base, temp, work, index, counter)
+        goto_flag not_carry WrErr
+    }
+    $base: TinyLinkPri64.Fd
     $pTemp: Enc.Out
     prepare $base, $temp, $work: Enc.EncPub64.OutLen call Sys.WriteFull(_, base, temp, work, index, counter)
-    goto_flag carry Done
+    goto_flag not_carry WrErr
+    if (Data.Modus.isEfi){
+        $base: TinyLinkPri64.Fd
+        $pTemp: EfiPack.EfiZero
+        prepare $base, $temp, $work: EfiPack.EfiPub64.PadLen call Sys.WriteFull(_, base, temp, work, index, counter)
+        goto_flag not_carry WrErr
+    }
+    goto Done
+    ->WrErr
     $pBase: "ibyt: tiny link: write error"
     prepare $base
     call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
@@ -181,5 +303,28 @@ public methode Run(_, base, temp, work, index, counter, slot, value, unit, item,
     return
 
     ->Old
+    // ibyt_app cannot take the nasm way: the relocation list is made by the own assembler
+    $work: Build.buildPub8.Bare
+    compare ($work != 2) goto_true OldNasm
+    $work: TinyLinkPri64.Why
+    compare ($work != 1) goto_true AppPlain
+    // the own assembler stopped at an instruction: show it, and for a call or jump to an unknown name say what is usually missing
+    $pBase: "ibyt: tiny link: the own assembler cannot encode: "
+    prepare $base
+    call Basic.Print(keep base, item, admin)
+    call Asm2.ErrText(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: Asm2.ErrBuf
+    prepare $base
+    call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    $pBase: "ibyt: tiny link: a name like Keyboard_Init (Module_Name) that is unknown means that the module is not imported: add import <Keyboard.ibyt> at the top of Main (the Usage line at the top of the library file lists what a module needs)"
+    prepare $base
+    call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    ->AppPlain
+    $pBase: "ibyt: tiny link: an ibyt_app program needs the own assembler (the relocation list), nasm is no alternative"
+    prepare $base
+    call Msg(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    unset_carry
+    return
+    ->OldNasm
     prepare $base: TinyLinkPri64.AsmP, $temp: TinyLinkPri64.OutP call Build.Run(keep base, keep work, keep temp, keep value, keep unit, keep counter, keep item, keep admin)
 }

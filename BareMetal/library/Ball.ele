@@ -1,0 +1,5 @@
+// Ball.ele — bouncing balls (demo). Both elements take the ball number.
+needs <Ball.ibyt>
+
+element Init: number | Ball.Init(_, base{CT}, temp, work, index, counter, admin, keep peta)
+element Update: number | Ball.Update(_, keep base{CT}, temp, work, admin, keep peta)

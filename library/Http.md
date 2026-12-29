@@ -1,150 +1,150 @@
 # Http
 
-**HTTP/1.1 Client und kleiner Server (nur Linux, ohne libc, über Net und Dns).**
+**HTTP/1.1 client and small server (Linux only, without libc, through Net and Dns).**
 
-## Einbinden
+## Include
 
 ```
 import <Http.ibyt>
 ```
 
-Aufruf: `call Http.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Http.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Einbinden: import <Basic.ibyt>, <Sys.ibyt>, <Net.ibyt>, <Dns.ibyt>, <Http.ibyt> (in dieser Reihenfolge).
+Include: import <Basic.ibyt>, <Sys.ibyt>, <Net.ibyt>, <Dns.ibyt>, <Http.ibyt> (in this order).
 ===== Client =====
 Http.Get(_, keep base, keep temp, keep work, focus counter)
 Http.Post(_, keep base, keep temp, keep work, focus counter)
-  $base = URL (0-terminiert), z. B. "http://example.org:8080/pfad?x=1". Ohne "http://" wird http angenommen.
-  $temp = Puffer für die Antwort, $work = seine Größe. Die ganze Antwort (Kopfzeilen und Inhalt) muss hineinpassen (sonst Fehler 1005).
-  carry = 1: $counter = Statuscode (200, 404 ...). Der Puffer enthält die Antwort; chunked-Inhalt ist schon zusammengesetzt.
-    Http.httpPub64.HeadPtr/HeadLen: Kopfzeilen (erste Zeile = Statuszeile), Http.httpPub64.BodyPtr/BodyLen: der Inhalt, Http.httpPub64.Status: der Statuscode.
-    Hinter dem Inhalt steht eine 0, wenn noch Platz im Puffer ist (praktisch für Text).
-  carry = 0: $counter = Fehlernummer: Systemfehler (zum Beispiel 111 abgelehnt, 11 Zeit abgelaufen, 104 Verbindung zurückgesetzt) oder
-    1001 ungültige URL, 1002 "https" noch nicht unterstützt, 1003 Name nicht gefunden (Http.httpPub64.DnsError = Fehler von Dns.Resolve),
-    1004 ungültige Antwort / Verbindung zu früh geschlossen, 1005 Puffer zu klein, 1006 zu viele Weiterleitungen, 1007 kein Kunde da (Server).
-Weiterleitungen (301, 302, 303, 307, 308 mit Location) werden verfolgt: Http.httpPub64.Follow (1 = ja, Vorgabe) und Http.httpPub64.MaxRedirects (Vorgabe 5).
-  Bei 301/302/303 wird aus einem POST ein GET ohne Inhalt, bei 307/308 bleibt es ein POST. Http.httpPub64.Redirects zählt die gefolgten.
-Http.SetBody(_, keep base, keep value, focus counter): Inhalt für Post ($base = Zeiger, $value = Länge; 0/0 = keiner).
-Http.SetContentType(_, keep base, focus counter, item, admin): Content-Type für Post und für Respond (0 = Vorgabe: form-urlencoded / text/plain).
-Http.AddHeader(_, keep base, focus counter, item, admin): hängt eine Kopfzeile an ("Name: Wert", ohne Zeilenende), geht in jede Anfrage und jede Antwort.
-Http.ClearHeaders(_): löscht alle Kopfzeilen von AddHeader.
-Http.GetHeader(_, keep base, focus counter, item, admin): sucht eine Kopfzeile der letzten Antwort/Anfrage (Groß/Klein egal, ohne Doppelpunkt).
-  carry = 1: $counter = Zeiger auf den Wert, Http.httpPub64.HeaderLen = Länge (der Wert ist NICHT 0-terminiert). carry = 0: nicht da.
-Http.ParseUrl(_, keep base, focus counter, item, admin): zerlegt eine URL in Http.UrlHost, Http.httpPub64.UrlPort, Http.UrlPath, Http.httpPub64.UrlTls (carry = 0: 1001).
-Die Zeitgrenze gilt je Verbinden/Senden/Empfangen: Net.netPub64.Timeout (Vorgabe 10 s).
-===== Server (ein Kunde nach dem anderen) =====
-Net.TcpListen legt den Server-Socket an. Dann je Kunde:
+  $base = URL (0-terminated), e.g. "http://example.org:8080/path?x=1". Without "http://", http is assumed.
+  $temp = buffer for the response, $work = its size. The whole response (headers and body) must fit in (otherwise error 1005).
+  carry = 1: $counter = status code (200, 404 ...). The buffer holds the response; chunked bodies are already reassembled.
+    Http.httpPub64.HeadPtr/HeadLen: headers (first line = status line), Http.httpPub64.BodyPtr/BodyLen: the body, Http.httpPub64.Status: the status code.
+    A 0 follows the body if there is still room in the buffer (handy for text).
+  carry = 0: $counter = error number: system error (for example 111 refused, 11 timeout, 104 connection reset) or
+    1001 invalid URL, 1002 "https" not supported yet, 1003 name not found (Http.httpPub64.DnsError = error of Dns.Resolve),
+    1004 invalid response / connection closed too early, 1005 buffer too small, 1006 too many redirects, 1007 no client there (server).
+Redirects (301, 302, 303, 307, 308 with Location) are followed: Http.httpPub64.Follow (1 = yes, default) and Http.httpPub64.MaxRedirects (default 5).
+  For 301/302/303 a POST becomes a GET without body, for 307/308 it stays a POST. Http.httpPub64.Redirects counts the ones followed.
+Http.SetBody(_, keep base, keep value, focus counter): body for Post ($base = pointer, $value = length; 0/0 = none).
+Http.SetContentType(_, keep base, focus counter, item, admin): Content-Type for Post and for Respond (0 = default: form-urlencoded / text/plain).
+Http.AddHeader(_, keep base, focus counter, item, admin): appends a header line ("Name: value", without line end), goes into every request and every response.
+Http.ClearHeaders(_): deletes all header lines from AddHeader.
+Http.GetHeader(_, keep base, focus counter, item, admin): looks up a header line of the last response/request (case does not matter, without colon).
+  carry = 1: $counter = pointer to the value, Http.httpPub64.HeaderLen = length (the value is NOT 0-terminated). carry = 0: not there.
+Http.ParseUrl(_, keep base, focus counter, item, admin): splits a URL into Http.UrlHost, Http.httpPub64.UrlPort, Http.UrlPath, Http.httpPub64.UrlTls (carry = 0: 1001).
+The time limit applies per connect/send/receive: Net.netPub64.Timeout (default 10 s).
+===== Server (one client after the other) =====
+Net.TcpListen creates the server socket. Then, for each client:
 Http.Accept(_, keep base, keep temp, keep work, focus counter, item, admin)
-  $base = Server-Socket, $temp = Puffer für die Anfrage, $work = Größe. Wartet auf einen Kunden und liest die ganze Anfrage (auch mit Inhalt).
-  carry = 1: $counter = Methode (Http.httpPub64.ReqMethod: 1 GET, 2 POST, 3 HEAD, 4 PUT, 5 DELETE, 6 OPTIONS, 7 PATCH, 0 andere).
-    Http.httpPub64.PathPtr / PathLen: Pfad mit Abfrage (0-terminiert), Http.httpPub64.BodyPtr / BodyLen: Inhalt, GetHeader liest die Kopfzeilen,
-    Http.Peer: Adresse des Kunden (Addr-Puffer, Net.FormatIP).
-  carry = 0: $counter = Fehler (11 Zeit abgelaufen, 1004 ungültig, 1005 Anfrage größer als der Puffer). Der Kunde ist dann schon geschlossen.
+  $base = server socket, $temp = buffer for the request, $work = size. Waits for a client and reads the whole request (including the body).
+  carry = 1: $counter = method (Http.httpPub64.ReqMethod: 1 GET, 2 POST, 3 HEAD, 4 PUT, 5 DELETE, 6 OPTIONS, 7 PATCH, 0 other).
+    Http.httpPub64.PathPtr / PathLen: path with query (0-terminated), Http.httpPub64.BodyPtr / BodyLen: body, GetHeader reads the header lines,
+    Http.Peer: address of the client (Addr buffer, Net.FormatIP).
+  carry = 0: $counter = error (11 timeout, 1004 invalid, 1005 request larger than the buffer). The client is already closed then.
 Http.Respond(_, keep base, keep value, keep work, focus counter, item, admin)
-  antwortet mit Status $work, Inhalt $base (Zeiger) der Länge $value, Content-Type aus SetContentType und den Zeilen aus AddHeader;
-  schließt danach den Kunden ("Connection: close"). Bei HEAD wird der Inhalt nicht gesendet.
-Http.DropClient(keep base, keep counter): schließt den Kunden ohne Antwort.
+  answers with status $work, body $base (pointer) of length $value, Content-Type from SetContentType and the lines from AddHeader;
+  then closes the client ("Connection: close"). For HEAD the body is not sent.
+Http.DropClient(keep base, keep counter): closes the client without a response.
 ```
 
-## Methoden
+## Methods
 
 ### `Http.ParseUrl(_, keep base, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-ParseUrl: zerlegt die URL $base in UrlTls, UrlPort, UrlHost (ohne []), UrlHostText (mit []), UrlPath (mit Abfrage, ohne #Teil).
+ParseUrl: splits the URL $base into UrlTls, UrlPort, UrlHost (without []), UrlHostText (with []), UrlPath (with query, without #part).
 ```
 
 ### `Http.Get(_, keep base, keep temp, keep work, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Get: ruft die URL $base mit GET ab. $temp = Puffer für die Antwort, $work = seine Größe. Carry = 1: $counter = Statuscode. Carry = 0: $counter = Fehlernummer (siehe Überblick).
+Get: fetches the URL $base with GET. $temp = buffer for the response, $work = its size. Carry = 1: $counter = status code. Carry = 0: $counter = error number (see overview).
 ```
 
 ### `Http.Post(_, keep base, keep temp, keep work, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Post: wie Get, sendet aber den Inhalt aus SetBody mit POST.
+Post: like Get, but sends the body from SetBody with POST.
 ```
 
 ### `Http.SetBody(_, keep base, keep value, focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-SetBody: Inhalt für Post. $base = Zeiger, $value = Länge (0/0 = kein Inhalt).
+SetBody: body for Post. $base = pointer, $value = length (0/0 = no body).
 ```
 
 ### `Http.SetContentType(_, keep base, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-SetContentType: Content-Type für Post und Respond. $base = 0-terminierter Text, 0 = Vorgabe (form-urlencoded bei Post, text/plain bei Respond).
+SetContentType: Content-Type for Post and Respond. $base = 0-terminated text, 0 = default (form-urlencoded for Post, text/plain for Respond).
 ```
 
 ### `Http.AddHeader(_, keep base, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-AddHeader: hängt die Kopfzeile $base ("Name: Wert", ohne Zeilenende) an. Sie geht in jede Anfrage und jede Antwort, bis ClearHeaders aufgerufen wird.
+AddHeader: appends the header line $base ("Name: value", without line end). It goes into every request and every response until ClearHeaders is called.
 ```
 
 ### `Http.ClearHeaders(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-ClearHeaders: löscht alle Kopfzeilen von AddHeader.
+ClearHeaders: deletes all header lines from AddHeader.
 ```
 
 ### `Http.GetHeader(_, keep base, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-GetHeader: sucht in der letzten Antwort/Anfrage die Kopfzeile $base (nur der Name, Groß/Klein egal, ohne Doppelpunkt).
-Carry = 1: $counter = Zeiger auf den Wert, Http.httpPub64.HeaderLen = Länge (nicht 0-terminiert). Carry = 0: nicht da.
+GetHeader: looks up the header line $base (name only, case does not matter, without colon) in the last response/request.
+Carry = 1: $counter = pointer to the value, Http.httpPub64.HeaderLen = length (not 0-terminated). Carry = 0: not there.
 ```
 
 ### `Http.DropClient(keep base, keep counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-DropClient: schließt den aktuellen Kunden ohne Antwort.
+DropClient: closes the current client without a response.
 ```
 
 ### `Http.Accept(_, keep base, keep temp, keep work, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Accept: wartet auf einen Kunden am Server-Socket $base und liest die ganze Anfrage nach $temp ($work = Größe des Puffers).
-Carry = 1: $counter = Methode (1 GET, 2 POST, 3 HEAD, 4 PUT, 5 DELETE, 6 OPTIONS, 7 PATCH, 0 andere); Pfad und Inhalt stehen in Http.httpPub64.PathPtr/PathLen und BodyPtr/BodyLen.
-Carry = 0: $counter = Fehler (11, 1004, 1005); der Kunde ist dann schon geschlossen.
+Accept: waits for a client at the server socket $base and reads the whole request into $temp ($work = size of the buffer).
+Carry = 1: $counter = method (1 GET, 2 POST, 3 HEAD, 4 PUT, 5 DELETE, 6 OPTIONS, 7 PATCH, 0 other); path and body are in Http.httpPub64.PathPtr/PathLen and BodyPtr/BodyLen.
+Carry = 0: $counter = error (11, 1004, 1005); the client is already closed then.
 ```
 
 ### `Http.Respond(_, keep base, keep value, keep work, focus counter, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Respond: antwortet mit Status $work und dem Inhalt ($base = Zeiger, $value = Länge), schließt danach den Kunden. Content-Type aus SetContentType, Kopfzeilen aus AddHeader.
+Respond: answers with status $work and the body ($base = pointer, $value = length), then closes the client. Content-Type from SetContentType, header lines from AddHeader.
 ```
 
-## Beispiel
+## Example
 
-Eine Seite abrufen (getestet gegen einen lokalen Server):
+Fetch a page (tested against a local server):
 
 ```
 import <Basic.ibyt>
@@ -156,20 +156,20 @@ import <Http.ibyt>
 byte Answer[8192]
 
 Start{
-    // Eine Seite abrufen; Statuscode in $counter, Inhalt in Http.BodyPtr
-    $pBase@Url: "http://127.0.0.1:8080/hallo"
+    // fetch a page; status code in $counter, body in Http.BodyPtr
+    $pBase@Url: "http://127.0.0.1:8080/hello"
     $pTemp@Buffer: Answer
     $work@Size: 8192
     prepare $base@Url, $temp@Buffer, $work@Size
     call Http.Get(_, keep base, keep temp, keep work, focus counter)
-    goto_flag not_carry Fehler
+    goto_flag not_carry Failed
 
-    $base@Text: Http.httpPub64.BodyPtr          // der Inhalt ist 0-terminiert, wenn im Puffer noch Platz war
+    $base@Text: Http.httpPub64.BodyPtr          // the body is 0-terminated if there was still room in the buffer
     prepare $base@Text
     call Basic.Print(keep base, item, admin)
     exit
 
-    ->Fehler->
+    ->Failed->
         $pBase@Text: "Abruf fehlgeschlagen\n"
         prepare $base@Text
         call Basic.Print(keep base, item, admin)

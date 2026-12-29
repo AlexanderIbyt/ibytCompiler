@@ -1,0 +1,285 @@
+// Bms — files and information from ibytBMS (only with ibyt_app).
+//
+// Purpose:    An app runs under ibytBMS. ibytBMS already knows the drive, the partition and the file system the app was started
+//             from. Bms hands that on: the app reads and writes files without bringing Disk, Fat, ExFat, Ntfs, FatWrite or Usb
+//             along. Nothing here is a must: an app may still use the hardware itself (but see Notes: Disk).
+// How:        ibytBMS writes a table of entry points at 0x4D00 before it starts the app (Ibyt-187): "IBMS", the version, the
+//             count, then 8 bytes per entry. Every method here reads its entry and jumps to it. The numbers of the entries
+//             never change, new ones are only added at the end, so an app built today runs under later ibytBMS versions.
+//             Without ibytBMS (table missing) or with an entry that does not exist, a method ends with Carry = 0 and error 99.
+// Usage:      import <Bms.ibyt>    (needs ibyt_app, and ibytBMS 0.41 or later)
+//             call Bms.Present(_)                                    → Carry = 1: ibytBMS is there and has the table
+//             call Bms.Version(focus counter)                        → $counter = version of the interface (1), Carry = 0 (and 0) without ibytBMS
+//             call Bms.RamMax(focus counter)                         → $counter = bytes of RAM that this app can take at most (about what Ram.All
+//                                                                      hands to the heap); Carry = 0 if ibytBMS gave no memory
+// Files:      One partition is mounted (the one the app was started from), with one open file and one open folder at a time.
+//             prepare $pBase: "/data/note.txt" call Bms.Open(keep base, keep work, keep temp, focus counter, item)
+//             prepare $pTemp: buffer, $work: count call Bms.Read(keep base, keep work, keep temp, focus value, focus unit, focus counter, item, admin)
+//             prepare $base: position call Bms.Seek(keep base, focus counter)         call Bms.Size(focus counter)
+//             prepare $pBase: "/data" call Bms.DirOpen(...)   call Bms.DirNext(...)   call Bms.Name(focus base)   call Bms.Label(focus base)
+//             prepare $pBase: path, $pTemp: data, $work: bytes call Bms.Save(...)   prepare $pBase: path call Bms.Delete(...)   call Bms.Mkdir(...)
+//             Bms.Open, Read, Seek, Size, DirOpen, DirNext, Name, Label work on FAT, exFAT and NTFS. Save, Delete and Mkdir only on FAT.
+// Errors:     Like Fat and FatWrite: 1 read error, 2 not found, 3 wrong kind (file instead of folder or the other way round), 8 nothing
+//             mounted or no file open, 9 cluster chain damaged, 10 disk full, 11 write error, 12 folder full, 13 name not allowed,
+//             14 write-protected, 15 short name taken, 30 exFAT/NTFS could not be mounted. New: 16 this drive is read only (exFAT, NTFS),
+//             99 no ibytBMS or no such entry.
+// Notes:      Paths with / or \, upper and lower case do not matter. Buffers below 1 GiB. The methods change only their output registers and
+//             rax, rcx, rdx, rsi, rdi, r11. An app started from a program directory of ibytBMS (not from a FAT path) has nothing mounted:
+//             Bms.Open then gives an error.
+//             Disk: an app that imports Disk (directly or through Fat, FatWrite, ExFat, Ntfs) copies its own BIOS call to 0x8000 and
+//             overwrites a part of ibytBMS; the Bms entries stop working then. Use Bms or Disk, not both.
+
+needs ibyt_app
+
+
+// Open: Path of a file ("/dir/name.txt") → Carry = 1: $counter = size in bytes. Carry = 0: $counter = error.
+prepare $base@Path
+public asm methode Open(keep base, keep work, keep temp, focus counter, item){
+    cmp  dword [0x4D00], 0x534D4249
+    jne  .Bms_Open_none
+    cmp  dword [0x4D08], 1
+    jb   .Bms_Open_none
+    mov  rax, [0x4D10]
+    test rax, rax
+    jz   .Bms_Open_none
+    jmp  rax
+.Bms_Open_none:
+    mov  r12d, 99
+    clc
+    ret
+}
+
+// Read: Reads $work bytes to $pTemp (below 1 GiB) from the current position of the open file → Carry = 1: $counter = bytes read (0 at the end, fewer only at the end of the file).
+prepare $temp@Target, $work@Count
+public asm methode Read(keep base, keep work, keep temp, focus value, focus unit, focus counter, item, admin){
+    cmp  dword [0x4D00], 0x534D4249
+    jne  .Bms_Read_none
+    cmp  dword [0x4D08], 2
+    jb   .Bms_Read_none
+    mov  rax, [0x4D18]
+    test rax, rax
+    jz   .Bms_Read_none
+    jmp  rax
+.Bms_Read_none:
+    mov  r12d, 99
+    clc
+    ret
+}
+
+// Seek: Sets the position in the open file → $counter = new position (at most the size).
+prepare $base@Position
+public asm methode Seek(keep base, focus counter){
+    cmp  dword [0x4D00], 0x534D4249
+    jne  .Bms_Seek_none
+    cmp  dword [0x4D08], 3
+    jb   .Bms_Seek_none
+    mov  rax, [0x4D20]
+    test rax, rax
+    jz   .Bms_Seek_none
+    jmp  rax
+.Bms_Seek_none:
+    mov  r12d, 99
+    clc
+    ret
+}
+
+// Size: → $counter = size of the open file.
+
+public asm methode Size(focus counter){
+    cmp  dword [0x4D00], 0x534D4249
+    jne  .Bms_Size_none
+    cmp  dword [0x4D08], 4
+    jb   .Bms_Size_none
+    mov  rax, [0x4D28]
+    test rax, rax
+    jz   .Bms_Size_none
+    jmp  rax
+.Bms_Size_none:
+    mov  r12d, 99
+    clc
+    ret
+}
+
+// DirOpen: Opens a folder ("/" = root) for DirNext. Carry = 0: $counter = error.
+prepare $base@Path
+public asm methode DirOpen(keep base, keep work, keep temp, focus counter, item){
+    cmp  dword [0x4D00], 0x534D4249
+    jne  .Bms_DirOpen_none
+    cmp  dword [0x4D08], 5
+    jb   .Bms_DirOpen_none
+    mov  rax, [0x4D30]
+    test rax, rax
+    jz   .Bms_DirOpen_none
+    jmp  rax
+.Bms_DirOpen_none:
+    mov  r12d, 99
+    clc
+    ret
+}
+
+// DirNext: Next entry → Carry = 1: $counter = size, $value = first cluster, $unit = attributes (bit 4 = folder, bit 0 = read-only). Carry = 0: end ($counter = 0) or error.
+
+public asm methode DirNext(keep base, keep work, keep temp, focus value, focus unit, focus counter){
+    cmp  dword [0x4D00], 0x534D4249
+    jne  .Bms_DirNext_none
+    cmp  dword [0x4D08], 6
+    jb   .Bms_DirNext_none
+    mov  rax, [0x4D38]
+    test rax, rax
+    jz   .Bms_DirNext_none
+    jmp  rax
+.Bms_DirNext_none:
+    mov  r12d, 99
+    clc
+    ret
+}
+
+// Name: → $pBase = name of the last entry of DirNext (0-terminated).
+
+public asm methode Name(focus base){
+    cmp  dword [0x4D00], 0x534D4249
+    jne  .Bms_Name_none
+    cmp  dword [0x4D08], 7
+    jb   .Bms_Name_none
+    mov  rax, [0x4D40]
+    test rax, rax
+    jz   .Bms_Name_none
+    jmp  rax
+.Bms_Name_none:
+    xor  r14d, r14d
+    clc
+    ret
+}
+
+// Save: Writes $work bytes from $pTemp to the file (replaces it or creates it). Only FAT. Carry = 0: $counter = error.
+prepare $base@Path, $temp@Data, $work@Size
+public asm methode Save(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin){
+    cmp  dword [0x4D00], 0x534D4249
+    jne  .Bms_Save_none
+    cmp  dword [0x4D08], 8
+    jb   .Bms_Save_none
+    mov  rax, [0x4D48]
+    test rax, rax
+    jz   .Bms_Save_none
+    jmp  rax
+.Bms_Save_none:
+    mov  r12d, 99
+    clc
+    ret
+}
+
+// Delete: Deletes a file or an empty folder. Only FAT.
+prepare $base@Path
+public asm methode Delete(keep base, keep work, keep temp, keep value, keep unit, focus counter, item){
+    cmp  dword [0x4D00], 0x534D4249
+    jne  .Bms_Delete_none
+    cmp  dword [0x4D08], 9
+    jb   .Bms_Delete_none
+    mov  rax, [0x4D50]
+    test rax, rax
+    jz   .Bms_Delete_none
+    jmp  rax
+.Bms_Delete_none:
+    mov  r12d, 99
+    clc
+    ret
+}
+
+// Mkdir: Creates a folder. Only FAT.
+prepare $base@Path
+public asm methode Mkdir(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin){
+    cmp  dword [0x4D00], 0x534D4249
+    jne  .Bms_Mkdir_none
+    cmp  dword [0x4D08], 10
+    jb   .Bms_Mkdir_none
+    mov  rax, [0x4D58]
+    test rax, rax
+    jz   .Bms_Mkdir_none
+    jmp  rax
+.Bms_Mkdir_none:
+    mov  r12d, 99
+    clc
+    ret
+}
+
+// Label: → $pBase = name of the drive (0-terminated, may be empty).
+
+public asm methode Label(focus base){
+    cmp  dword [0x4D00], 0x534D4249
+    jne  .Bms_Label_none
+    cmp  dword [0x4D08], 12
+    jb   .Bms_Label_none
+    mov  rax, [0x4D68]
+    test rax, rax
+    jz   .Bms_Label_none
+    jmp  rax
+.Bms_Label_none:
+    xor  r14d, r14d
+    clc
+    ret
+}
+
+// Present: Carry = 1 if ibytBMS has filled its table (the app was started by ibytBMS 0.41 or later).
+public asm methode Present(_){
+    cmp  dword [0x4D00], 0x534D4249
+    jne  .Bms_Present_no
+    stc
+    ret
+.Bms_Present_no:
+    clc
+    ret
+}
+
+// Version: $counter = version of the interface. Carry = 0 and $counter = 0 without ibytBMS.
+public asm methode Version(focus counter){
+    xor  r12d, r12d
+    cmp  dword [0x4D00], 0x534D4249
+    jne  .Bms_Version_no
+    mov  r12d, [0x4D04]
+    stc
+    ret
+.Bms_Version_no:
+    clc
+    ret
+}
+
+// RamMax: $counter = bytes of usable RAM from the start of the free memory (cell 0x4C20, set by ibytBMS) to the end of every area of the memory map.
+// This is what the app can hold at most (Ram.All would hand about this much to the heap). Carry = 0, $counter = 0: no free memory given or no memory map.
+public asm methode RamMax(focus counter){
+    xor  r12d, r12d
+    mov  rdx, [0x4C20]
+    test rdx, rdx
+    jz   .Bms_RamMax_no
+    cmp  dword [0x4000], 0x30323845
+    jne  .Bms_RamMax_no
+    mov  ecx, [0x4004]
+    mov  rsi, 0x4010
+.Bms_RamMax_loop:
+    test ecx, ecx
+    jz   .Bms_RamMax_done
+    dec  ecx
+    cmp  dword [rsi + 16], 1            ; usable?
+    jne  .Bms_RamMax_next
+    mov  rdi, [rsi]
+    mov  rax, [rsi + 8]
+    add  rax, rdi                       ; end (exclusive)
+    cmp  rdi, rdx
+    jae  .Bms_RamMax_start
+    mov  rdi, rdx                       ; nothing below the start of the free memory
+.Bms_RamMax_start:
+    cmp  rax, rdi
+    jbe  .Bms_RamMax_next
+    sub  rax, rdi
+    add  r12, rax
+.Bms_RamMax_next:
+    add  rsi, 24
+    jmp  .Bms_RamMax_loop
+.Bms_RamMax_done:
+    test r12, r12
+    jz   .Bms_RamMax_no
+    stc
+    ret
+.Bms_RamMax_no:
+    clc
+    ret
+}

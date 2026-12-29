@@ -1,0 +1,18 @@
+// Watch.ibyt - BareMetal: no monitoring mode (needs fork/exec). Only ModulPath stays, other modules use it.
+public int64 WatchPub64{ OutPath: 0, ErrPath: 0, ArgvAdr: 0, ExePath: 0 }
+
+// Run: not available here.
+public methode Run(admin, base, counter, index, item, peta, slot, temp, unit, value, work, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm15){
+}
+
+// The path of the module $slot (0-terminated) in $base; module 0 is Main.ibyt
+prepare $slot@Module
+public methode ModulPath(_, focus base, temp, keep slot){
+    $temp: $slot << 7
+    _: Data.ImportModulPath_Pool[ $temp ]
+    if (_ = 0){
+        $pBase: "./Main.ibyt"
+    } else{
+        $pBase: Data.ImportModulPath_Pool[ $temp ]
+    }
+}

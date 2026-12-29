@@ -783,11 +783,21 @@ private asm methode ScanCore(keep value, keep unit, item, admin){
     xor  r8d, r8d                       ; Sektor 0 ist selbst ein Bootsektor: eine Partition
     xor  r9d, r9d
     cmp  eax, 3
-    ja   .Fat_ScanCore_sf
+    ja   .Fat_ScanCore_big
     movzx r9d, word [rsi + 19]
     test r9d, r9d
     jnz  .Fat_ScanCore_sf
     mov  r9d, [rsi + 32]
+    jmp  .Fat_ScanCore_sf
+.Fat_ScanCore_big:
+    cmp  eax, 4                         ; NTFS: Sektoren im Bootsektor bei 0x28, exFAT: Volumenlänge bei 0x48
+    jne  .Fat_ScanCore_exfat
+    mov  r9, [rsi + 0x28]
+    jmp  .Fat_ScanCore_sf
+.Fat_ScanCore_exfat:
+    cmp  eax, 5
+    jne  .Fat_ScanCore_sf
+    mov  r9, [rsi + 0x48]
 .Fat_ScanCore_sf:
     call Fat_AddPart
     jmp  .Fat_ScanCore_done

@@ -1,13 +1,13 @@
-// Sys — dünne Schicht über den Linux-Systemaufrufen (nur Linux, nicht für ibyt_bare).
+// Sys — thin layer over the Linux system calls (Linux only, not for ibyt_bare).
 //
-// Konventionen:
-//   - Die Werte für den Systemaufruf kommen über prepare, in der Reihenfolge der Zeile vor der Methode:
-//     fd bzw. Pfad nach rdi, Puffer nach rsi, Anzahl nach rdx. Beispiel: prepare $work, $base, $temp  call Sys.Read(_, focus counter)
-//     (Open ist die Ausnahme: der Pfad steht in $base, prepare gibt Flags und Rechte.)
-//   - Ergebnis in $counter. carry = 1: Erfolg, $counter = Ergebnis (fd, Byteanzahl, Position).
-//                           carry = 0: Fehler,  $counter = Fehlernummer (errno, positiv, z. B. 2 = ENOENT, 13 = EACCES).
-//   - rax wird durch den Systemaufruf verändert und steht deshalb als `_` in der Liste.
-//     Scratch: rcx, rdx, rsi, rdi, r11. Alle anderen Register bleiben unberührt (Linux erhält sie bei einem Systemaufruf).
+// Conventions:
+//   - The values for the system call come through prepare, in the order of the line before the method:
+//     fd or path into rdi, buffer into rsi, count into rdx. Example: prepare $work, $base, $temp  call Sys.Read(_, focus counter)
+//     (Open is the exception: the path is in $base, prepare gives flags and permissions.)
+//   - Result in $counter. carry = 1: success, $counter = result (fd, byte count, position).
+//                           carry = 0: error,  $counter = error number (errno, positive, e.g. 2 = ENOENT, 13 = EACCES).
+//   - rax is changed by the system call and therefore appears as `_` in the list.
+//     Scratch: rcx, rdx, rsi, rdi, r11. All other registers stay untouched (Linux preserves them across a system call).
 
 needs not ibyt_bare
 
@@ -20,14 +20,14 @@ public define O_DIRECTORY:  65536
 public define SEEK_SET:     0
 public define SEEK_CUR:     1
 public define SEEK_END:     2
-public define BLKGETSIZE64: 2148012658   // 0x80081272, ioctl: Größe eines Blockgeräts in Byte (int64)
+public define BLKGETSIZE64: 2148012658   // 0x80081272, ioctl: size of a block device in bytes (int64)
 
-// Zwischenspeicher von ReadFull/WriteFull (die Register werden vom Aufruf überschrieben)
+// Temporary storage of ReadFull/WriteFull (the registers are overwritten by the call)
 public int64 sysPub64{ FullFd: 0, FullBuf: 0, FullCount: 0 }
 
-// Open: öffnet eine Datei oder ein Verzeichnis.
-// rdi = Pfad (0-terminiert), prepare rsi = Flags (O_*), rdx = Zugriffsrechte (nur mit O_CREAT, z. B. 420 = 0644)
-// Ergebnis: $counter = fd
+// Open: opens a file or a directory.
+// rdi = path (0-terminated), prepare rsi = flags (O_*), rdx = access permissions (only with O_CREAT, e.g. 420 = 0644)
+// Result: $counter = fd
 prepare rsi, rdx, rdi
 public asm methode Open(_, focus counter){
     mov    eax, 2
@@ -44,7 +44,7 @@ public asm methode Open(_, focus counter){
     ret
 }
 
-// Close: schließt die Datei rdi (fd). Ergebnis: carry.
+// Close: closes the file rdi (fd). Result: carry.
 prepare rdi
 public asm methode Close(_, focus counter){
     mov    eax, 3
@@ -61,8 +61,8 @@ public asm methode Close(_, focus counter){
     ret
 }
 
-// Umount: hängt das Dateisystem am Pfad rdi aus (umount2). prepare rsi = Flags (0 = normal).
-// Ergebnis: carry = 1 ok, carry = 0: $counter = Fehlernummer (16 = EBUSY: wird noch benutzt, 22 = nicht eingehängt).
+// Umount: unmounts the file system at the path rdi (umount2). prepare rsi = flags (0 = normal).
+// Result: carry = 1 ok, carry = 0: $counter = error number (16 = EBUSY: still in use, 22 = not mounted).
 prepare rsi, rdi
 public asm methode Umount(_, focus counter){
     mov    eax, 166
@@ -79,8 +79,8 @@ public asm methode Umount(_, focus counter){
     ret
 }
 
-// Read: liest höchstens rdx Byte aus der Datei rdi (fd) in den Puffer rsi
-// prepare rdx = Anzahl. Ergebnis: $counter = gelesene Bytes (0 = Dateiende).
+// Read: reads at most rdx bytes from the file rdi (fd) into the buffer rsi
+// prepare rdx = count. Result: $counter = bytes read (0 = end of file).
 prepare rdx, rdi, rsi
 public asm methode Read(_, focus counter){
     xor    eax, eax
@@ -97,7 +97,7 @@ public asm methode Read(_, focus counter){
     ret
 }
 
-// Siehe oben
+// See above
 prepare rdx, rdi, rsi
 public asm codeblock Read_Inline(_, focus counter){
     xor    eax, eax
@@ -114,8 +114,8 @@ public asm codeblock Read_Inline(_, focus counter){
     ret
 }
 
-// Write: schreibt rdx Byte aus dem Puffer rsi in die Datei rdi (fd).
-// prepare rdx = Anzahl. Ergebnis: $counter = geschriebene Bytes (kann kleiner sein als rdx).
+// Write: writes rdx bytes from the buffer rsi to the file rdi (fd).
+// prepare rdx = count. Result: $counter = bytes written (can be smaller than rdx).
 prepare rdx, rdi, rsi
 public asm methode Write(_, focus counter){
     mov    eax, 1
@@ -132,8 +132,8 @@ public asm methode Write(_, focus counter){
     ret
 }
 
-// Seek: setzt die Position der Datei rdi (fd). prepare rsi = Offset, rdx = SEEK_SET/SEEK_CUR/SEEK_END.
-// Ergebnis: $counter = neue Position (bei SEEK_END mit Offset 0: die Dateigröße).
+// Seek: sets the position of the file rdi (fd). prepare rsi = offset, rdx = SEEK_SET/SEEK_CUR/SEEK_END.
+// Result: $counter = new position (with SEEK_END and offset 0: the file size).
 prepare rsi, rdx, rdi
 public asm methode Seek(_, focus counter){
     mov    eax, 8
@@ -150,7 +150,7 @@ public asm methode Seek(_, focus counter){
     ret
 }
 
-// Ioctl: prepare rsi = Anforderung, rdx = Zeiger auf das Argument. $base = fd.
+// Ioctl: prepare rsi = request, rdx = pointer to the argument. $base = fd.
 prepare rsi, rdi, rdx
 public asm methode Ioctl(_, focus counter){
     mov    eax, 16
@@ -167,7 +167,7 @@ public asm methode Ioctl(_, focus counter){
     ret
 }
 
-// Fsync: erzwingt das Schreiben der Datei rdi (fd) auf den Datenträger.
+// Fsync: forces the file rdi (fd) to be written to the storage device.
 prepare rdi
 public asm methode Fsync(_, focus counter){
     mov    eax, 74
@@ -184,7 +184,7 @@ public asm methode Fsync(_, focus counter){
     ret
 }
 
-// GetEuid: wirksame Benutzernummer des Programms. 0 = root. Ergebnis: $counter.
+// GetEuid: effective user number of the program. 0 = root. Result: $counter.
 public asm methode GetEuid(_, focus counter){
     mov    eax, 107
     syscall
@@ -192,8 +192,8 @@ public asm methode GetEuid(_, focus counter){
     ret
 }
 
-// Access: prüft, ob der Pfad rdi erreichbar ist. prepare rsi = Modus (0 = existiert, 4 = lesbar, 2 = schreibbar, 1 = ausführbar).
-// Ergebnis: carry = 1 ja, carry = 0: $counter = Fehlernummer (2 = ENOENT: gibt es nicht, 13 = EACCES).
+// Access: checks whether the path rdi is reachable. prepare rsi = mode (0 = exists, 4 = readable, 2 = writable, 1 = executable).
+// Result: carry = 1 yes, carry = 0: $counter = error number (2 = ENOENT: does not exist, 13 = EACCES).
 prepare rsi, rdi
 public asm methode Access(_, focus counter){
     mov    eax, 21
@@ -210,8 +210,8 @@ public asm methode Access(_, focus counter){
     ret
 }
 
-// Stat: liest die Eigenschaften der Datei rdi in den Puffer rsi (mindestens 144 Byte, struct stat).
-// st_mode steht bei Byte 24 (4 Byte, Typ = Bits 12 bis 15: 4 = Verzeichnis, 8 = Datei), st_size bei Byte 48 (8 Byte). Ergebnis: carry.
+// Stat: reads the properties of the file rdi into the buffer rsi (at least 144 bytes, struct stat).
+// st_mode is at byte 24 (4 bytes, type = bits 12 to 15: 4 = directory, 8 = file), st_size at byte 48 (8 bytes). Result: carry.
 prepare rdi, rsi
 public asm methode Stat(_, focus counter){
     mov    eax, 4
@@ -228,7 +228,7 @@ public asm methode Stat(_, focus counter){
     ret
 }
 
-// Unlink: löscht die Datei rdi (keine Verzeichnisse). Ergebnis: carry, bei Fehler $counter = Fehlernummer (2 = gibt es nicht, 21 = ist ein Verzeichnis).
+// Unlink: deletes the file rdi (no directories). Result: carry, on error $counter = error number (2 = does not exist, 21 = is a directory).
 prepare rdi
 public asm methode Unlink(_, focus counter){
     mov    eax, 87
@@ -245,7 +245,7 @@ public asm methode Unlink(_, focus counter){
     ret
 }
 
-// Rmdir: löscht das leere Verzeichnis rdi. Ergebnis: carry, bei Fehler $counter = Fehlernummer (39 = nicht leer, 20 = kein Verzeichnis).
+// Rmdir: deletes the empty directory rdi. Result: carry, on error $counter = error number (39 = not empty, 20 = not a directory).
 prepare rdi
 public asm methode Rmdir(_, focus counter){
     mov    eax, 84
@@ -262,7 +262,7 @@ public asm methode Rmdir(_, focus counter){
     ret
 }
 
-// Mkdir: legt das Verzeichnis rdi an. prepare rsi = Zugriffsrechte (493 = 0755). Ergebnis: carry, bei Fehler $counter = Fehlernummer (17 = gibt es schon).
+// Mkdir: creates the directory rdi. prepare rsi = access permissions (493 = 0755). Result: carry, on error $counter = error number (17 = already exists).
 prepare rsi, rdi
 public asm methode Mkdir(_, focus counter){
     mov    eax, 83
@@ -279,8 +279,8 @@ public asm methode Mkdir(_, focus counter){
     ret
 }
 
-// Rename: benennt rdi in $temp um (oder verschiebt, im selben Dateisystem). Gibt es rsi schon als Datei, wird sie ersetzt.
-// Ergebnis: carry, bei Fehler $counter = Fehlernummer (18 = anderes Dateisystem).
+// Rename: renames rdi to $temp (or moves, within the same file system). If rsi already exists as a file, it is replaced.
+// Result: carry, on error $counter = error number (18 = other file system).
 prepare rdi, rsi
 public asm methode Rename(_, focus counter){
     mov    eax, 82
@@ -297,9 +297,9 @@ public asm methode Rename(_, focus counter){
     ret
 }
 
-// GetDents: liest Verzeichniseinträge (linux_dirent64) der Datei rdi (fd) in den Puffer rsi.
-// prepare rdx = Puffergröße. Ergebnis: $counter = Bytes im Puffer (0 = keine weiteren Einträge).
-// Eintrag: d_ino 8 Byte, d_off 8 Byte, d_reclen 2 Byte (ab Offset 16), d_type 1 Byte, danach der Name (0-terminiert, ab Offset 19).
+// GetDents: reads directory entries (linux_dirent64) of the file rdi (fd) into the buffer rsi.
+// prepare rdx = buffer size. Result: $counter = bytes in the buffer (0 = no more entries).
+// Entry: d_ino 8 bytes, d_off 8 bytes, d_reclen 2 bytes (from offset 16), d_type 1 byte, then the name (0-terminated, from offset 19).
 prepare rdx, rdi, rsi
 public asm methode GetDents(_, focus counter){
     mov    eax, 217
@@ -317,14 +317,14 @@ public asm methode GetDents(_, focus counter){
 }
 
 // ============================================================
-// Sockets (Netzwerk). Dieselben Konventionen: Ergebnis $counter, carry = 1 Erfolg, carry = 0: $counter = errno.
-// Üblich: 98 EADDRINUSE, 104 ECONNRESET, 110 ETIMEDOUT, 111 ECONNREFUSED, 97 EAFNOSUPPORT, 11 EAGAIN (Zeitgrenze abgelaufen).
-// Für den Alltag gibt es das Modul Net; diese Aufrufe sind die dünne Schicht darunter.
-// Aufrufe mit mehr als drei Argumenten sichern r8, r9, r10 selbst (das sind $value, $unit, $slot).
+// Sockets (network). The same conventions: result $counter, carry = 1 success, carry = 0: $counter = errno.
+// Common: 98 EADDRINUSE, 104 ECONNRESET, 110 ETIMEDOUT, 111 ECONNREFUSED, 97 EAFNOSUPPORT, 11 EAGAIN (time limit expired).
+// For everyday use there is the module Net; these calls are the thin layer below it.
+// Calls with more than three arguments save r8, r9, r10 themselves (these are $value, $unit, $slot).
 // ============================================================
 
-// Socket: legt einen Socket an. prepare rdi = Familie (2 = IPv4, 10 = IPv6), rsi = Art (1 = TCP, 2 = UDP), rdx = Protokoll (0).
-// Ergebnis: $counter = fd
+// Socket: creates a socket. prepare rdi = family (2 = IPv4, 10 = IPv6), rsi = type (1 = TCP, 2 = UDP), rdx = protocol (0).
+// Result: $counter = fd
 prepare rdi, rsi, rdx
 public asm methode Socket(_, focus counter){
     mov    eax, 41
@@ -341,7 +341,7 @@ public asm methode Socket(_, focus counter){
     ret
 }
 
-// Connect: verbindet den Socket rdi mit der Adresse rsi (sockaddr). prepare rdx = Länge der Adresse (16 oder 28).
+// Connect: connects the socket rdi to the address rsi (sockaddr). prepare rdx = length of the address (16 or 28).
 prepare rdx, rdi, rsi
 public asm methode Connect(_, focus counter){
     mov    eax, 42
@@ -358,7 +358,7 @@ public asm methode Connect(_, focus counter){
     ret
 }
 
-// Bind: bindet den Socket rdi an die Adresse rsi. prepare rdx = Länge der Adresse.
+// Bind: binds the socket rdi to the address rsi. prepare rdx = length of the address.
 prepare rdx, rdi, rsi
 public asm methode Bind(_, focus counter){
     mov    eax, 49
@@ -375,7 +375,7 @@ public asm methode Bind(_, focus counter){
     ret
 }
 
-// Listen: der Socket rdi nimmt Verbindungen an. prepare rsi = Warteschlange (zum Beispiel 128).
+// Listen: the socket rdi accepts connections. prepare rsi = queue (for example 128).
 prepare rsi, rdi
 public asm methode Listen(_, focus counter){
     mov    eax, 50
@@ -392,8 +392,8 @@ public asm methode Listen(_, focus counter){
     ret
 }
 
-// Accept: wartet auf eine Verbindung am Listen-Socket rdi. Ergebnis: $counter = neuer fd.
-// rsi = Puffer (mindestens 28 Byte) für die Adresse des Gegenübers, oder 0. Die Verbindung wird mit SOCK_CLOEXEC angelegt.
+// Accept: waits for a connection at the listen socket rdi. Result: $counter = new fd.
+// rsi = buffer (at least 28 bytes) for the address of the peer, or 0. The connection is created with SOCK_CLOEXEC.
 prepare rdi, rsi
 public asm methode Accept(_, focus counter, item){
     push   r10
@@ -421,8 +421,8 @@ public asm methode Accept(_, focus counter, item){
     ret
 }
 
-// Send: sendet rdx Byte aus dem Puffer rsi über den Socket rdi (kein SIGPIPE: bei geschlossenem Gegenüber kommt EPIPE).
-// prepare rdx = Anzahl. Ergebnis: $counter = gesendete Bytes (kann kleiner sein).
+// Send: sends rdx bytes from the buffer rsi over the socket rdi (no SIGPIPE: if the peer has closed, EPIPE comes).
+// prepare rdx = count. Result: $counter = bytes sent (can be smaller).
 prepare rdx, rdi, rsi
 public asm methode Send(_, focus counter){
     push   r8
@@ -431,7 +431,7 @@ public asm methode Send(_, focus counter){
     mov    r10d, 0x4000           ; MSG_NOSIGNAL
     xor    r8d, r8d
     xor    r9d, r9d
-    mov    eax, 44                ; sendto ohne Adresse
+    mov    eax, 44                ; sendto without an address
     syscall
     pop    r10
     pop    r9
@@ -448,8 +448,8 @@ public asm methode Send(_, focus counter){
     ret
 }
 
-// Recv: empfängt höchstens rdx Byte vom Socket rdi in den Puffer rsi.
-// prepare rdx = Anzahl. Ergebnis: $counter = empfangene Bytes (0 = Gegenüber hat geschlossen).
+// Recv: receives at most rdx bytes from the socket rdi into the buffer rsi.
+// prepare rdx = count. Result: $counter = bytes received (0 = peer has closed).
 prepare rdx, rdi, rsi
 public asm methode Recv(_, focus counter){
     push   r8
@@ -458,7 +458,7 @@ public asm methode Recv(_, focus counter){
     xor    r10d, r10d
     xor    r8d, r8d
     xor    r9d, r9d
-    mov    eax, 45                ; recvfrom ohne Adresse
+    mov    eax, 45                ; recvfrom without an address
     syscall
     pop    r10
     pop    r9
@@ -475,8 +475,8 @@ public asm methode Recv(_, focus counter){
     ret
 }
 
-// SendTo: sendet rdx Byte aus rsi über den (UDP-)Socket rdi an die Adresse, auf die $value zeigt.
-// prepare rdx = Anzahl. Die Länge der Adresse folgt aus der Familie (2 = 16 Byte, 10 = 28 Byte).
+// SendTo: sends rdx bytes from rsi over the (UDP) socket rdi to the address that $value points to.
+// prepare rdx = count. The length of the address follows from the family (2 = 16 bytes, 10 = 28 bytes).
 prepare $value@Address, rdx, rdi, rsi
 public asm methode SendTo(_, keep value, focus counter){
     push   r8
@@ -505,8 +505,8 @@ public asm methode SendTo(_, keep value, focus counter){
     ret
 }
 
-// RecvFrom: empfängt höchstens rdx Byte vom (UDP-)Socket rdi in rsi; die Absenderadresse kommt nach $value (mindestens 28 Byte, oder 0).
-// prepare rdx = Anzahl. Ergebnis: $counter = empfangene Bytes.
+// RecvFrom: receives at most rdx bytes from the (UDP) socket rdi into rsi; the sender address goes to $value (at least 28 bytes, or 0).
+// prepare rdx = count. Result: $counter = bytes received.
 prepare $value@Address, rdx, rdi, rsi
 public asm methode RecvFrom(_, keep value, focus counter){
     push   r8
@@ -515,7 +515,7 @@ public asm methode RecvFrom(_, keep value, focus counter){
     sub    rsp, 16
     mov    qword [rsp], 28
     xor    r10d, r10d             ; Flags
-    mov    r9, rsp                ; Zeiger auf die Länge
+    mov    r9, rsp                ; pointer to the length
     test   r8, r8
     jnz    .Sys_RecvFrom_go
     xor    r9d, r9d
@@ -538,7 +538,7 @@ public asm methode RecvFrom(_, keep value, focus counter){
     ret
 }
 
-// SetSockOpt: setzt eine Option am Socket rdi. base zeigt auf den Wert (4 Byte; bei Option 20/21 SO_RCVTIMEO/SO_SNDTIMEO 16 Byte timeval).
+// SetSockOpt: sets an option on the socket rdi. base points to the value (4 bytes; for option 20/21 SO_RCVTIMEO/SO_SNDTIMEO a 16-byte timeval).
 // prepare rsi = Ebene (1 = SOL_SOCKET, 6 = TCP, 41 = IPv6), rdx = Option (2 SO_REUSEADDR, 20 SO_RCVTIMEO, 21 SO_SNDTIMEO, TCP 1 = TCP_NODELAY, IPv6 26 = V6ONLY).
 prepare $base@Value, rsi, rdx, rdi
 public asm methode SetSockOpt(_, keep base, focus counter, item){
@@ -571,7 +571,7 @@ public asm methode SetSockOpt(_, keep base, focus counter, item){
     ret
 }
 
-// GetSockName: schreibt die eigene Adresse des Sockets rdi nach rsi (mindestens 28 Byte). Ergebnis: $counter = Länge der Adresse.
+// GetSockName: writes the own address of the socket rdi to rsi (at least 28 bytes). Result: $counter = length of the address.
 prepare rdi, rsi
 public asm methode GetSockName(_, focus counter){
     sub    rsp, 16
@@ -593,7 +593,7 @@ public asm methode GetSockName(_, focus counter){
     ret
 }
 
-// Shutdown: schließt eine Richtung des Sockets rdi. prepare rsi = 0 lesen, 1 schreiben, 2 beides.
+// Shutdown: closes one direction of the socket rdi. prepare rsi = 0 read, 1 write, 2 both.
 prepare rsi, rdi
 public asm methode Shutdown(_, focus counter){
     mov    eax, 48
@@ -610,8 +610,8 @@ public asm methode Shutdown(_, focus counter){
     ret
 }
 
-// Poll: wartet auf Ereignisse. rdi zeigt auf ein Feld von pollfd (je 8 Byte: fd int32, events int16, revents int16).
-// prepare rsi = Anzahl der Einträge, rdx = Wartezeit in Millisekunden (-1 = ewig). Ergebnis: $counter = Anzahl der Einträge mit Ereignis (0 = Zeit abgelaufen).
+// Poll: waits for events. rdi points to an array of pollfd (8 bytes each: fd int32, events int16, revents int16).
+// prepare rsi = number of entries, rdx = waiting time in milliseconds (-1 = forever). Result: $counter = number of entries with an event (0 = time expired).
 prepare rsi, rdx, rdi
 public asm methode Poll(_, focus counter){
     mov    eax, 7
@@ -629,7 +629,7 @@ public asm methode Poll(_, focus counter){
 }
 
 
-// Exit: beendet das Programm mit dem Rückgabewert $base (0 = ok). Das ibyt-Wort `exit` liefert immer 0.
+// Exit: ends the program with the return value $base (0 = ok). The ibyt word `exit` always returns 0.
 prepare $base@Code
 public asm methode Exit(keep base, admin){
     mov    edi, r14d
@@ -638,9 +638,44 @@ public asm methode Exit(keep base, admin){
     ret
 }
 
-// ReadFile: liest eine ganze, kleine Datei.
-// $base = Pfad, $temp = Puffer, $work = Puffergröße (mindestens 2; das Ende bekommt eine 0, es werden höchstens work - 1 Byte gelesen).
-// Ergebnis: carry = 1: $counter = gelesene Bytes, Puffer 0-terminiert.  carry = 0: $counter = errno.
+// Chdir: changes into the directory rdi. Result: carry, on error $counter = error number.
+prepare rdi
+public asm methode Chdir(_, focus counter){
+    mov    eax, 80
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_Chdir_err
+    xor    r12d, r12d
+    stc
+    ret
+.Sys_Chdir_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// ReadLink: target of the symbolic link rdi into the buffer rsi (rdx = size; no 0 at the end).
+// Result: carry = 1: $counter = bytes written.  carry = 0: $counter = error number.
+prepare rdi, rsi, rdx
+public asm methode ReadLink(_, focus counter){
+    mov    eax, 89
+    syscall
+    cmp    rax, -4096
+    jae    .Sys_ReadLink_err
+    mov    r12, rax
+    stc
+    ret
+.Sys_ReadLink_err:
+    neg    rax
+    mov    r12, rax
+    clc
+    ret
+}
+
+// ReadFile: reads a whole small file.
+// $base = path, $temp = buffer, $work = buffer size (at least 2; the end gets a 0, at most work - 1 bytes are read).
+// Result: carry = 1: $counter = bytes read, buffer 0-terminated.  carry = 0: $counter = errno.
 prepare $base@Path, $temp@Buffer, $work@Size
 public methode ReadFile(_, base, temp, work, focus counter){
     prepare 0, 0, $base
@@ -648,12 +683,12 @@ public methode ReadFile(_, base, temp, work, focus counter){
     goto_flag not_carry Fail
     
     $base: $counter                      // fd
-    $work--                              // Platz für die 0
+    $work--                              // room for the 0
     prepare $work, $base, $temp
     call Read(_, focus counter)
     goto_flag not_carry CloseFail
     
-    $work: $counter                      // gelesene Bytes
+    $work: $counter                      // bytes read
     prepare $base
     call Close(_, focus counter)
     
@@ -663,7 +698,7 @@ public methode ReadFile(_, base, temp, work, focus counter){
     return
 
     ->CloseFail
-        $work: $counter                      // errno merken
+        $work: $counter                      // remember errno
         prepare $base
         call Close(_, focus counter)
     
@@ -673,8 +708,8 @@ public methode ReadFile(_, base, temp, work, focus counter){
         unset_carry
 }
 
-// ReadFull: liest bis zu $work Byte aus $base (fd) in den Puffer $temp; wiederholt, bis alles da ist oder die Datei endet.
-// Ergebnis: carry = 1: $counter = gelesene Bytes (kleiner als $work nur am Dateiende).  carry = 0: $counter = errno.
+// ReadFull: reads up to $work bytes from $base (fd) into the buffer $temp; repeats until everything is there or the file ends.
+// Result: carry = 1: $counter = bytes read (smaller than $work only at the end of the file).  carry = 0: $counter = errno.
 prepare $base@Fd, $temp@Buffer, $work@Size
 public methode ReadFull(_, base, temp, work, index, focus counter){
     sysPub64.FullFd: $base
@@ -727,8 +762,8 @@ public codeblock ReadFull_Inline(_, base, temp, work, index, focus counter){
         unset_carry
 }
 
-// WriteFull: schreibt genau $work Byte aus dem Puffer $temp in $base (fd).
-// Ergebnis: carry = 1: $counter = $work.  carry = 0: $counter = errno (5 = EIO, wenn der Datenträger nichts mehr annimmt).
+// WriteFull: writes exactly $work bytes from the buffer $temp to $base (fd).
+// Result: carry = 1: $counter = $work.  carry = 0: $counter = errno (5 = EIO, if the storage device accepts nothing more).
 prepare $base@Fd, $temp@Buffer, $work@Size
 public methode WriteFull(_, base, temp, work, index, counter){
     sysPub64.FullFd: $base

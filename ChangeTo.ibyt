@@ -71,8 +71,6 @@ private byte  HSuf2[160]                   // the suffix of an inner call
 private byte  HQName[4096]                 // the queue of inner instances: name (64), file, map (16)
 private int32 HQFile[64]
 private byte  HQMap[1024]
-private byte  HMsgNoInnerStr[]: "A method that is called inside the moved method could not be found or copied."
-private byte  HHintNoInnerStr[]: "The method named below is called in the body of a method that was moved to other registers."
 
 
 private int64 HP{ SrcLen: 0, CalLen: 0, Len: 0, ModCount: 0, FileCount: 0, EditCount: 0, RepLen: 0, InstCount: 0, ClUsed: 0, Active: 0, CalFile: -1, ClnLen: 0, StoreUsed: 0, ClCount: 0, LibLen: 0, MaskAdr: 0, WS: 0, WE: 0, WMode: 0, WAsm: 0, SrcAdr: 0, Used: 0, Inner: 0, Forb: -1, ForbLen: 0, Alias: 0, CallerFile: 0, SufLen: 0, WLen: 0, Silent: 0, InnerEq: 0, QCnt: 0, QDone: 0, Suf2Len: 0 }
@@ -123,27 +121,7 @@ private byte  HShOff[]: {0, 2, 4, 6, 8, 10, 12, 14, 16, 19, 21}
 private byte  HShLen[]: {1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 2}
 
 // Texts of the messages and the notes
-private byte  HMsgFocus[]: "A held register is the result of the called method (focus): the result would land in a register that is not yours."
-private byte  HHintFocus[]: "Map that register to a free register, or let the method give its result in another register."
-private byte  HMsgAsm[]: "The method uses this register without naming it (syscall, rep, call, ...): it cannot be moved from or to it."
-private byte  HHintAsm[]: "The word named below is the reason. Choose other registers for this call, or use another method."
-private byte  HMsgInner[]: "This method cannot be moved: the register is also used in a call inside the method."
-private byte  HHintInner[]: "Do not map that register for this call."
-private byte  HMsgFree[]: "No free register is left for the instance: every other register is held, listed or used by the method."
-private byte  HHintFree[]: "Free a register or map fewer registers in this call."
-private byte  HMsgLabel[]: "The method uses an @alias for a register: it cannot be renamed."
-private byte  HHintLabel[]: "Write the register with its name (for example $work) in this method."
-private byte  HMsgMany[]: "Too many instances or edits in one program."
-private byte  HHintMany[]: "Use fewer change_to calls or move work into a method."
 private byte  HNoteInst[]: "change_to: instance "
-private byte  HMsgLong[]: "The name of the instance would be longer than 31 characters."
-private byte  HHintLong[]: "Move fewer registers in one call, or give the method a shorter name."
-private byte  HMsgCollide[]: "Two registers of the method would end up in the same register after change_to."
-private byte  HHintCollide[]: "Name a target the method does not use, or move both (base change_to work, work change_to base)."
-private byte  HMsgNotIn[]: "A register in change_to is not in the list of the method."
-private byte  HHintNotIn[]: "Name only registers that the method lists in its header."
-private byte  HMsgChange[]: "change_to needs this form: register change_to register."
-private byte  HHintChange[]: "Example: call Name(_, keep base change_to work, focus counter change_to index)"
 private byte  HChunk[528]
 private byte  HDumpHead[]: "==== "
 private byte  HDumpTail[]: " ====\n"
@@ -1007,8 +985,8 @@ private methode FileIndex(_, base, temp, work, index, counter, slot, focus value
         goto Found
 
     ->TooMany
-        $pItem: HMsgMany
-        $pAdmin: HHintMany
+        $pItem: Message.ChangeTo_Many
+        $pAdmin: Message.ChangeTo_Many_Hint
         $peta: 0
         prepare $item, $admin, $peta
         call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
@@ -1126,11 +1104,11 @@ private methode ParseImports(_, base, temp, work, index, counter, slot, value, u
         compare ($work != 0) goto_true RootCopy
         // default root
         $pBase: HModPath[$slot]
-        $pTemp: "library/"
-        $work: 8
+        $pTemp: Folder.DefaultLib
+        $work: Folder.folderPub64.LibLen
         prepare $base, $temp, $work
         call Basic.CopyByteMini(keep base, keep temp, keep work, item, admin)
-        $counter: 8
+        $counter: Folder.folderPub64.LibLen
         goto UserPath
         ->RootCopy
         $pBase: HModPath[$slot]
@@ -1993,8 +1971,8 @@ private methode AddEdit(_, base, temp, work, index, counter, slot, value, unit, 
     return
 
     ->TooMany
-        $pItem: HMsgMany
-        $pAdmin: HHintMany
+        $pItem: Message.ChangeTo_Many
+        $pAdmin: Message.ChangeTo_Many_Hint
         $peta: 0
         prepare $item, $admin, $peta
         call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
@@ -2110,8 +2088,8 @@ private methode StoreFile(_, base, temp, work, index, counter, slot, value, unit
     return
 
     ->TooMany
-        $pItem: HMsgMany
-        $pAdmin: HHintMany
+        $pItem: Message.ChangeTo_Many
+        $pAdmin: Message.ChangeTo_Many_Hint
         $peta: 0
         prepare $item, $admin, $peta
         call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
@@ -2252,8 +2230,8 @@ private methode BuildInstance(_, base, temp, work, index, counter, slot, value, 
     $unit: HM.Listed
     $unit &: $work
     compare ($unit = $work) goto_true Entries
-    $pItem: HMsgNotIn
-    $pAdmin: HHintNotIn
+    $pItem: Message.ChangeTo_NotIn
+    $pAdmin: Message.ChangeTo_NotIn_Hint
     $peta: 0
     HQ.R: HC.CS
     prepare $item, $admin, $peta
@@ -2288,8 +2266,8 @@ private methode BuildInstance(_, base, temp, work, index, counter, slot, value, 
         $work: $slot
         prepare $work
         call RegNameBuf(_, base, keep work, index, counter, slot)
-        $pItem: HMsgFocus
-        $pAdmin: HHintFocus
+        $pItem: Message.ChangeTo_Focus
+        $pAdmin: Message.ChangeTo_Focus_Hint
         $pPeta: HWordBuf
         HQ.R: HC.CS
         prepare $item, $admin, $peta
@@ -2323,8 +2301,8 @@ private methode BuildInstance(_, base, temp, work, index, counter, slot, value, 
 
     _: HP.Alias
     compare (_ = 0) goto_true NoAlias
-    $pItem: HMsgLabel
-    $pAdmin: HHintLabel
+    $pItem: Message.ChangeTo_Label
+    $pAdmin: Message.ChangeTo_Label_Hint
     $peta: 0
     HQ.R: HC.CS
     prepare $item, $admin, $peta
@@ -2346,8 +2324,8 @@ private methode BuildInstance(_, base, temp, work, index, counter, slot, value, 
         goto ForbCopy↑
     ->ForbCopied
     HWordBuf[$index]: 0
-    $pItem: HMsgAsm
-    $pAdmin: HHintAsm
+    $pItem: Message.ChangeTo_Asm
+    $pAdmin: Message.ChangeTo_Asm_Hint
     $pPeta: HWordBuf
     HQ.R: HC.CS
     prepare $item, $admin, $peta
@@ -2371,8 +2349,8 @@ private methode BuildInstance(_, base, temp, work, index, counter, slot, value, 
         $work: $index
         prepare $work
         call RegNameBuf(_, base, keep work, index, counter, slot)
-        $pItem: HMsgInner
-        $pAdmin: HHintInner
+        $pItem: Message.ChangeTo_Inner
+        $pAdmin: Message.ChangeTo_Inner_Hint
         $pPeta: HWordBuf
         HQ.R: HC.CS
         prepare $item, $admin, $peta
@@ -2464,8 +2442,8 @@ private methode BuildInstance(_, base, temp, work, index, counter, slot, value, 
         goto Picked
 
     ->NoFree
-        $pItem: HMsgFree
-        $pAdmin: HHintFree
+        $pItem: Message.ChangeTo_Free
+        $pAdmin: Message.ChangeTo_Free_Hint
         $peta: 0
         HQ.R: HC.CS
         prepare $item, $admin, $peta
@@ -2701,8 +2679,8 @@ private methode ParseChange(_, base, temp, work, index, counter, slot, value, un
         goto Next↑
 
     ->BadSyntax
-        $pItem: HMsgChange
-        $pAdmin: HHintChange
+        $pItem: Message.ChangeTo_Change
+        $pAdmin: Message.ChangeTo_Change_Hint
         $peta: 0
         HQ.R: HC.CS
         prepare $item, $admin, $peta
@@ -2737,8 +2715,8 @@ private methode FailSilent(_, base, temp, work, index, counter, slot, value, uni
         goto Copy↑
     ->Copied
     HWordBuf[$index]: 0
-    $pItem: HMsgAsm
-    $pAdmin: HHintAsm
+    $pItem: Message.ChangeTo_Asm
+    $pAdmin: Message.ChangeTo_Asm_Hint
     $pPeta: HWordBuf
     HQ.R: HC.CS
     prepare $item, $admin, $peta
@@ -2793,8 +2771,8 @@ private methode MapExplicit(_, base, temp, work, index, counter, slot, value, un
         $work: $slot
         prepare $work
         call RegNameBuf(_, base, keep work, index, counter, slot)
-        $pItem: HMsgCollide
-        $pAdmin: HHintCollide
+        $pItem: Message.ChangeTo_Collide
+        $pAdmin: Message.ChangeTo_Collide_Hint
         $pPeta: HWordBuf
         HQ.R: HC.CS
         prepare $item, $admin, $peta
@@ -3066,8 +3044,8 @@ private methode InnerSuffix(_, base, temp, work, index, counter, slot, value, un
     return
 
     ->TooMany
-        $pItem: HMsgMany
-        $pAdmin: HHintMany
+        $pItem: Message.ChangeTo_Many
+        $pAdmin: Message.ChangeTo_Many_Hint
         $peta: 0
         HQ.R: HC.CS
         prepare $item, $admin, $peta
@@ -3118,8 +3096,8 @@ private methode Drain(_, base, temp, work, index, counter, slot, value, unit, it
         call BuildInstance(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
         _: HC.Built
         compare (_ != 0) goto_true Ok
-        $pItem: HMsgNoInnerStr
-        $pAdmin: HHintNoInnerStr
+        $pItem: Message.ChangeTo_NoInnerStr
+        $pAdmin: Message.ChangeTo_NoInnerStr_Hint
         $pPeta: HWanted
         HQ.R: HC.CS
         prepare $item, $admin, $peta
@@ -3253,16 +3231,16 @@ private methode MakeInstance(_, base, temp, work, index, counter, slot, value, u
         return
 
     ->NameLong
-        $pItem: HMsgLong
-        $pAdmin: HHintLong
+        $pItem: Message.ChangeTo_Long
+        $pAdmin: Message.ChangeTo_Long_Hint
         $peta: 0
         HQ.R: HC.CS
         prepare $item, $admin, $peta
         call Fail(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
 
     ->TooMany
-        $pItem: HMsgMany
-        $pAdmin: HHintMany
+        $pItem: Message.ChangeTo_Many
+        $pAdmin: Message.ChangeTo_Many_Hint
         $peta: 0
         HQ.R: HC.CS
         prepare $item, $admin, $peta

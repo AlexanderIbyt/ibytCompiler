@@ -1,0 +1,96 @@
+// Fs — check, delete and rename files and directories (Linux only, builds on Sys).
+//
+// Conventions like Sys: $base = path (0-terminated), with two paths $temp is the second one.
+// Result: carry = 1 yes or ok. carry = 0 no or error, $counter = error number (2 = does not exist, 13 = no permission).
+// The paths stay unchanged ($base and $temp are keep).
+
+// description of the last query (struct stat, 144 bytes): st_mode at byte 24, st_size at byte 48
+needs not ibyt_bare
+
+int64 StatQ[18]
+public int64 fsPub64{ TypeWanted: 0 }
+
+// Exists: does the path exist (file or directory)? carry = 1: yes
+prepare $base@Path
+public methode Exists(_, keep base, focus counter){
+    prepare 0, $base
+    call Sys.Access(_, focus counter)
+}
+
+// Size: size of the file in bytes. Result: $counter. For directories the size of the entry (usually 4096).
+prepare $base@Path
+public methode Size(_, keep base, temp, focus counter){
+    $pTemp: StatQ
+    prepare $base, $temp
+    call Sys.Stat(_, focus counter)
+    goto_flag not_carry Failed
+    $counter: StatQ[6]
+    set_carry
+
+        ->Failed
+}
+
+// IsDir: is the path a directory? carry = 1: yes.
+// carry = 0 and $counter = 0: the path exists, but is not a directory. carry = 0 and $counter > 0: error number.
+prepare $base@Path
+public methode IsDir(_, keep base, temp, work, focus counter){
+    $work: 0x4000
+    call Type(_, keep base, temp, work, focus counter)
+}
+
+// IsFile: is the path an ordinary file? carry = 1: yes. Otherwise like IsDir.
+prepare $base@Path
+public methode IsFile(_, keep base, temp, work, focus counter){
+    $work: 0x8000
+    call Type(_, keep base, temp, work, focus counter)
+}
+
+// Type: common part of IsDir and IsFile. $work = wanted type (0x4000 = directory, 0x8000 = file).
+// The type is in bits 12 to 15 of st_mode: mask it out with 0xF000.
+private methode Type(_, keep base, temp, work, focus counter){
+    fsPub64.TypeWanted: $work
+    $pTemp: StatQ
+    prepare $base, $temp
+    call Sys.Stat(_, focus counter)
+    goto_flag not_carry Failed
+    $work: StatQ[3]
+    $work &: 0xF000
+    $temp: fsPub64.TypeWanted
+    compare($work = $temp) goto_true Yes
+    $counter: 0
+    unset_carry
+    return
+
+        ->Yes
+    set_carry
+
+        ->Failed
+}
+
+// Delete: deletes a file (not a directory).
+prepare $base@Path
+public methode Delete(_, keep base, focus counter){
+    prepare $base
+    call Sys.Unlink(_, focus counter)
+}
+
+// MakeDir: creates a directory (permissions 0755). If it exists already: carry = 0, $counter = 17.
+prepare $base@Path
+public methode MakeDir(_, keep base, focus counter){
+    prepare 493, $base
+    call Sys.Mkdir(_, focus counter)
+}
+
+// RemoveDir: deletes an empty directory.
+prepare $base@Path
+public methode RemoveDir(_, keep base, focus counter){
+    prepare $base
+    call Sys.Rmdir(_, focus counter)
+}
+
+// Rename: renames $base to $temp (or moves within the same file system). An existing file $temp is replaced.
+prepare $base@Old, $temp@New
+public methode Rename(_, keep base, keep temp, focus counter){
+    prepare $base, $temp
+    call Sys.Rename(_, focus counter)
+}

@@ -18,6 +18,8 @@ private define FOUT_MAX: 16777216
 public byte ErrMsg[256]
 public int64 FlatPub64{ Org: 0 }
 private byte FOut[FOUT_MAX]
+private byte RelA[FOUT_MAX]
+private int64 FlatRel{ Len: 0 }
 private int64 FlatPri64{ OLen: 0, SecN: 0, ChN: 0, Bits: 16, CStart: 0, CBits: 16, E: 0, Lim: 0, NP: 0, Failed: 0, SecI: 0, QS: 0, TN: 0, SfP: 0, ChI: 0, CI: 0, TokS: 0, TokE: 0, TextEnd: 0, Cur: 0, R: 0, Val: 0 }
 private byte SecName[128]
 private int64 SecAlign[SEC_MAX]
@@ -891,6 +893,171 @@ public methode Transform(_, base, temp, work, index, counter, slot, value, unit)
     prepare $base
     call Fail(_, base, temp, work, index, counter, slot, value, unit)
     ->Bad
+    unset_carry
+}
+
+// ibyt_app: relocation list. The image is assembled a second time 4096 bytes higher. Every place that differs holds an address
+// (byte 0 stays the same, bytes 1..3 grow by 0x10, or shrink by 0x10 for a relative jump to a fixed address: bit 31): its offset goes into the list behind the image: count (4 bytes),
+// then the offsets (4 bytes each). The final image is the one for the original address. Offset 16 of the head (bytes needed from
+// the load address on) is raised if the list reaches beyond .bss. carry = ok, else ErrMsg tells why.
+public methode Reloc(_, base, temp, work, index, counter, slot, value, unit){
+    $counter: Enc.EncPub64.OutLen
+    FlatRel.Len: $counter
+    $index: 0
+    ->Cp->
+        compare ($index >= $counter) goto_true CpDone
+        _: Enc.Out[$index]
+        RelA[$index]: _
+        $index++
+        goto Cp↑
+    ->CpDone
+    $base: FlatPub64.Org
+    $base +: 4096
+    FlatPub64.Org: $base
+    call Build(_, base, temp, work, index, counter, slot, value, unit)
+    goto_flag carry Second
+    $base: FlatPub64.Org
+    $base -: 4096
+    FlatPub64.Org: $base
+    $pBase: "relocation: the second assembly failed"
+    prepare $base
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    unset_carry
+    return
+    ->Second
+    $base: FlatPub64.Org
+    $base -: 4096
+    FlatPub64.Org: $base
+    $counter: FlatRel.Len
+    $work: Enc.EncPub64.OutLen
+    compare ($work = $counter) goto_true SameLen
+    $pBase: "relocation: the image size depends on the address"
+    prepare $base
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
+    unset_carry
+    return
+    ->SameLen
+    $index: 0
+    $slot: 0
+    ->Scan->
+        compare ($index >= $counter) goto_true ScanDone
+        _: RelA[$index]
+        $value: Enc.Out[$index]
+        compare (_ = $value) goto_true Same
+        // first different byte is byte 1 of an address: the place starts one byte earlier
+        compare ($index = 0) goto_true BadDiff
+        $index--
+        $temp: $index
+        $temp +: 3
+        compare ($temp >= $counter) goto_true BadDiff
+        // x1 = bytes 1..3 of the first image, x2 of the second
+        $work: RelA[$temp]
+        $base: Enc.Out[$temp]
+        $work <<: 8
+        $base <<: 8
+        $temp -: 1
+        $unit: RelA[$temp]
+        $work |: $unit
+        $unit: Enc.Out[$temp]
+        $base |: $unit
+        $work <<: 8
+        $base <<: 8
+        $temp -: 1
+        $unit: RelA[$temp]
+        $work |: $unit
+        $unit: Enc.Out[$temp]
+        $base |: $unit
+        // grew by 0x10: an address (the place moves with the program); shrank by 0x10: a relative jump to a fixed address (bit 31 in the list)
+        $unit: $work
+        $unit +: 16
+        $unit &: 0xFFFFFF
+        compare ($unit = $base) goto_true IsAbs
+        $work -: 16
+        $work &: 0xFFFFFF
+        compare ($work != $base) goto_true BadDiff
+        $value: 1
+        $value <<: 31
+        goto KindDone
+        ->IsAbs
+        $value: 0
+        ->KindDone
+        // byte 0 must be the same
+        $temp -: 1
+        _: RelA[$temp]
+        $unit: Enc.Out[$temp]
+        compare (_ != $unit) goto_true BadDiff
+        // list entry: offset $index at counter + 4 + slot * 4 (behind the image, the compared area ends at counter)
+        $temp: $slot
+        $temp <<: 2
+        $temp +: $counter
+        $temp +: 4
+        $work: $index
+        $work |: $value
+        _: $work
+        Enc.Out[$temp]: _
+        $temp++
+        _: $work
+        _ >>: 8
+        Enc.Out[$temp]: _
+        $temp++
+        _: $work
+        _ >>: 16
+        Enc.Out[$temp]: _
+        $temp++
+        _: $work
+        _ >>: 24
+        Enc.Out[$temp]: _
+        $slot++
+        $index +: 4
+        goto Scan↑
+    ->Same
+        $index++
+        goto Scan↑
+    ->ScanDone
+    // Restore the first image (for the original address)
+    $index: 0
+    ->Back->
+        compare ($index >= $counter) goto_true BackDone
+        _: RelA[$index]
+        Enc.Out[$index]: _
+        $index++
+        goto Back↑
+    ->BackDone
+    // Count
+    $temp: $counter
+    _: $slot
+    Enc.Out[$temp]: _
+    $temp++
+    _: $slot
+    _ >>: 8
+    Enc.Out[$temp]: _
+    $temp++
+    _: $slot
+    _ >>: 16
+    Enc.Out[$temp]: _
+    $temp++
+    _: $slot
+    _ >>: 24
+    Enc.Out[$temp]: _
+    // New length: image + count + entries
+    $work: $slot
+    $work <<: 2
+    $work +: $counter
+    $work +: 4
+    Enc.EncPub64.OutLen: $work
+    // Bytes needed from the load address on (head, offset 16): at least up to the end of the list
+    $pBase: Enc.Out
+    $pBase +: 16
+    $value: int64 $pBase[0]
+    compare ($value >= $work) goto_true HeadOk
+    int64 $pBase[0]: $work
+    ->HeadOk
+    set_carry
+    return
+    ->BadDiff
+    $pBase: "relocation: a place differs in a way that is no address"
+    prepare $base
+    call Fail(_, base, temp, work, index, counter, slot, value, unit)
     unset_carry
 }
 

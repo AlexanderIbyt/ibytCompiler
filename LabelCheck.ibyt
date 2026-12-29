@@ -17,19 +17,40 @@
 
 private byte  LC_Code[8192]            // one line without strings and comments
 private byte  LC_Names[]: "base temp work index counter slot value unit item admin peta "
-private int64 LabelCheckPri64{ LC_On: 1, LC_Free: 0, LC_Line: 0, LC_InComment: 0, LC_State: 0, LC_Depth: 0, LC_Started: 0, PrepBits: 0, EvN: 0, EvNameN: 0, EvModCur: 0, RpDecl: 0, RpWrit: 0, RpRead: 0, RpSeen: 0, RpMI: 0, RpI: 0, StaleMask: 0, AsSrc: 0, AsA: 0, AsSolid: 0, AsWr: 0, AsPush: 0, AsPop: 0, AsOther: 0 }
+private int64 LabelCheckPri64{ LC_On: 1, LC_Free: 0, LC_Line: 0, LC_InComment: 0, LC_State: 0, LC_Depth: 0, LC_Started: 0, PrepBits: 0, EvN: 0, EvNameN: 0, EvModCur: 0, RpDecl: 0, RpWrit: 0, RpRead: 0, RpSeen: 0, RpMI: 0, RpI: 0, StaleMask: 0, AsSrc: 0, AsA: 0, AsSolid: 0, AsWr: 0, AsPush: 0, AsPop: 0, AsOther: 0, LoopAcc: 0, LpSp: 0, LpInHead: 0, LpHeadMask: 0, LpHeadLine: 0, LpHeadMod: 0, LcSp: 0, LcPending: 0, SnapEv: 0, InBlock: 0, LoopValue: 0, BackEdge: 0 }
 
 // Events for the stale check (Replay runs after the Lexer, when the declarations are known)
 public define LC_EV_MAX: 600000
 private byte  EvKind[LC_EV_MAX]         // 1 = read, 2 = written, 3 = call/inline, 4 = forget state (label, start of methode, else), 5 = declared inputs, 6 = asm line
 private int32 EvArg[LC_EV_MAX]          // register 0..10 or start of the call name in EvNames
+private int32 EvLbl[LC_EV_MAX]            // label of the register at this event (start of the name in EvNames + 1, 0 = none)
+private int32 TokLbl[11]                // label seen at the register, waiting for its event
+private int32 PrepLbl[11]               // labels of the prepare line in front of a methode
+private int32 LblCur[11]                // Replay: the label each register carries now
+private int32 SnapLbl[220000]           // monitoring mode: labels of the registers after each of the first 20000 events (11 each)
+private int32 SnapState[LC_EV_MAX]       // monitoring mode (Snap = 1): state after every event, bits 0-10 = registers written, bits 11-21 = registers undefined after a call
 private int32 EvLine[LC_EV_MAX]
 private byte  EvMod[LC_EV_MAX]
 private byte  EvNames[1048576]          // call names (without module prefix, 0-terminated)
+// Snap = 1: Replay stores the register state after every event (SnapState), Snapshot reads it (Watch.ibyt, the asm view)
+public byte LabelCheckPub8{ Snap: 0 }
 private int64 LcTok[11]                 // token ID per register
 private int32 JHead[65536]              // calls by (line, module): first entry + 1
 private int32 JNext[JUMP_MAX]
 private int32 StaleName[11]
+
+// Loops (Replay): condition registers of the open loops, "the body wrote one of them" = 1, "a jump may leave the loop" = 2
+private int64 LpMask[32]
+private int32 LpLine[32]
+// Back edge of a loop: per open loop the registers read before they are written in the body, the registers
+// written, and the event of the first such read (11 registers per loop). LpHeadEv = the reads of the loop head.
+private int32 LpUse[32]
+private int32 LpDef[32]
+private int32 LpUseEv[352]
+private int32 LpHeadEv[11]
+private byte  LpMod[32]
+private byte  LpFlag[32]
+private int32 LcDepth[32]              // brace depth of the body of the open loops (while the lines are read)
 private byte  StaleMsg[128]
 
 // check keep in an asm methode (RunAsm)
@@ -43,16 +64,11 @@ private int64 AsSub[11]
 //  Run — check one source file that was just read
 // ============================================================
 public methode Run(_, base, temp, work, index, counter, slot, value, unit, item){
-    // Library modules (path starts with "lib", i.e. library/) are not checked
-    $base@Path: IO.ioPub64.FilePathAdr
-    _: $pBase[0]
-    compare (_ != 108) goto_true Start             // 'l'
-
-    _: $pBase[1]
-    compare (_ != 105) goto_true Start             // 'i'
-
-    _: $pBase[2]
-    compare (_ != 98) goto_true Start              // 'b'
+    // Library modules are not checked. The module table says what is a library module (import <...>), the path does not:
+    // the library folder can have any name (ibyt_library, or library/ next to the compiler)
+    $index@Module: Lexer.LexerPub8.CurrentModulID
+    _: Data.ImportModulTyp[ $index ]
+    compare (_ != Data.ModulTyp.Library) goto_true Start
     return
 
     ->Start
@@ -396,6 +412,7 @@ private methode Process(_, base, temp, work, index, counter, slot, value, item){
     // header found: the header line is the first line of the body for the brace depth
     LabelCheckPri64.LC_Depth: 0
     LabelCheckPri64.LC_Started: 0
+    LabelCheckPri64.LcSp: 0
     call BraceDepth(=)
     return
 
@@ -405,6 +422,7 @@ private methode Process(_, base, temp, work, index, counter, slot, value, item){
         call BraceDepth(=)
         compare ($slot != 2) goto_true Done
         call BodyLine(=)
+        call LoopPop(=)
 
     ->Done
 }
@@ -433,6 +451,88 @@ private methode BraceDepth(_, index, counter, value){
 
     _: LabelCheckPri64.LC_Started
     if (_ != 0 and $index <= 0){ LabelCheckPri64.LC_State: 0 }
+}
+
+// A loop head at the start of the line: "loop (" with the body starting here and ending on a later line.
+// Then event 7 is added (the reads of the head follow) and the depth of the body is noted. Event 10 follows at the end of the line.
+private methode LoopHeadStart(_, base, temp, work, index, counter, slot, value){
+    LabelCheckPri64.LcPending: 0
+    $index: 0
+    prepare $index
+    call SkipSpaces(=)
+    prepare $pTemp: "loop", $index
+    call LitAt(=) goto_flag not_carry Done
+    $index +: $counter
+    prepare $index
+    call SkipSpaces(=)
+    _: LC_Code[$index]
+    compare (_ != 40) goto_true Done                    // '('
+
+    // braces of the line; a condition that reads "_" (rax) is not followed: calls and statements change rax unseen
+    $value: 0
+    $work: 0
+    $index: 0
+    $slot: 32                                           // the character before
+    _: LC_Code[$index]
+    loop (_ != 0){
+        if (_ = 123){ $value++ }
+        if (_ = 125){ $work++ }
+        if (_ = 95 and ($slot = 32 or $slot = 40)){
+            $temp: $index + 1
+            $counter: LC_Code[$temp]
+            if ($counter = 32 or $counter = 41 or $counter = 0){ goto Done }
+        }
+        $slot: _
+        $index++
+        _: LC_Code[$index]
+    }
+    compare ($value = 0) goto_true Done
+    compare ($value <= $work) goto_true Done            // the body is on this line: not followed
+
+    $index: LabelCheckPri64.LcSp
+    compare ($index >= 32) goto_true Done
+    $slot: LabelCheckPri64.LC_Depth
+    LcDepth[$index]: $slot
+    $index++
+    LabelCheckPri64.LcSp: $index
+    LabelCheckPri64.LcPending: 1
+    $work: 7
+    $slot: 0
+    prepare $work, $slot
+    call Ev(=)
+
+    ->Done
+}
+
+// End of the line of a loop head: event 10 (the condition is complete)
+private methode LoopHeadEnd(_, base, work, slot){
+    _: LabelCheckPri64.LcPending
+    if (_ != 0){
+        LabelCheckPri64.LcPending: 0
+        $work: 10
+        $slot: 0
+        prepare $work, $slot
+        call Ev(=)
+    }
+}
+
+// After a line: every loop whose body was closed by this line gets event 8
+private methode LoopPop(_, base, temp, work, slot){
+    ->Again->
+        $slot: LabelCheckPri64.LcSp
+        compare ($slot = 0) goto_true Done
+        $temp: $slot - 1
+        $work: LcDepth[$temp]
+        _: LabelCheckPri64.LC_Depth
+        compare (_ >= $work) goto_true Done
+        LabelCheckPri64.LcSp: $temp
+        $work: 8
+        $slot: 0
+        prepare $work, $slot
+        call Ev(=)
+        goto Again↑
+
+    ->Done
 }
 
 // ============================================================
@@ -553,6 +653,11 @@ private methode PrepDecl(_, base, temp, work, focus index, counter, slot, value,
 
             // only real registers count (0..10)
             compare ($value >= 11) goto_true SkipItem
+            $temp: $index
+            $temp -: $counter
+            prepare $temp, $counter
+            call AddName(=)
+            PrepLbl[$value]: $slot
             $work@Bit: 1
             $work <<: $value
             $item |: $work
@@ -575,6 +680,13 @@ private methode PrepDecl(_, base, temp, work, focus index, counter, slot, value,
 //  StartAsm — header of an asm methode: forget everything, the body is only tracked
 // ============================================================
 private methode StartAsm(_, base, work, slot){
+    // the labels of a prepare line are dropped
+    $slot: 0
+    loop ($slot < 11){
+        PrepLbl[$slot]: 0
+        $slot++
+    }
+
     // at the start of a methode everything is forgotten (event 4)
     $work@Kind: 4
     $slot@Arg: 0
@@ -603,6 +715,21 @@ private methode StartMethod(_, base, temp, work, index, counter, slot, value, it
     $slot@Arg: 0
     prepare $work, $slot
     call Ev(=)
+
+    // the labels of the prepare line in front of the methode (event 11 each)
+    $counter: 0
+    loop ($counter < 11){
+        _: PrepLbl[$counter]
+        if (_ != 0){
+            TokLbl[$counter]: _
+            PrepLbl[$counter]: 0
+            $work: 11
+            $slot: $counter
+            prepare $work, $slot
+            call Ev(=)
+        }
+        $counter++
+    }
 
     // list "( ... )" on this line: entries "[keep|focus] name[@Label]"
     _: LC_Code[$index]
@@ -670,6 +797,15 @@ private methode StartMethod(_, base, temp, work, index, counter, slot, value, it
             call ReadIdent(=)
             compare ($counter = 0) goto_true SkipItem
             compare ($value >= 11) goto_true SkipItem
+            $temp: $index
+            $temp -: $counter
+            prepare $temp, $counter
+            call AddName(=)
+            TokLbl[$value]: $slot
+            $work: 11
+            $slot: $value
+            prepare $work, $slot
+            call Ev(=)
             $work: 1
             $work <<: $value
             $item |: $work
@@ -705,12 +841,26 @@ private methode BodyLine(_, base, temp, work, index, counter, slot, value, item)
     prepare $index
     call SkipSpaces(=)
     prepare $pTemp: "already", $index
-    call LitAt(=) goto_flag not_carry Dash
+    call LitAt(=) goto_flag not_carry Contract
 
     $work@WordEnd: $index + $counter
     loop ($index < $work){
         LC_Code[$index]: 32
         $index++
+    }
+
+    ->Contract
+    // "ensure ...": a contract is no code, the whole line becomes blanks (Ensure.ibyt reads it from the source)
+    $index: 0
+    prepare $index
+    call SkipSpaces(=)
+    prepare $pTemp: "ensure ", $index
+    call LitAt(=) goto_flag not_carry Dash
+    _: LC_Code[$index]
+    loop (_ != 0){
+        LC_Code[$index]: 32
+        $index++
+        _: LC_Code[$index]
     }
 
     ->Dash
@@ -789,6 +939,9 @@ private methode BodyLine(_, base, temp, work, index, counter, slot, value, item)
         LC_Code[$temp]: 58
 
     ->Scan
+        // a loop head ("loop (") adds event 7 before its registers are read
+        call LoopHeadStart(=)
+
         // scan the line: '$' = register, blank = next position, otherwise a word (keyword, call)
         $index: 0
         $item@PendingReg: 99                            // register of an open assignment (99 = none)
@@ -815,6 +968,7 @@ private methode BodyLine(_, base, temp, work, index, counter, slot, value, item)
         // an open assignment at the end of the line: the register is written now
         prepare $item
         call FlushW(=)
+        call LoopHeadEnd(=)
 }
 
 // ============================================================
@@ -847,6 +1001,9 @@ private methode Token(_, base, temp, work, focus index, counter, slot, value, fo
         $index: $temp
         prepare $index
         call ReadIdent(=)
+        prepare $temp, $counter
+        call AddName(=)
+        TokLbl[$value]: $slot
 
     ->Event
         prepare $index, $value, $item
@@ -974,6 +1131,7 @@ private methode WordAt(_, base, temp, work, focus index, counter, slot, focus it
         compare (_ = 99) goto_true TryCall                // c
         compare (_ = 105) goto_true TryInline             // i
         compare (_ = 101) goto_true TryElse               // e
+        compare (_ = 103) goto_true TryGoto               // g
         compare (_ = 112) goto_true TryPrepare            // p
         compare (_ = 114) goto_true TryReturn             // r
 
@@ -986,12 +1144,55 @@ private methode WordAt(_, base, temp, work, focus index, counter, slot, focus it
         prepare $pTemp: "return", $index
         call LitAt(=) goto_flag not_carry No
         $index +: $counter
+        prepare $item
+        call FlushW(=)
+        $work: 9
+        $slot: 0
+        prepare $work, $slot
+        call Ev(=)
         goto Forget
+
+    // goto, goto_flag, goto_true ...: a loop may be left here (event 9)
+    ->TryGoto
+        $temp@GotoPos: $index + 1
+        _: LC_Code[$temp]
+        compare (_ != 111) goto_true No
+        $temp++
+        _: LC_Code[$temp]
+        compare (_ != 116) goto_true No
+        $temp++
+        _: LC_Code[$temp]
+        compare (_ != 111) goto_true No
+        $temp++
+        _: LC_Code[$temp]
+        compare (_ = 95) goto_true GotoOk
+        compare (_ = 32) goto_true GotoOk
+        compare (_ = 0) goto_true GotoOk
+        goto No
+
+        ->GotoOk
+            $index: $temp
+            goto JumpEvent
+
+    // exit ends the program: a loop may be left here (event 9)
+    ->TryExit
+        prepare $pTemp: "exit", $index
+        call LitAt(=) goto_flag not_carry No
+        $index +: $counter
+
+    ->JumpEvent
+        prepare $item
+        call FlushW(=)
+        $work: 9
+        $slot: 0
+        prepare $work, $slot
+        call Ev(=)
+        goto Taken
 
     ->TryElse
         // else: the way is another one, the state list is forgotten
         prepare $pTemp: "else", $index
-        call LitAt(=) goto_flag not_carry No
+        call LitAt(=) goto_flag not_carry TryExit
         $index +: $counter
 
     ->Forget
@@ -1072,9 +1273,37 @@ private methode WordAt(_, base, temp, work, focus index, counter, slot, focus it
 }
 
 // ============================================================
+//  AddName — the word of $counter characters at LC_Code[$temp] goes into EvNames. slot = start in EvNames + 1, 0 = EvNames is full
+// ============================================================
+prepare $temp@Start, $counter@Len
+private methode AddName(_, base, work, keep temp, keep counter, focus slot){
+    $slot: 0
+    $base: LabelCheckPri64.EvNameN
+    $work: $base
+    $work +: $counter
+    compare ($work >= 1047000) goto_true Done
+    $work: 0
+    loop ($work < $counter){
+        $slot: $temp
+        $slot +: $work
+        _: LC_Code[$slot]
+        EvNames[$base]: _
+        $base++
+        $work++
+    }
+    EvNames[$base]: 0
+    $base++
+    LabelCheckPri64.EvNameN: $base
+    $slot: $base
+    $slot -: $counter
+    ->Done
+}
+
+// ============================================================
 //  Ev — append an event to the list
 // ============================================================
-// Kinds: 1 = read, 2 = written, 3 = call/inline (arg = start of the name in EvNames), 4 = forget state, 5 = declared inputs, 6 = asm line
+// Kinds: 1 = read, 2 = written, 3 = call/inline (arg = start of the name in EvNames), 4 = forget state, 5 = declared inputs, 6 = asm line,
+// 11 = a label of a register (arg = register, EvLbl = name), 7 = loop head begins, 10 = loop head read (the condition is complete), 8 = loop body closed, 9 = goto / return / exit
 prepare $work@Kind, $slot@Arg
 private methode Ev(_, keep work, keep slot, base){
     $base@EventNo: LabelCheckPri64.EvN
@@ -1083,6 +1312,14 @@ private methode Ev(_, keep work, keep slot, base){
     if ($base < LC_EV_MAX){
         EvKind[$base]: $work
         EvArg[$base]: $slot
+        EvLbl[$base]: 0
+        if ($work = 1 or $work = 2 or $work = 11){
+            if ($slot < 11){
+                _: TokLbl[$slot]
+                EvLbl[$base]: _
+                TokLbl[$slot]: 0
+            }
+        }
         _: LabelCheckPri64.LC_Line
         EvLine[$base]: _
         _: LabelCheckPri64.EvModCur
@@ -1205,6 +1442,9 @@ private methode MarkWritten(_, keep counter, admin){
     $admin@Bits: LabelCheckPri64.RpWrit
     $admin |: $counter
     LabelCheckPri64.RpWrit: $admin
+    $admin: LabelCheckPri64.LoopAcc
+    $admin |: $counter
+    LabelCheckPri64.LoopAcc: $admin
     $admin: LabelCheckPri64.RpSeen
     $admin |: $counter
     LabelCheckPri64.RpSeen: $admin
@@ -1255,6 +1495,14 @@ private methode DoCall(_, base, temp, work, index, counter, slot, value, keep un
         _: Data.MethodeCoreID[ $counter ]
         compare (_ > 0) goto_true Done
 
+        // an inlined codeblock may read its registers: remember that for PrepUnused
+        $slot@IsBlock: 0
+        _: Data.MethodeIsCodeblock[ $counter ]
+        if (_ = true){
+            $slot: 1
+        }
+        LabelCheckPri64.InBlock: $slot
+
         // the register list of the callee
         $slot@ListCount: Data.MethodeRegisterListCount[ $counter ]
         $base@ListStart: Data.MethodeRegisterListStart[ $counter ]
@@ -1274,6 +1522,20 @@ private methode DoCall(_, base, temp, work, index, counter, slot, value, keep un
             goto NextEntry
 
             ->Hit
+                // codeblock: a register of its list counts as read if the methode has not set it before
+                $admin@Block: LabelCheckPri64.InBlock
+                if ($admin != 0){
+                    $counter@Bit: 1
+                    $counter <<: $index
+                    $admin: LabelCheckPri64.RpSeen
+                    $admin &: $counter
+                    if ($admin = 0){
+                        $admin: LabelCheckPri64.RpRead
+                        $admin |: $counter
+                        LabelCheckPri64.RpRead: $admin
+                    }
+                }
+
                 // solid registers are kept and stay as they are
                 compare ($work = RL_SOLID) goto_true NextEntry
 
@@ -1374,12 +1636,17 @@ private methode Report(_, base, temp, work, index, counter, slot, value, unit){
     call MsgAdd(=)
 
     // the warning belongs to the line of the read
+    // A finding over the back edge of a loop stays a warning: it does not stop the compiler
+    _: LabelCheckPri64.BackEdge
+    compare (_ != 0) goto_true NotStrict
     _: Warn.WarnPub32.StrictCount
     if (_ = 0){
         _: Warn.WarnPub32.Count                     // N-020: the error box of Main names the first finding
         Warn.WarnPub32.StrictFirst: _
     }
     Warn.WarnPub32.StrictCount ++
+
+    ->NotStrict
     $counter@Line: EvLine[$unit]
     $slot@Module: EvMod[$unit]
     prepare $pBase: Message.LabelCheck_Stale, $pTemp: Message.LabelCheck_Stale_Hint, $counter, $slot
@@ -1452,6 +1719,11 @@ public methode Replay(_, base, temp, work, index, counter, slot, value, unit, it
         compare ($slot = 1) goto_true Rd
         compare ($slot = 2) goto_true Wr
         compare ($slot = 6) goto_true AsmSeen
+        compare ($slot = 11) goto_true LblSet
+        compare ($slot = 7) goto_true LpHead
+        compare ($slot = 10) goto_true LpPush
+        compare ($slot = 8) goto_true LpEnd
+        compare ($slot = 9) goto_true LpJump
 
         // kind 3: call / inline
         prepare $unit
@@ -1461,6 +1733,40 @@ public methode Replay(_, base, temp, work, index, counter, slot, value, unit, it
         ->Reset
             // label, start of a methode or else: the state is forgotten
             LabelCheckPri64.StaleMask: 0
+            $counter: 0
+            loop ($counter < 11){
+                LblCur[$counter]: 0
+                $counter++
+            }
+            goto Step
+
+        ->LblSet
+            // a label from the register list or the prepare line
+            $value@Reg: EvArg[$unit]
+            $counter@Lbl: EvLbl[$unit]
+            LblCur[$value]: $counter
+            goto Step
+
+        // loops: head begins (the reads that follow are its condition), head complete, body closed, jump
+        ->LpHead
+            LabelCheckPri64.LpInHead: 1
+            LabelCheckPri64.LpHeadMask: 0
+            $slot: EvLine[$unit]
+            LabelCheckPri64.LpHeadLine: $slot
+            $slot: EvMod[$unit]
+            LabelCheckPri64.LpHeadMod: $slot
+            goto Step
+
+        ->LpPush
+            call LoopPush(=)
+            goto Step
+
+        ->LpEnd
+            call LoopEnd(=)
+            goto Step
+
+        ->LpJump
+            call LoopJump(=)
             goto Step
 
         // asm line: no more checks of inputs and prepare, registers are unknown afterwards
@@ -1469,11 +1775,14 @@ public methode Replay(_, base, temp, work, index, counter, slot, value, unit, it
             $slot |: 32768
             LabelCheckPri64.RpDecl: $slot
             LabelCheckPri64.StaleMask: 0
+            call LoopJump(=)
             goto Step
 
         ->MStart
             // start of a methode: finish the last one, take over the declared registers
             call PrepUnused(=)
+            LabelCheckPri64.LpSp: 0
+            LabelCheckPri64.LpInHead: 0
             $unit: LabelCheckPri64.RpI
             LabelCheckPri64.RpMI: $unit
             _: EvArg[$unit]
@@ -1486,6 +1795,8 @@ public methode Replay(_, base, temp, work, index, counter, slot, value, unit, it
         ->Wr
             // write: the register is seen, written and defined again
             $value@Reg: EvArg[$unit]
+            $counter@Lbl: EvLbl[$unit]
+            if ($counter != 0){ LblCur[$value]: $counter }
             $counter@Bit: 1
             $counter <<: $value
             prepare $counter
@@ -1499,8 +1810,18 @@ public methode Replay(_, base, temp, work, index, counter, slot, value, unit, it
         ->Rd
             // read: the first read of the register in the methode is also noted for PrepUnused
             $value@Reg: EvArg[$unit]
+            $counter@Lbl: EvLbl[$unit]
+            if ($counter != 0){ LblCur[$value]: $counter }
             $counter@Bit: 1
             $counter <<: $value
+
+            // the registers that a loop head reads are its condition
+            $slot@HeadFlag: LabelCheckPri64.LpInHead
+            if ($slot != 0){
+                $temp@HeadBits: LabelCheckPri64.LpHeadMask
+                $temp |: $counter
+                LabelCheckPri64.LpHeadMask: $temp
+            }
             $slot@SeenBits: LabelCheckPri64.RpSeen
             $temp@Check: $slot
             $temp &: $counter
@@ -1511,6 +1832,9 @@ public methode Replay(_, base, temp, work, index, counter, slot, value, unit, it
                 $slot |: $counter
                 LabelCheckPri64.RpRead: $slot
             }
+
+            prepare $unit, $value, $counter
+            call LoopRead(_, base, temp, work, index, slot, keep counter, keep value, keep unit)
 
             prepare $unit, $value
             call InputCheck(=)
@@ -1531,12 +1855,268 @@ public methode Replay(_, base, temp, work, index, counter, slot, value, unit, it
             call Report(=)
 
     ->Step
+        call LoopApply(=)
+
+        // monitoring mode: remember what the registers hold after this event
+        $work: LabelCheckPub8.Snap
+        if ($work = 1){
+            $unit: LabelCheckPri64.RpI
+            $slot: LabelCheckPri64.StaleMask
+            $slot <<: 11
+            $value: LabelCheckPri64.RpWrit
+            $value &: 2047
+            $slot |: $value
+            SnapState[$unit]: $slot
+            if ($unit < 20000){
+                $temp: $unit
+                $temp *: 11
+                $counter: 0
+                loop ($counter < 11){
+                    $value: LblCur[$counter]
+                    SnapLbl[$temp]: $value
+                    $temp++
+                    $counter++
+                }
+            }
+        }
         LabelCheckPri64.RpI++
         goto Each↑
 
     ->Done
         // the last methode
         call PrepUnused(=)
+}
+
+// Snapshot: for the monitoring mode. The register state after the last event of the source line $base in the module $temp.
+// carry = 1: $counter = bits 0-10: registers that hold a value (written or declared in this methode), bits 11-21: registers that are
+// undefined (a call changed them). Bit order: base temp work index counter slot value unit item admin peta. carry = 0: the line has no event.
+// Needs LabelCheckPub8.Snap = 1 before Replay.
+prepare $base@Line, $temp@Module
+public methode Snapshot(_, keep base, keep temp, focus counter, work, index){
+    $index: LabelCheckPri64.EvN
+    $counter: 0
+
+    loop ($index > 0){
+        $index--
+        $work: EvLine[$index]
+        if ($work = $base){
+            $work: EvMod[$index]
+            if ($work = $temp){
+                $counter: SnapState[$index]
+                LabelCheckPri64.SnapEv: $index
+                set_carry
+                return
+            }
+        }
+    }
+    unset_carry
+}
+
+// SnapLabel: the label that the register $base (0..10) carries after the line of the last Snapshot. base = start of the name (0-terminated), 0 = no label
+prepare $base@Reg
+public methode SnapLabel(_, focus base, temp){
+    $temp: LabelCheckPri64.SnapEv
+    compare ($temp >= 20000) goto_true None
+    $temp *: 11
+    $temp +: $base
+    $temp: SnapLbl[$temp]
+    compare ($temp = 0) goto_true None
+    $temp--
+    $pBase: EvNames[$temp]
+    return
+
+    ->None
+    $base: 0
+}
+
+// Event 10: the head of a loop is complete. Its condition registers (bit mask) and place are stored.
+private methode LoopPush(_, base, temp, work, index){
+    $index: LabelCheckPri64.LpSp
+    LabelCheckPri64.LpInHead: 0
+    if ($index < 32){
+        $base: LabelCheckPri64.LpHeadMask
+        LpMask[$index]: $base
+        $base: LabelCheckPri64.LpHeadLine
+        LpLine[$index]: $base
+        $base: LabelCheckPri64.LpHeadMod
+        LpMod[$index]: $base
+        $base: 0
+        LpFlag[$index]: $base
+        prepare $index
+        call LoopOpenUse(_, base, temp, work, index)
+    }
+    $index: LabelCheckPri64.LpSp
+    $index++
+    LabelCheckPri64.LpSp: $index
+}
+
+// After every event: registers that the event wrote (MarkWritten) count for the open loops that have them in the condition
+private methode LoopApply(_, base, temp, work, index, counter){
+    $counter: LabelCheckPri64.LoopAcc
+    compare ($counter = 0) goto_true Done
+    LabelCheckPri64.LoopAcc: 0
+    $work: LabelCheckPri64.LpSp
+    if ($work > 32){ $work: 32 }
+    $index: 0
+    loop ($index < $work){
+        $temp: LpMask[$index]
+        $temp &: $counter
+        if ($temp != 0){
+            $base: LpFlag[$index]
+            $base |: 1
+            LpFlag[$index]: $base
+        }
+        $index++
+    }
+
+    // a written register is defined for the back edge: a later read in the body is not fed from the loop entry
+    $index: 0
+    loop ($index < $work){
+        $temp: LpDef[$index]
+        $temp |: $counter
+        LpDef[$index]: $temp
+        $index++
+    }
+
+    ->Done
+}
+
+// Event 9 (goto, return, exit) or an asm line: every open loop may be left by a jump
+private methode LoopJump(_, base, work, index){
+    $work: LabelCheckPri64.LpSp
+    if ($work > 32){ $work: 32 }
+    $index: 0
+    loop ($index < $work){
+        $base: LpFlag[$index]
+        $base |: 2
+        LpFlag[$index]: $base
+        $index++
+    }
+}
+
+// The new loop number $index: the reads of its head (condition) are the first reads of the loop
+prepare $index@Loop
+private methode LoopOpenUse(_, base, temp, work, index){
+    $base: LabelCheckPri64.LpHeadMask
+    LpUse[$index]: $base
+    $base: 0
+    LpDef[$index]: $base
+    $temp: $index
+    $temp *: 11
+    $work: 0
+    loop ($work < 11){
+        $base: LpHeadEv[$work]
+        LpUseEv[$temp]: $base
+        $temp++
+        $work++
+    }
+}
+
+// The register $value (bit $counter) was read in the event $unit: note it for the open loops that have not
+// written it yet, and for the head that is being read
+prepare $unit@EventNo, $value@Reg, $counter@Bit
+private methode LoopRead(_, base, temp, work, index, slot, keep counter, keep value, keep unit){
+    _: LabelCheckPri64.LpInHead
+    if (_ != 0){
+        LpHeadEv[$value]: $unit
+    }
+    $work: LabelCheckPri64.LpSp
+    if ($work > 32){ $work: 32 }
+    $index: 0
+    loop ($index < $work){
+        $temp: LpDef[$index]
+        $temp |: LpUse[$index]
+        $temp &: $counter
+        if ($temp = 0){
+            $base: LpUse[$index]
+            $base |: $counter
+            LpUse[$index]: $base
+            $slot: $index
+            $slot *: 11
+            $slot +: $value
+            LpUseEv[$slot]: $unit
+        }
+        $index++
+    }
+}
+
+// The end of the loop body: a register that a call made undefined is still undefined here, and the next round
+// reads it before loading it again
+private methode LoopStale(_, base, temp, work, index, counter, slot, value, unit){
+    $value: 0
+    ->Each->
+        compare ($value >= 11) goto_true Done
+        $index: LabelCheckPri64.LpSp
+        $counter: 1
+        $counter <<: $value
+        $temp: LpUse[$index]
+        $temp &: LabelCheckPri64.StaleMask
+        $temp &: $counter
+        compare ($temp = 0) goto_true Next
+        $temp: LabelCheckPri64.StaleMask
+        $temp ^: $counter
+        LabelCheckPri64.StaleMask: $temp
+        $index *: 11
+        $index +: $value
+        $unit: LpUseEv[$index]
+        LabelCheckPri64.LoopValue: $value
+        LabelCheckPri64.BackEdge: 1
+        prepare $unit, $value
+        call Report(=)
+        LabelCheckPri64.BackEdge: 0
+        $value: LabelCheckPri64.LoopValue
+
+    ->Next
+        $value++
+        goto Each↑
+
+    ->Done
+}
+
+// Event 8: the body of the innermost open loop is closed. If nothing could change its condition, it is reported.
+private methode LoopEnd(_, base, temp, work, index, counter, slot, value, unit){
+    $index: LabelCheckPri64.LpSp
+    compare ($index = 0) goto_true Done
+    $index--
+    LabelCheckPri64.LpSp: $index
+    compare ($index >= 32) goto_true Done
+    call LoopStale(_, base, temp, work, index, counter, slot, value, unit)
+    $index: LabelCheckPri64.LpSp
+    $base: LpMask[$index]
+    compare ($base = 0) goto_true Done
+    $temp: LpFlag[$index]
+    compare ($temp != 0) goto_true Done
+
+    // the place of the loop head (kept in fields: the calls below change the registers)
+    $counter: LpLine[$index]
+    LabelCheckPri64.LpHeadLine: $counter
+    $counter: LpMod[$index]
+    LabelCheckPri64.LpHeadMod: $counter
+
+    // the lowest register of the condition
+    $value: 0
+    $work: 1
+
+    ->Find->
+        $temp: $base
+        $temp &: $work
+        compare ($temp != 0) goto_true Found
+        $work <<: 1
+        $value++
+        compare ($value < 11) goto_true Find↑
+        goto Done
+
+    ->Found
+        prepare $value
+        call RegNameMsg(=)
+        prepare $pBase: " is not changed in the loop", $index
+        call MsgAdd(=)
+        $counter: LabelCheckPri64.LpHeadLine
+        $slot: LabelCheckPri64.LpHeadMod
+        prepare $pBase: Message.LabelCheck_LoopStatic, $pTemp: Message.LabelCheck_LoopStatic_Hint, $counter, $slot
+        call WarnAt(=)
+
+    ->Done
 }
 
 // End of a methode: declared registers (prepare or label in the list) that the methode never reads as input

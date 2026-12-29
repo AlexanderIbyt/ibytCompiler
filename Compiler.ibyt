@@ -36,11 +36,16 @@ public methode GetConvertStreamToNumber(_){
 
 public methode CompileDataStream(_, base, temp, work, index, keep counter, slot, value, unit, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm15, item, admin, peta){
     
+    // The next three passes have no source line yet: private variables are reported later, where they are used
+    Data.Modus2.isResolvePass: true
+
     // Turn Arr[Enum.Field] into numbers. Before opening the asm file: the debug output
     // uses the same buffer as the asm file.
     call ASM.ArrayIndex_Enum_Resolve(_, base, temp, work, index, counter, slot, value, unit, xmm4, item, admin, peta)  // Turn Arr[Enum.Field] into numbers
     call ASM.VariableArrayTotalSize_Resolve(_, base, temp, work, index, counter, slot, value, unit, admin, item, peta)    // Resolve array sizes with define/enum (before writing the data areas)
     call ASM.ArrayRange_Check(_, base, temp, work, index, counter, slot, value, unit, xmm4, admin, item, peta)         // fixed number behind the end of the array: error
+    Data.Modus2.isResolvePass: false
+
     if (Data.Modus.isPrint){
         call Report.XUserArrayTarget(base, work, index, counter, slot, unit, item, admin)   // State after resolving
         call Report.XUserArrayValue(base, work, index, counter, slot, unit, item, admin)
@@ -48,6 +53,9 @@ public methode CompileDataStream(_, base, temp, work, index, keep counter, slot,
 
     // Prepare the file for writing
     $pItem: "./MyProgram.asm"
+    if (Data.Modus2.isAsmLines = true){
+        $pItem: "Debug/Show.asm"                    // monitoring mode: the asm text with line marks, MyProgram.asm stays as it is
+    }
     IO.ioPub64.FilePathAdr: $item
     call IO.GetLength(_)		// Get the path length and remember it in FilePathLength
 
@@ -94,11 +102,24 @@ public methode CompileDataStream(_, base, temp, work, index, keep counter, slot,
         ->Resum->
 
         	$index: $xmm15
-          
+
+            // Monitoring mode: a mark with the source line in front of the first token of every new line
+            if (Data.Modus2.isAsmLines = true){
+                call ASM.LineMark(=)
+            }
+
             _: ASM.ASMPub64.PrevExit
             ASM.ASMPub64.LastExit: _
             ASM.ASMPub64.PrevExit: 0
             _: Data.StreamData[ $index ]
+
+            // Every token except a statement or a compare forgets what the pointer registers point to (ASM.WarnPtrSource)
+            compare(_ = Token.ID.XUser)goto_true PtrKeep
+            compare(_ = Token.ID.Compare)goto_true PtrKeep
+            call ASM.PtrWatchReset(_, work)
+            _: Data.StreamData[ $index ]
+
+            ->PtrKeep
             compare(_ = Token.ID.Finish)goto_flag zero Finish
             compare(_ = Token.ID.Methode)goto_flag zero Methode
             compare(_ = Token.ID.Methode_End)goto_flag zero Methode_End
@@ -125,6 +146,7 @@ public methode CompileDataStream(_, base, temp, work, index, keep counter, slot,
             compare(_ = Token.ID.Compare)goto_flag zero Compare
             compare(_ = Token.ID.Return)goto_flag zero Return
             compare(_ = Token.ID.DebugSign)goto_flag zero DebugSign
+            compare(_ = Token.ID.EnsureSign)goto_flag zero EnsureSign
             compare(_ = Token.ID.AsmCode)goto_flag zero AsmCode
             compare(_ = Token.ID.Carry_Set)goto_flag zero CarrySet
             compare(_ = Token.ID.Carry_Unset)goto_flag zero CarryUnset
@@ -254,12 +276,13 @@ public methode CompileDataStream(_, base, temp, work, index, keep counter, slot,
             compare (_ = 0) goto_true InlinePrepOk
             $work: ASM.ASMPub32.PrepSeenCall
             compare ($work = $index) goto_true InlinePrepOk
+            prepare $slot: $counter call Error.XPrepare(keep slot)
             $pItem: Message.Prepare_Missing
             $pAdmin: Message.Prepare_Missing_Hint
             $temp: $index << BS_LENGTH_32
             $pPeta: Data.JumpTargetName_Pool[ $temp ]
             prepare $item, $admin, $peta
-            call Error.Fatal(=)
+            call Error.Soft(=)
 
         ->InlinePrepOk
 
@@ -577,6 +600,28 @@ public methode CompileDataStream(_, base, temp, work, index, keep counter, slot,
             call ASM.DebugSign(_, base, temp, work, index, counter, value, unit, item, admin, peta) // § Platzieren
         }
         
+        goto Resum↑
+
+
+    ->EnsureSign
+
+        Lexer.LexerPub32.CurrentLine: Data.StreamSourceLine[ $index ]
+        Lexer.LexerPub8.CurrentModulID: Data.StreamSourceModulID[ $index ]
+
+        $index++ // consume
+        CompilerPub8.Val1: Data.StreamData[$index]
+        $index++
+        CompilerPub8.Val2: Data.StreamData[$index]
+        $index++
+        $xmm15: $index
+
+        _: Data.DataPub8.EnsureOn
+        if(_ = 1)
+        {
+            call GetConvertStreamToNumber(_)
+            call ASM.EnsureSign(_, admin, base, counter, keep index, item, slot, temp, unit, value, work)
+        }
+
         goto Resum↑
 
 

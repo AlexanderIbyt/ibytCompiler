@@ -1,0 +1,6 @@
+// Console.ele — console elements
+needs <Basic.ibyt>
+
+element Print: text | Basic.Print(keep base{CT}, item, admin)
+element PrintInt: number | Basic.PrintInt(keep base{CT}, item, admin)
+element PrintChar: number | Basic.PrintChar(keep base{CT}, item, admin)

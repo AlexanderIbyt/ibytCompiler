@@ -96,6 +96,7 @@ public define POWER_BLOCK: "power:"
 public define POWER_BLOCK_OLD: "power("
 public define POWER_JOIN: "join"
 public define WATCH: "watch"
+public define SET: "set "                 // set Name p1, p2: puts the lines of an instruction (Instr.ibyt)
 public define XMM: "xmm2"
 public define CORE: "core"
 public define SIGNED: "signed"
@@ -176,6 +177,7 @@ public define QUESTION_MARK: 63 // ?
 
 
 public define IBYT_DEBUG: "ibyt_debug"
+public define IBYT_TRAP: "ibyt_trap"        // exception report on bare metal (library/TrapBare.inc)
 public define IBYT_BOUNDS: "ibyt_bounds"
 public define IBYT_PRINT: "ibyt_print"
 public define IBYT_ASM_ONLY: "ibyt_asm_only"
@@ -185,8 +187,14 @@ public define IBYT_POWER_TWIN: "ibyt_power_twin"
 public define IBYT_DEADCODE: "ibyt_deadcode"
 public define IBYT_REGCHECK: "ibyt_regcheck"
 public define IBYT_BARE: "ibyt_bare"
+public define IBYT_IMG: "ibyt_img"       // BIOS image: the same as ibyt_bare (ibyt_efi is the UEFI counterpart)
 public define IBYT_APP: "ibyt_app"
+public define IBYT_EFI: "ibyt_efi"
+public define IBYT_EFI_FIRMWARE: "ibyt_efi_firmware"
 public define IBYT_REGLIST_FREE: "ibyt_reglist_free"
+public define IBYT_WATCH: "ibyt_watch"      // monitoring mode: the compiler watches the sources and reports the register lists of the calls (writes nothing)
+public define IBYT_ENSURE: "ibyt_ensure"          // ensure lines become checks at runtime
+public define IBYT_NO_FIX: "ibyt_no_fix"      // the compiler does not write call lists into the source
 public define IBYT_LABELCHECK: "ibyt_labelcheck"
 public define IBYT_LABEL_FREE: "ibyt_label_free"
 public define IBYT_LIBRARY: "ibyt_library"
@@ -230,6 +238,7 @@ public enum ID{
     Loop,
     Loop_End,
 	DebugSign,
+    EnsureSign,         // ibyt_ensure: runtime check of an ensure line (value: number of the site)
     Expression,         
     XUser,         
     Goto,

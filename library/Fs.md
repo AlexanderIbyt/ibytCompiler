@@ -1,30 +1,30 @@
 # Fs
 
-**Dateien und Verzeichnisse prüfen, löschen, umbenennen (nur Linux, baut auf Sys auf).**
+**Check, delete and rename files and directories (Linux only, builds on Sys).**
 
-## Einbinden
+## Include
 
 ```
 import <Fs.ibyt>
 ```
 
-Aufruf: `call Fs.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Fs.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Konventionen wie Sys: $base = Pfad (0-terminiert), bei zwei Pfaden ist $temp der zweite.
-Ergebnis: carry = 1 ja bzw. ok. carry = 0 nein bzw. Fehler, $counter = Fehlernummer (2 = gibt es nicht, 13 = keine Rechte).
-Die Pfade bleiben unverändert ($base und $temp sind keep).
+Conventions like Sys: $base = path (0-terminated), with two paths $temp is the second one.
+Result: carry = 1 yes or ok. carry = 0 no or error, $counter = error number (2 = does not exist, 13 = no permission).
+The paths stay unchanged ($base and $temp are keep).
 ```
 
-## Abhängigkeit
+## Dependency
 
-Fs baut auf **Sys** auf. Sys muss vor Fs importiert werden, sonst meldet der Compiler "The module you tried to import could not be found" an der ersten Stelle, die `Sys.` aufruft.
+Fs builds on **Sys**. Sys must be imported before Fs, otherwise the compiler reports "The module you tried to import could not be found" at the first place that calls `Sys.`.
 
-## Beispiel
+## Example
 
-Gibt es einen Pfad? (getestet, Ausgabe `ja`):
+Does a path exist? (tested, output `yes`):
 
 ```
 import <Basic.ibyt>
@@ -37,7 +37,7 @@ Start{
     call Fs.Exists(_, keep base, focus counter)
     goto_flag carry Da
 
-    $pBase@Text: "nein\n"
+    $pBase@Text: "no\n"
     prepare $base@Text
     call Basic.Print(keep base, item, admin)
     exit
@@ -49,70 +49,70 @@ Start{
 }
 ```
 
-## Methoden
+## Methods
 
 ### `Fs.Exists(_, keep base, focus counter)`
 
-*Methode*
+*method*
 
 ```text
-Exists: gibt es den Pfad (Datei oder Verzeichnis)? carry = 1: ja
+Exists: does the path exist (file or directory)? carry = 1: yes
 ```
 
 ### `Fs.Size(_, keep base, temp, focus counter)`
 
-*Methode*
+*method*
 
 ```text
-Size: Größe der Datei in Byte. Ergebnis: $counter. Bei Verzeichnissen die Größe des Eintrags (meist 4096).
+Size: size of the file in bytes. Result: $counter. For directories the size of the entry (usually 4096).
 ```
 
 ### `Fs.IsDir(_, keep base, temp, work, focus counter)`
 
-*Methode*
+*method*
 
 ```text
-IsDir: ist der Pfad ein Verzeichnis? carry = 1: ja.
-carry = 0 und $counter = 0: es gibt den Pfad, aber es ist kein Verzeichnis. carry = 0 und $counter > 0: Fehlernummer.
+IsDir: is the path a directory? carry = 1: yes.
+carry = 0 and $counter = 0: the path exists, but is not a directory. carry = 0 and $counter > 0: error number.
 ```
 
 ### `Fs.IsFile(_, keep base, temp, work, focus counter)`
 
-*Methode*
+*method*
 
 ```text
-IsFile: ist der Pfad eine gewöhnliche Datei? carry = 1: ja. Sonst wie bei IsDir.
+IsFile: is the path an ordinary file? carry = 1: yes. Otherwise like IsDir.
 ```
 
 ### `Fs.Delete(_, keep base, focus counter)`
 
-*Methode*
+*method*
 
 ```text
-Delete: löscht eine Datei (kein Verzeichnis).
+Delete: deletes a file (not a directory).
 ```
 
 ### `Fs.MakeDir(_, keep base, focus counter)`
 
-*Methode*
+*method*
 
 ```text
-MakeDir: legt ein Verzeichnis an (Rechte 0755). Gibt es es schon: carry = 0, $counter = 17.
+MakeDir: creates a directory (permissions 0755). If it exists already: carry = 0, $counter = 17.
 ```
 
 ### `Fs.RemoveDir(_, keep base, focus counter)`
 
-*Methode*
+*method*
 
 ```text
-RemoveDir: löscht ein leeres Verzeichnis.
+RemoveDir: deletes an empty directory.
 ```
 
 ### `Fs.Rename(_, keep base, keep temp, focus counter)`
 
-*Methode*
+*method*
 
 ```text
-Rename: benennt $base in $temp um (oder verschiebt im selben Dateisystem). Eine vorhandene Datei $temp wird ersetzt.
+Rename: renames $base to $temp (or moves within the same file system). An existing file $temp is replaced.
 ```
 

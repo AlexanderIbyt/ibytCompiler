@@ -1,0 +1,444 @@
+// Suggest.ibyt — "Did you mean ...?" for names that were not found
+//
+// Task:    Suggest.Methode searches the method table for the name that is most like the wanted one (same module,
+//          at most two letters different) and builds the hint text "Did you mean: Name?  <the usual hint>" in SuggestBuf.
+// Usage:   Suggest.sugg.Wanted: pointer to the wanted name (0-terminated)
+//          Suggest.sugg.Hint:   pointer to the usual hint text (0 = none)
+//          Suggest.sugg.Modul:  ID of the module in which the name was used
+//          call Suggest.Methode(...)
+//          Result: Suggest.sugg.Result = pointer to the text to show as hint (SuggestBuf, or the usual hint if nothing is near)
+// Notes:   Distance counts letters that must be inserted, deleted or replaced (Levenshtein); upper and lower case count the same.
+//          Called only when the compiler is about to end with an error, so the speed does not matter.
+
+public byte SuggestBuf[320]
+private int16 DRow0[40]
+private int16 DRow1[40]
+// Wanted, Hint, Modul, Result: for the caller; A, B: names to compare; Dist: result of Distance; Fill: length of SuggestBuf; BestDist, BestAt: best name so far (BestMod: its module); LenA: length of A
+// NameAt: file name part of the wanted path; Dir: file descriptor of the folder (FileName)
+public int64 sugg{ Wanted, Hint, Modul, Result, A, B, Dist, Fill, BestDist, BestAt, LenA, BestMod, NameAt, Dir, TypeID: 65535 }
+// TypeID: enum type (or container) whose field was not found; 65535 = none. Set by ASM before FindEnumField
+public define SUGG_NONE: 65535
+private byte DirPath[128]
+private byte DirBuf[4096]
+private byte BestName[64]
+
+
+// Distance between the names sugg.A and sugg.B (result in sugg.Dist, length of A in sugg.LenA); keeps all registers
+public asm methode Distance{
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    mov  rsi, [Suggest_sugg+32]
+    mov  rdi, [Suggest_sugg+40]
+    xor  r8d, r8d
+.d_la:
+    cmp  byte [rsi+r8], 0
+    je   .d_lb
+    inc  r8
+    cmp  r8, 31
+    jb   .d_la
+.d_lb:
+    mov  [Suggest_sugg+80], r8
+    xor  r9d, r9d
+.d_lb2:
+    cmp  byte [rdi+r9], 0
+    je   .d_init
+    inc  r9
+    cmp  r9, 31
+    jb   .d_lb2
+.d_init:
+    lea  r10, [Suggest_DRow0]
+    lea  r11, [Suggest_DRow1]
+    xor  ecx, ecx
+.d_i0:
+    mov  word [r10+rcx*2], cx
+    inc  ecx
+    cmp  ecx, r9d
+    jbe  .d_i0
+    xor  edx, edx
+.d_row:
+    cmp  edx, r8d
+    jae  .d_end
+    lea  eax, [rdx+1]
+    mov  word [r11], ax
+    movzx r12d, byte [rsi+rdx]
+    or   r12d, 32
+    xor  ecx, ecx
+.d_col:
+    cmp  ecx, r9d
+    jae  .d_swap
+    movzx r13d, byte [rdi+rcx]
+    or   r13d, 32
+    xor  eax, eax
+    cmp  r12d, r13d
+    setne al
+    movzx ebx, word [r10+rcx*2]
+    add  ebx, eax
+    movzx eax, word [r10+rcx*2+2]
+    inc  eax
+    cmp  eax, ebx
+    cmovb ebx, eax
+    movzx eax, word [r11+rcx*2]
+    inc  eax
+    cmp  eax, ebx
+    cmovb ebx, eax
+    mov  word [r11+rcx*2+2], bx
+    inc  ecx
+    jmp  .d_col
+.d_swap:
+    xchg r10, r11
+    inc  edx
+    jmp  .d_row
+.d_end:
+    movzx eax, word [r10+r9*2]
+    mov  [Suggest_sugg+48], rax
+    pop  r13
+    pop  r12
+    pop  r11
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rdi
+    pop  rsi
+    pop  rdx
+    pop  rcx
+    pop  rbx
+    pop  rax
+    ret
+}
+
+
+// Appends the text sugg.A to SuggestBuf (sugg.Fill = length so far); keeps all registers
+public asm methode Append{
+    push rax
+    push rcx
+    push rsi
+    push rdi
+    mov  rsi, [Suggest_sugg+32]
+    lea  rdi, [Suggest_SuggestBuf]
+    mov  rcx, [Suggest_sugg+56]
+.ap_loop:
+    movzx eax, byte [rsi]
+    test eax, eax
+    jz   .ap_end
+    cmp  rcx, 312
+    jae  .ap_end
+    mov  byte [rdi+rcx], al
+    inc  rsi
+    inc  rcx
+    jmp  .ap_loop
+.ap_end:
+    mov  byte [rdi+rcx], 0
+    mov  [Suggest_sugg+56], rcx
+    pop  rdi
+    pop  rsi
+    pop  rcx
+    pop  rax
+    ret
+}
+
+
+public methode Methode(_, base, temp, work, keep index, counter, slot, value, unit){
+
+    // Without a better name the usual hint stays
+    $work: sugg.Hint
+    sugg.Result: $work
+    sugg.BestDist: 99
+    sugg.BestAt: 0
+
+    $value: Data.DataPub16.MethodeIndex
+    $counter: 0
+    loop ($counter < $value){
+        // Own module: every method; other modules: only the public ones (shown with the module name)
+        $slot: Data.MethodeIModulID[ $counter ]
+        _: 1
+        $temp: sugg.Modul
+        if ($slot != $temp){
+            _: Data.MethodeIsPublic[ $counter ]
+        }
+        if (_ = 1){
+            $unit: $counter << 5
+            $pBase: Data.MethodeName_Pool[ $unit ]
+            sugg.B: $base
+            $base: sugg.Wanted
+            sugg.A: $base
+            call Distance()
+            $work: sugg.Dist
+            $temp: sugg.BestDist
+            if ($work < $temp){
+                sugg.BestDist: $work
+                $pBase: Data.MethodeName_Pool[ $unit ]
+                sugg.BestAt: $base
+                $slot: Data.MethodeIModulID[ $counter ]
+                sugg.BestMod: $slot
+            }
+        }
+        $counter++
+    }
+
+    // Near enough (1 or 2 letters, and shorter than the name) and not the same name?
+    $work: sugg.BestDist
+    if ($work = 0){ return }
+    if ($work > 2){ return }
+    $temp: sugg.LenA
+    if ($work >= $temp){ return }
+
+    sugg.Fill: 0
+    $base: sugg.Wanted
+    $temp: sugg.BestAt
+    prepare $base, $temp call Error.XSuggest(keep base, keep temp)
+    $pBase: "Did you mean: "
+    sugg.A: $base
+    call Append()
+    $slot: sugg.BestMod
+    $temp: sugg.Modul
+    if ($slot != $temp){
+        $slot <<: 5
+        $pBase: Data.ImportModulName_Pool[ $slot ]
+        sugg.A: $base
+        call Append()
+        $pBase: "."
+        sugg.A: $base
+        call Append()
+    }
+    $base: sugg.BestAt
+    sugg.A: $base
+    call Append()
+    $pBase: "?  "
+    sugg.A: $base
+    call Append()
+    $base: sugg.Hint
+    if ($base != 0){
+        sugg.A: $base
+        call Append()
+    }
+    $pBase: SuggestBuf
+    sugg.Result: $base
+}
+
+
+// ============================================================
+//  FileName — "Did you mean ...?" for a file that could not be opened
+// ============================================================
+// Input:  sugg.Wanted = path that failed (0-terminated), sugg.Hint = the usual hint text (0 = none)
+// Result: sugg.Result = hint text: "Did you mean: Name.ibyt?  <usual hint>" if a file of that folder is 1 or 2 letters away
+//         (upper and lower case count the same), otherwise the usual hint. Called only before a fatal error.
+public methode FileName(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+
+    $work: sugg.Hint
+    sugg.Result: $work
+    sugg.BestDist: 99
+
+    // counter = start of the file name behind the last "/"
+    $base: sugg.Wanted
+    $counter: 0
+    $index: 0
+    _: $pBase[$index]
+    loop (_ != 0){
+        $index++
+        if (_ = 47){ $counter: $index }
+        _: $pBase[$index]
+    }
+    $work: sugg.Wanted
+    $work +: $counter
+    sugg.NameAt: $work
+
+    // folder path: everything before the file name, "." if there is none
+    $pTemp: DirPath
+    $index: 0
+    loop ($index < $counter){
+        _: $pBase[$index]
+        $pTemp[$index]: _
+        $index++
+    }
+    if ($counter = 0){
+        $pTemp[0]: 46
+        $index: 1
+    }
+    $pTemp[$index]: 0
+
+    // open the folder (O_DIRECTORY = 65536)
+    IO.ioPub64.FilePathAdr: $temp
+    IO.ioPub32.Flag: 65536
+    IO.ioPub32.Mode: 0
+    call IO.Open(_, item, admin)
+    goto_flag carry Done
+    $slot: IO.ioPub32.FileDescriptor
+    sugg.Dir: $slot
+
+    ->ReadMore->
+        $pBase: DirBuf
+        $slot: sugg.Dir
+        prepare 4096, $slot, $base
+        call Sys.GetDents(_, focus counter)
+        goto_flag not_carry CloseDir
+        compare ($counter = 0) goto_true CloseDir
+
+        // entries: reclen (2 bytes) at +16, name at +19
+        $index: 0
+        loop ($index < $counter){
+            $work: $base
+            $work +: $index
+            $unit: $work
+            $unit +: 19
+            sugg.B: $unit
+            $slot: sugg.NameAt
+            sugg.A: $slot
+            call Distance()
+            $slot: sugg.Dist
+            $temp: sugg.BestDist
+            if ($slot < $temp){
+                sugg.BestDist: $slot
+                // keep the name: the buffer is overwritten by the next read
+                $pTemp: BestName
+                $unit: sugg.B
+                $value: 0
+                _: $pUnit[$value]
+                loop (_ != 0){
+                    compare ($value >= 63) goto_true NameCut
+                    $pTemp[$value]: _
+                    $value++
+                    _: $pUnit[$value]
+                }
+                ->NameCut
+                $pTemp[$value]: 0
+            }
+            // next entry
+            $value: $base
+            $value +: $index
+            $unit: 17
+            $slot: $pValue[$unit]
+            $slot <<: 8
+            $unit: 16
+            _: $pValue[$unit]
+            $slot +: _
+            $index +: $slot
+        }
+        goto ReadMore↑
+
+    ->CloseDir
+        call IO.Close(_, admin)
+
+        // near enough (1 or 2 letters, and shorter than the wanted name) and not the same name?
+        $slot: sugg.BestDist
+        compare ($slot > 2) goto_true Done
+        $temp: sugg.LenA
+        compare ($slot >= $temp) goto_true Done
+        sugg.Fill: 0
+        $base: sugg.NameAt
+        $pTemp: BestName
+        prepare $base, $temp call Error.XSuggest(keep base, keep temp)
+        $pBase: "Did you mean: "
+        sugg.A: $base
+        call Append()
+        $pBase: BestName
+        sugg.A: $base
+        call Append()
+        $pBase: "?  "
+        sugg.A: $base
+        call Append()
+        $base: sugg.Hint
+        if ($base != 0){
+            sugg.A: $base
+            call Append()
+        }
+        $pBase: SuggestBuf
+        sugg.Result: $base
+
+    ->Done
+        IO.ioPub64.FilePathAdr: sugg.Wanted
+}
+
+
+// ============================================================
+//  EnumField — "Did you mean ...?" for a field of an enum, container or flag container that was not found
+// ============================================================
+// Input:  sugg.TypeID = type number (enum type table), sugg.Wanted = field name that failed (0-terminated),
+//         sugg.Hint = the usual hint text (0 = none)
+// Result: sugg.Result = "Did you mean: Type.Field?  <usual hint>" if a field of that type is 1 or 2 letters away
+//         (upper and lower case count the same), otherwise the usual hint. Called only before a fatal error.
+public methode EnumField(_, base, temp, work, counter, slot, value, unit, item, admin, peta){
+
+    $work: sugg.Hint
+    sugg.Result: $work
+    $peta: sugg.TypeID
+    compare ($peta = SUGG_NONE) goto_true Done
+    sugg.BestDist: 99
+
+    // fields of the type: EnumTypeFieldStart, EnumTypeFieldCount
+    $counter: Data.EnumTypeFieldStart[ $peta ]
+    $work: Data.EnumTypeFieldCount[ $peta ]
+    $value: $counter + $work
+    loop ($counter < $value){
+        $unit: $counter << 5
+        $pBase: Data.EnumFieldName_Pool[ $unit ]
+        sugg.B: $base
+        $slot: sugg.Wanted
+        sugg.A: $slot
+        call Distance()
+        $slot: sugg.Dist
+        $temp: sugg.BestDist
+        if ($slot < $temp){
+            sugg.BestDist: $slot
+            // keep the name
+            $pTemp: BestName
+            $unit: sugg.B
+            $work: 0
+            _: $pUnit[$work]
+            loop (_ != 0){
+                compare ($work >= 63) goto_true NameCut
+                $pTemp[$work]: _
+                $work++
+                _: $pUnit[$work]
+            }
+            ->NameCut
+            $pTemp[$work]: 0
+        }
+        $counter++
+    }
+
+    // near enough (1 or 2 letters, and shorter than the wanted name) and not the same name?
+    $slot: sugg.BestDist
+    compare ($slot > 2) goto_true Done
+    $temp: sugg.LenA
+    compare ($slot >= $temp) goto_true Done
+    sugg.Fill: 0
+    $base: sugg.Wanted
+    $pTemp: BestName
+    prepare $base, $temp call Error.XSuggest(keep base, keep temp)
+    $pBase: "Did you mean: "
+    sugg.A: $base
+    call Append()
+    $peta: sugg.TypeID
+    $peta <<: 5
+    $pBase: Data.EnumTypeName_Pool[ $peta ]
+    sugg.A: $base
+    call Append()
+    $pBase: "."
+    sugg.A: $base
+    call Append()
+    $pBase: BestName
+    sugg.A: $base
+    call Append()
+    $pBase: "?  "
+    sugg.A: $base
+    call Append()
+    $base: sugg.Hint
+    if ($base != 0){
+        sugg.A: $base
+        call Append()
+    }
+    $pBase: SuggestBuf
+    sugg.Result: $base
+
+    ->Done
+}

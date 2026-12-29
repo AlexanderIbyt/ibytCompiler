@@ -1,0 +1,468 @@
+// E1000 - network cards Intel 8254x ("e1000") without an operating system (with ibyt_bare and ibyt_app).
+//
+// Purpose:    The old Intel gigabit chip family (82540EM, 82545EM, 82541, 82547 ...), also the card that QEMU and VirtualBox emulate (8086:100E).
+//             E1000 finds the card, resets it, sets up the send and receive rings and sends and receives raw Ethernet frames.
+//             IP, DHCP, TCP and the rest are other modules (Dhcp). The newer chips (82574L "e1000e", I210, I219 ...) are NOT handled here.
+// Method:     The registers are memory mapped (BAR0): before Init the memory must be mapped (Memmap.Claim, then Paging.MapAll; this order was tested in
+//             QEMU. Cards whose BAR0 lies above the mapped area need Paging.Pool and Paging.MapPci as for Ahci: not tested). Polling, no interrupt.
+//             Receive: ring of 16 descriptors with 2048 bytes each. Send: ring of 8 descriptors, one frame at a time.
+//             Frame = destination MAC (6), source MAC (6), type (2), data. The card adds the CRC and the receive side strips it.
+// Usage:      import <Pci.ibyt>  import <E1000.ibyt>
+//             call E1000.Need(focus counter)                                 → $counter = bytes the room must have
+//             prepare $base: room call E1000.Init(base, work, temp, value, unit, index, focus counter, item, admin)
+//                                                                            → Carry = 1: card is running, $counter = PCI device number (see Chip)
+//                                                                              Carry = 0: $counter = error code (see below)
+//             prepare $base: buffer call E1000.Mac(keep base)                → the 6 bytes of the own MAC address in the buffer
+//             call E1000.Link(focus counter)                                 → $counter = status (bit 1 = link up, bit 0 = full duplex,
+//                                                                              bit 2 = 10, bit 3 = 100, bit 4 = 1000 Mbit/s)
+//             prepare $base: frame, $work: length call E1000.Send(keep base, keep work, focus counter, item, admin)
+//                                                                            → Carry = 1: sent. Carry = 0: $counter = 1 length wrong, 2 card did not send
+//             prepare $base: buffer, $work: size call E1000.Recv(keep base, keep work, focus counter, item, admin)
+//                                                                            → Carry = 1: $counter = length of the frame (without CRC), copied
+//                                                                              Carry = 0: no frame waiting (call again)
+//             call E1000.Ids(focus counter)                                  → $counter = PCI vendor (low 16 bits) and device (high 16 bits)
+//             call E1000.Chip(focus counter)                                 → $counter = PCI device number of the card
+//             room: 4096-aligned address below 4 GiB, Need() bytes free, reserved for the driver afterwards.
+// Errors:     1 no Intel card of this family   2 Intel network card of another type (Ids shows it)   3 BAR0 is not a memory BAR
+//             4 reset hangs   5 room not 4096-aligned or not below 4 GiB   6 registers not mapped (Paging.MapAll before) or BAR above 4 GiB
+// Cards:      8086:100E 82540EM        tested in QEMU (-nic user,model=e1000: link, send, receive, DHCP). Not tested on real hardware.
+//             8086:100F 82545EM, 1004 82543GC, 1075 82547GI, 1076 82541GI, 1077 82541GI mobile, 1078 82541ER, 1079 82546GB, 107A, 107B, 107C 82541PI
+//                       not tested at all: accepted because the Linux driver e1000 handles them with the same registers (from memory, not checked).
+// Notes:      Only the first card of the list is used. No VLAN, no checksum offload, no multicast filter other than "accept all multicast".
+
+needs ibyt_bare
+
+private int64 e1kPri64{ Mmio: 0, Room: 0, RxIdx: 0, TxIdx: 0, Err: 0, Chip: 0, Pci: 0, Ids: 0 }
+private byte e1kMac[8]
+
+// Rd32 / Wr32 (internal): register at offset edx of the card; value in eax. Change rax, rcx, rdx.
+private asm methode Rd32(_){
+    mov  rax, [E1000_e1kPri64]
+    mov  eax, [rax + rdx]
+    ret
+}
+
+private asm methode Wr32(_){
+    mov  rcx, [E1000_e1kPri64]
+    mov  [rcx + rdx], eax
+    ret
+}
+
+// Need: bytes of the room → $counter (r12). Receive ring 256 and send ring 128 in the first page, receive buffers 16 x 2048 from 0x1000, send buffers 8 x 2048 from 0x9000.
+public asm methode Need(focus counter){
+    mov  r12d, 0xD000
+    ret
+}
+
+// Init: finds the card, resets it, sets up the rings, starts send and receive.
+prepare $base@Room
+public asm methode Init(base, work, temp, value, unit, index, focus counter, item, admin){
+%define IBYT_NET 1                      ; the program uses the network: the compiler notes it, ibytBMS always protects it
+    test r14d, 0xFFF
+    jnz  .E1000_Init_e5
+    mov  rax, 0xFFFF0000
+    sub  rax, 0xD000
+    cmp  r14, rax
+    ja   .E1000_Init_e5
+    xor  eax, eax
+    mov  [E1000_e1kPri64 + 0], rax
+    mov  [E1000_e1kPri64 + 8], r14
+    mov  [E1000_e1kPri64 + 16], rax
+    mov  [E1000_e1kPri64 + 24], rax
+    mov  [E1000_e1kPri64 + 40], rax
+    mov  [E1000_e1kPri64 + 48], rax
+    mov  [E1000_e1kPri64 + 56], rax
+    mov  qword [E1000_e1kPri64 + 32], 1  ; error 1 until a card of the family is found
+    xor  r13d, r13d                      ; number of the network card
+.E1000_Init_next:
+    mov  r14d, 0x020000                  ; class 02 (network), 00 (Ethernet), 00
+    mov  ebx, r13d
+    call Pci_Find
+    jnc  .E1000_Init_end
+    mov  r15, r12                        ; PCI address of the card
+    mov  r14, r15
+    call Pci_Read                        ; vendor and device
+    cmp  r12w, 0x8086
+    jne  .E1000_Init_cont
+    mov  [E1000_e1kPri64 + 56], r12
+    mov  rax, r12
+    shr  eax, 16
+    cmp  eax, 0x100E
+    je   .E1000_Init_setup
+    cmp  eax, 0x100F
+    je   .E1000_Init_setup
+    cmp  eax, 0x1004
+    je   .E1000_Init_setup
+    cmp  eax, 0x1075
+    je   .E1000_Init_setup
+    cmp  eax, 0x1076
+    je   .E1000_Init_setup
+    cmp  eax, 0x1077
+    je   .E1000_Init_setup
+    cmp  eax, 0x1078
+    je   .E1000_Init_setup
+    cmp  eax, 0x1079
+    je   .E1000_Init_setup
+    cmp  eax, 0x107A
+    je   .E1000_Init_setup
+    cmp  eax, 0x107B
+    je   .E1000_Init_setup
+    cmp  eax, 0x107C
+    je   .E1000_Init_setup
+    mov  qword [E1000_e1kPri64 + 32], 2  ; an Intel card, but not of this family
+.E1000_Init_cont:
+    inc  r13d
+    cmp  r13d, 8
+    jb   .E1000_Init_next
+.E1000_Init_end:
+    mov  r12, [E1000_e1kPri64 + 32]
+    clc
+    ret
+.E1000_Init_e5:
+    mov  r12d, 5
+    clc
+    ret
+.E1000_Init_e6:
+    mov  r12d, 6
+    clc
+    ret
+.E1000_Init_setup:
+    mov  [E1000_e1kPri64 + 48], r15
+    mov  [E1000_e1kPri64 + 40], rax      ; the device number is the chip code
+    lea  r14, [r15 + 4]                  ; command register: memory space (bit 1) and bus master (bit 2) on
+    call Pci_Read
+    and  r12d, 0xFFFF
+    or   r12d, 6
+    mov  ebx, r12d
+    call Pci_Write
+    lea  r14, [r15 + 0x10]               ; BAR0
+    call Pci_Read
+    test r12d, 1
+    jz   .E1000_Init_mem
+    mov  r12d, 3
+    clc
+    ret
+.E1000_Init_mem:
+    mov  r8d, r12d
+    and  r8d, 0xFFFFFFF0
+    and  r12d, 6
+    cmp  r12d, 4
+    jne  .E1000_Init_bar
+    lea  r14, [r15 + 0x14]               ; 64-bit BAR: the upper half must be 0
+    call Pci_Read
+    test r12d, r12d
+    jnz  .E1000_Init_e6
+.E1000_Init_bar:
+    test r8, r8
+    jz   .E1000_Init_e6
+    lea  rcx, [r8 + 0x6000]              ; the registers must be mapped (below 0x4C18 or in a MapMmio area)
+    cmp  rcx, [0x4C18]
+    jbe  .E1000_Init_mapped
+    mov  edx, 0x4CC0
+.E1000_Init_rng:
+    mov  rax, [rdx + 8]
+    test rax, rax
+    jz   .E1000_Init_e6
+    cmp  r8, [rdx]
+    jb   .E1000_Init_nxt
+    cmp  rcx, rax
+    jbe  .E1000_Init_mapped
+.E1000_Init_nxt:
+    add  edx, 16
+    cmp  edx, 0x4D00
+    jb   .E1000_Init_rng
+    jmp  .E1000_Init_e6
+.E1000_Init_mapped:
+    mov  [E1000_e1kPri64], r8
+    ; ---- stop everything, reset ----
+    mov  edx, 0xD8                       ; IMC: no interrupts
+    mov  eax, 0xFFFFFFFF
+    call E1000_Wr32
+    mov  edx, 0x100                      ; RCTL: receive off
+    xor  eax, eax
+    call E1000_Wr32
+    mov  edx, 0x400                      ; TCTL: send off
+    mov  eax, 8
+    call E1000_Wr32
+    xor  edx, edx                        ; CTRL: reset
+    call E1000_Rd32
+    or   eax, 0x04000000
+    xor  edx, edx
+    call E1000_Wr32
+    mov  ecx, 2000000
+.E1000_Init_rw:
+    xor  edx, edx
+    call E1000_Rd32
+    test eax, 0x04000000
+    jz   .E1000_Init_reset_ok
+    dec  ecx
+    jnz  .E1000_Init_rw
+    mov  r12d, 4
+    clc
+    ret
+.E1000_Init_reset_ok:
+    mov  ecx, 300000                     ; time for the card to settle (reads of the status register)
+.E1000_Init_settle:
+    mov  edx, 8
+    call E1000_Rd32
+    dec  ecx
+    jnz  .E1000_Init_settle
+    mov  edx, 0xD8                       ; no interrupts, clear the pending ones
+    mov  eax, 0xFFFFFFFF
+    call E1000_Wr32
+    mov  edx, 0xC0
+    call E1000_Rd32
+    xor  edx, edx                        ; CTRL: set link up, auto speed detection
+    call E1000_Rd32
+    or   eax, 0x60
+    and  eax, 0xFFFFFFF7                 ; no link reset bit
+    xor  edx, edx
+    call E1000_Wr32
+    ; ---- MAC address: the card loads it from its memory into RAL0/RAH0 ----
+    mov  edx, 0x5400
+    call E1000_Rd32
+    mov  [E1000_e1kMac], eax
+    mov  edx, 0x5404
+    call E1000_Rd32
+    mov  [E1000_e1kMac + 4], ax
+    ; ---- multicast table: empty ----
+    mov  r9d, 0x5200
+    mov  r10d, 128
+.E1000_Init_mta:
+    mov  edx, r9d
+    xor  eax, eax
+    call E1000_Wr32
+    add  r9d, 4
+    dec  r10d
+    jnz  .E1000_Init_mta
+    ; ---- rings ----
+    mov  r14, [E1000_e1kPri64 + 8]
+    mov  rdi, r14
+    xor  eax, eax
+    mov  ecx, 0x1000 / 4
+    rep  stosd                           ; both rings empty
+    xor  ecx, ecx
+.E1000_Init_rx:
+    mov  eax, ecx
+    shl  eax, 4
+    mov  edx, ecx
+    shl  edx, 11
+    lea  rdx, [r14 + rdx + 0x1000]       ; buffer of this descriptor
+    mov  [r14 + rax], rdx
+    inc  ecx
+    cmp  ecx, 16
+    jb   .E1000_Init_rx
+    xor  ecx, ecx
+.E1000_Init_tx:
+    mov  eax, ecx
+    shl  eax, 4
+    mov  edx, ecx
+    shl  edx, 11
+    lea  rdx, [r14 + rdx + 0x9000]       ; send buffer of this descriptor
+    mov  [r14 + rax + 0x100], rdx
+    inc  ecx
+    cmp  ecx, 8
+    jb   .E1000_Init_tx
+    mov  edx, 0x2800                     ; RDBAL, RDBAH, RDLEN, RDH, RDT
+    mov  eax, r14d
+    call E1000_Wr32
+    mov  edx, 0x2804
+    xor  eax, eax
+    call E1000_Wr32
+    mov  edx, 0x2808
+    mov  eax, 256
+    call E1000_Wr32
+    mov  edx, 0x2810
+    xor  eax, eax
+    call E1000_Wr32
+    mov  edx, 0x2818
+    mov  eax, 15
+    call E1000_Wr32
+    mov  r14, [E1000_e1kPri64 + 8]
+    mov  edx, 0x3800                     ; TDBAL, TDBAH, TDLEN, TDH, TDT
+    lea  eax, [r14 + 0x100]
+    call E1000_Wr32
+    mov  edx, 0x3804
+    xor  eax, eax
+    call E1000_Wr32
+    mov  edx, 0x3808
+    mov  eax, 128
+    call E1000_Wr32
+    mov  edx, 0x3810
+    xor  eax, eax
+    call E1000_Wr32
+    mov  edx, 0x3818
+    xor  eax, eax
+    call E1000_Wr32
+    mov  edx, 0x410                      ; TIPG: the usual gaps for gigabit copper
+    mov  eax, 0x0060200A
+    call E1000_Wr32
+    mov  edx, 0x400                      ; TCTL: send on, pad short frames, collision values
+    mov  eax, 0x000400FA
+    call E1000_Wr32
+    mov  edx, 0x100                      ; RCTL: receive on, all multicast, broadcast, 2048-byte buffers, strip the CRC
+    mov  eax, 0x04008012
+    call E1000_Wr32
+    mov  r12, [E1000_e1kPri64 + 40]
+    stc
+    ret
+}
+
+// Mac: copies the 6 bytes of the own MAC address to $base.
+public asm methode Mac(keep base){
+    mov  eax, [E1000_e1kMac]
+    mov  [r14], eax
+    mov  ax, [E1000_e1kMac + 4]
+    mov  [r14 + 4], ax
+    ret
+}
+
+// Link: status register (0x8) as in Rtl: bit 1 link up, bit 0 full duplex, bit 2 = 10, bit 3 = 100, bit 4 = 1000 Mbit/s → $counter.
+public asm methode Link(focus counter){
+    mov  edx, 8
+    call E1000_Rd32
+    mov  r12d, eax
+    and  r12d, 3                         ; bit 0 full duplex, bit 1 link up
+    shr  eax, 6
+    and  eax, 3                          ; speed: 0 = 10, 1 = 100, 2 and 3 = 1000
+    jnz  .E1000_Link_n10
+    or   r12d, 4
+    ret
+.E1000_Link_n10:
+    cmp  eax, 1
+    jne  .E1000_Link_n100
+    or   r12d, 8
+    ret
+.E1000_Link_n100:
+    or   r12d, 16
+    ret
+}
+
+public asm methode Ids(focus counter){
+    mov  r12, [E1000_e1kPri64 + 56]
+    ret
+}
+
+public asm methode Chip(focus counter){
+    mov  r12, [E1000_e1kPri64 + 40]
+    ret
+}
+
+// Send: $base = frame (from the destination MAC on), $work = length (14 to 1514). Shorter than 60 bytes is filled with zeros.
+prepare $base@Frame, $work@Length
+public asm methode Send(keep base, keep work, focus counter, item, admin){
+    push r8
+    cmp  ebx, 14
+    jb   .E1000_Send_e1
+    cmp  ebx, 1514
+    ja   .E1000_Send_e1
+    mov  rax, [E1000_e1kPri64 + 24]      ; number of the send descriptor
+    and  eax, 7
+    mov  r12, [E1000_e1kPri64 + 8]
+    mov  ecx, eax
+    shl  ecx, 11
+    lea  rdi, [r12 + rcx + 0x9000]       ; send buffer
+    mov  rsi, r14
+    mov  ecx, ebx
+    rep  movsb                           ; the frame
+    mov  ecx, 60
+    sub  ecx, ebx
+    jbe  .E1000_Send_nopad
+    xor  eax, eax
+    rep  stosb                           ; fill up to 60 bytes
+    mov  eax, 60
+    jmp  .E1000_Send_len
+.E1000_Send_nopad:
+    mov  eax, ebx
+.E1000_Send_len:
+    mov  r8, [E1000_e1kPri64 + 24]
+    and  r8d, 7
+    shl  r8d, 4
+    add  r8, [E1000_e1kPri64 + 8]
+    add  r8, 0x100                       ; descriptor (the buffer address was entered by Init)
+    mov  [r8 + 8], ax                    ; length
+    mov  byte [r8 + 10], 0
+    mov  byte [r8 + 11], 0x0B            ; end of packet, add CRC, report status
+    mov  byte [r8 + 12], 0               ; status: not done
+    mov  rax, [E1000_e1kPri64 + 24]
+    inc  rax
+    mov  [E1000_e1kPri64 + 24], rax
+    and  eax, 7
+    mov  edx, 0x3818                     ; TDT: the new tail starts the sending
+    call E1000_Wr32
+    mov  ecx, 4000000
+.E1000_Send_wait:
+    test byte [r8 + 12], 1               ; status DD: done
+    jnz  .E1000_Send_ok
+    pause
+    dec  ecx
+    jnz  .E1000_Send_wait
+    mov  r12d, 2
+    pop  r8
+    clc
+    ret
+.E1000_Send_e1:
+    mov  r12d, 1
+    pop  r8
+    clc
+    ret
+.E1000_Send_ok:
+    xor  r12d, r12d
+    pop  r8
+    stc
+    ret
+}
+
+// Recv: $base = buffer, $work = size of the buffer. Carry = 1: a frame was copied, $counter = its length. Carry = 0: nothing waiting.
+prepare $base@Buffer, $work@Size
+public asm methode Recv(keep base, keep work, focus counter, item, admin){
+.E1000_Recv_again:
+    mov  rax, [E1000_e1kPri64 + 16]
+    and  eax, 15
+    mov  rdx, [E1000_e1kPri64 + 8]
+    mov  ecx, eax
+    shl  ecx, 4
+    add  rdx, rcx                        ; descriptor
+    test byte [rdx + 12], 1              ; status DD: the card has filled it
+    jz   .E1000_Recv_none
+    movzx ecx, word [rdx + 8]            ; length (CRC already stripped)
+    test byte [rdx + 12], 2              ; end of packet: the whole frame in one buffer
+    jz   .E1000_Recv_drop
+    test byte [rdx + 13], 0x97           ; errors: CRC, symbol, sequence, receive data
+    jnz  .E1000_Recv_drop
+    cmp  ecx, 14
+    jb   .E1000_Recv_drop
+    mov  r12d, ecx                       ; length of the frame
+    cmp  ecx, ebx
+    jbe  .E1000_Recv_size
+    mov  ecx, ebx
+.E1000_Recv_size:
+    mov  rsi, rax
+    shl  esi, 11
+    add  rsi, [E1000_e1kPri64 + 8]
+    add  rsi, 0x1000                     ; buffer of this descriptor
+    mov  rdi, r14
+    rep  movsb
+    call .E1000_Recv_free
+    stc
+    ret
+.E1000_Recv_drop:
+    call .E1000_Recv_free
+    jmp  .E1000_Recv_again
+.E1000_Recv_none:
+    xor  r12d, r12d
+    clc
+    ret
+; give the descriptor back to the card and go to the next one (rdx = descriptor, r12 is kept)
+.E1000_Recv_free:
+    mov  byte [rdx + 12], 0
+    mov  rax, [E1000_e1kPri64 + 16]
+    and  eax, 15
+    mov  edx, 0x2818                     ; RDT: the descriptor just freed is the new tail
+    call E1000_Wr32
+    mov  rax, [E1000_e1kPri64 + 16]
+    inc  eax
+    and  eax, 15
+    mov  [E1000_e1kPri64 + 16], rax
+    ret
+}

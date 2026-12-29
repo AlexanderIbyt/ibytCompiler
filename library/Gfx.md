@@ -1,302 +1,316 @@
 # Gfx
 
-**Zeichnen im Grafikmodus: Pixel, Rechtecke, Linien, Text (nur mit ibyt_bare und ibyt_app; 32 Bit je Pixel).**
+**Drawing in graphics mode: pixels, rectangles, lines, text (only with ibyt_bare and ibyt_app; 32 bits per pixel).**
 
-## Einbinden
+## Include
 
 ```
 import <Gfx.ibyt>
 ```
 
-Aufruf: `call Gfx.Methode(...)` (Registerlisten und Wirkung stehen bei den Methoden unten).
+Call: `call Gfx.Method(...)` (register lists and effects are given at the methods below).
 
-## Überblick
+## Overview
 
 ```text
-Aufgabe:    Ein Programm schaltet selbst in den Grafikmodus und zeichnet auf den Bildschirm. ibytBMS bleibt im Textmodus; Gfx
-            ist fuer Programme, die Grafik wollen (Spiele, Diagramme, ein Desktop). Ein Pixel ist ein 32-Bit-Wert im Bildspeicher.
-Verfahren:  Open sucht mit Vbe einen Modus (Breite x Hoehe x 32), schaltet ihn ein und sorgt mit Paging.MapAll dafuer, dass der
-            Bildspeicher (meist oberhalb von 1 GiB) erreichbar ist. Gezeichnet wird direkt in den Bildspeicher. Der Zeichensatz
-            8x16 kommt aus dem BIOS (Vbe.Font). Alles wird an den Bildschirmrand angepasst (clipping): Koordinaten ausserhalb
-            schaden nicht. Koordinaten sind vorzeichenbehaftet (links oben = 0, 0).
-Benutzen:   prepare $base: 1024, $work: 768, $temp: 0x800000 call Gfx.Open(base, temp, keep work, counter, keep value, keep unit, item, admin)      → Carry = 1: Grafikmodus an.
-                                 Carry = 0: es gibt den Modus nicht (Programm bleibt im Textmodus; andere Groesse probieren).
-                                 $temp = Platz fuer Seitentabellen (4096-ausgerichtet, 4096 Byte je GiB frei), siehe Paging.MapAll.
-                                 Hat das Programm schon Paging.MapAll aufgerufen, wird der Platz nicht gebraucht.
-            prepare $base: 0xRRGGBB call Gfx.Color(keep counter)                  aktuelle Zeichenfarbe (Rot, Gruen, Blau je 0..255)
-            prepare $base: x, $work: y call Gfx.Pixel(keep base, keep work, admin)            ein Pixel
-            prepare $base: x, $work: y, $temp: Breite, $value: Hoehe call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)      gefuelltes Rechteck
-            prepare $base: x0, $work: y0, $temp: x1, $value: y1 call Gfx.Line(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)      Linie von (x0,y0) nach (x1,y1)
-            prepare $base: x, $work: y, $value: Zeichen call Gfx.Char(keep base, keep work, keep value, keep unit, item, admin)   ein Zeichen (8x16)
-            prepare $base: x, $work: y, $pTemp: Text call Gfx.Text(keep base, keep work, keep temp, keep value, keep unit)    Text, 0-terminiert; Zeilenumbruch bei Zeichen 10
-            call Gfx.Clear(keep base, keep work, keep temp, keep value)                                  ganzen Bildschirm mit der Farbe fuellen
-            prepare $base: 0xRRGGBB call Gfx.Rgb(keep base, focus counter)                    → $counter = Pixelwert (ohne Farbe zu setzen)
-            prepare $base: Pixelwert call Gfx.ColorRaw(keep base)              Farbe als fertigen Pixelwert setzen
-            call Gfx.Close(_)                                  zurueck in den Textmodus (vor dem Programmende aufrufen!)
-Hinweise:   Breite, Hoehe, Frame, Pitch fragt man bei Vbe ab. Der Bildspeicher ist ungepuffert gemappt: grosse Flaechen
-            zu fuellen dauert auf echter Hardware einige Millisekunden. Zeichensatz: Text steht auf transparentem Grund (nur
-            die Buchstabenpixel werden gesetzt); wer einen Hintergrund will, fuellt vorher mit Fill. Modus 8 oder 16 Bit je Pixel
-            wird nicht unterstuetzt (Open sucht 32 Bit). Die Methoden ausser Open, Close und Clear aendern nur rax, rcx, rdx, rsi,
-            rdi, r11 (alle anderen Register bleiben erhalten).
+Purpose:    A program switches to graphics mode itself and draws on the screen. ibytBMS stays in text mode; Gfx
+            is for programs that want graphics (games, diagrams, a desktop). A pixel is a 32-bit value in the frame buffer.
+Method:     Open uses Vbe to look for a mode (width x height x 32), switches it on and makes sure with Paging.MapAll that the
+            frame buffer (usually above 1 GiB) is reachable. Drawing goes directly into the frame buffer. The 8x16 character
+            set comes from the BIOS (Vbe.Font). Everything is fitted to the screen edge (clipping): coordinates outside
+            do no harm. Coordinates are signed (top left = 0, 0).
+Usage:      prepare $base: 1024, $work: 768, $temp: 0x800000 call Gfx.Open(base, temp, keep work, counter, keep value, keep unit, item, admin)      → Carry = 1: graphics mode on.
+                                 Carry = 0: the mode does not exist (program stays in text mode; try another size).
+                                 $temp = room for page tables (4096-aligned, 4096 bytes free per GiB), see Paging.MapAll.
+                                 If the program has already called Paging.MapAll, the room is not needed.
+            prepare $base: 0xRRGGBB call Gfx.Color(keep counter)                  current drawing color (red, green, blue 0..255 each)
+            prepare $base: x, $work: y call Gfx.Pixel(keep base, keep work, admin)            one pixel
+            prepare $base: x, $work: y, $temp: width, $value: height call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)      filled rectangle
+            prepare $base: x0, $work: y0, $temp: x1, $value: y1 call Gfx.Line(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)      line from (x0,y0) to (x1,y1)
+            prepare $base: x, $work: y, $value: character call Gfx.Char(keep base, keep work, keep value, keep unit, item, admin)   one character (8x16)
+            prepare $base: x, $work: y, $pTemp: text call Gfx.Text(keep base, keep work, keep temp, keep value, keep unit)    text, 0-terminated; line break at character 10
+            call Gfx.Clear(keep base, keep work, keep temp, keep value)                                  fill the whole screen with the color
+            prepare $base: 0xRRGGBB call Gfx.Rgb(keep base, focus counter)                    → $counter = pixel value (without setting the color)
+            prepare $base: pixel value call Gfx.ColorRaw(keep base)              set the color as a ready pixel value
+            call Gfx.Close(_)                                  back to text mode (call before the end of the program!)
+Notes:      Width, height, frame, pitch are asked from Vbe. The frame buffer is mapped uncached: filling large areas
+            takes a few milliseconds on real hardware. Character set: text is on a transparent background (only
+            the letter pixels are set); if you want a background, fill first with Fill. Modes with 8 or 16 bits per pixel
+            are not supported (Open looks for 32 bits). The methods other than Open, Close and Clear change only rax, rcx, rdx, rsi,
+            rdi, r11 (all other registers are kept).
 ```
 
-## Methoden
+## Methods
 
 ### `Gfx.Init(keep base, keep counter)`
 
-*asm-Methode*
+*asm method*  ·  prepare `$base@Space`
 
 ```text
-Init: uebernimmt den mit Vbe eingeschalteten Modus (32 Bit je Pixel). $base = Platz fuer Seitentabellen wie bei Open. Carry = 1: bereit.
-Carry = 0: kein 32-Bit-Grafikmodus eingeschaltet oder der Bildspeicher ist nicht erreichbar. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+Init: takes over the mode switched on with Vbe (32 bits per pixel). $base = room for page tables as in Open. Carry = 1: ready.
+Carry = 0: no 32-bit graphics mode switched on or the frame buffer is not reachable. Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
 ```
 
 ### `Gfx.Open(base, temp, keep work, counter, keep value, keep unit, item, admin)`
 
-*Methode*
+*method*  ·  prepare `$base@Width, $work@Height, $temp@Space`
 
 ```text
-Open: $base = Breite, $work = Hoehe, $temp = Platz fuer Seitentabellen → Grafikmodus an. Carry = 1: fertig (Farbe weiss).
-Carry = 0: nichts geaendert oder zurueck im Textmodus. Verändert: rax, rcx, rdx, rsi, rdi, r11, r8, r9, r12.
+Open: $base = width, $work = height, $temp = room for page tables → graphics mode on. Carry = 1: done (color white).
+Carry = 0: nothing changed or back in text mode. Changes: rax, rcx, rdx, rsi, rdi, r11, r8, r9, r12.
 ```
 
 ### `Gfx.Close(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Close: zurueck in den Textmodus 80x25. Der Bildschirm wird geloescht. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Close: back to 80x25 text mode. The screen is cleared. Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Gfx.Rgb(keep base, focus counter)`
 
-*asm-Methode*
+*asm method*  ·  prepare `$base@Rgb`
 
 ```text
-Rgb: $base = 0xRRGGBB → $counter (r12) = Pixelwert fuer diesen Modus. Setzt die Farbe nicht. Verändert: rax, rcx, r12.
+Rgb: $base = 0xRRGGBB → $counter (r12) = pixel value for this mode. Does not set the color. Changes: rax, rcx, r12.
 ```
 
 ### `Gfx.Color(keep counter)`
 
-*asm-Methode*
+*asm method*  ·  prepare `$base@Rgb`
 
 ```text
-Color: $base = 0xRRGGBB → aktuelle Zeichenfarbe. Verändert: rax, rcx, rdx, rsi, rdi, r11 (und r12 bleibt erhalten).
+Color: $base = 0xRRGGBB → current drawing color. Changes: rax, rcx, rdx, rsi, rdi, r11 (and r12 is kept).
 ```
 
 ### `Gfx.ColorRaw(keep base)`
 
-*asm-Methode*
+*asm method*  ·  prepare `$base@Pixel`
 
 ```text
-ColorRaw: $base = fertiger Pixelwert → aktuelle Zeichenfarbe. Verändert: nichts.
+ColorRaw: $base = ready pixel value → current drawing color. Changes: nothing.
 ```
 
 ### `Gfx.Pixel(keep base, keep work, admin)`
 
-*asm-Methode*
+*asm method*  ·  prepare `$base@X, $work@Y`
 
 ```text
-Pixel: $base = x, $work = y → ein Pixel in der aktuellen Farbe. Ausserhalb des Bildschirms: nichts. Verändert: rax, rdi.
+Pixel: $base = x, $work = y → one pixel in the current color. Outside of the screen: nothing. Changes: rax, rdi.
 ```
 
 ### `Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)`
 
-*asm-Methode*
+*asm method*  ·  prepare `$base@X, $work@Y, $temp@Width, $value@Height`
 
 ```text
-Fill: $base = x, $work = y, $temp = Breite, $value = Hoehe → gefuelltes Rechteck in der aktuellen Farbe, am Rand abgeschnitten.
-Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Fill: $base = x, $work = y, $temp = width, $value = height → filled rectangle in the current color, cut off at the edge.
+Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Gfx.Clear(keep base, keep work, keep temp, keep value)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Clear: fuellt den ganzen Bildschirm mit der aktuellen Farbe. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Clear: fills the whole screen with the current color. Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Gfx.Line(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)`
 
-*asm-Methode*
+*asm method*  ·  prepare `$base@X0, $work@Y0, $temp@X1, $value@Y1`
 
 ```text
-Line: $base = x0, $work = y0, $temp = x1, $value = y1 → Linie (Bresenham) in der aktuellen Farbe, am Rand abgeschnitten.
-Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Line: $base = x0, $work = y0, $temp = x1, $value = y1 → line (Bresenham) in the current color, cut off at the edge.
+Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Gfx.Char(keep base, keep work, keep value, keep unit, item, admin)`
 
-*asm-Methode*
+*asm method*  ·  prepare `$base@X, $work@Y, $value@Char`
 
 ```text
-Char: $base = x, $work = y, $value = Zeichen (0..255) → ein Zeichen 8x16 in der aktuellen Farbe (nur die Buchstabenpixel).
-Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Char: $base = x, $work = y, $value = character (0..255) → one 8x16 character in the current color (only the letter pixels).
+Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Gfx.Text(keep base, keep work, keep temp, keep value, keep unit)`
 
-*asm-Methode*
+*asm method*  ·  prepare `$base@X, $work@Y, $temp@Text`
 
 ```text
-Text: $base = x, $work = y, $pTemp = Text (0-terminiert) → Text in der aktuellen Farbe, 8 Pixel je Zeichen, 16 Pixel je Zeile.
-Zeichen 10 beginnt eine neue Zeile bei x. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Text: $base = x, $work = y, $pTemp = text (0-terminated) → text in the current color, 8 pixels per character, 16 pixels per row.
+Character 10 begins a new row at x. Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
-## Weitere Methoden
+## More methods
 
 ### `Gfx.TextScale(keep base)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare $base@Scale`
+*asm method*  ·  prepare `$base@Scale`
 
 ```text
-TextScale: $base = Vergroesserung 1..16 (Char und Text zeichnen jedes Pixel des Zeichensatzes als Quadrat). Verändert: nichts.
+TextScale: $base = magnification 1..16 (Char and Text draw each pixel of the character set as a square). Changes: nothing.
 ```
 
 ### `Gfx.TextBack(keep counter)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare $base@Rgb`
+*asm method*  ·  prepare `$base@Rgb`
 
 ```text
-TextBack: $base = 0xRRGGBB → Hintergrundfarbe der Zeichen (Char, Text, Number). Mit TextBackOff wieder durchsichtig.
-Verändert: rax, rcx, rdx, rsi, rdi, r11 (und r12 bleibt erhalten).
+TextBack: $base = 0xRRGGBB → background color of the characters (Char, Text, Number). With TextBackOff transparent again.
+Changes: rax, rcx, rdx, rsi, rdi, r11 (and r12 is kept).
 ```
 
 ### `Gfx.TextBackOff(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-TextBackOff: Zeichen stehen wieder auf durchsichtigem Grund. Verändert: nichts.
+TextBackOff: characters are on a transparent background again. Changes: nothing.
 ```
 
 ### `Gfx.Number(keep base, keep work, keep value, keep unit, keep admin)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare $base@X, $work@Y, $value@Number`
+*asm method*  ·  prepare `$base@X, $work@Y, $value@Number`
 
 ```text
-Number: $base = x, $work = y, $value = Zahl (vorzeichenbehaftet) → Dezimalzahl als Text, wie Text. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Number: $base = x, $work = y, $value = number (signed) → decimal number as text, like Text. Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Gfx.BackSize(focus counter)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-BackSize: $counter = Bytes, die ein Rueckpuffer braucht (Breite * Hoehe * 4). Verändert: nichts weiter.
+BackSize: $counter = bytes that a back buffer needs (width * height * 4). Changes: nothing else.
 ```
 
 ### `Gfx.BackOn(keep base)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare $base@Buffer`
+*asm method*  ·  prepare `$base@Buffer`
 
 ```text
-BackOn: $base = Adresse eines Puffers mit BackSize Bytes (im abgebildeten Speicher, frei). Ab jetzt zeichnen alle Methoden dorthin,
-der Bildschirm aendert sich erst mit Present. Carry = 1: ok, Carry = 0: kein Grafikmodus offen. Verändert: rax.
+BackOn: $base = address of a buffer with BackSize bytes (in mapped memory, free). From now on all methods draw there,
+the screen changes only with Present. Carry = 1: ok, Carry = 0: no graphics mode open. Changes: rax.
 ```
 
 ### `Gfx.BackOff(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-BackOff: zeichnet wieder direkt auf den Bildschirm. Verändert: rax.
+BackOff: draws directly on the screen again. Changes: rax.
 ```
 
 ### `Gfx.Present(_, item, admin)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-Present: kopiert den Rueckpuffer auf den Bildschirm. Carry = 0, wenn kein Rueckpuffer an ist. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Present: copies the back buffer to the screen (scaled and centered after Gfx.Virtual). Carry = 0 if no back buffer is on. Changes: rax, rcx, rdx, rsi, rdi, r11 (r8-r10 are restored).
+```
+
+### `Gfx.Virtual(keep base, keep work, keep temp, item, admin)`
+
+*asm method*
+
+```text
+Virtual: $base x $work = size of a virtual screen. The program draws in that size, and Present scales the picture
+to the real screen (nearest neighbour, centered, black bars where the shapes differ). So a program takes about the same
+share of the screen on every computer. $temp = 0: any factor (for example 1.4), $temp = 1: whole factors only (1, 2, 3).
+Call it after BackOn (Game.Init does that). The virtual size must not be larger than the real screen.
+$base = 0 switches it off. Carry = 0: no back buffer, size 0 or larger than the screen (nothing changed).
+After it Gfx.Width / Gfx.Height give the virtual size. Present is a little slower while it is on (one scaled row is built in RAM, then copied).
+Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Gfx.GetPixel(keep base, keep work, focus counter, admin)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare $base@X, $work@Y`
+*asm method*  ·  prepare `$base@X, $work@Y`
 
 ```text
-GetPixel: $base = x, $work = y → $counter = Pixelwert (0 ausserhalb). Verändert: rax, rdi.
+GetPixel: $base = x, $work = y → $counter = pixel value (0 outside). Changes: rax, rdi.
 ```
 
 ### `Gfx.Rect(keep base, keep work, keep temp, keep value, keep unit, keep counter)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare $base@X, $work@Y, $temp@Width, $value@Height`
+*asm method*  ·  prepare `$base@X, $work@Y, $temp@Width, $value@Height`
 
 ```text
-Rect: $base = x, $work = y, $temp = Breite, $value = Hoehe → Rahmen (1 Pixel) in der aktuellen Farbe. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Rect: $base = x, $work = y, $temp = width, $value = height → frame (1 pixel) in the current color. Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Gfx.Circle(keep base, keep work, keep temp, keep value, keep unit, keep counter)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare $base@X, $work@Y, $temp@Radius`
+*asm method*  ·  prepare `$base@X, $work@Y, $temp@Radius`
 
 ```text
-Circle: $base = Mittelpunkt x, $work = y, $temp = Radius → Kreislinie (Mittelpunkt-Verfahren). Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Circle: $base = center x, $work = y, $temp = radius → circle line (midpoint method). Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Gfx.Disc(keep base, keep work, keep temp, keep value, keep unit, keep counter)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare $base@X, $work@Y, $temp@Radius`
+*asm method*  ·  prepare `$base@X, $work@Y, $temp@Radius`
 
 ```text
-Disc: wie Circle, aber gefuellter Kreis. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Disc: like Circle, but a filled circle. Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Gfx.TriFill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare $base@X0, $work@Y0, $temp@X1, $value@Y1, $unit@X2, $counter@Y2`
+*asm method*  ·  prepare `$base@X0, $work@Y0, $temp@X1, $value@Y1, $unit@X2, $counter@Y2`
 
 ```text
-TriFill: $base = x0, $work = y0, $temp = x1, $value = y1, $unit = x2, $counter = y2 → gefuelltes Dreieck. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+TriFill: $base = x0, $work = y0, $temp = x1, $value = y1, $unit = x2, $counter = y2 → filled triangle. Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Gfx.Key(keep base)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare $base@Rgb`
+*asm method*  ·  prepare `$base@Rgb`
 
 ```text
-Key: $base = 0xRRGGBB → Transparenzfarbe fuer Blit (Pixel dieser Farbe werden nicht gezeichnet). KeyOff: keine Transparenz.
-Verändert: nichts.
+Key: $base = 0xRRGGBB → transparent color for Blit (pixels of this color are not drawn). KeyOff: no transparency.
+Changes: nothing.
 ```
 
 ### `Gfx.KeyOff(_)`
 
-*asm-Methode*
+*asm method*
 
 ```text
-
+KeyOff: no transparent color any more for Blit (cancels Key; pixels of every color are drawn again). Changes: nothing.
 ```
 
 ### `Gfx.SrcWidth(keep base)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare $base@Pixels`
+*asm method*  ·  prepare `$base@Pixels`
 
 ```text
-SrcWidth: $base = Pixel je Zeile der Bilddatei fuer Blit (0 = Breite des Ausschnitts). Fuer Ausschnitte aus einem Sprite-Blatt.
-Verändert: nichts.
+SrcWidth: $base = pixels per row of the picture file for Blit (0 = width of the cut-out). For cut-outs from a sprite sheet.
+Changes: nothing.
 ```
 
 ### `Gfx.Blit(keep base, keep work, keep temp, keep value, keep unit, keep item, keep admin)`
 
-*asm-Methode*  ·  Vorbereitung: `prepare $base@X, $work@Y, $temp@Image, $value@Width, $unit@Height`
+*asm method*  ·  prepare `$base@X, $work@Y, $temp@Image, $value@Width, $unit@Height`
 
 ```text
-Blit: $base = x, $work = y, $temp = Bild (32 Bit je Pixel als 0x00RRGGBB, Zeile fuer Zeile), $value = Breite, $unit = Hoehe
-→ Bild an (x, y), am Rand abgeschnitten; Pixel in der Key-Farbe bleiben durchsichtig. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+Blit: $base = x, $work = y, $temp = picture (32 bits per pixel as 0x00RRGGBB, row by row), $value = width, $unit = height
+→ picture at (x, y), cut off at the edge; pixels in the key color stay transparent. Changes: rax, rcx, rdx, rsi, rdi, r11.
 ```
 
 ### `Gfx.OpenBest(base, temp, work, counter, value, unit, item, admin)`
 
-*Methode*  ·  Vorbereitung: `prepare $temp@Space`
+*method*  ·  prepare `$temp@Space`
 
 ```text
-OpenBest: probiert 1024x768, dann 800x600, dann 640x480 (jeweils 32 Bit je Pixel). $temp = Platz fuer Seitentabellen wie bei Open.
-Carry = 1: Grafikmodus an (Breite und Hoehe bei Vbe.Width / Vbe.Height). Carry = 0: kein Modus. Verändert wie Open.
+OpenBest: tries 1024x768, then 800x600, then 640x480 (32 bits per pixel each). $temp = room for page tables as in Open.
+Carry = 1: graphics mode on (width and height at Vbe.Width / Vbe.Height). Carry = 0: no mode. Changes as Open.
 ```
 
-## Beispiel
+## Example
 
 ```
 ibyt_bare
@@ -308,13 +322,13 @@ import <Vbe.ibyt>
 import <Gfx.ibyt>
 
 Start{
-    // Grafikmodus einschalten (1024x768, sonst 800x600, sonst 640x480), 0x800000 = Platz für Seitentabellen
+    // switch on graphics mode (1024x768, otherwise 800x600, otherwise 640x480), 0x800000 = room for page tables
     $temp@Space: 0x800000
     prepare $temp@Space
     call Gfx.OpenBest(base, temp, work, counter, value, unit, item, admin)
-    goto_flag not_carry KeinModus
+    goto_flag not_carry NoMode
 
-    $base@Rgb: 0x203060                              // dunkelblauer Hintergrund
+    $base@Rgb: 0x203060                              // dark blue background
     prepare $base@Rgb
     call Gfx.Color(keep counter)
     $base@X: 0
@@ -324,7 +338,7 @@ Start{
     prepare $base@X, $work@Y, $temp@Width, $value@Height
     call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
 
-    $base@Rgb: 0xFFD000                              // gelber Kreis
+    $base@Rgb: 0xFFD000                              // yellow circle
     prepare $base@Rgb
     call Gfx.Color(keep counter)
     $base@X: 200
@@ -333,26 +347,98 @@ Start{
     prepare $base@X, $work@Y, $temp@Radius
     call Gfx.Disc(keep base, keep work, keep temp, keep value, keep unit, keep counter)
 
-    $base@Rgb: 0xFFFFFF                              // weißer Text
+    $base@Rgb: 0xFFFFFF                              // white text
     prepare $base@Rgb
     call Gfx.Color(keep counter)
     $base@X: 40
     $work@Y: 40
-    $pTemp@Text: "Hallo Grafik"
+    $pTemp@Text: "Hello graphics"
     prepare $base@X, $work@Y, $temp@Text
     call Gfx.Text(keep base, keep work, keep temp, keep value, keep unit)
 
-    call Keyboard.Init(_, admin)                     // auf eine Taste warten
-    ->Warten->
+    call Keyboard.Init(_, admin)                     // wait for a key
+    ->Wait->
         call Keyboard.GetKey(_, focus base)
-        compare ($base@Key = 0) goto_true Warten↑
+        compare ($base@Key = 0) goto_true Wait↑
 
     call Gfx.Close(_)
     exit
 
-    ->KeinModus->
-        $pBase@Text: "kein Grafikmodus\n"
+    ->NoMode->
+        $pBase@Text: "no graphics mode\n"
         prepare $base@Text
         call BasicBare.Print(keep base, item)
 }
 ```
+
+## Use in a program (your own mode)
+
+`Gfx.OpenBest` is the easy way (1024x768, then 800x600, then 640x480). A program that wants other sizes asks `Vbe` itself and lets `Gfx.Init` take over the mode: first choice 1280x1024, then 1024x768, and always `Gfx.Close` before the end.
+
+```
+ibyt_bare
+import <BasicBare.ibyt>
+import <Keyboard.ibyt>
+import <Bios.ibyt>
+import <Paging.ibyt>
+import <Vbe.ibyt>
+import <Gfx.ibyt>
+
+// Choose your own mode: try 1280 x 1024 first, then 1024 x 768 (both with 32 bits per pixel)
+Start{
+    call Vbe.Detect(keep work, focus counter, item, admin)
+    goto_flag not_carry NoVbe
+
+    prepare $base: 1280, $work: 1024, $temp: 32
+    call Vbe.FindMode(keep base, keep work, keep temp, keep value, keep unit, focus counter)
+    goto_flag carry Found
+    prepare $base: 1024, $work: 768, $temp: 32
+    call Vbe.FindMode(keep base, keep work, keep temp, keep value, keep unit, focus counter)
+    goto_flag not_carry NoMode
+
+    ->Found
+    $base@Mode: $counter                                 // FindMode delivers the mode number in $counter
+    prepare $base@Mode
+    call Vbe.SetMode(keep base, keep work, admin)
+    goto_flag not_carry NoMode
+
+    prepare $base@Space: 0x800000                        // room for the page tables, as with Gfx.Open
+    call Gfx.Init(keep base, keep counter)
+    goto_flag not_carry Leave
+
+    prepare $base@Rgb: 0x2060A0
+    call Gfx.Color(keep counter)
+    call Gfx.Clear(keep base, keep work, keep temp, keep value)
+    prepare $base@Rgb: 0xFFFFFF
+    call Gfx.Color(keep counter)
+    call Vbe.Width(focus counter)                        // the real size of the screen
+    $base@X: $counter
+    $base /: 2                                           // a white square in the middle
+    $work@Y: 300
+    $temp@Width: 40
+    $value@Height: 40
+    prepare $base@X, $work@Y, $temp@Width, $value@Height
+    call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
+
+    call Keyboard.Init(_, admin)
+    ->Wait->
+        call Keyboard.GetKey(_, focus base)
+        compare ($base@Key = 0) goto_true Wait↑
+
+    ->Leave
+    call Gfx.Close(_)                                    // always back to text mode before the end
+    exit
+
+    ->NoMode
+    ->NoVbe
+    $pBase@Text: "no suitable graphics mode\n"
+    prepare $base@Text
+    call BasicBare.Print(keep base, item)
+}
+```
+
+Tested in QEMU (1280 x 1024): blue screen with a white square in the middle.
+
+## Pitfall
+
+Call `Gfx.Close` before every end of the program, otherwise the screen stays in graphics mode and the last message cannot be read. With the back buffer on (`BackOn`) nothing appears before `Gfx.Present`. Colors are `0xRRGGBB` for `Color`, but `ColorRaw` takes the finished pixel value of the mode (see `Rgb`).

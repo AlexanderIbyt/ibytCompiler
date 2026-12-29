@@ -1,0 +1,97 @@
+// Bios — any BIOS call (INT n) from 64-bit mode (only with ibyt_bare and ibyt_app).
+//
+// Purpose:    The BIOS offers many services (graphics card INT 10h, disks INT 13h, clock INT 1Ah, ...), but only in 16-bit mode.
+//             Bios switches back to real mode for a moment, calls the interrupt and returns to 64-bit mode.
+//             Vbe uses it for the graphics mode, Disk for the disks.
+// Method:     The switching code is in library/BiosThunk.inc (ibyt_bare: in the start stage, ibyt_app: the compiler adds it
+//             to the program). The registers are in a block that you set with Put and read with Get. Every call
+//             switches the CPU twice: it is slow (milliseconds), but that does not matter for settings like the graphics mode.
+// Registers:  number 0 eax, 1 ebx, 2 ecx, 3 edx, 4 esi, 5 edi, 6 ebp (32 bits each), 7 es, 8 ds (16 bits each, segments).
+// Usage:      call Bios.Clear(_, admin)                          all registers to 0 (call first)
+//             prepare $base: number, $work: value call Bios.Put(keep base, keep work)
+//             prepare $base: number call Bios.Get(keep base, focus counter)            → $counter = value
+//             prepare $base: 0x10 call Bios.Int(keep base)              → Carry = carry flag of the BIOS after the call
+//             call Bios.Buffer(focus counter)                         → $counter = 0x70000 (64 KiB exchange buffer below 1 MiB)
+//             Example (set text mode 80x25):  call Bios.Clear(_, admin)  prepare $base: 0, $work: 3 call Bios.Put(keep base, keep work)  $base: 0x10  call Bios.Int(keep base)
+// Notes:      Pointers that the BIOS receives or returns are real-mode addresses segment:offset below 1 MiB. The buffer at
+//             0x70000 has segment 0x7000, offset 0..65535; a program puts data for the BIOS there (es = 0x7000, edi = 0) and
+//             reads answers from there. Disk and Vbe use the same buffer. During the call interrupts are off (except
+//             briefly in the BIOS), the keyboard is blocked, a key press stays in the controller. Changes the
+//             Register rax, rcx, rdx, rsi, rdi, r11 (Bios.Int).
+
+// Clear: all registers of the block to 0. Changes: rax, rcx, rdi.
+needs ibyt_bare
+
+public asm methode Clear(_, admin){
+%define DISK_NEEDS_THUNK 1              ; ibyt_app: the compiler then adds library/AppBios.inc
+    lea  rdi, [_bare_regs]
+    xor  eax, eax
+    mov  ecx, 9
+    rep  stosd                          ; 36 bytes: eax..ebp, es, ds, flags
+    ret
+}
+
+// Put: $base = register number (0..8), $work = value. Numbers outside of 0..8 are ignored. Changes: nothing.
+prepare $base@Register, $work@Value
+public asm methode Put(keep base, keep work){
+%define DISK_NEEDS_THUNK 1
+    cmp  r14, 6
+    ja   .Bios_Put_seg
+    mov  [_bare_regs + r14*4], ebx
+    ret
+.Bios_Put_seg:
+    cmp  r14, 7
+    jne  .Bios_Put_ds
+    mov  [_bare_regs + 28], bx
+    ret
+.Bios_Put_ds:
+    cmp  r14, 8
+    jne  .Bios_Put_end
+    mov  [_bare_regs + 30], bx
+.Bios_Put_end:
+    ret
+}
+
+// Get: $base = register number (0..8) → $counter (r12) = value (number outside: 0). Changes: only r12.
+prepare $base@Register
+public asm methode Get(keep base, focus counter){
+%define DISK_NEEDS_THUNK 1
+    xor  r12d, r12d
+    cmp  r14, 6
+    ja   .Bios_Get_seg
+    mov  r12d, [_bare_regs + r14*4]
+    ret
+.Bios_Get_seg:
+    cmp  r14, 7
+    jne  .Bios_Get_ds
+    movzx r12d, word [_bare_regs + 28]
+    ret
+.Bios_Get_ds:
+    cmp  r14, 8
+    jne  .Bios_Get_end
+    movzx r12d, word [_bare_regs + 30]
+.Bios_Get_end:
+    ret
+}
+
+// Int: $base = interrupt number (for example 0x10) → calls the BIOS with the registers of the block, writes the answers
+// back. Carry = 1: the BIOS has set the carry flag (an error for most services). Changes: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@Number
+public asm methode Int(keep base){
+%define DISK_NEEDS_THUNK 1
+    mov  [_bare_regs + 36], r14b
+    call _bare_bios_int
+    test byte [_bare_regs + 32], 1
+    jz   .Bios_Int_nocarry
+    stc
+    ret
+.Bios_Int_nocarry:
+    clc
+    ret
+}
+
+// Buffer: → $counter (r12) = 0x70000, start of the 64 KiB exchange buffer below 1 MiB (segment 0x7000). Changes: only r12.
+public asm methode Buffer(focus counter){
+    mov  r12d, 0x70000
+    ret
+}

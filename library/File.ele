@@ -1,0 +1,16 @@
+// File.ele — file elements (simple variant: errors show in the value).
+//   element "data.txt" | File.Read Buf 4096 | String.Upper | File.Write "out.txt"
+//   element "data.txt" | File.Size | Console.PrintInt          (-1 = not there)
+//   element "data.txt" | File.Exists | Console.PrintInt        (1 or 0)
+//   element "data.txt" | File.Read Buf 4096 | File.Lines | Console.PrintInt
+// Read gives an empty text when the file cannot be read.
+needs <Fs.ibyt>
+needs <FileFlow.ibyt>
+
+// the buffer (a byte array, written as in ibyt) and its size
+element Read: text, name, number > text | =prepare $base, $pTemp: {1}, $work: {2} call FileFlow.Read(_, focus base, temp, work, focus counter)
+element Write: text, text | FileFlow.Write(_, admin, keep base, counter, index, temp, work)
+element Append: text, text | FileFlow.Append(_, admin, keep base, counter, index, temp, work)
+element Size: text > number | FileFlow.Size(keep base{CT}, temp, focus counter{OT})
+element Exists: text > number | FileFlow.Exists(keep base{CT}, focus counter{OT})
+element Lines: text > number | FileFlow.Lines(keep base{CT}, focus counter{OT}, temp, item, admin)

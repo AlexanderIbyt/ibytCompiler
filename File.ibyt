@@ -22,6 +22,9 @@ public methode Read_All(_, base, temp, work, index, counter, slot, value, unit, 
     // Treat Windows line endings (CR LF) like LF (N-024)
     call StripCR(_, base, temp, work, index, counter, slot, value, unit)
 
+    // Element chains and element modules (.ele): a pre-pass that rewrites the text (Ibyt-182)
+    call Element.Run(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+
     // Short register names -> long names (Ibyt-144)
     call Short.Run(_, base, temp, work, index, counter, slot, value, unit)
 
@@ -41,16 +44,31 @@ public methode Read_All(_, base, temp, work, index, counter, slot, value, unit, 
     return // done
 
     ->OpenError
-        $pItem: Message.OpenError
+        // The error belongs to the import line of the module that imports this file
+        $index: Lexer.LexerPub8.CurrentModulID
+        _: Data.ImportModulLine[ $index ]
+        if (_ != 0){
+            Lexer.LexerPub32.CurrentLine: _
+            _: Data.ImportModulFrom[ $index ]
+            Lexer.LexerPub8.CurrentModulID: _
+        }
+
+        // Hint with the places searched and, if a file of that folder has a similar name, "Did you mean ...?"
+        $pAdmin: Message.OpenError_Hint
+        Suggest.sugg.Hint: $admin
         $peta: IO.ioPub64.FilePathAdr
-    	$admin: 0
-    	prepare $item, $admin, $peta
-    	call Error.Fatal(=)
+        Suggest.sugg.Wanted: $peta
+        call Suggest.FileName(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+        $pItem: Message.OpenError
+        $admin: Suggest.sugg.Result
+        $peta: Suggest.sugg.Wanted
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
 
     ->ReadError
     	$pItem: Message.Read_Error
         $peta: IO.ioPub64.FilePathAdr
-    	$admin: 0
+    	$pAdmin: Message.Read_Error_Hint
     	prepare $item, $admin, $peta
     	call Error.Fatal(=)
     

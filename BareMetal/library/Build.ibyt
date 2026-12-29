@@ -1,0 +1,25 @@
+// Build — there is no nasm and no ld on BareMetal. The compiler always uses its own assembler and linker (TinyLink).
+// Same names as the Linux Build, so the compiler sources stay unchanged.
+
+needs ibyt_bare
+
+public byte buildPub8{ Bare: 0, LibCount: 0 }
+public int64 buildPub64{ LibsAdr: 0 }
+
+// Build.Fail — ends the compiler at once
+// The result 1 goes into the job block (0x606), if there is one: the editor sees that the compilation failed.
+public asm methode Fail(_, admin){
+    cmp     dword [0x600], 0x31424F4A
+    jne     .Build_Fail_go
+    mov     byte [0x606], 1
+    call    Sys_FailWait                ; the messages stay on the screen until a key is pressed
+.Build_Fail_go:
+    jmp     _app_exit
+}
+
+// Build.Run: not possible here. Carry = 0 (error).
+prepare $base@AsmName, $temp@Name
+public asm methode Run(keep base, keep work, keep temp, keep value, keep unit, keep counter, keep item, keep admin){
+    clc
+    ret
+}

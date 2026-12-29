@@ -1,0 +1,1526 @@
+// Http — HTTP/1.1 client and small server (Linux only, no libc, on top of Net and Dns). "https://" comes later (see error 1002).
+//
+// Include: import <Basic.ibyt>, <Sys.ibyt>, <Net.ibyt>, <Dns.ibyt>, <Http.ibyt> (in this order).
+//
+// ===== Client =====
+// Http.Get(_, keep base, keep temp, keep work, focus counter)
+// Http.Post(_, keep base, keep temp, keep work, focus counter)
+//   $base = URL (0-terminated), e.g. "http://example.org:8080/path?x=1". Without "http://", http is assumed.
+//   $temp = buffer for the response, $work = its size. The whole response (headers and body) must fit in (otherwise error 1005).
+//   carry = 1: $counter = status code (200, 404 ...). The buffer holds the response; chunked bodies are already reassembled.
+//     Http.HeadPtr/HeadLen: headers (first line = status line), Http.BodyPtr/BodyLen: the body, Http.Status: the status code.
+//     A 0 follows the body if there is still room in the buffer (handy for text).
+//   carry = 0: $counter = error number: system error (for example 111 refused, 11 timeout, 104 connection reset) or
+//     1001 invalid URL, 1002 "https" not supported yet, 1003 name not found (Http.DnsError = error of Dns.Resolve),
+//     1004 invalid response / connection closed too early, 1005 buffer too small, 1006 too many redirects, 1007 no client there (server).
+// Redirects (301, 302, 303, 307, 308 with Location) are followed: Http.Follow (1 = yes, default) and Http.MaxRedirects (default 5).
+//   For 301/302/303 a POST becomes a GET without body, for 307/308 it stays a POST. Http.Redirects counts the ones followed.
+// Http.SetBody(_, keep base, keep value, focus counter): body for Post ($base = pointer, $value = length; 0/0 = none).
+// Http.SetContentType(_, keep base, focus counter): Content-Type for Post and for Respond (0 = default: form-urlencoded / text/plain).
+// Http.AddHeader(_, keep base, focus counter): appends a header line ("Name: value", without line end); goes into every request and every response.
+// Http.ClearHeaders(_): deletes all header lines from AddHeader.
+// Http.GetHeader(_, keep base, focus counter): looks up a header line of the last response/request (case does not matter, without colon).
+//   carry = 1: $counter = pointer to the value, Http.HeaderLen = length (the value is NOT 0-terminated). carry = 0: not there.
+// Http.ParseUrl(_, keep base, focus counter): splits a URL into Http.UrlHost, Http.UrlPort, Http.UrlPath, Http.UrlTls (carry = 0: 1001).
+// The time limit applies per connect/send/receive: Net.Timeout (default 10 s).
+//
+// ===== Server (one client after the other) =====
+// Net.TcpListen creates the server socket. Then, for each client:
+// Http.Accept(_, keep base, keep temp, keep work, focus counter)
+//   $base = server socket, $temp = buffer for the request, $work = size. Waits for a client and reads the whole request (including the body).
+//   carry = 1: $counter = method (Http.ReqMethod: 1 GET, 2 POST, 3 HEAD, 4 PUT, 5 DELETE, 6 OPTIONS, 7 PATCH, 0 other).
+//     Http.PathPtr / PathLen: path with query (0-terminated), Http.BodyPtr / BodyLen: body, GetHeader reads the header lines,
+//     Http.Peer: address of the client (Addr buffer, Net.FormatIP).
+//   carry = 0: $counter = error (11 timeout, 1004 invalid, 1005 request larger than the buffer). The client is already closed then.
+// Http.Respond(_, keep base, keep value, keep work, focus counter)
+//   answers with status $work, body $base (pointer) of length $value, Content-Type from SetContentType and the lines from AddHeader;
+//   then closes the client ("Connection: close"). For HEAD the body is not sent.
+// Http.DropClient(_): closes the client without a response.
+
+needs not ibyt_bare
+
+public int64 httpPub64{ MaxRedirects: 5, Follow: 1, Status: 0, Redirects: 0, DnsError: 0, HeadPtr: 0, HeadLen: 0, BodyPtr: 0, BodyLen: 0, HeaderLen: 0, ReqMethod: 0, PathPtr: 0, PathLen: 0, UrlTls: 0, UrlPort: 80 }
+public byte UrlHost[264]
+public byte UrlPath[1100]
+public byte Peer[32]
+
+private byte UrlHostText[264]
+private byte CurUrl[2800]
+private byte NewUrl[1400]
+private byte Addr[32]
+private byte ReqBuf[4096]
+private int64 httpPri64{ ReqLen: 0, ReqKind: 0, PostPtr: 0, PostLen: 0, ExtraLen: 0, UBuf: 0, USize: 0, CLen: 0, ClientFd: 0 }
+private byte CType[128]
+private byte ExtraBuf[1024]
+private byte RespBuf[2048]
+private byte StatusTxt[4]
+
+private byte S_http[]: "http://"
+private byte S_https[]: "https://"
+private byte S_httpc[]: "http:"
+private byte S_httpsc[]: "https:"
+private byte S_ver[]: " HTTP/1.1"
+private byte S_host[]: "Host: "
+private byte S_ua[]: "User-Agent: ibyt-Http/1.0"
+private byte S_acc[]: "Accept: */*"
+private byte S_conn[]: "Connection: close"
+private byte S_ct[]: "Content-Type: "
+private byte S_cl[]: "Content-Length: "
+private byte S_Hhttp[]: "HTTP/1.1 "
+private byte N_cl[]: "content-length"
+private byte N_te[]: "transfer-encoding"
+private byte N_loc[]: "location"
+private byte S_chunked[]: "chunked"
+private byte CtForm[]: "application/x-www-form-urlencoded"
+private byte CtText[]: "text/plain; charset=utf-8"
+private byte Reasons[]: "200 OK|201 Created|202 Accepted|204 No Content|206 Partial Content|301 Moved Permanently|302 Found|303 See Other|304 Not Modified|307 Temporary Redirect|308 Permanent Redirect|"
+private byte Reasons2[]: "400 Bad Request|401 Unauthorized|403 Forbidden|404 Not Found|405 Method Not Allowed|408 Request Timeout|413 Payload Too Large|429 Too Many Requests|500 Internal Server Error|501 Not Implemented|503 Service Unavailable|"
+private byte M_get[]: "get "
+private byte M_post[]: "post "
+private byte M_head[]: "head "
+private byte M_put[]: "put "
+private byte M_delete[]: "delete "
+private byte M_options[]: "options "
+private byte M_patch[]: "patch "
+
+// ---------- small helpers (internal) ----------
+
+// appends the 0-terminated text rsi at the place rdi (rdi points behind the end afterwards)
+private asm methode AppendStr(_, item, admin){
+.Http_AppendStr_l:
+    mov    al, [rsi]
+    test   al, al
+    jz     .Http_AppendStr_e
+    mov    [rdi], al
+    inc    rsi
+    inc    rdi
+    jmp    .Http_AppendStr_l
+.Http_AppendStr_e:
+    ret
+}
+
+// appends the number rax in decimal at the place rdi
+private asm methode AppendNum(_, admin){
+    push   r11
+    sub    rsp, 24
+    lea    r11, [rsp+24]
+    mov    ecx, 10
+.Http_AppendNum_div:
+    xor    edx, edx
+    div    rcx
+    add    dl, '0'
+    dec    r11
+    mov    [r11], dl
+    test   rax, rax
+    jnz    .Http_AppendNum_div
+.Http_AppendNum_cp:
+    mov    al, [r11]
+    mov    [rdi], al
+    inc    rdi
+    inc    r11
+    lea    rdx, [rsp+24]
+    cmp    r11, rdx
+    jb     .Http_AppendNum_cp
+    add    rsp, 24
+    pop    r11
+    ret
+}
+
+// appends a line end (13, 10)
+private asm methode Crlf(_, admin){
+    mov    word [rdi], 0x0A0D
+    add    rdi, 2
+    ret
+}
+
+// does the text rsi start with the lowercase word rdi (case does not matter)? carry = yes, then rsi points behind it; otherwise rsi stays.
+private asm methode Prefix(_, keep item, admin){
+    push   rsi
+.Http_Prefix_l:
+    movzx  eax, byte [rdi]
+    test   al, al
+    jz     .Http_Prefix_yes
+    movzx  ecx, byte [rsi]
+    lea    edx, [rcx-'A']
+    cmp    edx, 25
+    ja     .Http_Prefix_nl
+    or     cl, 0x20
+.Http_Prefix_nl:
+    cmp    cl, al
+    jne    .Http_Prefix_no
+    inc    rsi
+    inc    rdi
+    jmp    .Http_Prefix_l
+.Http_Prefix_yes:
+    add    rsp, 8
+    stc
+    ret
+.Http_Prefix_no:
+    pop    rsi
+    clc
+    ret
+}
+
+// looks for the end of the headers in the buffer r15 (r9 bytes): carry = found, rax = length including the empty line
+private asm methode FindEnd(keep temp, keep unit){
+    xor    ecx, ecx
+.Http_FindEnd_l:
+    lea    rdx, [rcx+1]
+    cmp    rdx, r9
+    jae    .Http_FindEnd_no
+    cmp    byte [r15+rcx], 10
+    jne    .Http_FindEnd_n
+    cmp    byte [r15+rdx], 10
+    je     .Http_FindEnd_f2
+    cmp    byte [r15+rdx], 13
+    jne    .Http_FindEnd_n
+    lea    rax, [rcx+2]
+    cmp    rax, r9
+    jae    .Http_FindEnd_no
+    cmp    byte [r15+rax], 10
+    jne    .Http_FindEnd_n
+    lea    rax, [rcx+3]
+    stc
+    ret
+.Http_FindEnd_f2:
+    lea    rax, [rcx+2]
+    stc
+    ret
+.Http_FindEnd_n:
+    inc    rcx
+    jmp    .Http_FindEnd_l
+.Http_FindEnd_no:
+    clc
+    ret
+}
+
+// looks for the header line with the name rdi (case does not matter, without colon) in HeadPtr/HeadLen.
+// carry = found: rsi = value, rcx = length (without blanks at the edges)
+private asm methode FindHeader(keep value, keep unit, item, admin){
+    push   r8
+    push   r9
+    push   r10
+    mov    r8, [Http_httpPub64+40]
+    mov    r9, r8
+    add    r9, [Http_httpPub64+48]
+.Http_FindHeader_skip1:
+    cmp    r8, r9
+    jae    .Http_FindHeader_no
+    cmp    byte [r8], 10
+    je     .Http_FindHeader_after
+    inc    r8
+    jmp    .Http_FindHeader_skip1
+.Http_FindHeader_after:
+    inc    r8
+.Http_FindHeader_line:
+    cmp    r8, r9
+    jae    .Http_FindHeader_no
+    cmp    byte [r8], 13
+    je     .Http_FindHeader_no
+    cmp    byte [r8], 10
+    je     .Http_FindHeader_no
+    mov    rsi, r8
+    mov    r10, rdi
+.Http_FindHeader_cmp:
+    movzx  eax, byte [r10]
+    movzx  ecx, byte [rsi]
+    lea    edx, [rax-'A']
+    cmp    edx, 25
+    ja     .Http_FindHeader_a
+    or     al, 0x20
+.Http_FindHeader_a:
+    lea    edx, [rcx-'A']
+    cmp    edx, 25
+    ja     .Http_FindHeader_b
+    or     cl, 0x20
+.Http_FindHeader_b:
+    test   al, al
+    jz     .Http_FindHeader_namend
+    cmp    al, cl
+    jne    .Http_FindHeader_nextline
+    inc    r10
+    inc    rsi
+    jmp    .Http_FindHeader_cmp
+.Http_FindHeader_namend:
+    cmp    cl, ':'
+    jne    .Http_FindHeader_nextline
+    inc    rsi
+.Http_FindHeader_sp:
+    cmp    rsi, r9
+    jae    .Http_FindHeader_no
+    cmp    byte [rsi], ' '
+    je     .Http_FindHeader_sp1
+    cmp    byte [rsi], 9
+    jne    .Http_FindHeader_val
+.Http_FindHeader_sp1:
+    inc    rsi
+    jmp    .Http_FindHeader_sp
+.Http_FindHeader_val:
+    mov    rdx, rsi
+.Http_FindHeader_e:
+    cmp    rdx, r9
+    jae    .Http_FindHeader_t
+    cmp    byte [rdx], 13
+    je     .Http_FindHeader_t
+    cmp    byte [rdx], 10
+    je     .Http_FindHeader_t
+    inc    rdx
+    jmp    .Http_FindHeader_e
+.Http_FindHeader_t:
+    cmp    rdx, rsi
+    jbe    .Http_FindHeader_tdone
+    cmp    byte [rdx-1], ' '
+    je     .Http_FindHeader_t1
+    cmp    byte [rdx-1], 9
+    jne    .Http_FindHeader_tdone
+.Http_FindHeader_t1:
+    dec    rdx
+    jmp    .Http_FindHeader_t
+.Http_FindHeader_tdone:
+    mov    rcx, rdx
+    sub    rcx, rsi
+    stc
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+.Http_FindHeader_nextline:
+    cmp    r8, r9
+    jae    .Http_FindHeader_no
+    cmp    byte [r8], 10
+    je     .Http_FindHeader_nl2
+    inc    r8
+    jmp    .Http_FindHeader_nextline
+.Http_FindHeader_nl2:
+    inc    r8
+    jmp    .Http_FindHeader_line
+.Http_FindHeader_no:
+    clc
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+}
+
+// check/reassemble chunked body. in: rsi = start, rdx = end of the data, r11d = 0 check only, 1 reassemble (in place).
+// out: carry = complete, rax = length of the body. carry = 0: rax = 0 not complete yet, rax = 1 invalid.
+private asm methode Dechunk(keep work, keep value, keep unit, item, admin){
+    push   r8
+    push   r9
+    push   r10
+    push   rbx
+    mov    r8, rsi
+    mov    r10, rsi
+    mov    r9, rdx
+    mov    rbx, rsi
+.Http_Dechunk_size:
+    xor    eax, eax
+    xor    ecx, ecx
+.Http_Dechunk_hex:
+    cmp    r8, r9
+    jae    .Http_Dechunk_inc
+    movzx  edx, byte [r8]
+    sub    edx, '0'
+    cmp    edx, 9
+    jbe    .Http_Dechunk_dig
+    movzx  edx, byte [r8]
+    or     edx, 0x20
+    sub    edx, 'a'
+    cmp    edx, 5
+    ja     .Http_Dechunk_hexend
+    add    edx, 10
+.Http_Dechunk_dig:
+    cmp    rax, 0x7FFFFFF
+    ja     .Http_Dechunk_bad
+    shl    rax, 4
+    add    rax, rdx
+    inc    ecx
+    inc    r8
+    jmp    .Http_Dechunk_hex
+.Http_Dechunk_hexend:
+    test   ecx, ecx
+    jz     .Http_Dechunk_bad
+.Http_Dechunk_ext:
+    cmp    r8, r9
+    jae    .Http_Dechunk_inc
+    cmp    byte [r8], 10
+    je     .Http_Dechunk_extend
+    inc    r8
+    jmp    .Http_Dechunk_ext
+.Http_Dechunk_extend:
+    inc    r8
+    test   rax, rax
+    jz     .Http_Dechunk_trailers
+    lea    rdx, [r8+rax]
+    cmp    rdx, r9
+    ja     .Http_Dechunk_inc
+    test   r11d, r11d
+    jz     .Http_Dechunk_skipcopy
+    mov    rsi, r8
+    mov    rdi, r10
+    mov    rcx, rax
+    rep movsb
+.Http_Dechunk_skipcopy:
+    add    r10, rax
+    mov    r8, rdx
+    cmp    r8, r9
+    jae    .Http_Dechunk_inc
+    cmp    byte [r8], 13
+    jne    .Http_Dechunk_lf
+    inc    r8
+    cmp    r8, r9
+    jae    .Http_Dechunk_inc
+.Http_Dechunk_lf:
+    cmp    byte [r8], 10
+    jne    .Http_Dechunk_bad
+    inc    r8
+    jmp    .Http_Dechunk_size
+.Http_Dechunk_trailers:
+    cmp    r8, r9
+    jae    .Http_Dechunk_inc
+    cmp    byte [r8], 13
+    je     .Http_Dechunk_tcr
+    cmp    byte [r8], 10
+    je     .Http_Dechunk_done
+.Http_Dechunk_tl:
+    cmp    r8, r9
+    jae    .Http_Dechunk_inc
+    cmp    byte [r8], 10
+    je     .Http_Dechunk_tl2
+    inc    r8
+    jmp    .Http_Dechunk_tl
+.Http_Dechunk_tl2:
+    inc    r8
+    jmp    .Http_Dechunk_trailers
+.Http_Dechunk_tcr:
+    inc    r8
+    cmp    r8, r9
+    jae    .Http_Dechunk_inc
+    cmp    byte [r8], 10
+    jne    .Http_Dechunk_bad
+.Http_Dechunk_done:
+    mov    rax, r10
+    sub    rax, rbx
+    stc
+    pop    rbx
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+.Http_Dechunk_inc:
+    xor    eax, eax
+    clc
+    pop    rbx
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+.Http_Dechunk_bad:
+    mov    eax, 1
+    clc
+    pop    rbx
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+}
+
+// keeps receiving into the buffer: r14 = fd, r15 = buffer, rbx = size, r9 = so far. carry, r12 = new bytes (0 = closed), r9 grows.
+private asm methode RecvMore(keep work, keep temp, focus unit, focus counter){
+    cmp    r9, rbx
+    jae    .Http_RecvMore_full
+    push   r15
+    push   rbx
+    add    r15, r9
+    sub    rbx, r9
+    call   Net_Recv
+    pop    rbx
+    pop    r15
+    jnc    .Http_RecvMore_err
+    add    r9, r12
+    stc
+    ret
+.Http_RecvMore_full:
+    mov    r12d, 1005
+.Http_RecvMore_err:
+    clc
+    ret
+}
+
+// reads a whole message (response r8d = 0, request r8d = 1) from fd r14 into the buffer r15 (size rbx).
+// Sets HeadPtr/HeadLen/BodyPtr/BodyLen (and Status for responses). carry; otherwise r12 = error.
+private asm methode ReadMessage(keep work, keep temp, keep value, keep unit, focus counter, item, admin){
+    push   r9
+    push   r10
+    push   r13
+    mov    r13d, r8d
+    xor    r9d, r9d
+    mov    [Http_httpPub64+40], r15
+    mov    qword [Http_httpPub64+64], 0
+.Http_ReadMessage_hdr:
+    call   Http_RecvMore
+    jnc    .Http_ReadMessage_fail
+    test   r12, r12
+    jnz    .Http_ReadMessage_got
+    mov    r12d, 1004
+    jmp    .Http_ReadMessage_fail
+.Http_ReadMessage_got:
+    call   Http_FindEnd
+    jnc    .Http_ReadMessage_hdr
+    mov    [Http_httpPub64+48], rax
+    mov    r10, rax
+    lea    rdx, [r15+rax]
+    mov    [Http_httpPub64+56], rdx
+    test   r13d, r13d
+    jnz    .Http_ReadMessage_modeok
+    cmp    r10, 12
+    jb     .Http_ReadMessage_bad
+    cmp    dword [r15], 'HTTP'
+    jne    .Http_ReadMessage_bad
+    cmp    byte [r15+4], '/'
+    jne    .Http_ReadMessage_bad
+    cmp    byte [r15+8], ' '
+    jne    .Http_ReadMessage_bad
+    movzx  eax, byte [r15+9]
+    sub    eax, '0'
+    cmp    eax, 9
+    ja     .Http_ReadMessage_bad
+    imul   eax, eax, 100
+    movzx  edx, byte [r15+10]
+    sub    edx, '0'
+    cmp    edx, 9
+    ja     .Http_ReadMessage_bad
+    imul   edx, edx, 10
+    add    eax, edx
+    movzx  edx, byte [r15+11]
+    sub    edx, '0'
+    cmp    edx, 9
+    ja     .Http_ReadMessage_bad
+    add    eax, edx
+    mov    [Http_httpPub64+16], rax
+    cmp    eax, 204
+    je     .Http_ReadMessage_nobody
+    cmp    eax, 304
+    je     .Http_ReadMessage_nobody
+    cmp    eax, 200
+    jb     .Http_ReadMessage_nobody
+.Http_ReadMessage_modeok:
+    lea    rdi, [Http_N_te]
+    call   Http_FindHeader
+    jnc    .Http_ReadMessage_notchunked
+    lea    rdi, [Http_S_chunked]
+    call   Http_Prefix
+    jc     .Http_ReadMessage_chunked
+.Http_ReadMessage_notchunked:
+    lea    rdi, [Http_N_cl]
+    call   Http_FindHeader
+    jnc    .Http_ReadMessage_nocl
+    xor    eax, eax
+    test   rcx, rcx
+    jz     .Http_ReadMessage_bad
+.Http_ReadMessage_num:
+    movzx  edx, byte [rsi]
+    sub    edx, '0'
+    cmp    edx, 9
+    ja     .Http_ReadMessage_bad
+    mov    r11, 0x3FFFFFFFF
+    cmp    rax, r11
+    ja     .Http_ReadMessage_bad
+    imul   rax, rax, 10
+    add    rax, rdx
+    inc    rsi
+    dec    rcx
+    jnz    .Http_ReadMessage_num
+    mov    [Http_httpPri64+56], rax
+    add    rax, r10
+    cmp    rax, rbx
+    ja     .Http_ReadMessage_small
+.Http_ReadMessage_clloop:
+    mov    rax, [Http_httpPri64+56]
+    add    rax, r10
+    cmp    r9, rax
+    jae    .Http_ReadMessage_cldone
+    call   Http_RecvMore
+    jnc    .Http_ReadMessage_fail
+    test   r12, r12
+    jnz    .Http_ReadMessage_clloop
+    mov    r12d, 1004
+    jmp    .Http_ReadMessage_fail
+.Http_ReadMessage_cldone:
+    mov    rax, [Http_httpPri64+56]
+    mov    [Http_httpPub64+64], rax
+    jmp    .Http_ReadMessage_end
+.Http_ReadMessage_nocl:
+    test   r13d, r13d
+    jnz    .Http_ReadMessage_nobody
+.Http_ReadMessage_closeloop:
+    call   Http_RecvMore
+    jnc    .Http_ReadMessage_fail
+    test   r12, r12
+    jnz    .Http_ReadMessage_closeloop
+    mov    rax, r9
+    sub    rax, r10
+    mov    [Http_httpPub64+64], rax
+    jmp    .Http_ReadMessage_end
+.Http_ReadMessage_chunked:
+.Http_ReadMessage_chk:
+    lea    rsi, [r15+r10]
+    lea    rdx, [r15+r9]
+    xor    r11d, r11d
+    call   Http_Dechunk
+    jc     .Http_ReadMessage_chdone
+    cmp    rax, 1
+    je     .Http_ReadMessage_bad
+    call   Http_RecvMore
+    jnc    .Http_ReadMessage_fail
+    test   r12, r12
+    jnz    .Http_ReadMessage_chk
+    mov    r12d, 1004
+    jmp    .Http_ReadMessage_fail
+.Http_ReadMessage_chdone:
+    lea    rsi, [r15+r10]
+    lea    rdx, [r15+r9]
+    mov    r11d, 1
+    call   Http_Dechunk
+    mov    [Http_httpPub64+64], rax
+    jmp    .Http_ReadMessage_end
+.Http_ReadMessage_nobody:
+    mov    qword [Http_httpPub64+64], 0
+.Http_ReadMessage_end:
+    mov    rax, r10
+    add    rax, [Http_httpPub64+64]
+    cmp    rax, rbx
+    jae    .Http_ReadMessage_ok
+    mov    byte [r15+rax], 0
+.Http_ReadMessage_ok:
+    stc
+    pop    r13
+    pop    r10
+    pop    r9
+    ret
+.Http_ReadMessage_small:
+    mov    r12d, 1005
+    jmp    .Http_ReadMessage_fail
+.Http_ReadMessage_bad:
+    mov    r12d, 1004
+.Http_ReadMessage_fail:
+    clc
+    pop    r13
+    pop    r10
+    pop    r9
+    ret
+}
+
+// ---------- URL ----------
+
+// ParseUrl: splits the URL $base into UrlTls, UrlPort, UrlHost (without []), UrlHostText (with []), UrlPath (with query, without #part).
+prepare $base@Url
+public asm methode ParseUrl(_, keep base, focus counter, item, admin){
+    push   r9
+    mov    rsi, r14
+    mov    qword [Http_httpPub64+104], 0
+    mov    qword [Http_httpPub64+112], 80
+    lea    rdi, [Http_S_https]
+    call   Http_Prefix
+    jnc    .Http_ParseUrl_tryhttp
+    mov    qword [Http_httpPub64+104], 1
+    mov    qword [Http_httpPub64+112], 443
+    jmp    .Http_ParseUrl_auth
+.Http_ParseUrl_tryhttp:
+    lea    rdi, [Http_S_http]
+    call   Http_Prefix
+.Http_ParseUrl_auth:
+    mov    rdx, rsi
+.Http_ParseUrl_u1:
+    movzx  eax, byte [rdx]
+    test   al, al
+    jz     .Http_ParseUrl_nou
+    cmp    al, '/'
+    je     .Http_ParseUrl_nou
+    cmp    al, '?'
+    je     .Http_ParseUrl_nou
+    cmp    al, '#'
+    je     .Http_ParseUrl_nou
+    cmp    al, '@'
+    je     .Http_ParseUrl_haveu
+    inc    rdx
+    jmp    .Http_ParseUrl_u1
+.Http_ParseUrl_haveu:
+    lea    rsi, [rdx+1]
+.Http_ParseUrl_nou:
+    lea    rdi, [Http_UrlHostText]
+    lea    r9, [Http_UrlHost]
+    xor    ecx, ecx
+    cmp    byte [rsi], '['
+    jne    .Http_ParseUrl_plain
+    mov    byte [rdi], '['
+    inc    rdi
+    inc    rsi
+.Http_ParseUrl_v6:
+    movzx  eax, byte [rsi]
+    test   al, al
+    jz     .Http_ParseUrl_bad
+    cmp    al, ']'
+    je     .Http_ParseUrl_v6end
+    cmp    al, 33
+    jb     .Http_ParseUrl_bad
+    cmp    ecx, 250
+    jae    .Http_ParseUrl_bad
+    mov    [rdi], al
+    inc    rdi
+    mov    [r9], al
+    inc    r9
+    inc    ecx
+    inc    rsi
+    jmp    .Http_ParseUrl_v6
+.Http_ParseUrl_v6end:
+    mov    byte [rdi], ']'
+    inc    rdi
+    inc    rsi
+    mov    byte [rdi], 0
+    mov    byte [r9], 0
+    test   ecx, ecx
+    jz     .Http_ParseUrl_bad
+    jmp    .Http_ParseUrl_port
+.Http_ParseUrl_plain:
+    movzx  eax, byte [rsi]
+    test   al, al
+    jz     .Http_ParseUrl_plend
+    cmp    al, ':'
+    je     .Http_ParseUrl_plend
+    cmp    al, '/'
+    je     .Http_ParseUrl_plend
+    cmp    al, '?'
+    je     .Http_ParseUrl_plend
+    cmp    al, '#'
+    je     .Http_ParseUrl_plend
+    cmp    al, 33
+    jb     .Http_ParseUrl_bad
+    cmp    ecx, 250
+    jae    .Http_ParseUrl_bad
+    mov    [rdi], al
+    inc    rdi
+    mov    [r9], al
+    inc    r9
+    inc    ecx
+    inc    rsi
+    jmp    .Http_ParseUrl_plain
+.Http_ParseUrl_plend:
+    mov    byte [rdi], 0
+    mov    byte [r9], 0
+    test   ecx, ecx
+    jz     .Http_ParseUrl_bad
+.Http_ParseUrl_port:
+    cmp    byte [rsi], ':'
+    jne    .Http_ParseUrl_path
+    inc    rsi
+    xor    eax, eax
+    xor    edx, edx
+.Http_ParseUrl_pd:
+    movzx  ecx, byte [rsi]
+    sub    ecx, '0'
+    cmp    ecx, 9
+    ja     .Http_ParseUrl_pend
+    imul   eax, eax, 10
+    add    eax, ecx
+    cmp    eax, 65535
+    ja     .Http_ParseUrl_bad
+    inc    edx
+    inc    rsi
+    jmp    .Http_ParseUrl_pd
+.Http_ParseUrl_pend:
+    test   edx, edx
+    jz     .Http_ParseUrl_bad
+    test   eax, eax
+    jz     .Http_ParseUrl_bad
+    mov    [Http_httpPub64+112], rax
+.Http_ParseUrl_path:
+    lea    rdi, [Http_UrlPath]
+    movzx  eax, byte [rsi]
+    cmp    al, '/'
+    je     .Http_ParseUrl_copy
+    cmp    al, '?'
+    je     .Http_ParseUrl_q
+    test   al, al
+    jz     .Http_ParseUrl_root
+    cmp    al, '#'
+    je     .Http_ParseUrl_root
+    jmp    .Http_ParseUrl_bad
+.Http_ParseUrl_q:
+    mov    byte [rdi], '/'
+    inc    rdi
+    jmp    .Http_ParseUrl_copy
+.Http_ParseUrl_root:
+    mov    byte [rdi], '/'
+    mov    byte [rdi+1], 0
+    stc
+    pop    r9
+    ret
+.Http_ParseUrl_copy:
+    lea    rdx, [Http_UrlPath+1090]
+.Http_ParseUrl_cl:
+    movzx  eax, byte [rsi]
+    test   al, al
+    jz     .Http_ParseUrl_cend
+    cmp    al, '#'
+    je     .Http_ParseUrl_cend
+    cmp    al, 33
+    jb     .Http_ParseUrl_bad
+    cmp    rdi, rdx
+    jae    .Http_ParseUrl_bad
+    mov    [rdi], al
+    inc    rdi
+    inc    rsi
+    jmp    .Http_ParseUrl_cl
+.Http_ParseUrl_cend:
+    mov    byte [rdi], 0
+    stc
+    pop    r9
+    ret
+.Http_ParseUrl_bad:
+    mov    r12d, 1001
+    clc
+    pop    r9
+    ret
+}
+
+// appends "http://host[:port]" of the last split URL at rdi
+private asm methode AppendOrigin(_, item, admin){
+    mov    edx, 80
+    lea    rsi, [Http_S_http]
+    cmp    qword [Http_httpPub64+104], 0
+    je     .Http_AppendOrigin_a
+    mov    edx, 443
+    lea    rsi, [Http_S_https]
+.Http_AppendOrigin_a:
+    push   rdx
+    call   Http_AppendStr
+    lea    rsi, [Http_UrlHostText]
+    call   Http_AppendStr
+    pop    rdx
+    mov    rax, [Http_httpPub64+112]
+    cmp    rax, rdx
+    je     .Http_AppendOrigin_np
+    mov    byte [rdi], ':'
+    inc    rdi
+    call   Http_AppendNum
+.Http_AppendOrigin_np:
+    ret
+}
+
+// builds the new URL in CurUrl from the Location rsi (length rcx) and the last split URL. carry = ok
+private asm methode BuildLocation(keep value, keep unit, focus counter, item, admin){
+    push   r8
+    push   r9
+    cmp    rcx, 1300
+    ja     .Http_BuildLocation_bad
+    lea    rdi, [Http_NewUrl]
+    mov    r8, rdi
+    rep movsb
+    mov    byte [rdi], 0
+    mov    rsi, r8
+    lea    rdi, [Http_S_http]
+    call   Http_Prefix
+    jc     .Http_BuildLocation_abs
+    mov    rsi, r8
+    lea    rdi, [Http_S_https]
+    call   Http_Prefix
+    jc     .Http_BuildLocation_abs
+    lea    rdi, [Http_CurUrl]
+    cmp    byte [r8], '/'
+    jne    .Http_BuildLocation_rel
+    cmp    byte [r8+1], '/'
+    jne    .Http_BuildLocation_root
+    lea    rsi, [Http_S_httpc]
+    cmp    qword [Http_httpPub64+104], 0
+    je     .Http_BuildLocation_s1
+    lea    rsi, [Http_S_httpsc]
+.Http_BuildLocation_s1:
+    call   Http_AppendStr
+    mov    rsi, r8
+    call   Http_AppendStr
+    jmp    .Http_BuildLocation_fin
+.Http_BuildLocation_abs:
+    lea    rdi, [Http_CurUrl]
+    mov    rsi, r8
+    call   Http_AppendStr
+    jmp    .Http_BuildLocation_fin
+.Http_BuildLocation_root:
+    call   Http_AppendOrigin
+    mov    rsi, r8
+    call   Http_AppendStr
+    jmp    .Http_BuildLocation_fin
+.Http_BuildLocation_rel:
+    call   Http_AppendOrigin
+    lea    rsi, [Http_UrlPath]
+    mov    r9, rsi
+.Http_BuildLocation_dl:
+    mov    al, [rsi]
+    test   al, al
+    jz     .Http_BuildLocation_dd
+    cmp    al, '?'
+    je     .Http_BuildLocation_dd
+    inc    rsi
+    cmp    al, '/'
+    jne    .Http_BuildLocation_dl
+    mov    r9, rsi
+    jmp    .Http_BuildLocation_dl
+.Http_BuildLocation_dd:
+    lea    rsi, [Http_UrlPath]
+.Http_BuildLocation_dc:
+    cmp    rsi, r9
+    jae    .Http_BuildLocation_dcd
+    mov    al, [rsi]
+    mov    [rdi], al
+    inc    rsi
+    inc    rdi
+    jmp    .Http_BuildLocation_dc
+.Http_BuildLocation_dcd:
+    mov    rsi, r8
+    call   Http_AppendStr
+.Http_BuildLocation_fin:
+    mov    byte [rdi], 0
+    stc
+    pop    r9
+    pop    r8
+    ret
+.Http_BuildLocation_bad:
+    mov    r12d, 1001
+    clc
+    pop    r9
+    pop    r8
+    ret
+}
+
+// ---------- build the request ----------
+private asm methode BuildReq(_, item, admin){
+    lea    rdi, [Http_ReqBuf]
+    cmp    qword [Http_httpPri64+8], 0
+    jne    .Http_BuildReq_post
+    mov    dword [rdi], 'GET '
+    add    rdi, 4
+    jmp    .Http_BuildReq_path
+.Http_BuildReq_post:
+    mov    dword [rdi], 'POST'
+    mov    byte [rdi+4], ' '
+    add    rdi, 5
+.Http_BuildReq_path:
+    lea    rsi, [Http_UrlPath]
+    call   Http_AppendStr
+    lea    rsi, [Http_S_ver]
+    call   Http_AppendStr
+    call   Http_Crlf
+    lea    rsi, [Http_S_host]
+    call   Http_AppendStr
+    lea    rsi, [Http_UrlHostText]
+    call   Http_AppendStr
+    mov    rax, [Http_httpPub64+112]
+    mov    edx, 80
+    cmp    qword [Http_httpPub64+104], 0
+    je     .Http_BuildReq_d
+    mov    edx, 443
+.Http_BuildReq_d:
+    cmp    rax, rdx
+    je     .Http_BuildReq_noport
+    mov    byte [rdi], ':'
+    inc    rdi
+    call   Http_AppendNum
+.Http_BuildReq_noport:
+    call   Http_Crlf
+    lea    rsi, [Http_S_ua]
+    call   Http_AppendStr
+    call   Http_Crlf
+    lea    rsi, [Http_S_acc]
+    call   Http_AppendStr
+    call   Http_Crlf
+    lea    rsi, [Http_S_conn]
+    call   Http_AppendStr
+    call   Http_Crlf
+    mov    rcx, [Http_httpPri64+32]
+    lea    rsi, [Http_ExtraBuf]
+    rep movsb
+    cmp    qword [Http_httpPri64+8], 0
+    je     .Http_BuildReq_end
+    lea    rsi, [Http_S_ct]
+    call   Http_AppendStr
+    lea    rsi, [Http_CType]
+    cmp    byte [rsi], 0
+    jne    .Http_BuildReq_h
+    lea    rsi, [Http_CtForm]
+.Http_BuildReq_h:
+    call   Http_AppendStr
+    call   Http_Crlf
+    lea    rsi, [Http_S_cl]
+    call   Http_AppendStr
+    mov    rax, [Http_httpPri64+24]
+    call   Http_AppendNum
+    call   Http_Crlf
+.Http_BuildReq_end:
+    call   Http_Crlf
+    lea    rax, [Http_ReqBuf]
+    sub    rdi, rax
+    mov    [Http_httpPri64+0], rdi
+    ret
+}
+
+// ---------- Client ----------
+
+// Run: executes the request (r14 = URL, r15 = response buffer, rbx = size; set ReqKind beforehand)
+private asm methode Run(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin){
+    push   r8
+    push   r9
+    push   r10
+    push   r13
+    push   r14
+    push   r15
+    push   rbx
+    mov    [Http_httpPri64+40], r15
+    mov    [Http_httpPri64+48], rbx
+    lea    rdi, [Http_CurUrl]
+    mov    rsi, r14
+    lea    rdx, [Http_CurUrl+2780]
+.Http_Run_c:
+    mov    al, [rsi]
+    test   al, al
+    jz     .Http_Run_cd
+    cmp    rdi, rdx
+    jae    .Http_Run_badurl
+    mov    [rdi], al
+    inc    rdi
+    inc    rsi
+    jmp    .Http_Run_c
+.Http_Run_cd:
+    mov    byte [rdi], 0
+    mov    qword [Http_httpPub64+24], 0
+    mov    qword [Http_httpPub64+16], 0
+    mov    qword [Http_httpPub64+64], 0
+    mov    qword [Http_httpPub64+48], 0
+.Http_Run_again:
+    lea    r14, [Http_CurUrl]
+    call   Http_ParseUrl
+    jnc    .Http_Run_fail
+    cmp    qword [Http_httpPub64+104], 0
+    je     .Http_Run_plain
+    mov    r12d, 1002
+    jmp    .Http_Run_fail
+.Http_Run_plain:
+    lea    r14, [Http_UrlHost]
+    lea    r15, [Http_Addr]
+    xor    ebx, ebx
+    call   Dns_Resolve
+    jc     .Http_Run_resolved
+    mov    [Http_httpPub64+32], r12
+    mov    r12d, 1003
+    jmp    .Http_Run_fail
+.Http_Run_resolved:
+    lea    r14, [Http_Addr]
+    mov    r8, [Http_httpPub64+112]
+    call   Net_SetPort
+    call   Net_TcpConnect
+    jnc    .Http_Run_fail
+    mov    r13, r12
+    call   Http_BuildReq
+    mov    r14, r13
+    lea    r15, [Http_ReqBuf]
+    mov    rbx, [Http_httpPri64+0]
+    call   Net_Send
+    jnc    .Http_Run_failclose
+    cmp    qword [Http_httpPri64+8], 0
+    je     .Http_Run_sent
+    mov    rbx, [Http_httpPri64+24]
+    test   rbx, rbx
+    jz     .Http_Run_sent
+    mov    r15, [Http_httpPri64+16]
+    call   Net_Send
+    jnc    .Http_Run_failclose
+.Http_Run_sent:
+    mov    r15, [Http_httpPri64+40]
+    mov    rbx, [Http_httpPri64+48]
+    xor    r8d, r8d
+    call   Http_ReadMessage
+    jnc    .Http_Run_failclose
+    mov    r14, r13
+    call   Net_Close
+    cmp    qword [Http_httpPub64+8], 0
+    je     .Http_Run_done
+    mov    rax, [Http_httpPub64+16]
+    cmp    eax, 301
+    je     .Http_Run_redir
+    cmp    eax, 302
+    je     .Http_Run_redir
+    cmp    eax, 303
+    je     .Http_Run_redir
+    cmp    eax, 307
+    je     .Http_Run_redir
+    cmp    eax, 308
+    jne    .Http_Run_done
+.Http_Run_redir:
+    lea    rdi, [Http_N_loc]
+    call   Http_FindHeader
+    jnc    .Http_Run_done
+    mov    rax, [Http_httpPub64+24]
+    cmp    rax, [Http_httpPub64+0]
+    jae    .Http_Run_toomany
+    inc    qword [Http_httpPub64+24]
+    call   Http_BuildLocation
+    jnc    .Http_Run_fail
+    mov    rax, [Http_httpPub64+16]
+    cmp    eax, 307
+    je     .Http_Run_again
+    cmp    eax, 308
+    je     .Http_Run_again
+    mov    qword [Http_httpPri64+8], 0
+    jmp    .Http_Run_again
+.Http_Run_done:
+    mov    r12, [Http_httpPub64+16]
+    stc
+    pop    rbx
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+.Http_Run_toomany:
+    mov    r12d, 1006
+    jmp    .Http_Run_fail
+.Http_Run_badurl:
+    mov    r12d, 1001
+    jmp    .Http_Run_fail
+.Http_Run_failclose:
+    push   r12
+    mov    r14, r13
+    call   Net_Close
+    pop    r12
+.Http_Run_fail:
+    clc
+    pop    rbx
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+}
+
+// Get: fetches the URL $base with GET. $temp = buffer for the response, $work = its size. Carry = 1: $counter = status code. Carry = 0: $counter = error number (see overview).
+prepare $base@Url, $temp@Buffer, $work@Size
+public asm methode Get(_, keep base, keep temp, keep work, focus counter){
+    mov    qword [Http_httpPri64+8], 0
+    jmp    Http_Run
+}
+
+// Post: like Get, but sends the body from SetBody with POST.
+prepare $base@Url, $temp@Buffer, $work@Size
+public asm methode Post(_, keep base, keep temp, keep work, focus counter){
+    mov    qword [Http_httpPri64+8], 1
+    jmp    Http_Run
+}
+
+// SetBody: body for Post. $base = pointer, $value = length (0/0 = no body).
+prepare $base@Body, $value@Length
+public asm methode SetBody(_, keep base, keep value, focus counter){
+    mov    [Http_httpPri64+16], r14
+    mov    [Http_httpPri64+24], r8
+    stc
+    ret
+}
+
+// SetContentType: Content-Type for Post and Respond. $base = 0-terminated text, 0 = default (form-urlencoded for Post, text/plain for Respond).
+prepare $base@Type
+public asm methode SetContentType(_, keep base, focus counter, item, admin){
+    lea    rdi, [Http_CType]
+    test   r14, r14
+    jz     .Http_SetContentType_clear
+    mov    rsi, r14
+    xor    ecx, ecx
+.Http_SetContentType_l:
+    mov    al, [rsi+rcx]
+    test   al, al
+    jz     .Http_SetContentType_ok
+    cmp    ecx, 120
+    jae    .Http_SetContentType_big
+    mov    [rdi+rcx], al
+    inc    ecx
+    jmp    .Http_SetContentType_l
+.Http_SetContentType_ok:
+    mov    byte [rdi+rcx], 0
+    stc
+    ret
+.Http_SetContentType_clear:
+    mov    byte [rdi], 0
+    stc
+    ret
+.Http_SetContentType_big:
+    mov    r12d, 1005
+    clc
+    ret
+}
+
+// AddHeader: appends the header line $base ("Name: value", without line end). It goes into every request and every response until ClearHeaders is called.
+prepare $base@Line
+public asm methode AddHeader(_, keep base, focus counter, item, admin){
+    mov    rsi, r14
+    xor    ecx, ecx
+.Http_AddHeader_len:
+    cmp    byte [rsi+rcx], 0
+    je     .Http_AddHeader_got
+    inc    ecx
+    jmp    .Http_AddHeader_len
+.Http_AddHeader_got:
+    mov    rax, [Http_httpPri64+32]
+    lea    rdx, [rax+rcx+2]
+    cmp    rdx, 1024
+    ja     .Http_AddHeader_big
+    lea    rdi, [Http_ExtraBuf+rax]
+    rep movsb
+    mov    word [rdi], 0x0A0D
+    mov    [Http_httpPri64+32], rdx
+    stc
+    ret
+.Http_AddHeader_big:
+    mov    r12d, 1005
+    clc
+    ret
+}
+
+// ClearHeaders: deletes all header lines from AddHeader.
+public asm methode ClearHeaders(_){
+    mov    qword [Http_httpPri64+32], 0
+    ret
+}
+
+// GetHeader: looks up the header line $base (name only, case does not matter, without colon) in the last response/request.
+// Carry = 1: $counter = pointer to the value, Http.httpPub64.HeaderLen = length (not 0-terminated). Carry = 0: not there.
+prepare $base@Name
+public asm methode GetHeader(_, keep base, focus counter, item, admin){
+    mov    rdi, r14
+    call   Http_FindHeader
+    jnc    .Http_GetHeader_no
+    mov    r12, rsi
+    mov    [Http_httpPub64+72], rcx
+    stc
+    ret
+.Http_GetHeader_no:
+    xor    r12d, r12d
+    mov    qword [Http_httpPub64+72], 0
+    clc
+    ret
+}
+
+// ---------- Server ----------
+
+// DropClient: closes the current client without a response.
+public asm methode DropClient(keep base, keep counter){
+    cmp    qword [Http_httpPri64+64], 0
+    je     .Http_DropClient_none
+    push   r12
+    push   r14
+    mov    r14, [Http_httpPri64+64]
+    call   Net_Close
+    mov    qword [Http_httpPri64+64], 0
+    pop    r14
+    pop    r12
+.Http_DropClient_none:
+    ret
+}
+
+// Accept: waits for a client at the server socket $base and reads the whole request into $temp ($work = size of the buffer).
+// Carry = 1: $counter = method (1 GET, 2 POST, 3 HEAD, 4 PUT, 5 DELETE, 6 OPTIONS, 7 PATCH, 0 other); path and body are in Http.httpPub64.PathPtr/PathLen and BodyPtr/BodyLen.
+// Carry = 0: $counter = error (11, 1004, 1005); the client is already closed then.
+prepare $base@Server, $temp@Buffer, $work@Size
+public asm methode Accept(_, keep base, keep temp, keep work, focus counter, item, admin){
+    push   r8
+    push   r9
+    push   r10
+    push   r13
+    push   r14
+    push   r15
+    push   rbx
+    call   Http_DropClient
+    push   r15
+    lea    r15, [Http_Peer]
+    call   Net_Accept
+    pop    r15
+    jnc    .Http_Accept_fail
+    mov    [Http_httpPri64+64], r12
+    mov    r14, r12
+    mov    r8d, 1
+    mov    qword [Http_httpPub64+80], 0
+    mov    qword [Http_httpPub64+96], 0
+    call   Http_ReadMessage
+    jnc    .Http_Accept_failclose
+    mov    rsi, [Http_httpPub64+40]
+    lea    rdi, [Http_M_get]
+    call   Http_Prefix
+    jnc    .Http_Accept_n1
+    mov    qword [Http_httpPub64+80], 1
+    jmp    .Http_Accept_target
+.Http_Accept_n1:
+    mov    rsi, [Http_httpPub64+40]
+    lea    rdi, [Http_M_post]
+    call   Http_Prefix
+    jnc    .Http_Accept_n2
+    mov    qword [Http_httpPub64+80], 2
+    jmp    .Http_Accept_target
+.Http_Accept_n2:
+    mov    rsi, [Http_httpPub64+40]
+    lea    rdi, [Http_M_head]
+    call   Http_Prefix
+    jnc    .Http_Accept_n3
+    mov    qword [Http_httpPub64+80], 3
+    jmp    .Http_Accept_target
+.Http_Accept_n3:
+    mov    rsi, [Http_httpPub64+40]
+    lea    rdi, [Http_M_put]
+    call   Http_Prefix
+    jnc    .Http_Accept_n4
+    mov    qword [Http_httpPub64+80], 4
+    jmp    .Http_Accept_target
+.Http_Accept_n4:
+    mov    rsi, [Http_httpPub64+40]
+    lea    rdi, [Http_M_delete]
+    call   Http_Prefix
+    jnc    .Http_Accept_n5
+    mov    qword [Http_httpPub64+80], 5
+    jmp    .Http_Accept_target
+.Http_Accept_n5:
+    mov    rsi, [Http_httpPub64+40]
+    lea    rdi, [Http_M_options]
+    call   Http_Prefix
+    jnc    .Http_Accept_n6
+    mov    qword [Http_httpPub64+80], 6
+    jmp    .Http_Accept_target
+.Http_Accept_n6:
+    mov    rsi, [Http_httpPub64+40]
+    lea    rdi, [Http_M_patch]
+    call   Http_Prefix
+    jnc    .Http_Accept_n7
+    mov    qword [Http_httpPub64+80], 7
+    jmp    .Http_Accept_target
+.Http_Accept_n7:
+    mov    rsi, [Http_httpPub64+40]
+.Http_Accept_skipm:
+    mov    al, [rsi]
+    cmp    al, 33
+    jb     .Http_Accept_skipd
+    inc    rsi
+    jmp    .Http_Accept_skipm
+.Http_Accept_skipd:
+    cmp    al, ' '
+    jne    .Http_Accept_bad
+    inc    rsi
+.Http_Accept_target:
+    mov    [Http_httpPub64+88], rsi
+.Http_Accept_pe:
+    mov    al, [rsi]
+    cmp    al, 33
+    jb     .Http_Accept_pend
+    inc    rsi
+    jmp    .Http_Accept_pe
+.Http_Accept_pend:
+    mov    rax, rsi
+    sub    rax, [Http_httpPub64+88]
+    mov    [Http_httpPub64+96], rax
+    cmp    byte [rsi], ' '
+    jne    .Http_Accept_ok
+    mov    byte [rsi], 0
+.Http_Accept_ok:
+    mov    r12, [Http_httpPub64+80]
+    stc
+    pop    rbx
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+.Http_Accept_bad:
+    mov    r12d, 1004
+.Http_Accept_failclose:
+    push   r12
+    call   Http_DropClient
+    pop    r12
+.Http_Accept_fail:
+    clc
+    pop    rbx
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+}
+
+// appends "NNN text" for the status code rax at rdi
+private asm methode AppendStatus(_, item, admin){
+    cmp    eax, 100
+    jb     .Http_AppendStatus_bad
+    cmp    eax, 599
+    jbe    .Http_AppendStatus_ok
+.Http_AppendStatus_bad:
+    mov    eax, 500
+.Http_AppendStatus_ok:
+    xor    edx, edx
+    mov    ecx, 100
+    div    ecx
+    add    al, '0'
+    mov    [Http_StatusTxt], al
+    mov    eax, edx
+    xor    edx, edx
+    mov    ecx, 10
+    div    ecx
+    add    al, '0'
+    add    dl, '0'
+    mov    [Http_StatusTxt+1], al
+    mov    [Http_StatusTxt+2], dl
+    lea    rsi, [Http_Reasons]
+    xor    r11d, r11d
+.Http_AppendStatus_s:
+    cmp    byte [rsi], 0
+    je     .Http_AppendStatus_next
+    mov    al, [Http_StatusTxt]
+    cmp    al, [rsi]
+    jne    .Http_AppendStatus_nx
+    mov    al, [Http_StatusTxt+1]
+    cmp    al, [rsi+1]
+    jne    .Http_AppendStatus_nx
+    mov    al, [Http_StatusTxt+2]
+    cmp    al, [rsi+2]
+    jne    .Http_AppendStatus_nx
+.Http_AppendStatus_cp:
+    mov    al, [rsi]
+    cmp    al, '|'
+    je     .Http_AppendStatus_done
+    test   al, al
+    jz     .Http_AppendStatus_done
+    mov    [rdi], al
+    inc    rsi
+    inc    rdi
+    jmp    .Http_AppendStatus_cp
+.Http_AppendStatus_nx:
+    mov    al, [rsi]
+    test   al, al
+    jz     .Http_AppendStatus_next
+    inc    rsi
+    cmp    al, '|'
+    jne    .Http_AppendStatus_nx
+    jmp    .Http_AppendStatus_s
+.Http_AppendStatus_next:
+    test   r11d, r11d
+    jnz    .Http_AppendStatus_nf
+    mov    r11d, 1
+    lea    rsi, [Http_Reasons2]
+    jmp    .Http_AppendStatus_s
+.Http_AppendStatus_nf:
+    mov    al, [Http_StatusTxt]
+    mov    [rdi], al
+    mov    al, [Http_StatusTxt+1]
+    mov    [rdi+1], al
+    mov    al, [Http_StatusTxt+2]
+    mov    [rdi+2], al
+    mov    dword [rdi+3], ' Sta'
+    mov    word [rdi+7], 'tu'
+    mov    byte [rdi+9], 's'
+    add    rdi, 10
+.Http_AppendStatus_done:
+    ret
+}
+
+// Respond: answers with status $work and the body ($base = pointer, $value = length), then closes the client. Content-Type from SetContentType, header lines from AddHeader.
+prepare $base@Body, $value@Length, $work@Status
+public asm methode Respond(_, keep base, keep value, keep work, focus counter, item, admin){
+    push   r8
+    push   r9
+    push   r10
+    push   r13
+    push   r14
+    push   r15
+    push   rbx
+    cmp    qword [Http_httpPri64+64], 0
+    jne    .Http_Respond_have
+    mov    r12d, 1007
+    clc
+    pop    rbx
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+.Http_Respond_have:
+    mov    r9, r14                   ; body
+    mov    r10, r8                   ; length
+    mov    r13, [Http_httpPri64+64]
+    lea    rdi, [Http_RespBuf]
+    lea    rsi, [Http_S_Hhttp]
+    call   Http_AppendStr
+    mov    rax, rbx
+    call   Http_AppendStatus
+    call   Http_Crlf
+    lea    rsi, [Http_S_ct]
+    call   Http_AppendStr
+    lea    rsi, [Http_CType]
+    cmp    byte [rsi], 0
+    jne    .Http_Respond_ct
+    lea    rsi, [Http_CtText]
+.Http_Respond_ct:
+    call   Http_AppendStr
+    call   Http_Crlf
+    lea    rsi, [Http_S_cl]
+    call   Http_AppendStr
+    mov    rax, r10
+    call   Http_AppendNum
+    call   Http_Crlf
+    lea    rsi, [Http_S_conn]
+    call   Http_AppendStr
+    call   Http_Crlf
+    mov    rcx, [Http_httpPri64+32]
+    lea    rsi, [Http_ExtraBuf]
+    rep movsb
+    call   Http_Crlf
+    lea    r15, [Http_RespBuf]
+    mov    rbx, rdi
+    sub    rbx, r15
+    mov    r14, r13
+    call   Net_Send
+    jnc    .Http_Respond_fail
+    cmp    qword [Http_httpPub64+80], 3
+    je     .Http_Respond_end
+    test   r10, r10
+    jz     .Http_Respond_end
+    mov    r15, r9
+    mov    rbx, r10
+    call   Net_Send
+    jnc    .Http_Respond_fail
+.Http_Respond_end:
+    call   Http_DropClient
+    xor    r12d, r12d
+    stc
+    pop    rbx
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+.Http_Respond_fail:
+    push   r12
+    call   Http_DropClient
+    pop    r12
+    clc
+    pop    rbx
+    pop    r15
+    pop    r14
+    pop    r13
+    pop    r10
+    pop    r9
+    pop    r8
+    ret
+}

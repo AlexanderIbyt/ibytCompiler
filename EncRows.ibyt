@@ -1343,6 +1343,9 @@ public methode Init(_, base, temp, work, index, counter, slot, value, unit){
     $pBase: "clc - 05F8"
     prepare $base
     call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "cmc - 05F5"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
     $pBase: "cld - 05FC"
     prepare $base
     call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
@@ -1464,6 +1467,15 @@ public methode Init(_, base, temp, work, index, counter, slot, value, unit){
     prepare $base
     call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
     $pBase: "xchg 0904 040587060100"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xchg 040A 040587060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "xchg 030A 0587060001"
+    prepare $base
+    call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
+    $pBase: "wbinvd - 050F0509"
     prepare $base
     call Enc.AddRow(_, base, temp, work, index, counter, slot, value, unit)
     $pBase: "bsf 0207 01050F05BC060001"

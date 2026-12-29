@@ -1,17 +1,17 @@
-// Args — Kommandozeile lesen. ibyt übergibt argc/argv noch nicht an das Programm,
-// deshalb liest Load die Datei /proc/self/cmdline (Linux): alle Argumente, durch 0-Bytes getrennt.
+// Args — read the command line. ibyt does not pass argc/argv to the program yet,
+// so Load reads the file /proc/self/cmdline (Linux): all arguments, separated by 0 bytes.
 //
-// Benutzung:   call Args.Load(_, base, temp, work, index, counter, slot)  goto_flag not_carry Fehler
-//              Args.Count = Anzahl (Argument 0 ist der Programmname), höchstens 128; weitere Argumente werden ignoriert
-//              prepare $base: 1 call Args.Get(_, base)     // $base = Zeiger auf Argument 1 (0 = nicht vorhanden)
+// Usage:   call Args.Load(_, base, temp, work, index, counter, slot)  goto_flag not_carry Error
+//              Args.Count = number (argument 0 is the program name), at most 128; further arguments are ignored
+//              prepare $base: 1 call Args.Get(_, base)     // $base = pointer to argument 1 (0 = not there)
 
 needs not ibyt_bare
 
-public byte Buf[4097]        // Rohtext der Kommandozeile (der Rest wird abgeschnitten)
-public int64 Ptr[128]        // Zeiger auf die einzelnen Argumente (höchstens 128, weitere werden ignoriert)
+public byte Buf[4097]        // raw text of the command line (the rest is cut off)
+public int64 Ptr[128]        // pointers to the single arguments (at most 128, further ones are ignored)
 public int64 argsPub64{ Count: 0 }
 
-// Load: liest die Kommandozeile ein und zerlegt sie. carry = 1: ok.
+// Load: reads the command line and splits it. carry = 1: ok.
 public methode Load(_, base, temp, work, index, counter, slot){
     argsPub64.Count: 0
     
@@ -24,7 +24,7 @@ public methode Load(_, base, temp, work, index, counter, slot){
     prepare 4096, $base, $temp
     call Sys.Read(_, focus counter)
     
-    $work: $counter                      // gelesene Bytes
+    $work: $counter                      // bytes read
     prepare $base
     call Sys.Close(_, focus counter)
     
@@ -55,7 +55,7 @@ public methode Load(_, base, temp, work, index, counter, slot){
     unset_carry
 }
 
-// Get: $base = Index → $base = Zeiger auf das Argument (0, wenn es das Argument nicht gibt).
+// Get: $base = index → $base = pointer to the argument (0 if there is no such argument).
 prepare $base@Index
 public methode Get(_, focus base){
     compare($base >= argsPub64.Count) goto_true None

@@ -1,0 +1,684 @@
+// Console — the standard module for text in the terminal (Linux): clear the screen, set the cursor, colors,
+// read lines, single keys without waiting.
+// For games with dot graphics and sprites there is ConsoleGfx. What both need is in both (copies with their own state):
+// always call RawOn and RawOff from the same module.
+
+needs not ibyt_bare
+
+private byte clearSeq[7]: {27, 91, 50, 74, 27, 91, 72}
+private byte resetSeq[4]: {27, 91, 48, 109}
+private int64 consolePri64{ NumBuffer, OutPos: 0, InPos: 0, InEnd: 0 }
+private byte CursorBuf[16]
+private byte ColorBuf[24]
+private byte LineBuf[256]
+private byte InBuf[512]       // ReadLine: input that has not been picked up yet
+private byte OutBuf[8192]      // AddBuf: collected output
+
+private byte curOn[]: {27, 91, 63, 50, 53, 104}
+private byte curOff[]: {27, 91, 63, 50, 53, 108}
+
+// size of the terminal (after UpdateSize)
+public int64 consolePub64{ Columns: 80, Rows: 24 }
+
+public define KEY_UP:    128
+public define KEY_DOWN:  129
+public define KEY_RIGHT: 130
+public define KEY_LEFT:  131
+
+private byte TermOrig[36]
+private byte TermRaw[36]
+private byte KeyBuf[8]
+private byte consolePri8{ RawActive: 0 }
+
+public enum Color{
+    Black, Red, Green, Yellow, Blue, Magenta, Cyan, White,
+    Gray, BrightRed, BrightGreen, BrightYellow,
+    BrightBlue, BrightMagenta, BrightCyan, BrightWhite
+}
+
+// Clears the whole screen and puts the cursor at the top left.
+public methode Clear(base, item, admin){
+	
+	$pBase: clearSeq
+    prepare 7
+    call Write(keep base, item, admin)  
+}
+
+prepare rdx // rdx = number of bytes, $base(r14) pointer to what is to be written
+private asm methode Write(keep base, item, admin){
+    call Console_FlushKeep
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r14
+    syscall
+    ret
+}
+
+// in: $pBase = buffer, $index = length in bytes
+private asm methode WriteBuf(keep base, keep index, item, admin){
+    call Console_FlushKeep
+    mov rax, 1
+    mov rdi, 1
+    mov rsi, r14
+    mov rdx, r13
+    syscall
+    ret
+}
+
+
+// SetCursor: puts the cursor at column $base and row $temp (the top left corner is 0, 0).
+prepare $base@Column, $temp@Row
+public methode SetCursor(base, keep temp, work, index, slot, item, admin){
+    $pSlot: CursorBuf
+    $pSlot[0]: 27
+    $pSlot[1]: 91
+    $index: 2
+
+    $work: $base           // remember x
+    $base: $temp           // first the row (y)
+    call AppendDec(keep base, item)
+    $pSlot[$index]: 59     // ;
+    $index++
+    $base: $work           // then the column (x)
+    call AppendDec(keep base, item)
+    $pSlot[$index]: 72     // H
+    $index++
+
+    $pBase: CursorBuf
+    
+    call WriteBuf(keep base, keep index, item, admin)
+}
+
+// in:  r10 = buffer, r13 = position, r14 = number (unsigned)
+// out: r13 = position behind the last digit
+// changes: rax, rcx, rdx, rsi, r11
+private asm methode AppendDec(keep base, item){
+    sub  rsp, 24                        ; digits first at the back of a small buffer, then copy (only one division per digit)
+    mov  rax, r14
+    lea  rsi, [rsp+24]
+    mov  rcx, 0xCCCCCCCCCCCCCCCD
+.Console_AppendDec_put:
+    mov  r11, rax
+    mul  rcx
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  r11, rax
+    add  r11b, '0'
+    dec  rsi
+    mov  [rsi], r11b
+    mov  rax, rdx
+    test rax, rax
+    jnz  .Console_AppendDec_put
+    lea  rcx, [rsp+24]
+    sub  rcx, rsi
+.Console_AppendDec_copy:
+    mov  al, [rsi]
+    mov  [r10 + r13], al
+    inc  rsi
+    inc  r13
+    dec  rcx
+    jnz  .Console_AppendDec_copy
+    add  rsp, 24
+    ret
+}
+
+// in: r14 = milliseconds
+prepare $base@Milliseconds
+public asm methode Sleep(keep base, item, admin){
+    call Console_FlushKeep
+    mov  rax, r14
+    xor  edx, edx
+    mov  r11d, 1000
+    div  r11
+    imul rdx, rdx, 1000000
+    push rdx
+    push rax
+    mov  rdi, rsp
+    xor  esi, esi
+    mov  eax, 35
+    syscall
+    add  rsp, 16
+    ret
+}
+
+// ============================================================
+// Console - keyboard (non-blocking)
+// Precondition (variables in the module Console):
+//   private byte TermOrig[36]
+//   private byte TermRaw[36]
+//   private byte KeyBuf[8]
+//   private byte RawActive: 0
+// Defines:
+//   public define KEY_UP:    128
+//   public define KEY_DOWN:  129
+//   public define KEY_RIGHT: 130
+//   public define KEY_LEFT:  131
+// ============================================================
+
+// Set the terminal to "immediate, no echo, no waiting".
+// out: Carry = 1 ok, Carry = 0 (stdin is not a terminal)
+// changes: rax, rcx, rdx, rsi, rdi, r11
+public asm methode RawOn(_, item, admin){
+    mov  eax, 16                    ; ioctl
+    xor  edi, edi                   ; stdin
+    mov  esi, 0x5401                ; TCGETS
+    mov  rdx, Console_TermOrig
+    syscall
+    test rax, rax
+    js   .Console_RawOn_fail
+    mov  rsi, Console_TermOrig
+    mov  rdi, Console_TermRaw
+    mov  ecx, 36
+    rep movsb
+    and  dword [Console_TermRaw + 12], 0xFFFFFFF4   ; ISIG, ICANON, ECHO off
+    mov  byte  [Console_TermRaw + 22], 0            ; VTIME = 0
+    mov  byte  [Console_TermRaw + 23], 0            ; VMIN  = 0
+    mov  eax, 16
+    xor  edi, edi
+    mov  esi, 0x5402                ; TCSETS
+    mov  rdx, Console_TermRaw
+    syscall
+    test rax, rax
+    js   .Console_RawOn_fail
+    mov  byte [Console_consolePri8+0], 1
+    stc
+    ret
+.Console_RawOn_fail:
+    clc
+    ret
+}
+
+// Restore the terminal. ALWAYS call at the end of the program!
+// changes: rax, rcx, rdx, rsi, rdi, r11
+public asm methode RawOff(_, item, admin){
+    cmp  byte [Console_consolePri8+0], 0
+    je   .Console_RawOff_done
+    mov  eax, 16
+    xor  edi, edi
+    mov  esi, 0x5402
+    mov  rdx, Console_TermOrig
+    syscall
+    mov  byte [Console_consolePri8+0], 0
+.Console_RawOff_done:
+    ret
+}
+
+// Get one key, does not wait.
+// out: Carry = 1 -> key in r14 ($base), Carry = 0 -> no key
+//      character = ASCII value, arrows: 128 up, 129 down, 130 right, 131 left
+// changes: rax, rcx, rdx, rsi, rdi, r11, r14
+public asm methode GetKey(focus base, item, admin){
+    call Console_FlushKeep
+    xor  eax, eax                   ; read
+    xor  edi, edi
+    mov  rsi, Console_KeyBuf
+    mov  edx, 8
+    syscall
+    test rax, rax
+    jle  .Console_GetKey_none
+    movzx r14d, byte [Console_KeyBuf]
+    cmp  r14d, 27
+    jne  .Console_GetKey_key
+    cmp  rax, 3
+    jb   .Console_GetKey_key        ; only the ESC key
+    cmp  byte [Console_KeyBuf + 1], '['
+    jne  .Console_GetKey_key
+    movzx ecx, byte [Console_KeyBuf + 2]
+    mov  r14d, 128
+    cmp  ecx, 'A'
+    je   .Console_GetKey_key
+    inc  r14d
+    cmp  ecx, 'B'
+    je   .Console_GetKey_key
+    inc  r14d
+    cmp  ecx, 'C'
+    je   .Console_GetKey_key
+    inc  r14d
+    cmp  ecx, 'D'
+    je   .Console_GetKey_key
+    mov  r14d, 27                   ; unknown sequence
+.Console_GetKey_key:
+    stc
+    ret
+.Console_GetKey_none:
+    clc
+    ret
+}
+
+// Reads exactly ONE line from standard input (keyboard or pipe). What was already read behind it
+// stays in the buffer for the next call (so two lines in a row also work from a pipe).
+// out: $pBase = text (null-terminated, without Enter and without CR), $counter = length
+// Carry = line read; no carry = end of input (Ctrl+D) or error
+// A line without a line end at the end of the file counts as a line. Longer than 255 characters: it is split into pieces of 255.
+public asm methode ReadLine(focus base, focus counter, item, admin){
+    call Console_FlushKeep
+.again:
+    lea     r11, [Console_InBuf]
+    mov     rsi, [Console_consolePri64+16]        ; start of the line
+    mov     rcx, [Console_consolePri64+24]        ; end of the data
+    mov     rdx, rsi
+.scan:
+    cmp     rdx, rcx
+    jae     .nonl
+    cmp     byte [r11+rdx], 10
+    je      .gotnl
+    inc     rdx
+    jmp     .scan
+.gotnl:
+    lea     rax, [rdx+1]
+    mov     [Console_consolePri64+16], rax
+    jmp     .emit
+.nonl:
+    mov     rax, rcx
+    sub     rax, rsi                    ; rax = rest without line end
+    cmp     rax, 255
+    jae     .overlong
+    mov     rcx, rax                    ; move the rest to the start
+    mov     rdi, r11
+    add     rsi, r11
+    push    rax
+    rep movsb
+    xor     eax, eax
+    mov     [Console_consolePri64+16], rax
+    pop     rax
+    mov     [Console_consolePri64+24], rax
+    push    rax                         ; remember the rest (syscall destroys rcx, r11)
+    mov     rdx, 512
+    sub     rdx, rax
+    lea     rsi, [Console_InBuf]
+    add     rsi, rax
+    xor     edi, edi
+    xor     eax, eax                    ; read
+    syscall
+    pop     rcx                         ; rcx = rest
+    test    rax, rax
+    jle     .eof
+    add     rcx, rax
+    mov     [Console_consolePri64+24], rcx
+    jmp     .again
+.eof:
+    test    rcx, rcx
+    jz      .fail
+    xor     esi, esi                    ; the rest is the last line
+    mov     rdx, rcx
+    mov     [Console_consolePri64+16], rcx
+    jmp     .emit
+.overlong:
+    lea     rdx, [rsi+255]
+    mov     [Console_consolePri64+16], rdx
+.emit:                                  ; line = InBuf[rsi .. rdx)
+    mov     rcx, rdx
+    sub     rcx, rsi
+    lea     r11, [Console_InBuf]
+    add     rsi, r11
+    lea     r14, [Console_LineBuf]
+    mov     r12, rcx
+    mov     rdi, r14
+    rep movsb
+    test    r12, r12
+    jz      .term
+    cmp     byte [r14+r12-1], 13        ; CR before the LF (Windows line end)
+    jne     .term
+    dec     r12
+.term:
+    mov     byte [r14+r12], 0
+    stc
+    ret
+.fail:
+    xor     r12d, r12d
+    clc
+    ret
+}
+
+// CursorOff: hides the cursor.
+public asm methode CursorOff(_, item, admin){
+    call Console_FlushKeep
+    mov     eax, 1              ; write
+    mov     edi, 1              ; stdout
+    lea     rsi, [Console_curOff]
+    mov     edx, 6
+    syscall
+    ret
+}
+
+// CursorOn: shows the cursor again.
+public asm methode CursorOn(_, item, admin){
+    call Console_FlushKeep
+    mov     eax, 1
+    mov     edi, 1
+    lea     rsi, [Console_curOn]
+    mov     edx, 6
+    syscall
+    ret
+}
+
+// UpdateSize: reads the size of the terminal into Columns and Rows.
+// out: carry = 1 ok, carry = 0 (no terminal): the values stay at 80 x 24
+public asm methode UpdateSize(_, item, admin){
+    sub     rsp, 16
+    mov     eax, 16             ; ioctl
+    mov     edi, 1              ; stdout
+    mov     esi, 0x5413         ; TIOCGWINSZ
+    mov     rdx, rsp            ; struct winsize: rows, cols, xpix, ypix (16 bits each)
+    syscall
+    test    rax, rax
+    jnz     .fail
+    movzx   rax, word [rsp]     ; rows
+    movzx   rdx, word [rsp+2]   ; columns
+    test    rax, rax
+    jz      .fail
+    test    rdx, rdx
+    jz      .fail
+    mov     [Console_consolePub64+0], rdx
+    mov     [Console_consolePub64+8], rax
+    add     rsp, 16
+    stc
+    ret
+.fail:
+    add     rsp, 16
+    clc
+    ret
+}
+
+// rax = number/input, $counter = length
+// Turns the number 100 into a string 1 0 0, that is 3 characters
+// $þBase pointer to the string
+prepare $base@Buffer, rax
+public asm methode NumberToCharMini(base, counter, admin){
+    lea r14, [Console_consolePri64+0]
+    mov r9, 0xCCCCCCCCCCCCCCCD
+    xor rcx, rcx
+    test rax, rax
+    jne .NumberToChar_divide
+    mov byte [r14], '0'
+    mov byte [r14+1], 0
+    mov rcx, 1
+    jmp .NumberToChar_done_build
+    .NumberToChar_divide:
+    mov  r11, rax
+    mul  r9
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  r11, rax
+    add  r11b, '0'
+    push r11
+    mov  rax, rdx
+    inc rcx
+    test rax, rax
+    jnz .NumberToChar_divide
+    xor rdi, rdi
+    .NumberToChar_reverse:
+    pop rdx
+    mov byte [r14 + rdi], dl
+    inc rdi
+    dec rcx
+    jnz .NumberToChar_reverse
+    mov byte [r14 + rdi], 0
+    mov rcx, rdi
+    .NumberToChar_done_build:
+    mov r12, rcx
+    ret
+}
+
+// ============================================================
+// Colors (256 palette, values 0 to 255; larger values count as 255). The names 0 to 15 are in Color.
+// ============================================================
+
+// internal: writes ESC [ <rdi> 8 ; 5 ; <$base> m   (rdi = '3' foreground, '4' background)
+private asm methode ColorSeq(keep base, item, admin){
+    call Console_FlushKeep
+    lea     r11, [Console_ColorBuf]
+    mov     word [r11], 0x5B1B          ; ESC [
+    mov     byte [r11+2], dil
+    mov     dword [r11+3], 0x3B353B38   ; 8 ; 5 ;
+    mov     eax, r14d
+    cmp     eax, 255
+    jbe     .ok
+    mov     eax, 255
+.ok:
+    lea     rsi, [r11+7]
+    cmp     eax, 100
+    jb      .two
+    xor     edx, edx
+    mov     ecx, 100
+    div     ecx
+    add     al, '0'
+    mov     [rsi], al
+    inc     rsi
+    mov     eax, edx
+    xor     edx, edx
+    mov     ecx, 10
+    div     ecx
+    add     al, '0'
+    mov     [rsi], al
+    inc     rsi
+    add     dl, '0'
+    mov     [rsi], dl
+    inc     rsi
+    jmp     .m
+.two:
+    cmp     eax, 10
+    jb      .one
+    xor     edx, edx
+    mov     ecx, 10
+    div     ecx
+    add     al, '0'
+    mov     [rsi], al
+    inc     rsi
+    add     dl, '0'
+    mov     [rsi], dl
+    inc     rsi
+    jmp     .m
+.one:
+    add     al, '0'
+    mov     [rsi], al
+    inc     rsi
+.m:
+    mov     byte [rsi], 'm'
+    inc     rsi
+    sub     rsi, r11
+    mov     rdx, rsi
+    mov     rsi, r11
+    mov     eax, 1
+    mov     edi, 1
+    syscall
+    ret
+}
+
+// SetForeground: sets the text color. $base = color 0..255 (for example Color.Red)
+prepare $base@Color
+public asm methode SetForeground(keep base, admin){
+    mov     edi, '3'
+    jmp     Console_ColorSeq
+}
+
+// SetBackground: sets the background color. $base = color 0..255
+prepare $base@Color
+public asm methode SetBackground(keep base, admin){
+    mov     edi, '4'
+    jmp     Console_ColorSeq
+}
+
+// ResetColor: restore the default colors of the terminal
+public asm methode ResetColor(_, item, admin){
+    call Console_FlushKeep
+    mov     eax, 1
+    mov     edi, 1
+    lea     rsi, [Console_resetSeq]
+    mov     edx, 4
+    syscall
+    ret
+}
+
+
+// ============================================================
+// Buffered output: collect many small outputs, write them with one syscall (like IO.AddBuf / IO.SetBuf)
+// ============================================================
+// AddBuf, AddBufInt and AddBufChar collect text in a buffer (8192 bytes). SetBuf writes it to the screen (stdout).
+// The buffer is emptied by itself when it is full, and before any other output, before Sleep, GetKey and ReadLine of Console
+// (the order stays right, a prompt is visible before ReadLine waits).
+// Basic.Print and Basic.PrintInt, in contrast, write at once and appear BEFORE buffer content that has not been flushed yet:
+// when mixing them, call SetBuf first. Always call SetBuf at the end of the program, otherwise the rest is lost.
+
+// in: rsi = source, rcx = number of bytes. Appends to OutBuf, writes when the buffer is full.
+// changes: rax, rcx, rdx, rsi, rdi, r11
+private asm methode AppendBytes(_, keep item, admin){
+.Console_AppendBytes_more:
+    test rcx, rcx
+    jz   .Console_AppendBytes_done
+    mov  rax, 8192
+    sub  rax, [Console_consolePri64+8]      ; free
+    jnz  .Console_AppendBytes_room
+    push rsi
+    push rcx
+    call Console_SetBuf
+    pop  rcx
+    pop  rsi
+    mov  rax, 8192
+.Console_AppendBytes_room:
+    cmp  rax, rcx
+    cmova rax, rcx                  ; this many bytes fit now
+    lea  rdi, [Console_OutBuf]
+    add  rdi, [Console_consolePri64+8]
+    add  [Console_consolePri64+8], rax
+    sub  rcx, rax
+    mov  rdx, rcx                   ; remember the rest
+    mov  rcx, rax
+    cmp  rcx, 32
+    ja   .Console_AppendBytes_big
+.Console_AppendBytes_small:         ; small pieces (numbers, short texts): rep movsb has a start-up of 20 to 30 cycles, a loop does not
+    mov  al, [rsi]
+    mov  [rdi], al
+    inc  rsi
+    inc  rdi
+    dec  rcx
+    jnz  .Console_AppendBytes_small
+    jmp  .Console_AppendBytes_next
+.Console_AppendBytes_big:
+    rep movsb
+.Console_AppendBytes_next:
+    mov  rcx, rdx
+    jmp  .Console_AppendBytes_more
+.Console_AppendBytes_done:
+    ret
+}
+
+// in: r14 = pointer to the text (null-terminated, without control-character translation). r14 is kept.
+// changes: rax, rcx, rdx, rsi, rdi, r11
+prepare $base@Text
+public asm methode AddBuf(keep base, item){
+    mov  rsi, r14
+    xor  ecx, ecx
+.Console_AddBuf_len:
+    cmp  byte [rsi + rcx], 0
+    je   .Console_AddBuf_go
+    inc  rcx
+    jmp  .Console_AddBuf_len
+.Console_AddBuf_go:
+    jmp  Console_AppendBytes
+}
+
+// in: r14 = number (int64, signed), is appended as a decimal number. r14 is kept.
+// changes: rax, rcx, rdx, rsi, rdi, r9, r11
+prepare $base@Number
+public asm methode AddBufInt(keep base, focus unit, item){
+    sub  rsp, 32
+    lea  rsi, [rsp + 32]            ; digits from back to front
+    mov  rax, r14
+    xor  r9d, r9d
+    test rax, rax
+    jns  .Console_AddBufInt_digits
+    neg  rax                        ; INT64_MIN stays 2^63 and is divided unsigned below
+    mov  r9d, 1
+.Console_AddBufInt_digits:
+    mov  rcx, 0xCCCCCCCCCCCCCCCD
+.Console_AddBufInt_loop:
+    mov  r11, rax
+    mul  rcx
+    shr  rdx, 3
+    lea  rax, [rdx+rdx*4]
+    add  rax, rax
+    sub  r11, rax
+    add  r11b, '0'
+    dec  rsi
+    mov  [rsi], r11b
+    mov  rax, rdx
+    test rax, rax
+    jnz  .Console_AddBufInt_loop
+    test r9d, r9d
+    jz   .Console_AddBufInt_put
+    dec  rsi
+    mov  byte [rsi], '-'
+.Console_AddBufInt_put:
+    lea  rcx, [rsp + 32]
+    sub  rcx, rsi
+    call Console_AppendBytes
+    add  rsp, 32
+    ret
+}
+
+// in: r14b = character. r14 is kept.
+// changes: rax, rcx, rdx, rsi, rdi, r11
+prepare $base@Char
+public asm methode AddBufChar(keep base, item){
+    mov  rax, [Console_consolePri64+8]
+    cmp  rax, 8192
+    jae  .Console_AddBufChar_slow       ; buffer full: the long way empties it
+    lea  rcx, [Console_OutBuf]
+    mov  [rcx + rax], r14b              ; there is room: one byte, done
+    inc  rax
+    mov  [Console_consolePri64+8], rax
+    ret
+.Console_AddBufChar_slow:
+    push r14
+    mov  rsi, rsp
+    mov  ecx, 1
+    call Console_AppendBytes
+    pop  r14
+    ret
+}
+
+// Writes the collected text to the screen (stdout) and empties the buffer.
+// changes: rax, rcx, rdx, rsi, rdi, r11
+public asm methode SetBuf(_, item, admin){
+    mov  rdx, [Console_consolePri64+8]
+    test rdx, rdx
+    jz   .Console_SetBuf_done
+    lea  rsi, [Console_OutBuf]
+.Console_SetBuf_again:
+    mov  eax, 1
+    mov  edi, 1
+    syscall
+    test rax, rax
+    jle  .Console_SetBuf_reset      ; error: discard the rest
+    add  rsi, rax
+    sub  rdx, rax
+    jnz  .Console_SetBuf_again
+.Console_SetBuf_reset:
+    mov  qword [Console_consolePri64+8], 0
+.Console_SetBuf_done:
+    ret
+}
+
+// internal: like SetBuf, but all registers are kept (called before any other output)
+private asm methode FlushKeep(_, keep item, keep admin){
+    cmp  qword [Console_consolePri64+8], 0
+    je   .Console_FlushKeep_done
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r11
+    call Console_SetBuf
+    pop  r11
+    pop  rdi
+    pop  rsi
+    pop  rdx
+    pop  rcx
+    pop  rax
+.Console_FlushKeep_done:
+    ret
+}

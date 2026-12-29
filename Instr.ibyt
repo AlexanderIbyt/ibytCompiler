@@ -1,0 +1,1470 @@
+// Instr.ibyt — `instruction`: the dynamic inline assembler of the compiler
+//
+// Purpose:  Instruction.ibyt (folder `library`, and Instruction.ibyt in the program folder) holds instructions:
+//               instruction mov a, b{
+//                   asm "mov <a>, <b>"
+//               }
+//           In a method the statement `set mov $work, 50` puts the lines of the instruction there, as `asm` lines.
+//           <a>, <b>, <c> ... are the parameters in the order they are written. A parameter may hold ibyt registers
+//           ($work, $pBase, $xmm10 ...); they are replaced by the real registers (rbx, r14, xmm10 ...).
+//           No brackets after the name: `set` is not a call.
+// Flow:     Set (called by the lexer at the word `set`) loads the files once (Load), finds the instruction, splits the
+//           parameters and writes one AsmCode token per line of the instruction into the stream, like `asm "..."`.
+// Notes:    A line of the instruction may have 63 characters after the parameters are in. Lines of the body that are not
+//           `asm "..."` (info:, cpu: ...) are skipped, so later fields do not break old files.
+//           A name in the program folder replaces the same name from the library.
+//           RegCheck does not see inside the asm lines of an instruction (the same as for `asm "..."`).
+
+public define INSTR_MAX: 512
+public define INSTR_LINE_MAX: 2048
+public define INSTR_BUF: 262144
+public define INSTR_ARG_MAX: 8
+public define INSTR_ARG_LEN: 80
+
+private byte InstrBuf[262146]
+private byte InstrName[16384]               // 32 bytes per instruction
+private byte InstrParams[512]
+private int16 InstrFirst[512]
+private byte InstrCount[512]
+private byte InstrLines[131072]            // 64 bytes per line
+private byte InstrArg[640]                 // INSTR_ARG_MAX * INSTR_ARG_LEN
+private byte InstrPath[200]
+private byte InstrTmp[40]
+private byte InstrOut[80]
+private byte InstrKind[2048]               // 0 = asm line, 1 = bytes line
+private byte InstrHasBytes[512]            // 1 = the instruction has a bytes line
+private byte InstrBytes[32]                // the machine code of one bytes line
+private byte InstrTok[16]                  // one word of a bytes template
+private int64 InstrPri64{ Num: 0, Abs: 0 }
+private byte InstrReg[24]
+private byte InstrHw[24]
+private int32 InstrPri32{ Names: 0, Lines: 0, Pos: 0, Loaded: 0, Cur: 0, ArgN: 0, Len: 0, Out: 0, Param: 0, LineNo: 0, Start: 0, OutLen: 0, LineEnd: 0, Src: 0, Src2: 0, ArgAt: 0, RegAt: 0, Kind: 0, Comment: 0, BCount: 0, PrefixEnd: 0, InPrefix: 0, RexW: 0, RexR: 0, RexB: 0, PNext: 0, TPos: 0, RegNo: 0, Width: 0, RegA: 0, RegB: 0, Neg: 0, From: 0, Swap: 0 }
+
+
+// ══ Loading ═══════════════════════════════════════════════════════════════════════════
+
+// Reads Instruction.ibyt from the library folder and from the program folder (once)
+private methode LoadOnce(admin, base, counter, index, slot, temp, value, work){
+    $work: InstrPri32.Loaded
+    compare ($work = 1) goto_true Done
+    InstrPri32.Loaded: 1
+
+    // library folder: ibyt_library "path" or library/
+    $pTemp: InstrPath
+    $pBase: Data.LibraryRoot
+    $work: Data.DataPub8.LibraryRootLen
+    compare ($work != 0) goto_true RootCopy
+    $pBase: Folder.DefaultLib
+    $work: Folder.folderPub64.LibLen
+
+    ->RootCopy
+        $index: 0
+        loop ($index < $work){
+            _: $pBase[$index]
+            $pTemp[$index]: _
+            $index++
+        }
+        $pBase: "Instruction.ibyt"
+        $slot: 0
+        _: $pBase[$slot]
+        loop (_ != 0){
+            $pTemp[$index]: _
+            $index++
+            $slot++
+            _: $pBase[$slot]
+        }
+        $pTemp[$index]: 0
+
+    $pBase: InstrPath
+    call ReadParse(admin, base, counter, index, slot, temp, value, work)
+
+    // the program folder
+    $pBase: "Instruction.ibyt"
+    call ReadParse(admin, base, counter, index, slot, temp, value, work)
+
+    ->Done
+}
+
+
+// Reads the file whose path is in $base and enters its instructions. A missing file is no error.
+private methode ReadParse(admin, base, counter, index, slot, temp, value, work){
+    $pTemp: InstrBuf
+    $work: INSTR_BUF
+    prepare $base, $temp, $work call Sys.ReadFile(_, base, temp, work, focus counter)
+    goto_flag not_carry Done
+    call Parse(admin, base, counter, index, slot, temp, value, work)
+    ->Done
+}
+
+
+// Scans the text in InstrBuf for `instruction` blocks
+private methode Parse(admin, base, counter, index, slot, temp, value, work){
+    InstrPri32.Pos: 0
+    ->Line->
+        call SkipBlanks(base, index)
+        $index: InstrPri32.Pos
+        $pBase: InstrBuf
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Done
+        if (_ = 105){
+            // the word instruction followed by a blank
+            $pTemp: "instruction"
+            $pBase: InstrBuf
+            $pBase +: $index
+            $work: 11
+            prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+            goto_flag carry IsWord
+        }
+        call SkipLine(base, index)
+        goto Line↑
+
+        ->IsWord
+            $index +: 11
+            $pBase: InstrBuf
+            _: $pBase[$index]
+            if (_ = SPACE_SIGN or _ = 9){
+                InstrPri32.Pos: $index
+                call ParseInstr(admin, base, counter, index, slot, temp, value, work)
+                goto Line↑
+            }
+            call SkipLine(base, index)
+            goto Line↑
+
+    ->Done
+}
+
+
+// Blanks, tabs, carriage returns and line breaks
+private methode SkipBlanks(base, index){
+    $index: InstrPri32.Pos
+    $pBase: InstrBuf
+    _: $pBase[$index]
+    loop (_ = SPACE_SIGN or _ = 9 or _ = 13 or _ = NEWLINE){
+        $index++
+        _: $pBase[$index]
+    }
+    InstrPri32.Pos: $index
+}
+
+
+// Blanks and tabs only
+private methode SkipSpaces(base, index){
+    $index: InstrPri32.Pos
+    $pBase: InstrBuf
+    _: $pBase[$index]
+    loop (_ = SPACE_SIGN or _ = 9){
+        $index++
+        _: $pBase[$index]
+    }
+    InstrPri32.Pos: $index
+}
+
+
+// To the beginning of the next line (or the end of the text)
+private methode SkipLine(base, index){
+    $index: InstrPri32.Pos
+    $pBase: InstrBuf
+    _: $pBase[$index]
+    loop (_ != 0 and _ != NEWLINE){
+        $index++
+        _: $pBase[$index]
+    }
+    if (_ = NEWLINE){
+        $index++
+    }
+    InstrPri32.Pos: $index
+}
+
+
+// $work = character: carry = 1 for a letter, a digit or _
+prepare $work@Char
+private methode IsName(keep work){
+    if ($work >= 48 and $work <= 57){
+        set_carry
+        return
+    }
+    if ($work >= 65 and $work <= 90){
+        set_carry
+        return
+    }
+    if ($work >= 97 and $work <= 122){
+        set_carry
+        return
+    }
+    if ($work = 95){
+        set_carry
+        return
+    }
+    unset_carry
+}
+
+
+// instruction Name a, b{ ...body... }   (Pos stands behind the word instruction)
+private methode ParseInstr(admin, base, counter, index, slot, temp, value, work){
+    call SkipSpaces(base, index)
+
+    // the name
+    $index: InstrPri32.Pos
+    $pBase: InstrBuf
+    $pTemp: InstrTmp
+    $counter: 0
+    _: $pBase[$index]
+    $work: _
+    prepare $work call IsName(keep work)
+    ->NameLoop->
+        goto_flag not_carry NameDone
+        compare ($counter >= 31) goto_true NameDone
+        $pTemp[$counter]: $work
+        $counter++
+        $index++
+        $work: $pBase[$index]
+        prepare $work call IsName(keep work)
+        goto NameLoop↑
+    ->NameDone
+    $pTemp[$counter]: 0
+    InstrPri32.Pos: $index
+    compare ($counter = 0) goto_true Broken
+
+    // an instruction of this name exists already: it is replaced
+    call FindTmp(admin, base, slot, temp, value, work)
+    goto_flag carry Known
+    $work: InstrPri32.Names
+    compare ($work >= INSTR_MAX) goto_true Broken
+    InstrPri32.Cur: $work
+    $work++
+    InstrPri32.Names: $work
+    ->Known
+    $work: InstrPri32.Cur
+    $temp: $work << 5
+    $pBase: InstrName
+    $pBase +: $temp
+    $pTemp: InstrTmp
+    $index: 0
+    _: $pTemp[$index]
+    loop (_ != 0){
+        $pBase[$index]: _
+        $index++
+        _: $pTemp[$index]
+    }
+    $pBase[$index]: 0
+
+    // the parameters: one letter each, up to the opening brace
+    $counter: 0
+    $index: InstrPri32.Pos
+    $pBase: InstrBuf
+    _: $pBase[$index]
+    loop (_ != 123 and _ != NEWLINE and _ != 0){
+        if (_ >= 97 and _ <= 122){
+            $counter++
+        }
+        $index++
+        _: $pBase[$index]
+    }
+    $work: InstrPri32.Cur
+    $pTemp: InstrParams
+    $pTemp[$work]: $counter
+    InstrPri32.Pos: $index
+    call SkipBlanks(base, index)
+    $index: InstrPri32.Pos
+    $pBase: InstrBuf
+    _: $pBase[$index]
+    if (_ = 123){
+        $index++
+        InstrPri32.Pos: $index
+    }
+
+    // the body: asm lines up to the closing brace
+    $work: InstrPri32.Cur
+    $temp: InstrPri32.Lines
+    InstrFirst[ $work ]: $temp
+    $pTemp: InstrCount
+    $pTemp[$work]: 0
+    $temp: 0
+    InstrHasBytes[ $work ]: $temp
+
+    ->Body->
+        call SkipBlanks(base, index)
+        $index: InstrPri32.Pos
+        $pBase: InstrBuf
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Broken
+        if (_ = 125){
+            $index++
+            InstrPri32.Pos: $index
+            goto Broken
+        }
+        if (_ = 97){
+            // asm "text"
+            $pTemp: "asm"
+            $pBase: InstrBuf
+            $pBase +: $index
+            $work: 3
+            prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+            goto_flag not_carry OtherLine
+            $index +: 3
+            InstrPri32.Pos: $index
+            call SkipSpaces(base, index)
+            InstrPri32.Kind: 0
+            call TakeLine(base, counter, index, temp, work)
+            goto Body↑
+        }
+        if (_ = 98){
+            // bytes "F2 0F 51 /r"
+            $index: InstrPri32.Pos
+            $pTemp: "bytes"
+            $pBase: InstrBuf
+            $pBase +: $index
+            $work: 5
+            prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+            goto_flag not_carry OtherLine
+            $index +: 5
+            InstrPri32.Pos: $index
+            call SkipSpaces(base, index)
+            InstrPri32.Kind: 1
+            call TakeLine(base, counter, index, temp, work)
+            InstrPri32.Kind: 0
+            goto Body↑
+        }
+        ->OtherLine
+        call SkipLine(base, index)
+        goto Body↑
+
+    ->Broken
+}
+
+
+// The text between the quotation marks at Pos is a new line of the current instruction
+private methode TakeLine(base, counter, index, temp, work){
+    $index: InstrPri32.Pos
+    $pBase: InstrBuf
+    _: $pBase[$index]
+    compare (_ != QUAOTATION_MARKS) goto_true Done
+    $index++
+    $work: InstrPri32.Lines
+    compare ($work >= INSTR_LINE_MAX) goto_true Done
+    $counter: $work << 6                           // (temp is the pointer register pTemp: not for the offset)
+    $pTemp: InstrLines
+    $pTemp +: $counter
+    $counter: 0
+    _: $pBase[$index]
+    loop (_ != QUAOTATION_MARKS and _ != NEWLINE and _ != 0){
+        compare ($counter >= 63) goto_true Cut
+        $pTemp[$counter]: _
+        $counter++
+        $index++
+        _: $pBase[$index]
+    }
+    ->Cut
+    $pTemp[$counter]: 0
+    // to the end of the line
+    _: $pBase[$index]
+    loop (_ != NEWLINE and _ != 0){
+        $index++
+        _: $pBase[$index]
+    }
+    InstrPri32.Pos: $index
+    $counter: InstrPri32.Kind
+    InstrKind[ $work ]: $counter
+    $work++
+    InstrPri32.Lines: $work
+    $work: InstrPri32.Cur
+    $counter: InstrPri32.Kind
+    if ($counter = 1){
+        InstrHasBytes[ $work ]: $counter
+    }
+    $pTemp: InstrCount
+    $counter: $pTemp[$work]
+    $counter++
+    $pTemp[$work]: $counter
+    ->Done
+}
+
+
+// carry = 1: the name in InstrTmp is known, the number is in InstrPri32.Cur
+private methode FindTmp(admin, base, slot, temp, value, work){
+    $slot: 0
+    $value: InstrPri32.Names
+    loop ($slot < $value){
+        $temp: $slot << 5
+        $pBase: InstrName
+        $pBase +: $temp
+        $pTemp: InstrTmp
+        $work: 32
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        if_flag carry{
+            InstrPri32.Cur: $slot
+            set_carry
+            return
+        }
+        $slot++
+    }
+    unset_carry
+}
+
+
+// ══ The statement set ═══════════════════════════════════════════════════════════════════
+
+// The lexer calls it behind the word `set`: $slot = position in IO.Source. Result: $slot behind the statement
+// (the line break is not consumed).
+prepare $slot@Position
+public methode Set(_, base, temp, work, index, counter, focus slot, value, unit, item, admin, peta){
+    InstrPri32.Src: $slot
+    call LoadOnce(admin, base, counter, index, slot, temp, value, work)
+
+    // the name
+    $index: InstrPri32.Src
+    $pBase: IO.Source
+    _: $pBase[$index]
+    loop (_ = SPACE_SIGN or _ = 9){
+        $index++
+        _: $pBase[$index]
+    }
+    $pTemp: InstrTmp
+    $counter: 0
+    $work: _
+    prepare $work call IsName(keep work)
+    ->NameLoop->
+        goto_flag not_carry NameDone
+        compare ($counter >= 31) goto_true NameDone
+        $pTemp[$counter]: $work
+        $counter++
+        $index++
+        $work: $pBase[$index]
+        prepare $work call IsName(keep work)
+        goto NameLoop↑
+    ->NameDone
+    $pTemp[$counter]: 0
+    InstrPri32.Pos: $index
+    compare ($counter = 0) goto_true ErrorNotFound
+
+    call FindTmp(admin, base, slot, temp, value, work)
+    goto_flag not_carry ErrorNotFound
+
+    // the parameters up to the end of the statement
+    call SplitArgs(base, counter, index, slot, temp, unit, value, work)
+
+    // the number must be the one the instruction wants
+    $work: InstrPri32.Cur
+    $pTemp: InstrParams
+    $counter: $pTemp[$work]
+    $work: InstrPri32.ArgN
+    compare ($work != $counter) goto_true ErrorCount
+
+    // one asm line for every line of the instruction
+    $work: InstrPri32.Cur
+    $unit: InstrFirst[ $work ]
+    $pTemp: InstrCount
+    $counter: $pTemp[$work]
+    $counter +: $unit
+    InstrPri32.LineEnd: $counter                    // number of the line behind the last
+    InstrPri32.Out: $unit
+    ->LineLoop->
+        $unit: InstrPri32.Out
+        $counter: InstrPri32.LineEnd
+        compare ($unit >= $counter) goto_true LinesDone
+        $work: InstrKind[ $unit ]
+        if ($work = 1){
+            call EmitBytes(admin, base, counter, index, item, peta, slot, temp, unit, value, work)
+        } else{
+            // an instruction with machine code: its asm lines are only comments (what the bytes mean)
+            $work: InstrPri32.Cur
+            $counter: InstrHasBytes[ $work ]
+            InstrPri32.Comment: $counter
+            call EmitLine(admin, base, counter, index, item, peta, slot, temp, value, work)
+        }
+        $unit: InstrPri32.Out
+        $unit++
+        InstrPri32.Out: $unit
+        goto LineLoop↑
+
+    ->LinesDone
+    $slot: InstrPri32.Pos
+    return
+
+    ->ErrorNotFound
+        $pItem: Message.Instr_NotFound
+        $pAdmin: Message.Instr_NotFound_Hint
+        $pPeta: InstrTmp
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+
+    ->ErrorCount
+        $pItem: Message.Instr_ArgCount
+        $pAdmin: Message.Instr_ArgCount_Hint
+        $pPeta: InstrTmp
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+}
+
+
+// Splits the parameters behind the name (Pos) at commas outside of [ ] and " ", up to the end of the line,
+// a ; or a //. The text of parameter n stands in InstrArg[n * INSTR_ARG_LEN], 0-terminated, without blanks around it.
+// Pos is left on the character that ended the statement.
+private methode SplitArgs(base, counter, index, slot, temp, unit, value, work){
+    InstrPri32.ArgN: 0
+    $index: InstrPri32.Pos
+    $pBase: IO.Source
+    $pTemp: InstrArg
+    $counter: 0                                         // length of the current parameter
+    $slot: 0                                            // depth of [ ]
+    $unit: 0                                            // 1 = inside quotation marks
+    $value: 0                                           // 1 = a parameter has begun
+
+    ->Next->
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Finish
+        compare (_ = NEWLINE) goto_true Finish
+        if ($unit = 0 and $slot = 0){
+            compare (_ = 59) goto_true Finish
+            if (_ = 47){
+                $work: $index + 1
+                $work: $pBase[$work]
+                compare ($work = 47) goto_true Finish
+            }
+        }
+        if (_ = QUAOTATION_MARKS){
+            if ($unit = 0){
+                $unit: 1
+            } else{
+                $unit: 0
+            }
+        }
+        if ($unit = 0){
+            if (_ = 91){ $slot++ }
+            if (_ = 93){
+                if ($slot > 0){ $slot-- }
+            }
+            if (_ = 44 and $slot = 0){
+                // the comma ends the parameter
+                InstrPri32.Len: $counter
+                call EndArg(counter, temp, work)
+                $pTemp: InstrArg
+                $pBase: IO.Source
+                $index: InstrPri32.Pos
+                $counter: 0
+                $value: 0
+                $index++
+                InstrPri32.Pos: $index
+                $slot: 0
+                $unit: 0
+                goto Next↑
+            }
+        }
+        // a character of the parameter (blanks in front of it are dropped)
+        if (_ = SPACE_SIGN or _ = 9){
+            compare ($value = 0) goto_true Skip
+        }
+        compare ($counter >= 78) goto_true Skip
+        $work: InstrPri32.ArgN
+        $work *: INSTR_ARG_LEN
+        $work +: $counter
+        $pTemp[$work]: _
+        $counter++
+        $value: 1
+
+        ->Skip
+        $index++
+        InstrPri32.Pos: $index
+        goto Next↑
+
+    ->Finish
+    InstrPri32.Pos: $index
+    // the last parameter, if there is any text
+    compare ($value = 0) goto_true Done
+    InstrPri32.Len: $counter
+    call EndArg(counter, temp, work)
+    ->Done
+}
+
+
+// Terminates parameter ArgN at the length InstrPri32.Len (blanks at its end are dropped) and counts it
+private methode EndArg(counter, temp, work){
+    $counter: InstrPri32.Len
+    $work: InstrPri32.ArgN
+    compare ($work >= INSTR_ARG_MAX) goto_true Done
+    $work *: INSTR_ARG_LEN
+    $pTemp: InstrArg
+    $pTemp +: $work
+    ->Trim->
+        compare ($counter = 0) goto_true Cut
+        $work: $counter - 1
+        _: $pTemp[$work]
+        compare (_ != SPACE_SIGN and _ != 9) goto_true Cut
+        $counter--
+        goto Trim↑
+    ->Cut
+    $pTemp[$counter]: 0
+    $work: InstrPri32.ArgN
+    $work++
+    InstrPri32.ArgN: $work
+    ->Done
+}
+
+
+// ══ One line of the instruction ═════════════════════════════════════════════════════════
+
+// The line InstrPri32.Out of the instruction: <a> ... are replaced, the result is one asm line in the stream
+private methode EmitLine(admin, base, counter, index, item, peta, slot, temp, value, work){
+    $index: Data.DataPub16.AsmCodeIndex
+    compare ($index >= ASM_CODE_MAX) goto_true ErrorLimit
+
+    InstrPri32.OutLen: 0
+    InstrPri32.Src: 0
+    $work: InstrPri32.Comment
+    if ($work = 1){
+        $work: 59                                        // ;
+        prepare $work call PutChar(admin, index, item, peta, temp, keep work)
+        $work: SPACE_SIGN
+        prepare $work call PutChar(admin, index, item, peta, temp, keep work)
+    }
+    ->Walk->
+        $work: InstrPri32.Out
+        $temp: $work << 6
+        $pBase: InstrLines
+        $pBase +: $temp
+        $index: InstrPri32.Src
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Finished
+        if (_ = 60){
+            // <a> ... <h>
+            $work: $index + 1
+            $work: $pBase[$work]
+            $temp: $index + 2
+            $temp: $pBase[$temp]
+            InstrPri32.Width: 0
+            $counter: 0                                  // length of the placeholder
+            if ($work >= 97 and $work <= 104){
+                if ($temp = 62){
+                    $counter: 3
+                }
+                // <a:d> = the 32-bit name of the register
+                if ($temp = 58){
+                    $temp: $index + 3
+                    $temp: $pBase[$temp]
+                    $slot: $index + 4
+                    $slot: $pBase[$slot]
+                    if ($temp = 100 and $slot = 62){
+                        $counter: 5
+                        InstrPri32.Width: 1
+                    }
+                }
+            }
+            if ($counter != 0){
+                $work -: 97
+                InstrPri32.Param: $work
+                $index +: $counter
+                InstrPri32.Src: $index
+                call PutArg(admin, base, counter, index, item, peta, slot, temp, value, work)
+                goto Walk↑
+            }
+        }
+        $work: _
+        prepare $work call PutChar(admin, index, item, peta, temp, keep work)
+        $index: InstrPri32.Src
+        $index++
+        InstrPri32.Src: $index
+        goto Walk↑
+
+    ->Finished
+    call FlushLine(base, counter, index, temp)
+    return
+
+    ->ErrorLimit
+        $pItem: Message.ASMCODE_Limit_Exceeded
+        $pAdmin: Message.ASMCODE_Limit_Exceeded_Hint
+        $pPeta: " "
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+}
+
+
+// $work = character → appended to InstrOut (at most 63 characters)
+prepare $work@Char
+private methode PutChar(admin, index, item, peta, temp, keep work){
+    $index: InstrPri32.OutLen
+    compare ($index >= 63) goto_true ErrorLong
+    $pTemp: InstrOut
+    $pTemp[$index]: $work
+    $index++
+    $pTemp[$index]: 0
+    InstrPri32.OutLen: $index
+    return
+
+    ->ErrorLong
+        $pItem: Message.Instr_LineLong
+        $pAdmin: Message.Instr_LineLong_Hint
+        $pPeta: InstrTmp
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+}
+
+
+// The parameter InstrPri32.Param is appended to InstrOut; $name becomes the register it stands for
+private methode PutArg(admin, base, counter, index, item, peta, slot, temp, value, work){
+    $work: InstrPri32.Param
+    $temp: InstrPri32.ArgN
+    compare ($work >= $temp) goto_true ErrorCount
+    $work *: INSTR_ARG_LEN
+    InstrPri32.ArgAt: $work
+    ->Walk->
+        $work: InstrPri32.ArgAt
+        $pBase: InstrArg
+        _: $pBase[$work]
+        compare (_ = 0) goto_true Done
+        if (_ = 36){
+            // $name: letters and digits behind the $
+            $index: InstrPri32.ArgAt
+            $index++
+            $pTemp: InstrReg
+            $counter: 0
+            ->NameLoop->
+                $work: $pBase[$index]
+                prepare $work call IsName(keep work)
+                goto_flag not_carry NameDone
+                compare ($counter >= 14) goto_true NameDone
+                $pTemp[$counter]: $work
+                $counter++
+                $index++
+                goto NameLoop↑
+            ->NameDone
+            $pTemp[$counter]: 0
+            InstrPri32.ArgAt: $index
+            call MapReg(admin, base, index, item, peta, temp, work)
+            $work: InstrPri32.Width
+            if ($work = 1){
+                call To32(base, index, work)
+            }
+            call PutText(admin, base, index, item, peta, temp, work)
+            goto Walk↑
+        }
+        $work: _
+        prepare $work call PutChar(admin, index, item, peta, temp, keep work)
+        $work: InstrPri32.ArgAt
+        $work++
+        InstrPri32.ArgAt: $work
+        goto Walk↑
+
+    ->Done
+    return
+
+    ->ErrorCount
+        $pItem: Message.Instr_ArgCount
+        $pAdmin: Message.Instr_ArgCount_Hint
+        $pPeta: InstrTmp
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+}
+
+
+// InstrHw is appended to InstrOut
+private methode PutText(admin, base, index, item, peta, temp, work){
+    InstrPri32.Src2: 0
+    ->Next->
+        $index: InstrPri32.Src2
+        $pBase: InstrHw
+        _: $pBase[$index]
+        compare (_ = 0) goto_true Done
+        $work: _
+        prepare $work call PutChar(admin, index, item, peta, temp, keep work)
+        $index: InstrPri32.Src2
+        $index++
+        InstrPri32.Src2: $index
+        goto Next↑
+    ->Done
+}
+
+
+// The name in InstrReg (the text behind the $) becomes the name of the real register in InstrHw.
+// base, temp, work ... and the pointer forms (pBase = base) are known; xmm2 ... xmm15 stay as they are; _ is rax.
+private methode MapReg(admin, base, index, item, peta, temp, work){
+    $pTemp: InstrReg
+    $index: 0
+    _: $pTemp[0]
+    if (_ = 112){
+        $work: $pTemp[1]
+        if ($work >= 65 and $work <= 90){
+            $work +: 32
+            $pTemp[1]: $work
+            $index: 1
+        }
+    }
+    InstrPri32.RegAt: $index
+    $pBase: InstrReg
+    $pBase +: $index
+    $work: 8
+
+    $pTemp: "base"
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry R_Base
+    $pTemp: "temp"
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry R_Temp
+    $pTemp: "work"
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry R_Work
+    $pTemp: "index"
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry R_Index
+    $pTemp: "counter"
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry R_Counter
+    $pTemp: "slot"
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry R_Slot
+    $pTemp: "value"
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry R_Value
+    $pTemp: "unit"
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry R_Unit
+    $pTemp: "item"
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry R_Item
+    $pTemp: "admin"
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry R_Admin
+    $pTemp: "peta"
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry R_Peta
+    $pTemp: "_"
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry R_Rax
+    $pTemp: "xmm"
+    $work: 3
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin) goto_flag carry R_Xmm
+
+    // unknown
+    $pItem: Message.Instr_Register
+    $pAdmin: Message.Instr_Register_Hint
+    $pPeta: InstrReg
+    prepare $item, $admin, $peta
+    call Error.Fatal(=)
+
+    ->R_Base
+        $pTemp: "r14" goto R_Copy
+    ->R_Temp
+        $pTemp: "r15" goto R_Copy
+    ->R_Work
+        $pTemp: "rbx" goto R_Copy
+    ->R_Index
+        $pTemp: "r13" goto R_Copy
+    ->R_Counter
+        $pTemp: "r12" goto R_Copy
+    ->R_Slot
+        $pTemp: "r10" goto R_Copy
+    ->R_Value
+        $pTemp: "r8" goto R_Copy
+    ->R_Unit
+        $pTemp: "r9" goto R_Copy
+    ->R_Item
+        $pTemp: "rsi" goto R_Copy
+    ->R_Admin
+        $pTemp: "rdi" goto R_Copy
+    ->R_Peta
+        $pTemp: "rbp" goto R_Copy
+    ->R_Rax
+        $pTemp: "rax" goto R_Copy
+    ->R_Xmm
+        $pTemp: InstrReg
+        $index: InstrPri32.RegAt
+        $pTemp +: $index
+
+    ->R_Copy
+        $pBase: InstrHw
+        $index: 0
+        _: $pTemp[$index]
+        loop (_ != 0){
+            $pBase[$index]: _
+            $index++
+            _: $pTemp[$index]
+        }
+        $pBase[$index]: 0
+}
+
+
+// InstrOut becomes one asm line of the stream
+private methode FlushLine(base, counter, index, temp){
+    // into the pool of the asm lines and into the stream
+    $index: Data.DataPub16.AsmCodeIndex
+    $temp: $index << 6
+    $pBase: Data.AsmCode_Pool
+    $pBase +: $temp
+    $pTemp: InstrOut
+    $counter: 0
+    _: $pTemp[$counter]
+    loop (_ != 0){
+        $pBase[$counter]: _
+        $counter++
+        _: $pTemp[$counter]
+    }
+    $pBase[$counter]: 0
+
+    call Data.WriteStreamLine(_)
+    Data.StreamData[ Data.DataPub32.StreamIndex ]: Token.ID.AsmCode
+    Data.DataPub32.StreamIndex ++
+    $index: Data.DataPub16.AsmCodeIndex
+    Data.DataPub16.Value16: $index
+    call Data.WriteValue()
+    Data.DataPub16.AsmCodeIndex +: 1
+}
+
+
+// ══ Machine code (bytes "F2 0F 51 /r") ═════════════════════════════════════════════════
+//
+// Words of the template: two hex digits = a byte; REX.W; /r = ModRM with register a in the reg field and register b in rm;
+// /0 ... /7 = ModRM with this number in the reg field and register a in rm; +r = register a in the low 3 bits of the byte before;
+// ib iw id iq = the next parameter as a constant of 1, 2, 4, 8 bytes. REX is made by the compiler (r8 ... r15, xmm8 ... xmm15).
+// The result is one or more lines  db 0x.., 0x..  in the stream.
+
+private methode EmitBytes(admin, base, counter, index, item, peta, slot, temp, unit, value, work){
+    InstrPri32.BCount: 0
+    InstrPri32.PrefixEnd: 0
+    InstrPri32.InPrefix: 1
+    InstrPri32.RexW: 0
+    InstrPri32.RexR: 0
+    InstrPri32.RexB: 0
+    InstrPri32.PNext: 0
+    InstrPri32.TPos: 0
+    ->NextTok->
+        $index: InstrPri32.TPos
+        $work: InstrPri32.Out
+        $temp: $work << 6
+        $pBase: InstrLines
+        $pBase +: $temp
+        _: $pBase[$index]
+        loop (_ = SPACE_SIGN or _ = 9){
+            $index++
+            _: $pBase[$index]
+        }
+        compare (_ = 0) goto_true Assemble
+        $pTemp: InstrTok
+        $counter: 0
+        loop (_ != 0 and _ != SPACE_SIGN and _ != 9){
+            compare ($counter >= 14) goto_true Bad
+            $pTemp[$counter]: _
+            $counter++
+            $index++
+            _: $pBase[$index]
+        }
+        $pTemp[$counter]: 0
+        InstrPri32.TPos: $index
+        call DoToken(admin, base, counter, index, item, peta, slot, temp, unit, value, work)
+        goto NextTok↑
+
+    ->Assemble
+    call PutBytes(admin, base, counter, index, item, peta, temp, keep unit, work)
+    return
+
+    ->Bad
+        call BytesError(admin, item, peta)
+}
+
+
+// The word in InstrTok
+private methode DoToken(admin, base, counter, index, item, peta, slot, temp, unit, value, work){
+    $pBase: InstrTok
+    $work: $pBase[0]
+    prepare $work call HexVal(focus work)
+    goto_flag not_carry NotHex
+    $unit: $work
+    $work: $pBase[1]
+    prepare $work call HexVal(focus work)
+    goto_flag not_carry NotHex
+    $unit <<: 4
+    $unit +: $work
+    _: $pBase[2]
+    compare (_ != 0) goto_true NotHex
+    // a literal byte; 66, F2 and F3 in front of everything are prefixes (REX comes behind them)
+    $work: $unit
+    InstrPri32.RegNo: $unit
+    prepare $work call AddByte(admin, base, index, item, peta, keep work)
+    $unit: InstrPri32.RegNo
+    $temp: InstrPri32.InPrefix
+    if ($temp = 1){
+        $temp: 0
+        if ($unit = 0x66){ $temp: 1 }
+        if ($unit = 0xF2){ $temp: 1 }
+        if ($unit = 0xF3){ $temp: 1 }
+        InstrPri32.InPrefix: $temp
+        if ($temp = 1){
+            $temp: InstrPri32.BCount
+            InstrPri32.PrefixEnd: $temp
+        }
+    }
+    return
+
+    ->NotHex
+    $pBase: InstrTok
+    $pTemp: "REX.W"
+    $work: 6
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{
+        InstrPri32.RexW: 1
+        return
+    }
+    InstrPri32.InPrefix: 0
+    $pBase: InstrTok
+    _: $pBase[0]
+    $work: $pBase[1]
+    compare (_ = 47) goto_true Slash
+    compare (_ = 43) goto_true Plus
+    compare (_ = 105) goto_true Imm
+    call BytesError(admin, item, peta)
+
+    // /r and /0 ... /7
+    ->Slash
+        if ($work = 114 or $work = 120){
+            // /r: register a in reg, register b in rm     /x: register a in rm, register b in reg
+            InstrPri32.Swap: 0
+            if ($work = 120){ InstrPri32.Swap: 1 }
+            call RegNum(admin, base, counter, index, item, peta, slot, temp, work)
+            $work: InstrPri32.RegNo
+            InstrPri32.RegA: $work
+            InstrPri32.PNext++
+            call RegNum(admin, base, counter, index, item, peta, slot, temp, work)
+            $work: InstrPri32.RegNo
+            InstrPri32.RegB: $work
+            InstrPri32.PNext++
+            $work: InstrPri32.Swap
+            if ($work = 1){
+                $work: InstrPri32.RegA
+                $unit: InstrPri32.RegB
+                InstrPri32.RegA: $unit
+                InstrPri32.RegB: $work
+            }
+            $work: InstrPri32.RegA
+            $work >>: 3
+            InstrPri32.RexR: $work
+            $work: InstrPri32.RegB
+            $work >>: 3
+            InstrPri32.RexB: $work
+            $unit: InstrPri32.RegA
+            $unit &: 7
+            $unit <<: 3
+            $work: InstrPri32.RegB
+            $work &: 7
+            $unit +: $work
+            $unit +: 0xC0
+            $work: $unit
+            prepare $work call AddByte(admin, base, index, item, peta, keep work)
+            return
+        }
+        if ($work >= 48 and $work <= 55){
+            // /digit: the digit in reg, register a in rm
+            $unit: $work - 48
+            InstrPri32.RegA: $unit
+            call RegNum(admin, base, counter, index, item, peta, slot, temp, work)
+            $work: InstrPri32.RegNo
+            InstrPri32.RegB: $work
+            InstrPri32.PNext++
+            $work >>: 3
+            InstrPri32.RexB: $work
+            $unit: InstrPri32.RegA
+            $unit <<: 3
+            $work: InstrPri32.RegB
+            $work &: 7
+            $unit +: $work
+            $unit +: 0xC0
+            $work: $unit
+            prepare $work call AddByte(admin, base, index, item, peta, keep work)
+            return
+        }
+        call BytesError(admin, item, peta)
+
+    // +r: register a in the low 3 bits of the byte before
+    ->Plus
+        compare ($work != 114) goto_true BadPlus
+        call RegNum(admin, base, counter, index, item, peta, slot, temp, work)
+        $work: InstrPri32.RegNo
+        InstrPri32.PNext++
+        $unit: $work
+        $unit >>: 3
+        InstrPri32.RexB: $unit
+        $work &: 7
+        $unit: InstrPri32.BCount
+        $unit--
+        $pBase: InstrBytes
+        $temp: $pBase[$unit]
+        $temp +: $work
+        $pBase[$unit]: $temp
+        return
+        ->BadPlus
+        call BytesError(admin, item, peta)
+
+    // ib iw id iq
+    ->Imm
+        $unit: 0
+        if ($work = 98){ $unit: 1 }
+        if ($work = 119){ $unit: 2 }
+        if ($work = 100){ $unit: 4 }
+        if ($work = 113){ $unit: 8 }
+        compare ($unit = 0) goto_true BadImm
+        InstrPri32.RegA: $unit
+        call ParseNumber(admin, base, index, item, peta, temp, unit, value, work)
+        InstrPri32.PNext++
+        InstrPri32.RegB: 0
+        ->ImmLoop->
+            $unit: InstrPri32.RegB
+            $counter: InstrPri32.RegA
+            compare ($unit >= $counter) goto_true ImmDone
+            $work: InstrPri64.Num
+            $counter: $unit << 3
+            $work >>: $counter
+            $work &: 255
+            prepare $work call AddByte(admin, base, index, item, peta, keep work)
+            InstrPri32.RegB++
+            goto ImmLoop↑
+        ->ImmDone
+        return
+        ->BadImm
+        call BytesError(admin, item, peta)
+}
+
+
+// $work = hex digit (0-9, A-F, a-f) → $work = its value, carry = 1; otherwise carry = 0
+prepare $work@Char
+private methode HexVal(focus work){
+    if ($work >= 48 and $work <= 57){
+        $work -: 48
+        set_carry
+        return
+    }
+    if ($work >= 65 and $work <= 70){
+        $work -: 55
+        set_carry
+        return
+    }
+    if ($work >= 97 and $work <= 102){
+        $work -: 87
+        set_carry
+        return
+    }
+    unset_carry
+}
+
+
+// $work = byte → appended to InstrBytes (at most 15)
+prepare $work@Byte
+private methode AddByte(admin, base, index, item, peta, keep work){
+    $index: InstrPri32.BCount
+    compare ($index >= 15) goto_true Full
+    $pBase: InstrBytes
+    $pBase[$index]: $work
+    $index++
+    InstrPri32.BCount: $index
+    return
+    ->Full
+    call BytesError(admin, item, peta)
+}
+
+
+// The number of the register that parameter PNext stands for → InstrPri32.RegNo (rax 0 ... rdi 7, r8 ... r15, xmm0 ... xmm15)
+private methode RegNum(admin, base, counter, index, item, peta, slot, temp, work){
+    $work: InstrPri32.PNext
+    $temp: InstrPri32.ArgN
+    compare ($work >= $temp) goto_true Missing
+    $work *: INSTR_ARG_LEN
+    $pBase: InstrArg
+    $pBase +: $work
+    $pTemp: InstrReg
+    $index: 0
+    _: $pBase[0]
+    if (_ = 36){
+        // $name: letters and digits behind the $
+        $slot: 1
+        $counter: 0
+        ->NameLoop->
+            $work: $pBase[$slot]
+            prepare $work call IsName(keep work)
+            goto_flag not_carry NameDone
+            compare ($counter >= 14) goto_true NameDone
+            $pTemp[$counter]: $work
+            $counter++
+            $slot++
+            goto NameLoop↑
+        ->NameDone
+        $pTemp[$counter]: 0
+        call MapReg(admin, base, index, item, peta, temp, work)
+    } else{
+        // a hardware name as it is (rax, xmm3 ...)
+        $pTemp: InstrHw
+        _: $pBase[$index]
+        loop (_ != 0 and $index < 14){
+            $pTemp[$index]: _
+            $index++
+            _: $pBase[$index]
+        }
+        $pTemp[$index]: 0
+    }
+
+    // the number
+    $pBase: InstrHw
+    $pTemp: "rax"
+    $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{ $work: 0 goto Got }
+    $pTemp: "rcx"
+    $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{ $work: 1 goto Got }
+    $pTemp: "rdx"
+    $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{ $work: 2 goto Got }
+    $pTemp: "rbx"
+    $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{ $work: 3 goto Got }
+    $pTemp: "rsp"
+    $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{ $work: 4 goto Got }
+    $pTemp: "rbp"
+    $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{ $work: 5 goto Got }
+    $pTemp: "rsi"
+    $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{ $work: 6 goto Got }
+    $pTemp: "rdi"
+    $work: 4
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    if_flag carry{ $work: 7 goto Got }
+
+    // r8 ... r15 and xmm0 ... xmm15: the digits behind r or xmm
+    $pBase: InstrHw
+    $index: 1
+    _: $pBase[0]
+    compare (_ != 114) goto_true TryXmm
+    $work: $pBase[1]
+    compare ($work < 48 or $work > 57) goto_true BadReg
+    goto Digits
+
+    ->TryXmm
+        $pTemp: "xmm"
+        $work: 3
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        goto_flag not_carry BadReg
+        $index: 3
+
+    ->Digits
+        $work: 0
+        _: $pBase[$index]
+        compare (_ < 48 or _ > 57) goto_true BadReg
+        loop (_ >= 48 and _ <= 57){
+            $work *: 10
+            $work +: _
+            $work -: 48
+            $index++
+            _: $pBase[$index]
+        }
+        compare ($work > 15) goto_true BadReg
+        // r0 ... r7 are no names
+        $temp: $pBase[0]
+        if ($temp = 114 and $work < 8){
+            goto BadReg
+        }
+
+    ->Got
+    InstrPri32.RegNo: $work
+    return
+
+    ->Missing
+        $pItem: Message.Instr_ArgCount
+        $pAdmin: Message.Instr_ArgCount_Hint
+        $pPeta: InstrTmp
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+
+    ->BadReg
+        call BytesError(admin, item, peta)
+}
+
+
+// The parameter PNext as a number (decimal, 0x... hex, with a leading - ) → InstrPri64.Num (two's complement). The range
+// of the constant (InstrPri32.RegA = 1, 2, 4, 8 bytes) is checked.
+private methode ParseNumber(admin, base, index, item, peta, temp, unit, value, work){
+    $work: InstrPri32.PNext
+    $temp: InstrPri32.ArgN
+    compare ($work >= $temp) goto_true Missing
+    $work *: INSTR_ARG_LEN
+    $pBase: InstrArg
+    $pBase +: $work
+    $index: 0
+    InstrPri32.Neg: 0
+    _: $pBase[0]
+    if (_ = 45){
+        InstrPri32.Neg: 1
+        $index: 1
+        _: $pBase[1]
+    }
+    $value: 0
+    // hex: 0x
+    if (_ = 48){
+        $work: $index + 1
+        $work: $pBase[$work]
+        if ($work = 120 or $work = 88){
+            $index +: 2
+            ->HexLoop->
+                $work: $pBase[$index]
+                prepare $work call HexVal(focus work)
+                goto_flag not_carry NumDone
+                $value <<: 4
+                $value +: $work
+                $index++
+                goto HexLoop↑
+        }
+    }
+    // decimal
+    _: $pBase[$index]
+    compare (_ < 48 or _ > 57) goto_true BadNum
+    loop (_ >= 48 and _ <= 57){
+        $value *: 10
+        $value +: _
+        $value -: 48
+        $index++
+        _: $pBase[$index]
+    }
+    ->NumDone
+    // nothing may follow the number
+    _: $pBase[$index]
+    compare (_ != 0) goto_true BadNum
+    InstrPri64.Abs: $value
+
+    // range: 1 byte -128 ... 255, 2 bytes -32768 ... 65535, 4 bytes -2^31 ... 2^32 - 1
+    $work: InstrPri32.RegA
+    $unit: InstrPri32.Neg
+    if ($work = 1){
+        $temp: 255
+        if ($unit = 1){ $temp: 128 }
+        compare ($value > $temp) goto_true BadNum
+    }
+    if ($work = 2){
+        $temp: 65535
+        if ($unit = 1){ $temp: 32768 }
+        compare ($value > $temp) goto_true BadNum
+    }
+    if ($work = 4){
+        $temp: 0xFFFFFFFF
+        if ($unit = 1){ $temp: 0x80000000 }
+        compare ($value > $temp) goto_true BadNum
+    }
+    if ($unit = 1){
+        $temp: 0
+        $temp -: $value
+        $value: $temp
+    }
+    InstrPri64.Num: $value
+    return
+
+    ->Missing
+        $pItem: Message.Instr_ArgCount
+        $pAdmin: Message.Instr_ArgCount_Hint
+        $pPeta: InstrTmp
+        prepare $item, $admin, $peta
+        call Error.Fatal(=)
+
+    ->BadNum
+        call BytesError(admin, item, peta)
+}
+
+
+// REX in front of the opcode when it is needed, then the bytes as db lines (at most 8 bytes per line)
+private methode PutBytes(admin, base, counter, index, item, peta, temp, keep unit, work){
+    // REX = 0x40 + W*8 + R*4 + B
+    $work: InstrPri32.RexW
+    $work <<: 3
+    $temp: InstrPri32.RexR
+    $temp <<: 2
+    $work +: $temp
+    $temp: InstrPri32.RexB
+    $work +: $temp
+    if ($work != 0){
+        $work +: 0x40
+        // make room at PrefixEnd
+        $index: InstrPri32.BCount
+        $unit: InstrPri32.PrefixEnd
+        $pBase: InstrBytes
+        loop ($index > $unit){
+            $temp: $index - 1
+            $temp: $pBase[$temp]
+            $pBase[$index]: $temp
+            $index--
+        }
+        $pBase[$unit]: $work
+        $index: InstrPri32.BCount
+        $index++
+        InstrPri32.BCount: $index
+    }
+
+    InstrPri32.From: 0
+    ->Chunk->
+        $index: InstrPri32.From
+        $unit: InstrPri32.BCount
+        compare ($index >= $unit) goto_true Done
+        InstrPri32.OutLen: 0
+        $pBase: "db "
+        $work: 100
+        prepare $work call PutChar(admin, index, item, peta, temp, keep work)
+        $work: 98
+        prepare $work call PutChar(admin, index, item, peta, temp, keep work)
+        $work: SPACE_SIGN
+        prepare $work call PutChar(admin, index, item, peta, temp, keep work)
+        InstrPri32.RegA: 0                                    // bytes in this line
+        ->ByteLoop->
+            $index: InstrPri32.From
+            $unit: InstrPri32.BCount
+            $work: InstrPri32.RegA
+            compare ($index >= $unit) goto_true LineDone
+            compare ($work >= 8) goto_true LineDone
+            if ($work != 0){
+                $work: 44                                     // ,
+                prepare $work call PutChar(admin, index, item, peta, temp, keep work)
+            }
+            $work: 48                                         // 0
+            prepare $work call PutChar(admin, index, item, peta, temp, keep work)
+            $work: 120                                        // x
+            prepare $work call PutChar(admin, index, item, peta, temp, keep work)
+            $index: InstrPri32.From
+            $pBase: InstrBytes
+            $unit: $pBase[$index]
+            InstrPri32.RegB: $unit
+            $work: $unit >> 4
+            $work +: 48
+            if ($work > 57){ $work +: 7 }
+            prepare $work call PutChar(admin, index, item, peta, temp, keep work)
+            $unit: InstrPri32.RegB
+            $work: $unit & 15
+            $work +: 48
+            if ($work > 57){ $work +: 7 }
+            prepare $work call PutChar(admin, index, item, peta, temp, keep work)
+            InstrPri32.From++
+            InstrPri32.RegA++
+            goto ByteLoop↑
+        ->LineDone
+        call FlushLine(base, counter, index, temp)
+        goto Chunk↑
+    ->Done
+}
+
+
+// The bytes line cannot be built
+private methode BytesError(admin, item, peta){
+    $pItem: Message.Instr_Bytes
+    $pAdmin: Message.Instr_Bytes_Hint
+    $pPeta: InstrTok
+    prepare $item, $admin, $peta
+    call Error.Fatal(=)
+}
+
+
+// InstrHw: the 64-bit name becomes the 32-bit name (rbx → ebx, r14 → r14d); xmm stays
+private methode To32(base, index, work){
+    $pBase: InstrHw
+    _: $pBase[0]
+    compare (_ != 114) goto_true Done
+    $work: $pBase[1]
+    if ($work >= 48 and $work <= 57){
+        $index: 2
+        _: $pBase[$index]
+        loop (_ != 0){
+            $index++
+            _: $pBase[$index]
+        }
+        $pBase[$index]: 100
+        $index++
+        $pBase[$index]: 0
+        return
+    }
+    $pBase[0]: 101
+    ->Done
+}

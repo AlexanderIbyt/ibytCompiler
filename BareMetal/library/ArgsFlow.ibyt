@@ -1,0 +1,48 @@
+// ArgsFlow.ibyt — command line for element chains (Args.ele). The command line is read once, the first time it is needed.
+// Missing arguments are an empty text, never a pointer 0 (so Console.Print stays safe).
+
+private int64 ArgsFlowPri64{ Loaded: 0, Index: 0 }
+private byte Empty[2]
+
+// Reads the command line once. carry = 1: ready
+private methode Ready(_, base, temp, work, index, counter, slot){
+    _: ArgsFlowPri64.Loaded
+    compare (_ = 1) goto_true Done
+    call Args.Load(_, base, temp, work, index, counter, slot)
+    goto_flag not_carry Fail
+    ArgsFlowPri64.Loaded: 1
+
+    ->Done
+    set_carry
+    return
+
+    ->Fail
+    unset_carry
+}
+
+// base = number of the argument (0 = program name). Result: base = the argument as text, an empty text when there is none
+prepare $base@Index
+public methode Get(_, focus base, temp, work, index, counter, slot){
+    ArgsFlowPri64.Index: $base
+    call Ready(_, base, temp, work, index, counter, slot)
+    goto_flag not_carry None
+    prepare $base: ArgsFlowPri64.Index
+    call Args.Get(_, focus base)
+    compare ($base != 0) goto_true Done
+
+    ->None
+    $pBase: Empty
+
+    ->Done
+}
+
+// Result: counter = number of arguments, the program name included
+public methode Count(_, base, temp, work, index, focus counter, slot){
+    call Ready(_, base, temp, work, index, counter, slot)
+    goto_flag carry Done
+    $counter: 0
+    return
+
+    ->Done
+    $counter: Args.argsPub64.Count
+}

@@ -1,37 +1,37 @@
-// String — Funktionen für 0-terminierte Byte-Strings (ASCII).
+// String — functions for 0-terminated byte strings (ASCII).
 //
-// Konventionen (wie im Compiler):
-//   - Keine Variablen, alles läuft über Register.
-//   - $base = erster String bzw. Ziel, $temp = zweiter String bzw. Quelle.
-//   - Zusatzwerte (Zeichen, Höchstanzahl) kommen über prepare nach rcx.
-//   - Ergebnis: $counter. Treffer/Erfolg zusätzlich als carry (Aufruf: ... goto_flag carry Ziel).
-//   - Scratch: rcx, rdx, rsi, rdi, r11 und xmm0/xmm1. Alle anderen Register bleiben unberührt.
-//   - Gelesen wird nur innerhalb des Strings oder an ausgerichteten 16-Byte-Blöcken, die ihn berühren:
-//     nie über eine Seitengrenze hinaus. Geschrieben wird nur ins Ziel.
-//   - Methoden, die schreiben, brauchen einen beschreibbaren Speicher (kein "Text"-Literal).
-//   - Jede Methode ist in sich geschlossen (kein Sprung in andere Methoden), damit sie einzeln übersetzt wird.
+// Conventions (as in the compiler):
+//   - No variables, everything goes through registers.
+//   - $base = first string or target, $temp = second string or source.
+//   - Extra values (character, maximum count) come through prepare into rcx.
+//   - Result: $counter. Hit/success additionally as carry (call: ... goto_flag carry target).
+//   - Scratch: rcx, rdx, rsi, rdi, r11 and xmm0/xmm1. All other registers stay untouched.
+//   - Reading happens only inside the string or in aligned 16-byte blocks that touch it:
+//     never beyond a page boundary. Writing happens only to the target.
+//   - Methods that write need writable memory (no "text" literal).
+//   - Every method is self-contained (no jump into other methods), so that it is compiled on its own.
 //
-// Übersicht:  StrLen · StrCopy · StrCopyN · StrCat · StrCompare · StrEqual · StrStarts · StrCompareX · StrEqualX · StrStartsX
+// Overview:  StrLen · StrCopy · StrCopyN · StrCat · StrCompare · StrEqual · StrStarts · StrCompareX · StrEqualX · StrStartsX
 //             StrFindChar · StrFindCharLast · StrFind · StrCount · StrUpper · StrLower · StrReverse
 //             StrSkipSpace · StrTrimEnd · CharUpper · CharLower · IsDigit · IsAlpha · IsAlnum
 //             IsUpper · IsLower · IsSpace · IsHex
 
-// StrLen: Länge eines 0-terminierten Strings ohne die 0.
-// $pBase = Zeiger auf den String, Rückgabe $counter = Länge (wie bei StrCopy). base bleibt erhalten.
-// Liest 16 Byte pro Schritt an ausgerichteten Adressen (kein Zugriff über eine Seitengrenze hinaus).
-// Verändert xmm0/xmm1 (Library-Arbeitsregister), rcx/rdi sind Scratch.
-// Beispiel:  prepare $pBase: "Hallo" call String.StrLen(keep base, focus counter, admin)
+// StrLen: length of a 0-terminated string without the 0.
+// $pBase = pointer to the string, return $counter = length (as with StrCopy). base is preserved.
+// Reads 16 bytes per step at aligned addresses (no access beyond a page boundary).
+// Changes xmm0/xmm1 (library working registers), rcx/rdi are scratch.
+// Example:  prepare $pBase: "Hello" call String.StrLen(keep base, focus counter, admin)
 prepare $base@Text
 public asm methode StrLen(keep base, focus counter, admin){
     mov    rdi, r14
     and    rdi, -16                 ; ausgerichteter Blockanfang
     mov    ecx, r14d
-    and    ecx, 15                  ; Versatz des Strings im Block
+    and    ecx, 15                  ; offset of the string in the block
     pxor   xmm0, xmm0
     movdqa xmm1, [rdi]
     pcmpeqb xmm1, xmm0
     pmovmskb eax, xmm1
-    shr    eax, cl                  ; Bytes vor dem Stringanfang verwerfen
+    shr    eax, cl                  ; discard the bytes before the start of the string
     test   eax, eax
     jnz    .String_StrLen_first
 .String_StrLen_loop:
@@ -52,22 +52,22 @@ public asm methode StrLen(keep base, focus counter, admin){
     ret
 }
 
-// StrCopy: kopiert den String $temp (Quelle) samt 0 nach $base (Ziel).
-// Rückgabe $counter = Länge ohne die 0. Quelle und Ziel dürfen sich nicht überlappen,
-// das Ziel muss Länge + 1 Byte fassen (mit begrenztem Ziel: StrCopyN).
-// Länge per SSE2, kopiert wird in 16-Byte-Blöcken (kurze Strings mit 8/4/2/1 Byte, ohne Schleife).
-// Beispiel:  prepare $pBase: Ziel, $pTemp: "Hallo" call String.StrCopy(keep base, keep temp, focus counter, item, admin)   // counter = 5
+// StrCopy: copies the string $temp (source) including the 0 to $base (target).
+// Return $counter = length without the 0. Source and target must not overlap,
+// the target must hold length + 1 bytes (with a limited target: StrCopyN).
+// Length via SSE2, copying in 16-byte blocks (short strings with 8/4/2/1 bytes, without a loop).
+// Example:  prepare $pBase: target, $pTemp: "Hello" call String.StrCopy(keep base, keep temp, focus counter, item, admin)   // counter = 5
 prepare $base@Target, $temp@Source
 public asm methode StrCopy(keep base, keep temp, focus counter, item, admin){
     mov    rdi, r15
     and    rdi, -16                 ; ausgerichteter Blockanfang
     mov    ecx, r15d
-    and    ecx, 15                  ; Versatz des Strings im Block
+    and    ecx, 15                  ; offset of the string in the block
     pxor   xmm0, xmm0
     movdqa xmm1, [rdi]
     pcmpeqb xmm1, xmm0
     pmovmskb edx, xmm1
-    shr    edx, cl                  ; Bytes vor dem Stringanfang verwerfen
+    shr    edx, cl                  ; discard the bytes before the start of the string
     test   edx, edx
     jnz    .String_StrCopy_a_first
 .String_StrCopy_a_loop:
@@ -84,14 +84,14 @@ public asm methode StrCopy(keep base, keep temp, focus counter, item, admin){
 .String_StrCopy_a_first:
     bsf    edx, edx
 .String_StrCopy_a_end:
-    mov    r12, rdx                 ; counter = Länge
-    lea    rcx, [rdx + 1]           ; samt 0
+    mov    r12, rdx                 ; counter = length
+    lea    rcx, [rdx + 1]           ; including the 0
     mov    rsi, r15
     mov    rdi, r14
     cmp    rcx, 16
     jb     .String_StrCopy_c_small
-    lea    rdx, [rsi + rcx - 16]    ; letzter 16-Byte-Block der Quelle
-    lea    r11, [rdi + rcx - 16]    ; letzter 16-Byte-Block des Ziels
+    lea    rdx, [rsi + rcx - 16]    ; last 16-byte block of the source
+    lea    r11, [rdi + rcx - 16]    ; last 16-byte block of the target
 .String_StrCopy_c_big:
     movdqu xmm1, [rsi]
     movdqu [rdi], xmm1
@@ -99,7 +99,7 @@ public asm methode StrCopy(keep base, keep temp, focus counter, item, admin){
     add    rdi, 16
     cmp    rsi, rdx
     jb     .String_StrCopy_c_big
-    movdqu xmm1, [rdx]              ; Rest: letzter Block (darf sich mit dem vorigen ueberlappen)
+    movdqu xmm1, [rdx]              ; rest: last block (may overlap the previous one)
     movdqu [r11], xmm1
     ret
 .String_StrCopy_c_small:
@@ -132,21 +132,21 @@ public asm methode StrCopy(keep base, keep temp, focus counter, item, admin){
     ret
 }
 
-// StrCopyN: wie StrCopy, aber das Ziel fasst höchstens rcx Byte (inklusive 0).
-// prepare rcx = Größe des Zielpuffers. Es werden höchstens rcx - 1 Zeichen kopiert, danach immer eine 0
-// (bei rcx = 0 wird nichts geschrieben). $counter = Anzahl kopierter Zeichen ohne 0.
-// carry = 1: der ganze String hat gepasst, carry = 0: abgeschnitten (oder rcx = 0).
-// Die Quelle darf länger sein als der Puffer (und sogar ohne 0 enden, solange mindestens rcx Byte lesbar sind):
-// gelesen wird nur bis zum Ende des ausgerichteten 16-Byte-Blocks, der das Byte rcx - 1 enthält. Kein Überlappen.
-// Beispiel:  $pBase: Ziel  $pTemp: "Hallo Welt"  prepare 6  call String.StrCopyN(keep base, keep temp, focus counter, item, admin)
-//            // Ziel = "Hallo", counter = 5, carry = 0
+// StrCopyN: like StrCopy, but the target holds at most rcx bytes (including the 0).
+// prepare rcx = size of the target buffer. At most rcx - 1 characters are copied, then always a 0
+// (with rcx = 0 nothing is written). $counter = number of characters copied without the 0.
+// carry = 1: the whole string fitted, carry = 0: truncated (or rcx = 0).
+// The source may be longer than the buffer (and may even end without a 0, as long as at least rcx bytes are readable):
+// reading goes only to the end of the aligned 16-byte block that contains byte rcx - 1. No overlap.
+// Example:  $pBase: target  $pTemp: "Hello World"  prepare 6  call String.StrCopyN(keep base, keep temp, focus counter, item, admin)
+//            // target = "Hello", counter = 5, carry = 0
 prepare $base@Target, $temp@Source, rcx
 public asm methode StrCopyN(keep base, keep temp, focus counter, item, admin){
-    mov    rsi, rcx                 ; rsi = Größe des Ziels
+    mov    rsi, rcx                 ; rsi = size of the target
     xor    r12d, r12d
     test   rsi, rsi
-    jz     .String_StrCopyN_zero    ; Größe 0: nichts schreiben
-    lea    r11, [r15 + rsi]         ; Lesegrenze der Quelle
+    jz     .String_StrCopyN_zero    ; size 0: write nothing
+    lea    r11, [r15 + rsi]         ; read limit of the source
     mov    rdi, r15
     and    rdi, -16                 ; ausgerichteter Blockanfang
     mov    ecx, r15d
@@ -161,7 +161,7 @@ public asm methode StrCopyN(keep base, keep temp, focus counter, item, admin){
 .String_StrCopyN_scan:
     add    rdi, 16
     cmp    rdi, r11
-    jae    .String_StrCopyN_limit   ; hinter der Grenze: Quelle ist mindestens rcx Byte lang
+    jae    .String_StrCopyN_limit   ; behind the limit: the source is at least rcx bytes long
     movdqa xmm1, [rdi]
     pcmpeqb xmm1, xmm0
     pmovmskb edx, xmm1
@@ -169,14 +169,14 @@ public asm methode StrCopyN(keep base, keep temp, focus counter, item, admin){
     jz     .String_StrCopyN_scan
     bsf    edx, edx
     add    rdx, rdi
-    sub    rdx, r15                 ; rdx = Länge der Quelle
+    sub    rdx, r15                 ; rdx = length of the source
     jmp    .String_StrCopyN_have
 .String_StrCopyN_first:
     bsf    edx, edx
 .String_StrCopyN_have:
-    dec    rsi                      ; rsi = größte erlaubte Zeichenzahl
+    dec    rsi                      ; rsi = largest allowed number of characters
     cmp    rdx, rsi
-    cmova  rdx, rsi                 ; n = min(Länge, Größe - 1)
+    cmova  rdx, rsi                 ; n = min(length, size - 1)
     jmp    .String_StrCopyN_go
 .String_StrCopyN_limit:
     lea    rdx, [rsi - 1]
@@ -190,8 +190,8 @@ public asm methode StrCopyN(keep base, keep temp, focus counter, item, admin){
     mov    rdi, r14
     cmp    rcx, 16
     jb     .String_StrCopyN_c_small
-    lea    rdx, [rsi + rcx - 16]    ; letzter 16-Byte-Block der Quelle
-    lea    r11, [rdi + rcx - 16]    ; letzter 16-Byte-Block des Ziels
+    lea    rdx, [rsi + rcx - 16]    ; last 16-byte block of the source
+    lea    r11, [rdi + rcx - 16]    ; last 16-byte block of the target
 .String_StrCopyN_c_big:
     movdqu xmm1, [rsi]
     movdqu [rdi], xmm1
@@ -199,7 +199,7 @@ public asm methode StrCopyN(keep base, keep temp, focus counter, item, admin){
     add    rdi, 16
     cmp    rsi, rdx
     jb     .String_StrCopyN_c_big
-    movdqu xmm1, [rdx]              ; Rest: letzter Block (darf sich mit dem vorigen ueberlappen)
+    movdqu xmm1, [rdx]              ; rest: last block (may overlap the previous one)
     movdqu [r11], xmm1
     jmp    .String_StrCopyN_end
 .String_StrCopyN_c_small:
@@ -231,27 +231,27 @@ public asm methode StrCopyN(keep base, keep temp, focus counter, item, admin){
     mov    [rdi], dl
     jmp    .String_StrCopyN_end
 .String_StrCopyN_end:
-    cmp    byte [r15 + r12], 1      ; carry = 1, wenn die Quelle an dieser Stelle zu Ende war
+    cmp    byte [r15 + r12], 1      ; carry = 1 if the source ended at this place
     ret
 .String_StrCopyN_zero:
     clc
     ret
 }
 
-// StrCat: hängt den String $temp an das Ende von $base an (samt 0).
-// Rückgabe $counter = neue Gesamtlänge von $base. Das Ziel muss groß genug sein, kein Überlappen.
-// Beispiel:  prepare $pBase: Puffer ("Hallo"), $pTemp: " Welt" call String.StrCat(keep base, keep temp, focus counter, item, admin)   // counter = 10
+// StrCat: appends the string $temp to the end of $base (including the 0).
+// Return $counter = new total length of $base. The target must be big enough, no overlap.
+// Example:  prepare $pBase: buffer ("Hello"), $pTemp: " World" call String.StrCat(keep base, keep temp, focus counter, item, admin)   // counter = 11
 prepare $base@Target, $temp@Source
 public asm methode StrCat(keep base, keep temp, focus counter, item, admin){
     mov    rdi, r14
     and    rdi, -16                 ; ausgerichteter Blockanfang
     mov    ecx, r14d
-    and    ecx, 15                  ; Versatz des Strings im Block
+    and    ecx, 15                  ; offset of the string in the block
     pxor   xmm0, xmm0
     movdqa xmm1, [rdi]
     pcmpeqb xmm1, xmm0
     pmovmskb edx, xmm1
-    shr    edx, cl                  ; Bytes vor dem Stringanfang verwerfen
+    shr    edx, cl                  ; discard the bytes before the start of the string
     test   edx, edx
     jnz    .String_StrCat_a_first
 .String_StrCat_a_loop:
@@ -268,16 +268,16 @@ public asm methode StrCat(keep base, keep temp, focus counter, item, admin){
 .String_StrCat_a_first:
     bsf    edx, edx
 .String_StrCat_a_end:
-    mov    r12, rdx                 ; r12 = Länge des Ziels
+    mov    r12, rdx                 ; r12 = length of the target
     mov    rdi, r15
     and    rdi, -16                 ; ausgerichteter Blockanfang
     mov    ecx, r15d
-    and    ecx, 15                  ; Versatz des Strings im Block
+    and    ecx, 15                  ; offset of the string in the block
     pxor   xmm0, xmm0
     movdqa xmm1, [rdi]
     pcmpeqb xmm1, xmm0
     pmovmskb edx, xmm1
-    shr    edx, cl                  ; Bytes vor dem Stringanfang verwerfen
+    shr    edx, cl                  ; discard the bytes before the start of the string
     test   edx, edx
     jnz    .String_StrCat_b_first
 .String_StrCat_b_loop:
@@ -294,14 +294,14 @@ public asm methode StrCat(keep base, keep temp, focus counter, item, admin){
 .String_StrCat_b_first:
     bsf    edx, edx
 .String_StrCat_b_end:
-    lea    rdi, [r14 + r12]         ; Anhängestelle
-    add    r12, rdx                 ; counter = neue Gesamtlänge
-    lea    rcx, [rdx + 1]           ; samt 0
+    lea    rdi, [r14 + r12]         ; place to append
+    add    r12, rdx                 ; counter = new total length
+    lea    rcx, [rdx + 1]           ; including the 0
     mov    rsi, r15
     cmp    rcx, 16
     jb     .String_StrCat_c_small
-    lea    rdx, [rsi + rcx - 16]    ; letzter 16-Byte-Block der Quelle
-    lea    r11, [rdi + rcx - 16]    ; letzter 16-Byte-Block des Ziels
+    lea    rdx, [rsi + rcx - 16]    ; last 16-byte block of the source
+    lea    r11, [rdi + rcx - 16]    ; last 16-byte block of the target
 .String_StrCat_c_big:
     movdqu xmm1, [rsi]
     movdqu [rdi], xmm1
@@ -309,7 +309,7 @@ public asm methode StrCat(keep base, keep temp, focus counter, item, admin){
     add    rdi, 16
     cmp    rsi, rdx
     jb     .String_StrCat_c_big
-    movdqu xmm1, [rdx]              ; Rest: letzter Block (darf sich mit dem vorigen ueberlappen)
+    movdqu xmm1, [rdx]              ; rest: last block (may overlap the previous one)
     movdqu [r11], xmm1
     ret
 .String_StrCat_c_small:
@@ -342,10 +342,10 @@ public asm methode StrCat(keep base, keep temp, focus counter, item, admin){
     ret
 }
 
-// StrCompare: vergleicht $base mit $temp Byte für Byte (unsigned, wie strcmp).
-// $counter = 0 bei Gleichheit, sonst Byte aus $base minus Byte aus $temp an der ersten Abweichung
-// (vorzeichenbehaftet: negativ = $base kommt vorher). carry = 1 bei Gleichheit.
-// Beispiel:  call String.StrCompare(keep base, keep temp, focus counter, item) goto_flag carry Gleich
+// StrCompare: compares $base with $temp byte by byte (unsigned, like strcmp).
+// $counter = 0 if equal, otherwise byte from $base minus byte from $temp at the first difference
+// (signed: negative = $base comes first). carry = 1 if equal.
+// Example:  call String.StrCompare(keep base, keep temp, focus counter, item) goto_flag carry Equal
 prepare $base@Text1, $temp@Text2
 public asm methode StrCompare(keep base, keep temp, focus counter, item){
     xor    ecx, ecx
@@ -367,8 +367,8 @@ public asm methode StrCompare(keep base, keep temp, focus counter, item){
     ret
 }
 
-// StrEqual: Gleichheitsprüfung. $counter = 1 bei Gleichheit, sonst 0. carry = 1 bei Gleichheit.
-// Beispiel:  call String.StrEqual(keep base, keep temp, focus counter, item) goto_flag carry Gleich
+// StrEqual: equality check. $counter = 1 if equal, otherwise 0. carry = 1 if equal.
+// Example:  call String.StrEqual(keep base, keep temp, focus counter, item) goto_flag carry Equal
 prepare $base@Text1, $temp@Text2
 public asm methode StrEqual(keep base, keep temp, focus counter, item){
     xor    ecx, ecx
@@ -389,16 +389,16 @@ public asm methode StrEqual(keep base, keep temp, focus counter, item){
     ret
 }
 
-// StrStarts: prüft, ob $base mit dem String $temp beginnt (Präfix). Ein leerer Präfix passt immer.
-// carry = 1 bei Treffer. $counter = Anzahl übereinstimmender Zeichen (bei Treffer die Länge des Präfix).
-// Beispiel:  prepare $pBase: "Hallo Welt", $pTemp: "Hallo" call String.StrStarts(keep base, keep temp, focus counter) goto_flag carry Ja
+// StrStarts: checks whether $base begins with the string $temp (prefix). An empty prefix always matches.
+// carry = 1 on a hit. $counter = number of matching characters (on a hit the length of the prefix).
+// Example:  prepare $pBase: "Hello World", $pTemp: "Hello" call String.StrStarts(keep base, keep temp, focus counter) goto_flag carry Yes
 prepare $base@Text, $temp@Prefix
 public asm methode StrStarts(keep base, keep temp, focus counter){
     xor    ecx, ecx
 .String_StrStarts_loop:
     movzx  edx, byte [r15 + rcx]
     test   edx, edx
-    jz     .String_StrStarts_yes    ; Präfix zu Ende: alles hat gepasst
+    jz     .String_StrStarts_yes    ; prefix at its end: everything matched
     cmp    dl, [r14 + rcx]
     jne    .String_StrStarts_no
     inc    rcx
@@ -413,15 +413,15 @@ public asm methode StrStarts(keep base, keep temp, focus counter){
     ret
 }
 
-// ── SIMD-Varianten (X): 16 Byte pro Schritt ─────────────────────────────────────────────────────
-// StrCompareX / StrEqualX / StrStartsX liefern dasselbe wie StrCompare / StrEqual / StrStarts (gleiche Registerliste
-// plus admin, gleiche Ergebnisse in $counter und carry), vergleichen aber mit SSE2 (movdqu, pcmpeqb, pmovmskb).
-// Gelesen wird in 16-Byte-Blöcken ab der Stringposition, aber nur, wenn der Block in derselben 4-KiB-Seite liegt
-// (sonst Byte für Byte): nie über eine Seitengrenze, ein Block darf aber hinter das Stringende in dieselbe Seite reichen.
+// ── SIMD variants (X): 16 bytes per step ─────────────────────────────────────────────────────
+// StrCompareX / StrEqualX / StrStartsX return the same as StrCompare / StrEqual / StrStarts (same register list
+// plus admin, same results in $counter and carry), but compare with SSE2 (movdqu, pcmpeqb, pmovmskb).
+// Reading is done in 16-byte blocks from the string position, but only if the block lies in the same 4 KiB page
+// (otherwise byte by byte): never across a page boundary, but a block may reach behind the end of the string into the same page.
 // Scratch: rcx, rdx, rsi, rdi, r11, xmm0, xmm1.
 
-// StrCompareX: wie StrCompare. $counter = 0 bei Gleichheit, sonst Byte($base) - Byte($temp) an der ersten Abweichung. carry = 1 bei Gleichheit.
-// Beispiel:  call String.StrCompareX(keep base, keep temp, focus counter, item, admin) goto_flag carry Gleich
+// StrCompareX: like StrCompare. $counter = 0 if equal, otherwise byte($base) - byte($temp) at the first difference. carry = 1 if equal.
+// Example:  call String.StrCompareX(keep base, keep temp, focus counter, item, admin) goto_flag carry Equal
 prepare $base@Text1, $temp@Text2
 public asm methode StrCompareX(keep base, keep temp, focus counter, item, admin){
     xor    ecx, ecx
@@ -438,19 +438,19 @@ public asm methode StrCompareX(keep base, keep temp, focus counter, item, admin)
     ja     .String_StrCompareX_byte
     movdqu xmm0, [rdx]
     movdqu xmm1, [rsi]
-    pcmpeqb xmm1, xmm0              ; gleiche Bytes
+    pcmpeqb xmm1, xmm0              ; equal bytes
     pmovmskb r11d, xmm1
     pxor   xmm1, xmm1
-    pcmpeqb xmm1, xmm0              ; Nullbytes in $base
+    pcmpeqb xmm1, xmm0              ; null bytes in $base
     pmovmskb edi, xmm1
-    xor    r11d, 0xFFFF             ; Bit = Byte ungleich
+    xor    r11d, 0xFFFF             ; bit = byte not equal
     mov    esi, edi
     or     esi, r11d
     jnz    .String_StrCompareX_stop
     add    rcx, 16
     jmp    .String_StrCompareX_loop
 .String_StrCompareX_stop:
-    bsf    esi, esi                 ; erste Stelle: ungleich oder Stringende
+    bsf    esi, esi                 ; first place: not equal or end of string
     bt     r11d, esi
     jc     .String_StrCompareX_diff
     xor    r12d, r12d
@@ -482,8 +482,8 @@ public asm methode StrCompareX(keep base, keep temp, focus counter, item, admin)
     ret
 }
 
-// StrEqualX: wie StrEqual. $counter = 1 bei Gleichheit, sonst 0. carry = 1 bei Gleichheit.
-// Beispiel:  call String.StrEqualX(keep base, keep temp, focus counter, item, admin) goto_flag carry Gleich
+// StrEqualX: like StrEqual. $counter = 1 if equal, otherwise 0. carry = 1 if equal.
+// Example:  call String.StrEqualX(keep base, keep temp, focus counter, item, admin) goto_flag carry Equal
 prepare $base@Text1, $temp@Text2
 public asm methode StrEqualX(keep base, keep temp, focus counter, item, admin){
     xor    ecx, ecx
@@ -534,8 +534,8 @@ public asm methode StrEqualX(keep base, keep temp, focus counter, item, admin){
     jmp    .String_StrEqualX_yes
 }
 
-// StrStartsX: wie StrStarts. carry = 1, wenn $base mit $temp beginnt; $counter = Anzahl übereinstimmender Zeichen.
-// Beispiel:  call String.StrStartsX(keep base, keep temp, focus counter, item, admin) goto_flag carry Ja
+// StrStartsX: like StrStarts. carry = 1 if $base begins with $temp; $counter = number of matching characters.
+// Example:  call String.StrStartsX(keep base, keep temp, focus counter, item, admin) goto_flag carry Yes
 prepare $base@Text, $temp@Prefix
 public asm methode StrStartsX(keep base, keep temp, focus counter, item, admin){
     xor    ecx, ecx
@@ -552,12 +552,12 @@ public asm methode StrStartsX(keep base, keep temp, focus counter, item, admin){
     ja     .String_StrStartsX_byte
     movdqu xmm0, [rdx]
     movdqu xmm1, [rsi]
-    pcmpeqb xmm0, xmm1              ; gleiche Bytes
+    pcmpeqb xmm0, xmm1              ; equal bytes
     pmovmskb r11d, xmm0
     pxor   xmm0, xmm0
-    pcmpeqb xmm1, xmm0              ; Nullbytes im Präfix
+    pcmpeqb xmm1, xmm0              ; null bytes in the prefix
     pmovmskb edi, xmm1
-    xor    r11d, 0xFFFF             ; Bit = Byte ungleich
+    xor    r11d, 0xFFFF             ; bit = byte not equal
     mov    esi, edi
     or     esi, r11d
     jnz    .String_StrStartsX_stop
@@ -565,8 +565,8 @@ public asm methode StrStartsX(keep base, keep temp, focus counter, item, admin){
     jmp    .String_StrStartsX_loop
 .String_StrStartsX_stop:
     bsf    esi, esi
-    bt     edi, esi                 ; carry = Präfix zu Ende (alles hat gepasst)
-    lea    rcx, [rcx + rsi]         ; lea lässt carry in Ruhe
+    bt     edi, esi                 ; carry = prefix at its end (everything matched)
+    lea    rcx, [rcx + rsi]         ; lea leaves carry alone
     mov    r12, rcx
     ret
 .String_StrStartsX_byte:
@@ -587,29 +587,29 @@ public asm methode StrStartsX(keep base, keep temp, focus counter, item, admin){
     ret
 }
 
-// StrFindChar: sucht das erste Vorkommen eines Zeichens in $base.
-// prepare rcx = Zeichen (unterstes Byte). $counter = Index des Treffers (0 = erstes Zeichen), carry = 1.
-// Ohne Treffer: carry = 0 und $counter = Länge des Strings. Das Zeichen 0 findet das Stringende (carry = 1).
-// SSE2, 16 Byte pro Schritt an ausgerichteten Adressen.
-// Beispiel:  $pBase: "Hallo"  prepare 'l'  call String.StrFindChar(keep base, focus counter, item, admin) goto_flag carry Gefunden   // counter = 2
+// StrFindChar: looks for the first occurrence of a character in $base.
+// prepare rcx = character (lowest byte). $counter = index of the hit (0 = first character), carry = 1.
+// Without a hit: carry = 0 and $counter = length of the string. The character 0 finds the end of the string (carry = 1).
+// SSE2, 16 bytes per step at aligned addresses.
+// Example:  $pBase: "Hello"  prepare 'l'  call String.StrFindChar(keep base, focus counter, item, admin) goto_flag carry Found   // counter = 2
 prepare $base@Text, rcx
 public asm methode StrFindChar(keep base, focus counter, item, admin){
     movzx  ecx, cl
-    imul   ecx, ecx, 0x01010101     ; Zeichen in alle 4 Bytes
+    imul   ecx, ecx, 0x01010101     ; character into all 4 bytes
     movd   xmm0, ecx
-    pshufd xmm0, xmm0, 0            ; xmm0 = Zeichen in allen 16 Bytes
+    pshufd xmm0, xmm0, 0            ; xmm0 = character in all 16 bytes
     mov    rdi, r14
     and    rdi, -16                 ; ausgerichteter Blockanfang
     mov    ecx, r14d
-    and    ecx, 15                  ; Versatz im Block
+    and    ecx, 15                  ; offset in the block
     movdqa xmm1, [rdi]
     pcmpeqb xmm1, xmm0
-    pmovmskb edx, xmm1              ; edx = Zeichen-Treffer
+    pmovmskb edx, xmm1              ; edx = character hits
     pxor   xmm1, xmm1
     pcmpeqb xmm1, [rdi]
-    pmovmskb esi, xmm1              ; esi = Nullbytes (Stringende)
+    pmovmskb esi, xmm1              ; esi = null bytes (end of string)
     shr    edx, cl
-    shl    edx, cl                  ; Bytes vor dem Anfang verwerfen
+    shl    edx, cl                  ; discard the bytes before the start
     shr    esi, cl
     shl    esi, cl
     jmp    .String_StrFindChar_a_check
@@ -625,21 +625,21 @@ public asm methode StrFindChar(keep base, focus counter, item, admin){
     mov    r11d, edx
     or     r11d, esi
     jz     .String_StrFindChar_a_loop
-    bsf    r11d, r11d               ; erster Treffer: Zeichen oder Ende
+    bsf    r11d, r11d               ; first hit: character or end
     lea    r12, [rdi + r11]
     sub    r12, r14                 ; counter = Index
-    bt     edx, r11d                ; carry = Zeichen (nicht nur Ende)
+    bt     edx, r11d                ; carry = character (not only the end)
     ret
 }
 
-// StrFindCharLast: sucht das letzte Vorkommen eines Zeichens in $base.
-// prepare rcx = Zeichen (unterstes Byte). $counter = Index des letzten Treffers, carry = 1.
-// Ohne Treffer: carry = 0 und $counter = Länge des Strings. Das Zeichen 0 liefert das Stringende (carry = 1).
-// Beispiel:  $pBase: "a/b/c"  prepare '/'  call String.StrFindCharLast(keep base, focus counter, item)   // counter = 3
+// StrFindCharLast: looks for the last occurrence of a character in $base.
+// prepare rcx = character (lowest byte). $counter = index of the last hit, carry = 1.
+// Without a hit: carry = 0 and $counter = length of the string. The character 0 returns the end of the string (carry = 1).
+// Example:  $pBase: "a/b/c"  prepare '/'  call String.StrFindCharLast(keep base, focus counter, item)   // counter = 3
 prepare $base@Text, rcx
 public asm methode StrFindCharLast(keep base, focus counter, item){
     xor    esi, esi                 ; rsi = Index
-    xor    r11d, r11d               ; r11 = Index des letzten Treffers + 1 (0 = keiner)
+    xor    r11d, r11d               ; r11 = index of the last hit + 1 (0 = none)
 .String_StrFindCharLast_loop:
     movzx  edx, byte [r14 + rsi]
     cmp    dl, cl
@@ -657,16 +657,16 @@ public asm methode StrFindCharLast(keep base, focus counter, item){
     stc
     ret
 .String_StrFindCharLast_none:
-    mov    r12, rsi                 ; Länge
+    mov    r12, rsi                 ; length
     clc
     ret
 }
 
-// StrFind: sucht den String $temp (Nadel) in $base (Heuhaufen), erstes Vorkommen.
-// $counter = Index des Treffers, carry = 1. Ohne Treffer: carry = 0 und $counter = Länge von $base.
-// Eine leere Nadel passt an Index 0. Das erste Zeichen der Nadel wird per SSE2 gesucht (16 Byte pro Schritt),
-// der Rest Byte für Byte verglichen.
-// Beispiel:  prepare $pBase: "Hallo Welt", $pTemp: "Welt" call String.StrFind(keep base, keep temp, focus counter, item, admin)   // counter = 6
+// StrFind: looks for the string $temp (needle) in $base (haystack), first occurrence.
+// $counter = index of the hit, carry = 1. Without a hit: carry = 0 and $counter = length of $base.
+// An empty needle matches at index 0. The first character of the needle is searched with SSE2 (16 bytes per step),
+// the rest is compared byte by byte.
+// Example:  prepare $pBase: "Hello World", $pTemp: "World" call String.StrFind(keep base, keep temp, focus counter, item, admin)   // counter = 6
 prepare $base@Haystack, $temp@Needle
 public asm methode StrFind(keep base, keep temp, focus counter, item, admin){
     movzx  ecx, byte [r15]
@@ -674,21 +674,21 @@ public asm methode StrFind(keep base, keep temp, focus counter, item, admin){
     jz     .String_StrFind_empty
     imul   ecx, ecx, 0x01010101
     movd   xmm0, ecx
-    pshufd xmm0, xmm0, 0            ; xmm0 = erstes Nadelzeichen in allen 16 Bytes
-    mov    rsi, r14                 ; Suchstart
+    pshufd xmm0, xmm0, 0            ; xmm0 = first needle character in all 16 bytes
+    mov    rsi, r14                 ; search start
 .String_StrFind_next:
     mov    rdi, rsi
     and    rdi, -16                 ; ausgerichteter Blockanfang
     mov    ecx, esi
-    and    ecx, 15                  ; Versatz im Block
+    and    ecx, 15                  ; offset in the block
     movdqa xmm1, [rdi]
     pcmpeqb xmm1, xmm0
-    pmovmskb edx, xmm1              ; edx = Zeichen-Treffer
+    pmovmskb edx, xmm1              ; edx = character hits
     pxor   xmm1, xmm1
     pcmpeqb xmm1, [rdi]
-    pmovmskb esi, xmm1              ; esi = Nullbytes (Stringende)
+    pmovmskb esi, xmm1              ; esi = null bytes (end of string)
     shr    edx, cl
-    shl    edx, cl                  ; Bytes vor dem Anfang verwerfen
+    shl    edx, cl                  ; discard the bytes before the start
     shr    esi, cl
     shl    esi, cl
     jmp    .String_StrFind_a_check
@@ -704,16 +704,16 @@ public asm methode StrFind(keep base, keep temp, focus counter, item, admin){
     mov    r11d, edx
     or     r11d, esi
     jz     .String_StrFind_a_loop
-    bsf    r11d, r11d               ; erster Treffer: Zeichen oder Ende
+    bsf    r11d, r11d               ; first hit: character or end
     bt     edx, r11d
     jnc    .String_StrFind_notfound
     lea    rdx, [rdi + r11]         ; Kandidat
-    lea    rsi, [rdx + 1]           ; nächster Suchstart
+    lea    rsi, [rdx + 1]           ; next search start
     mov    ecx, 1
 .String_StrFind_cmp:
     movzx  edi, byte [r15 + rcx]
     test   edi, edi
-    jz     .String_StrFind_found    ; Nadel zu Ende: Treffer
+    jz     .String_StrFind_found    ; needle at its end: hit
     cmp    dil, [rdx + rcx]
     jne    .String_StrFind_next
     inc    rcx
@@ -725,7 +725,7 @@ public asm methode StrFind(keep base, keep temp, focus counter, item, admin){
     ret
 .String_StrFind_notfound:
     lea    r12, [rdi + r11]
-    sub    r12, r14                 ; Länge von base
+    sub    r12, r14                 ; length of base
     clc
     ret
 .String_StrFind_empty:
@@ -734,9 +734,9 @@ public asm methode StrFind(keep base, keep temp, focus counter, item, admin){
     ret
 }
 
-// StrCount: zählt, wie oft ein Zeichen in $base vorkommt (die abschließende 0 zählt nicht).
-// prepare rcx = Zeichen (unterstes Byte). $counter = Anzahl.
-// Beispiel:  $pBase: "Hallo"  prepare 'l'  call String.StrCount(keep base, focus counter, item, admin)   // counter = 2
+// StrCount: counts how often a character occurs in $base (the terminating 0 does not count).
+// prepare rcx = character (lowest byte). $counter = count.
+// Example:  $pBase: "Hello"  prepare 'l'  call String.StrCount(keep base, focus counter, item, admin)   // counter = 2
 prepare $base@Text, rcx
 public asm methode StrCount(keep base, focus counter, item, admin){
     xor    r12d, r12d
@@ -755,9 +755,9 @@ public asm methode StrCount(keep base, focus counter, item, admin){
     ret
 }
 
-// StrUpper: wandelt in $base die ASCII-Buchstaben a-z in A-Z um (an Ort und Stelle, alle anderen Bytes bleiben).
-// $counter = Länge des Strings. Der Speicher muss beschreibbar sein; nur geänderte Bytes werden geschrieben.
-// Beispiel:  call String.StrUpper(keep base, focus counter, item)
+// StrUpper: converts the ASCII letters a-z in $base to A-Z (in place, all other bytes stay).
+// $counter = length of the string. The memory must be writable; only changed bytes are written.
+// Example:  call String.StrUpper(keep base, focus counter, item)
 prepare $base@Text
 public asm methode StrUpper(keep base, focus counter, item){
     xor    esi, esi
@@ -767,7 +767,7 @@ public asm methode StrUpper(keep base, focus counter, item){
     jz     .String_StrUpper_end
     lea    ecx, [rdx - 'a']
     cmp    cl, 26
-    jae    .String_StrUpper_skip      ; kein Buchstabe dieser Art
+    jae    .String_StrUpper_skip      ; not a letter of this kind
     sub    dl, 32
     mov    [r14 + rsi], dl
 .String_StrUpper_skip:
@@ -778,9 +778,9 @@ public asm methode StrUpper(keep base, focus counter, item){
     ret
 }
 
-// StrLower: wandelt in $base die ASCII-Buchstaben A-Z in a-z um (an Ort und Stelle, alle anderen Bytes bleiben).
-// $counter = Länge des Strings. Der Speicher muss beschreibbar sein; nur geänderte Bytes werden geschrieben.
-// Beispiel:  call String.StrLower(keep base, focus counter, item)
+// StrLower: converts the ASCII letters A-Z in $base to a-z (in place, all other bytes stay).
+// $counter = length of the string. The memory must be writable; only changed bytes are written.
+// Example:  call String.StrLower(keep base, focus counter, item)
 prepare $base@Text
 public asm methode StrLower(keep base, focus counter, item){
     xor    esi, esi
@@ -790,7 +790,7 @@ public asm methode StrLower(keep base, focus counter, item){
     jz     .String_StrLower_end
     lea    ecx, [rdx - 'A']
     cmp    cl, 26
-    jae    .String_StrLower_skip      ; kein Buchstabe dieser Art
+    jae    .String_StrLower_skip      ; not a letter of this kind
     add    dl, 32
     mov    [r14 + rsi], dl
 .String_StrLower_skip:
@@ -801,19 +801,19 @@ public asm methode StrLower(keep base, focus counter, item){
     ret
 }
 
-// StrReverse: kehrt $base an Ort und Stelle um (ohne die 0). $counter = Länge.
-// Beispiel:  prepare $pBase: Puffer ("abc") call String.StrReverse(keep base, focus counter, item, admin)   // Puffer = "cba", counter = 3
+// StrReverse: reverses $base in place (without the 0). $counter = length.
+// Example:  prepare $pBase: buffer ("abc") call String.StrReverse(keep base, focus counter, item, admin)   // buffer = "cba", counter = 3
 prepare $base@Text
 public asm methode StrReverse(keep base, focus counter, item, admin){
     mov    rdi, r14
     and    rdi, -16                 ; ausgerichteter Blockanfang
     mov    ecx, r14d
-    and    ecx, 15                  ; Versatz des Strings im Block
+    and    ecx, 15                  ; offset of the string in the block
     pxor   xmm0, xmm0
     movdqa xmm1, [rdi]
     pcmpeqb xmm1, xmm0
     pmovmskb edx, xmm1
-    shr    edx, cl                  ; Bytes vor dem Stringanfang verwerfen
+    shr    edx, cl                  ; discard the bytes before the start of the string
     test   edx, edx
     jnz    .String_StrReverse_a_first
 .String_StrReverse_a_loop:
@@ -830,9 +830,9 @@ public asm methode StrReverse(keep base, focus counter, item, admin){
 .String_StrReverse_a_first:
     bsf    edx, edx
 .String_StrReverse_a_end:
-    mov    r12, rdx                 ; counter = Länge
-    lea    rdx, [r14 + rdx - 1]     ; rdx = hinten
-    mov    rsi, r14                 ; rsi = vorn
+    mov    r12, rdx                 ; counter = length
+    lea    rdx, [r14 + rdx - 1]     ; rdx = back
+    mov    rsi, r14                 ; rsi = front
 .String_StrReverse_swap:
     cmp    rsi, rdx
     jae    .String_StrReverse_done
@@ -847,9 +847,9 @@ public asm methode StrReverse(keep base, focus counter, item, admin){
     ret
 }
 
-// StrSkipSpace: setzt $base vor das erste Zeichen, das kein Leerraum ist (Leerzeichen, Tab, Zeilenumbruch,
-// \v, \f, \r). $counter = Anzahl übersprungener Zeichen. Der String selbst wird nicht verändert.
-// Beispiel:  prepare $pBase: "  Hallo" call String.StrSkipSpace(focus base, focus counter, item)   // base zeigt auf "Hallo", counter = 2
+// StrSkipSpace: sets $base to the first character that is not whitespace (space, tab, line break,
+// \v, \f, \r). $counter = number of characters skipped. The string itself is not changed.
+// Example:  prepare $pBase: "  Hello" call String.StrSkipSpace(focus base, focus counter, item)   // base points to "Hello", counter = 2
 prepare $base@Text
 public asm methode StrSkipSpace(focus base, focus counter, item){
     mov    rsi, r14
@@ -869,21 +869,21 @@ public asm methode StrSkipSpace(focus base, focus counter, item){
     ret
 }
 
-// StrTrimEnd: schneidet den Leerraum am Ende von $base ab (schreibt die 0 vor den Leerraum).
-// $counter = neue Länge. Ändert sich nichts, wird nichts geschrieben. Der Speicher muss beschreibbar sein.
-// Zusammen mit StrSkipSpace ergibt das ein vollständiges Trimmen.
-// Beispiel:  prepare $pBase: Puffer ("Hallo  ") call String.StrTrimEnd(keep base, focus counter, item, admin)   // Puffer = "Hallo", counter = 5
+// StrTrimEnd: cuts off the whitespace at the end of $base (writes the 0 in front of the whitespace).
+// $counter = new length. If nothing changes, nothing is written. The memory must be writable.
+// Together with StrSkipSpace this gives a complete trim.
+// Example:  prepare $pBase: buffer ("Hello  ") call String.StrTrimEnd(keep base, focus counter, item, admin)   // buffer = "Hello", counter = 5
 prepare $base@Text
 public asm methode StrTrimEnd(keep base, focus counter, item, admin){
     mov    rdi, r14
     and    rdi, -16                 ; ausgerichteter Blockanfang
     mov    ecx, r14d
-    and    ecx, 15                  ; Versatz des Strings im Block
+    and    ecx, 15                  ; offset of the string in the block
     pxor   xmm0, xmm0
     movdqa xmm1, [rdi]
     pcmpeqb xmm1, xmm0
     pmovmskb edx, xmm1
-    shr    edx, cl                  ; Bytes vor dem Stringanfang verwerfen
+    shr    edx, cl                  ; discard the bytes before the start of the string
     test   edx, edx
     jnz    .String_StrTrimEnd_a_first
 .String_StrTrimEnd_a_loop:
@@ -900,7 +900,7 @@ public asm methode StrTrimEnd(keep base, focus counter, item, admin){
 .String_StrTrimEnd_a_first:
     bsf    edx, edx
 .String_StrTrimEnd_a_end:
-    mov    rsi, rdx                 ; rsi = alte Länge
+    mov    rsi, rdx                 ; rsi = old length
 .String_StrTrimEnd_loop:
     test   rdx, rdx
     jz     .String_StrTrimEnd_done
@@ -916,14 +916,14 @@ public asm methode StrTrimEnd(keep base, focus counter, item, admin){
 .String_StrTrimEnd_done:
     mov    r12, rdx
     cmp    rdx, rsi
-    je     .String_StrTrimEnd_end   ; nichts abgeschnitten
+    je     .String_StrTrimEnd_end   ; nothing cut off
     mov    byte [r14 + rdx], 0
 .String_StrTrimEnd_end:
     ret
 }
 
-// CharUpper: $counter = das Zeichen in $base (unterstes Byte) als Großbuchstabe (a-z -> A-Z), sonst unverändert.
-// Beispiel:  prepare $base: 'q' call String.CharUpper(keep base, focus counter)   // counter = 'Q'
+// CharUpper: $counter = the character in $base (lowest byte) as an uppercase letter (a-z -> A-Z), otherwise unchanged.
+// Example:  prepare $base: 'q' call String.CharUpper(keep base, focus counter)   // counter = 'Q'
 prepare $base@Char
 public asm methode CharUpper(keep base, focus counter){
     movzx  r12d, r14b
@@ -935,8 +935,8 @@ public asm methode CharUpper(keep base, focus counter){
     ret
 }
 
-// CharLower: $counter = das Zeichen in $base (unterstes Byte) als Kleinbuchstabe (A-Z -> a-z), sonst unverändert.
-// Beispiel:  prepare $base: 'Q' call String.CharLower(keep base, focus counter)   // counter = 'q'
+// CharLower: $counter = the character in $base (lowest byte) as a lowercase letter (A-Z -> a-z), otherwise unchanged.
+// Example:  prepare $base: 'Q' call String.CharLower(keep base, focus counter)   // counter = 'q'
 prepare $base@Char
 public asm methode CharLower(keep base, focus counter){
     movzx  r12d, r14b
@@ -948,8 +948,8 @@ public asm methode CharLower(keep base, focus counter){
     ret
 }
 
-// Zeichenprüfungen: das Zeichen steht in $base (unterstes Byte), Ergebnis carry = 1 bei Ja. Nur Flags, sonst nichts verändert.
-// Beispiel:  prepare $base: Zeichen call String.IsDigit(keep base) goto_flag carry Ziffer
+// Character checks: the character is in $base (lowest byte), result carry = 1 for yes. Flags only, nothing else changed.
+// Example:  prepare $base: character call String.IsDigit(keep base) goto_flag carry Digit
 
 // IsDigit: '0'-'9'
 prepare $base@Char
@@ -960,7 +960,7 @@ public asm methode IsDigit(keep base){
     ret
 }
 
-// IsAlpha: 'A'-'Z' und 'a'-'z'
+// IsAlpha: 'A'-'Z' and 'a'-'z'
 prepare $base@Char
 public asm methode IsAlpha(keep base){
     mov    edx, r14d
@@ -970,13 +970,13 @@ public asm methode IsAlpha(keep base){
     ret
 }
 
-// IsAlnum: Buchstabe oder Ziffer
+// IsAlnum: letter or digit
 prepare $base@Char
 public asm methode IsAlnum(keep base){
     mov    edx, r14d
     sub    dl, '0'
     cmp    dl, 10
-    jb     .String_IsAlnum_end      ; Ziffer (carry ist schon 1)
+    jb     .String_IsAlnum_end      ; digit (carry is already 1)
     mov    edx, r14d
     or     dl, 32
     sub    dl, 'a'
@@ -1003,7 +1003,7 @@ public asm methode IsLower(keep base){
     ret
 }
 
-// IsSpace: Leerzeichen, Tab, Zeilenumbruch, \v, \f, \r (9-13 und 32)
+// IsSpace: space, tab, line break, \v, \f, \r (9-13 and 32)
 prepare $base@Char
 public asm methode IsSpace(keep base){
     mov    edx, r14d
@@ -1023,7 +1023,7 @@ public asm methode IsHex(keep base){
     mov    edx, r14d
     sub    dl, '0'
     cmp    dl, 10
-    jb     .String_IsHex_end        ; Ziffer (carry ist schon 1)
+    jb     .String_IsHex_end        ; digit (carry is already 1)
     mov    edx, r14d
     or     dl, 32
     sub    dl, 'a'

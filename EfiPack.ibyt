@@ -1,0 +1,188 @@
+// EfiPack.ibyt - UEFI wrapper for ibyt_efi: puts a PE32+ head (.efi file) in front of the flat ibyt_app image.
+//
+// File layout:  head of 0x200 bytes (DOS stub, PE signature, COFF header, optional header, one section header),
+//               then the section .text = start stub (116 bytes) + the flat image, padded with zeros to a multiple of 0x200.
+// The start stub runs in the firmware (64-bit, rcx = image handle, rdx = system table). It reserves the memory at
+// 0x2000000 with BootServices->AllocatePages (type AllocateAddress), copies the ibyt_app image there and jumps into it.
+// So the program keeps its fixed load address and needs no relocation table. If the memory is not free, the stub
+// returns the status code of AllocatePages to the firmware.
+//
+// Use:     $pBase = the flat image, $temp = its length, call EfiPack.Head(...). Result: the array EfiHead with the bytes to
+//          write first (EfiPub64.HeadLen = 628) and EfiPub64.PadLen = zero bytes to write after the image.
+
+needs not ibyt_bare
+
+private define HEAD_SIZE: 628         // 0x200 head + 116 bytes stub
+private define STUB_AT: 512
+private define STUB_SIZE: 116
+private define LOAD_ADDRESS: 0x4000000
+
+public byte EfiHead[HEAD_SIZE]
+public byte EfiZero[512]
+public int64 EfiPub64{ HeadLen: 0, PadLen: 0, ImageLen: 0, Pages: 0, TextLen: 0, RawLen: 0, ImageSize: 0 }
+
+// The start stub (x86-64 machine code, Microsoft x64 calling convention), copied to EfiHead at STUB_AT.
+// Three parts, because one initializer list may hold at most 253 characters.
+private byte StubA[]: {72, 131, 236, 56, 72, 137, 76, 36, 32, 72, 137, 84, 36, 40, 72, 199, 68, 36, 48, 0, 240, 255, 3, 72, 139, 66, 96, 72, 139, 64, 40, 185, 2, 0, 0, 0, 186, 2, 0, 0}
+private byte StubB[]: {0, 65, 184, 0, 0, 0, 0, 76, 141, 76, 36, 48, 255, 208, 72, 133, 192, 117, 52, 72, 139, 68, 36, 32, 72, 137, 4, 37, 0, 240, 255, 3, 72, 139, 68, 36, 40, 72, 137, 4}
+private byte StubC[]: {37, 8, 240, 255, 3, 72, 141, 53, 24, 0, 0, 0, 191, 0, 0, 0, 4, 185, 0, 0, 0, 0, 243, 164, 184, 0, 0, 0, 4, 255, 224, 72, 131, 196, 56, 195}
+
+// Put: writes the number $temp as $work bytes (little-endian) at position $base of EfiHead.
+prepare $base@Position, $temp@Number, $work@Bytes
+private methode Put(_, base, temp, work, index, counter, slot, value, unit){
+    $index: $base
+    ->Next->
+        $counter: $temp
+        $counter &: 255
+        EfiHead[$index]: $counter
+        $temp >>: 8
+        $index++
+        $work--
+        compare ($work != 0) goto_true Next↑
+}
+
+// Get32: reads a 32-bit number (little-endian) from the memory at $pBase + $index. Result in $counter.
+prepare $pBase@Image, $index@Position
+private methode Get32(_, base, temp, work, index, focus counter, slot, value, unit){
+    $counter: 0
+    $slot: 0
+    $index +: 3
+    ->Next->
+        $counter <<: 8
+        $work: $pBase[$index]
+        $counter |: $work
+        $index--
+        $slot++
+        compare ($slot != 4) goto_true Next↑
+}
+
+// Head: builds the head. $pBase = the flat image, $temp = its length in bytes.
+// Offset 16 of the image = bytes needed from the load address on (including .bss); that gives the pages for AllocatePages.
+prepare $pBase@Image, $temp@ImageLength
+public methode Head(_, base, temp, work, index, counter, slot, value, unit){
+    EfiPub64.ImageLen: $temp
+    prepare $base, $index: 16
+    call Get32(_, base, temp, work, index, focus counter, slot, value, unit)
+
+    $counter +: 4095
+    $counter >>: 12
+    $counter++                                       // one more page below the load address: handle and system table
+    EfiPub64.Pages: $counter
+
+    // sizes: text = stub + image; raw size to 0x200, size in memory to 0x1000 (the section starts at 0x1000)
+    $work: EfiPub64.ImageLen
+    $work +: STUB_SIZE
+    EfiPub64.TextLen: $work
+    $work +: 511
+    $work &: -512
+    EfiPub64.RawLen: $work
+    $work: EfiPub64.TextLen
+    $work +: 4095
+    $work &: -4096
+    $work +: 4096
+    EfiPub64.ImageSize: $work
+
+    // DOS head and PE signature
+    prepare $base: 0, $temp: 77, $work: 1                    // 'M'
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 1, $temp: 90, $work: 1                    // 'Z'
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x3C, $temp: 0x40, $work: 4               // e_lfanew: position of the PE signature
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x40, $temp: 0x4550, $work: 2             // 'PE'
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    // COFF header
+    prepare $base: 0x44, $temp: 0x8664, $work: 2             // machine: x86-64
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x46, $temp: 1, $work: 2                  // number of sections
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x54, $temp: 240, $work: 2                // size of the optional header
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x56, $temp: 0x22, $work: 2               // executable image, can handle addresses above 2 GB
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    // optional header (PE32+)
+    prepare $base: 0x58, $temp: 0x20B, $work: 2              // magic PE32+
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x5C, $temp: EfiPub64.RawLen, $work: 4    // size of code
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x68, $temp: 0x1000, $work: 4             // entry point (start of .text = the stub)
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x6C, $temp: 0x1000, $work: 4             // base of code
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x70, $temp: 0x400000, $work: 8           // image base (the firmware may load elsewhere: the stub is position independent)
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x78, $temp: 0x1000, $work: 4             // section alignment
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x7C, $temp: 0x200, $work: 4              // file alignment
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x88, $temp: 6, $work: 2                  // subsystem version
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x90, $temp: EfiPub64.ImageSize, $work: 4 // size of the image in memory
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x94, $temp: 0x200, $work: 4              // size of the headers
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x9C, $temp: 10, $work: 2                 // subsystem: EFI application
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0xA0, $temp: 0x100000, $work: 8           // stack reserve
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0xA8, $temp: 0x1000, $work: 8             // stack commit
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0xB0, $temp: 0x100000, $work: 8           // heap reserve
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0xB8, $temp: 0x1000, $work: 8             // heap commit
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0xC4, $temp: 16, $work: 4                 // number of data directories (all empty)
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    // section header .text
+    prepare $base: 0x148, $temp: 0x7865742E, $work: 4        // ".tex"
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x14C, $temp: 0x74, $work: 4              // "t"
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x150, $temp: EfiPub64.TextLen, $work: 4  // virtual size
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x154, $temp: 0x1000, $work: 4            // virtual address
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x158, $temp: EfiPub64.RawLen, $work: 4   // size in the file
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x15C, $temp: 0x200, $work: 4             // position in the file
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 0x16C, $temp: 0x60000020, $work: 4        // code, executable, readable
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+
+    // start stub: copy the bytes, then set the two numbers in it (pages at stub + 33, image length at stub + 62)
+    $index: 0
+    ->CopyA->
+        $counter: StubA[$index]
+        $slot: $index
+        $slot +: STUB_AT
+        EfiHead[$slot]: $counter
+        $index++
+        compare ($index < 40) goto_true CopyA↑
+    $index: 0
+    ->CopyB->
+        $counter: StubB[$index]
+        $slot: $index
+        $slot +: STUB_AT
+        $slot +: 40
+        EfiHead[$slot]: $counter
+        $index++
+        compare ($index < 40) goto_true CopyB↑
+    $index: 0
+    ->CopyC->
+        $counter: StubC[$index]
+        $slot: $index
+        $slot +: STUB_AT
+        $slot +: 80
+        EfiHead[$slot]: $counter
+        $index++
+        compare ($index < 36) goto_true CopyC↑
+    prepare $base: 555, $temp: EfiPub64.Pages, $work: 4      // STUB_AT + 43
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+    prepare $base: 610, $temp: EfiPub64.ImageLen, $work: 4   // STUB_AT + 98
+    call Put(_, base, temp, work, index, counter, slot, value, unit)
+
+    $work: EfiPub64.RawLen
+    $work -: EfiPub64.TextLen
+    EfiPub64.PadLen: $work
+    EfiPub64.HeadLen: HEAD_SIZE
+}

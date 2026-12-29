@@ -1,27 +1,27 @@
-// World — grosses Spielfeld, das ueber den Bildschirm hinausreicht: Kachelkarte mit Kamera, Zeichnen des sichtbaren Ausschnitts, Hindernisse.
+// World — large playing field that extends beyond the screen: tile map with camera, drawing the visible section, obstacles.
 //
-// Aufgabe:    Eine Karte (ein Byte je Feld, 0 = frei, n = Hindernis mit Kachel n-1 des Kachelblatts) ist viel groesser als der Bildschirm.
-//             Die Kamera folgt einem Punkt (meist der Figur) und bleibt am Kartenrand stehen. Gezeichnet wird nur, was zu sehen ist.
-//             Weltkoordinaten sind Pixel (x nach rechts, y nach unten, 0/0 = linke obere Ecke der Karte).
-// Benutzen:   import <Game.ibyt> <World.ibyt>      (Game.Sheet muss das Kachelblatt der Karte sein, wenn Draw laeuft)
-//             Einmal:  prepare $pBase: Karte, $work: Spalten, $temp: Zeilen call World.Setup(...)
-//                      prepare $base: Kachelgroesse call World.TileSize(...)
-//                      prepare $base: 0x2E7D32 call World.Ground(...)                           Bodenfarbe
-//                      prepare $base: Kachel, $work: Maske call World.Decor(...)                Bodenschmuck: auf jedem (Maske+1)-ten freien Feld ungefaehr
-//             Je Bild: prepare $base: x, $work: y call World.Camera(...)                       Kamera auf Weltpunkt richten
-//                      call World.Draw(...)                                                     Boden und Hindernisse zeichnen
-//                      call World.GetX(...) / World.GetY(...)  → $counter = linke obere Ecke des Bildschirms in Weltpixeln (vorzeichenbehaftet)
-//             Abfragen (Weltpixel): World.Value(x, y) → $counter = Kartenwert (255 ausserhalb)
-//                      World.Solid(x, y) → $counter = 1, wenn dort ein Hindernis oder der Kartenrand ist
-//                      World.Free(x, y, halbe Groesse) → $counter = 1, wenn ein Quadrat um (x, y) frei ist
-//                      World.Visible(x, y, Rand) → $counter = 1, wenn der Punkt (mit Rand) auf dem Bildschirm liegt
-//             Aufruf: call World.Methode(_, base, temp, work, index, counter, slot, value, unit), belegt werden nur die genannten Register.
+// Purpose:    A map (one byte per field, 0 = free, n = obstacle with tile n-1 of the tile sheet) is much larger than the screen.
+//             The camera follows a point (usually the figure) and stops at the edge of the map. Only what can be seen is drawn.
+//             World coordinates are pixels (x to the right, y downwards, 0/0 = top left corner of the map).
+// Usage:      import <Game.ibyt> <World.ibyt>      (Game.Sheet must be the tile sheet of the map while Draw runs)
+//             Once:    prepare $pBase: map, $work: columns, $temp: rows call World.Setup(...)
+//                      prepare $base: tile size call World.TileSize(...)
+//                      prepare $base: 0x2E7D32 call World.Ground(...)                           ground color
+//                      prepare $base: tile, $work: mask call World.Decor(...)                Ground decoration: on about every (mask+1)-th free field
+//             Per frame: prepare $base: x, $work: y call World.Camera(...)                       point the camera at a world point
+//                      call World.Draw(...)                                                     draw ground and obstacles
+//                      call World.GetX(...) / World.GetY(...)  → $counter = top left corner of the screen in world pixels (signed)
+//             Queries (world pixels): World.Value(x, y) → $counter = map value (255 outside)
+//                      World.Solid(x, y) → $counter = 1 if there is an obstacle or the edge of the map
+//                      World.Free(x, y, half size) → $counter = 1 if a square around (x, y) is free
+//                      World.Visible(x, y, margin) → $counter = 1 if the point (with margin) is on the screen
+//             Call: call World.Method(_, base, temp, work, index, counter, slot, value, unit), only the named registers are used.
 
 needs ibyt_bare
 
 private int64 worldPri64{ WMap: 0, Cols: 0, Rows: 0, TS: 24, WW: 0, WH: 0, CamXv: 0, CamYv: 0, GroundRgb: 3046706, DecTile: 0, DecMask: 7, ScrWv: 0, ScrHv: 0, QX: 0, QY: 0, Half: 0, C0: 0, R0: 0, C1: 0, R1: 0, CC: 0, RR: 0, VV: 0 }
 
-// Setup: $base = Karte, $work = Spalten, $temp = Zeilen.
+// Setup: $base = map, $work = columns, $temp = rows.
 prepare $base@Map, $work@Cols, $temp@Rows
 public asm methode Setup(_, base, temp, work, index, counter, slot, value, unit){
     mov  [World_worldPri64+0], r14
@@ -31,7 +31,7 @@ public asm methode Setup(_, base, temp, work, index, counter, slot, value, unit)
     ret
 }
 
-// MapAt: $base = Feldnummer → $counter = Kartenwert
+// MapAt: $base = field number → $counter = map value
 private asm methode MapAt(_, base, temp, work, index, counter, slot, value, unit){
     mov  rax, [World_worldPri64+0]
     movzx r12d, byte [rax + r14]
@@ -47,7 +47,7 @@ private asm methode Screen(_, base, temp, work, index, counter, slot, value, uni
     ret
 }
 
-// TileSize: $base = Kantenlaenge eines Feldes in Pixeln.
+// TileSize: $base = edge length of a field in pixels.
 prepare $base@Pixels
 public methode TileSize(_, base, temp, work, index, counter, slot, value, unit){
     worldPri64.TS: $base
@@ -58,20 +58,20 @@ public methode TileSize(_, base, temp, work, index, counter, slot, value, unit){
     worldPri64.WH: $base
 }
 
-// Ground: $base = Bodenfarbe 0xRRGGBB.
+// Ground: $base = ground color 0xRRGGBB.
 prepare $base@Rgb
 public methode Ground(_, base, temp, work, index, counter, slot, value, unit){
     worldPri64.GroundRgb: $base
 }
 
-// Decor: $base = Kachel fuer Bodenschmuck (-1 = keiner), $work = Maske (1, 3, 7, 15 ...): je kleiner, desto mehr Schmuck.
+// Decor: $base = tile for ground decoration (-1 = none), $work = mask (1, 3, 7, 15 ...): the smaller, the more decoration.
 prepare $base@Tile, $work@Mask
 public methode Decor(_, base, temp, work, index, counter, slot, value, unit){
     worldPri64.DecTile: $base
     worldPri64.DecMask: $work
 }
 
-// Camera: $base = x, $work = y (Weltpunkt, der in der Bildschirmmitte liegen soll). Am Kartenrand bleibt die Kamera stehen.
+// Camera: $base = x, $work = y (world point that should lie in the middle of the screen). At the edge of the map the camera stops.
 prepare $base@X, $work@Y
 public methode Camera(_, base, temp, work, index, counter, slot, value, unit){
     worldPri64.QX: $base
@@ -129,7 +129,7 @@ public methode Camera(_, base, temp, work, index, counter, slot, value, unit){
     ->Done
 }
 
-// GetX / GetY: → $counter = linke obere Ecke des Bildschirms in Weltpixeln (negativ, wenn die Karte kleiner als der Bildschirm ist).
+// GetX / GetY: → $counter = top left corner of the screen in world pixels (negative if the map is smaller than the screen).
 public methode GetX(_, base, temp, work, index, focus counter, slot, value, unit){
     $counter: worldPri64.CamXv
 }
@@ -138,7 +138,7 @@ public methode GetY(_, base, temp, work, index, focus counter, slot, value, unit
     $counter: worldPri64.CamYv
 }
 
-// Value: $base = x, $work = y (Weltpixel) → $counter = Kartenwert, 255 ausserhalb der Karte.
+// Value: $base = x, $work = y (world pixels) → $counter = map value, 255 outside the map.
 prepare $base@X, $work@Y
 public methode Value(_, base, temp, work, index, focus counter, slot, value, unit){
     $counter: 255
@@ -154,7 +154,7 @@ public methode Value(_, base, temp, work, index, focus counter, slot, value, uni
     ->Done
 }
 
-// Solid: $base = x, $work = y (Weltpixel) → $counter = 1, wenn dort etwas steht (oder ausserhalb der Karte).
+// Solid: $base = x, $work = y (world pixels) → $counter = 1 if something is there (or outside the map).
 prepare $base@X, $work@Y
 public methode Solid(_, base, temp, work, index, focus counter, slot, value, unit){
     prepare $base, $work call Value(_, base, temp, work, index, focus counter, slot, value, unit)
@@ -166,7 +166,7 @@ public methode Solid(_, base, temp, work, index, focus counter, slot, value, uni
     ->Done
 }
 
-// Free: $base = x, $work = y (Mitte), $temp = halbe Kantenlaenge → $counter = 1, wenn alle vier Ecken des Quadrats frei sind.
+// Free: $base = x, $work = y (middle), $temp = half edge length → $counter = 1 if all four corners of the square are free.
 prepare $base@X, $work@Y, $temp@Half
 public methode Free(_, base, temp, work, index, focus counter, slot, value, unit){
     worldPri64.QX: $base
@@ -201,7 +201,7 @@ public methode Free(_, base, temp, work, index, focus counter, slot, value, unit
     ->Done
 }
 
-// Visible: $base = x, $work = y (Weltpixel), $temp = Rand in Pixeln → $counter = 1, wenn der Punkt (um den Rand erweitert) auf dem Bildschirm liegt.
+// Visible: $base = x, $work = y (world pixels), $temp = margin in pixels → $counter = 1 if the point (extended by the margin) is on the screen.
 prepare $base@X, $work@Y, $temp@Margin
 public methode Visible(_, base, temp, work, index, counter, slot, value, unit){
     $counter: 0
@@ -221,12 +221,12 @@ public methode Visible(_, base, temp, work, index, counter, slot, value, unit){
     ->Done
 }
 
-// Draw: zeichnet Boden, Bodenschmuck und Hindernisse des sichtbaren Ausschnitts. Game.Sheet muss das Kachelblatt sein.
+// Draw: draws ground, ground decoration and obstacles of the visible section. Game.Sheet must be the tile sheet.
 public methode Draw(base, temp, work, index, counter, slot, value, unit, item, admin){
     call Screen(_, base, temp, work, index, counter, slot, value, unit)
     prepare $base: worldPri64.GroundRgb call Gfx.Color(keep counter)
     prepare $base: 0, $work: 0, $temp: worldPri64.ScrWv, $value: worldPri64.ScrHv call Gfx.Fill(keep base, keep work, keep temp, keep value, keep unit, keep counter, item, admin)
-    // sichtbare Felder
+    // visible fields
     $base: worldPri64.CamXv
     compare(signed $base >= 0) goto_true C0Ok
     $base: 0
@@ -271,7 +271,7 @@ public methode Draw(base, temp, work, index, counter, slot, value, unit, item, a
             call MapAt(_, base, temp, work, index, counter, slot, value, unit)
             worldPri64.VV: $counter
             compare($counter != 0) goto_true Thing
-            // Bodenschmuck?
+            // ground decoration?
             $base: worldPri64.DecTile
             compare(signed $base < 0) goto_true NextCol
             $base: worldPri64.CC

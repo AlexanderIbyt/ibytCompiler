@@ -506,6 +506,7 @@ public methode Finish(_, base, temp, work, index, counter, slot, value, unit, it
     _: WarnPub32.Count
     compare (_ = 0) goto_true NoFile
     call WriteFile(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+    call Error.JsonWarnings(_, base, temp, work, index, counter, slot, value, unit, item, admin)
 
     ->NoFile
         _: WarnPub32.FixCount

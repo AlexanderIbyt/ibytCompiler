@@ -1,0 +1,631 @@
+// Help.ibyt — command line help: ./ibytCompiler --help   and   ./ibytCompiler --help Module.Methode
+//
+// Task:    --help          prints the options and ends (nothing is translated).
+//          --help Name     reads Main.ibyt and its imports like a normal run, then prints for every methode with this name
+//                          (Module.Name or only Name): kind, module, file and line, register list, prepare list,
+//                          a call line to copy, and the comment lines directly above the methode.
+//                          Nothing is assembled; the compiler ends with exit code 0 (1 if the name does not exist).
+// Where:   Main.ibyt reads the command line (Args), stores the name with Help.SetName and calls Help.Run when the tables are built.
+// Notes:   The methode must be in a module that Main.ibyt imports (directly or through an other module).
+//          If the name is not found, "Did you mean ...?" is shown (Suggest.Methode).
+
+public byte HelpName[64]
+private byte HelpMod[64]          // the module part of the name          // the wanted name, 0-terminated (Module.Name or Name)
+private int32 HelpPri32{ HpLine, HpStart, HpEnd, HpPos }
+private int16 HelpPri16{ HpFound: 0, HpDot: 0, HpLen: 0, HpCur: 0, HpLocal: 0 }
+public int16 HelpPub16{ Modul: 0, Cur: 0, Found: 0, Local: 0 }   // Cur/Found/Local: result of CallLookup (for Query.ibyt)    // ibyt_watch: the module of the call; a callee of that module wins
+
+
+// Usage: the options (ends the compiler)
+public methode Usage(_, base, item, admin){
+    prepare $pBase: "ibyt Compiler, command line:\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "  ibytCompiler                       translate Main.ibyt in the current folder\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "  ibytCompiler <folder> [option]     translate Main.ibyt in that folder, the program is written there (library/ of the compiler)\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "  ibytCompiler --check               translate and report all errors and warnings, but do not assemble or link\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "  ibytCompiler --help                this text\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "  ibytCompiler --help Module.Name    show kind, register list, prepare list, call line and comment of a methode\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "                                     (the module must be imported by Main.ibyt; Name alone searches all modules)\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "  ibytCompiler --query callers Name   every call of a methode, with the methode that contains it (one line per hit, fields separated by |)\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "  ibytCompiler --query clobbers Name  what a methode changes, keeps and returns (register list) and its prepare names\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "  ibytCompiler --query refs Name      every line where the word Name stands (variable, container, field, define ...)\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "  ibytCompiler --edit replace|insert|delete Name N [text]   change ONE line of a methode (N counts from its declaration line); backup, check, rollback\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "Monitoring: write ibyt_watch at the top of Main.ibyt and start ibytCompiler; it reports the register lists of your calls , shows the assembler of the lines you changed and shows the register state, warns when nasm would have to take over, while you write\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "Directives at the top of Main.ibyt: ibyt_regcheck, ibyt_debug, ibyt_bounds, ibyt_print, ibyt_library, ibyt_bare, ibyt_app, ibyt_efi, ibyt_power ...\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "Contracts: ensure ($work < 100) or ensure ($work in 0..99) in a methode, and prepare $work@Value in 0..99 at the declaration; the compiler proves them and reports a contract that cannot hold (library modules are not checked); ibyt_ensure turns the ones it could not prove into a check at runtime (exit code 99)\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "Errors for programs: every error is also one line in Debug/Errors.json (code, module, line, source line, cause, hint)\n" call Basic.Print(keep base, item, admin)
+    prepare $pBase: "Exit code: 0 = ok, 1 = error.\n" call Basic.Print(keep base, item, admin)
+    $base: 0
+    prepare $base call Sys.Exit(keep base, admin)
+}
+
+
+// SetName: copies the 0-terminated text in $base to HelpName (at most 63 characters)
+prepare $base@Text
+public methode SetName(_, keep base, temp, work){
+    $pTemp: HelpName
+    $work: 0
+    _: $pBase[$work]
+    loop (_ != 0){
+        compare ($work >= 63) goto_true Cut
+        $pTemp[$work]: _
+        $work++
+        _: $pBase[$work]
+    }
+    ->Cut
+    $pTemp[$work]: 0
+}
+
+
+// Name of the register with the token ID in $work (first alias; _ for rax) printed to the screen
+prepare $work@Token
+public methode TokName(_, base, work, index, unit, item, admin){
+    compare ($work = Token.ID.Rax) goto_true Under
+
+    $index: 0
+    $unit: Data.DataPub8.RegisterAliasIndex
+    loop ($index < $unit){
+        _: Data.RegisterAliasType[ $index ]
+        compare (_ = $work) goto_true Found
+        $index++
+    }
+    prepare $pBase: "?" call Basic.Print(keep base, item, admin)
+    return
+
+    ->Found
+        _: $index << 4
+        prepare $pBase: Data.RegisterAliasName_Pool[ _ ] call Basic.Print(keep base, item, admin)
+        return
+
+    ->Under
+        prepare $pBase: "_" call Basic.Print(keep base, item, admin)
+}
+
+
+// The register list of the methode in $index without the surrounding brackets: _, keep base, focus work
+prepare $index@Method
+private methode PrintRegs(_, base, temp, work, index, counter, unit, item, admin){
+    $counter: Data.MethodeRegisterListCount[ $index ]
+    compare ($counter = 0) goto_true None
+    $temp: Data.MethodeRegisterListStart[ $index ]
+    $counter +: $temp
+    loop ($temp < $counter){
+        _: Data.MethodeRegisterListProperty[ $temp ]
+        if (_ = RL_SOLID){
+            prepare $pBase: "keep " call Basic.Print(keep base, item, admin)
+        } else{
+            if (_ = RL_FOCUS){
+                prepare $pBase: "focus " call Basic.Print(keep base, item, admin)
+            }
+        }
+        $work: Data.MethodeRegisterListTokenID[ $temp ]
+        prepare $work call TokName(_, base, work, index, unit, item, admin)
+        $temp++
+        if ($temp < $counter){
+            prepare $pBase: ", " call Basic.Print(keep base, item, admin)
+        }
+    }
+    ->None
+}
+
+
+// The prepare names of the methode in $index (as the table holds them: $base, rdx ...)
+// $unit = 0: the names as in the table, $unit = 1: as arguments of a prepare line ($base, <rdx> ...)
+prepare $index@Method, $unit@Mode
+public methode PrintPrepareNames(_, base, temp, work, keep index, counter, keep unit, item, admin){
+    $counter: Data.MethodePrepareCount[ $index ]
+    compare ($counter = 0) goto_true None
+    $temp: Data.MethodePrepareStartID[ $index ]
+    $counter +: $temp
+    loop ($temp < $counter){
+        // a name of ibyt starts with $ (the register of the value); the others (rdx, rdi ...) are shown in < > for the prepare line
+        $work: 0
+        _: $temp << 4
+        $pBase: Data.MethodePrepareName_Pool[ _ ]
+        _: $pBase[0]
+        if ($unit = 1){
+            if (_ != 36){
+                prepare $pBase: "<" call Basic.Print(keep base, item, admin)
+                $work: 1
+            }
+        }
+        _: $temp << 4
+        prepare $pBase: Data.MethodePrepareName_Pool[ _ ] call Basic.Print(keep base, item, admin)
+        if ($work = 1){
+            prepare $pBase: ">" call Basic.Print(keep base, item, admin)
+        }
+        $temp++
+        if ($temp < $counter){
+            prepare $pBase: ", " call Basic.Print(keep base, item, admin)
+        }
+    }
+    ->None
+}
+
+
+// The comment lines directly above the methode: HelpPri32.HpLine = line of the declaration, $unit = module
+// (lines "prepare ..." between comment and methode are skipped; a blank line ends the comment)
+prepare $unit@Module
+private methode PrintComment(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+
+    // path of the module source
+    $temp: $unit << 7
+    _: Data.ImportModulPath_Pool[ $temp ]
+    if (_ = 0){
+        $pItem: "./Main.ibyt"
+    } else{
+        $pItem: Data.ImportModulPath_Pool[ $temp ]
+    }
+    IO.ioPub64.FilePathAdr: $item
+    IO.ioPub32.Flag: 0
+    IO.ioPub32.Mode: 0
+    call IO.Open(_, item, admin)
+    goto_flag carry Done
+    call IO.Read(_, item, admin)
+    goto_flag carry CloseIt
+
+    // go through the lines up to the declaration; remember the last block of comment lines
+    HelpPri32.HpStart: 0
+    HelpPri32.HpEnd: 0
+    $index: 0
+    $counter: 1
+    $value: HelpPri32.HpLine
+    loop ($counter < $value){
+        $slot: $index
+        _: IO.Source[$slot]
+        loop (_ = SPACE_SIGN or _ = 9){
+            $slot++
+            _: IO.Source[$slot]
+        }
+        $unit: $slot                                   // first character of the line text
+        $temp: 0                                       // 1 = comment line, 2 = prepare line, 0 = other
+        if (_ = 47){
+            $slot++
+            _: IO.Source[$slot]
+            if (_ = 47){ $temp: 1 }
+        }
+        if (_ = 112){
+            // "pre": a prepare line
+            $slot: $unit
+            $slot++
+            _: IO.Source[$slot]
+            if (_ = 114){
+                $slot++
+                _: IO.Source[$slot]
+                if (_ = 101){ $temp: 2 }
+            }
+        }
+        // end of the line
+        $slot: $unit
+        _: IO.Source[$slot]
+        loop (_ != 0 and _ != NEWLINE){
+            $slot++
+            _: IO.Source[$slot]
+        }
+        HelpPri32.HpPos: _                              // the character that ended the line (0 = end of the text)
+        if ($temp = 1){
+            _: HelpPri32.HpStart
+            if (_ = 0){
+                $work: $unit + 1
+                HelpPri32.HpStart: $work
+            }
+            HelpPri32.HpEnd: $slot
+        }
+        if ($temp = 0){
+            HelpPri32.HpStart: 0
+        }
+        _: HelpPri32.HpPos
+        compare (_ = 0) goto_true Walked
+        $index: $slot + 1
+        $counter++
+    }
+    ->Walked
+
+    // print the block
+    $index: HelpPri32.HpStart
+    compare ($index = 0) goto_true CloseIt
+    $index--
+    $value: HelpPri32.HpEnd
+    prepare $pBase: "  Comment:\n" call Basic.Print(keep base, item, admin)
+    $counter: 1                                        // 1 = at the start of a line
+    loop ($index < $value){
+        _: IO.Source[$index]
+        if ($counter = 1){
+            prepare $pBase: "    | " call Basic.Print(keep base, item, admin)
+            $counter: 0
+            // skip the // and one blank
+            $index +: 2
+            _: IO.Source[$index]
+            if (_ = SPACE_SIGN){ $index++ }
+            _: IO.Source[$index]
+        }
+        if (_ = NEWLINE){
+            $counter: 1
+            prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+            // the next line begins with blanks: skip them
+            $index++
+            _: IO.Source[$index]
+            loop (_ = SPACE_SIGN or _ = 9){
+                $index++
+                _: IO.Source[$index]
+            }
+        } else{
+            prepare $base: _ call Basic.PrintChar(keep base, item, admin)
+            $index++
+        }
+    }
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    ->CloseIt
+    call IO.Close(_, admin)
+    ->Done
+}
+
+
+// Does the methode $index have the wanted name? carry = 1: yes
+prepare $index@Method
+public methode IsWanted(_, base, temp, work, keep index, counter, slot, unit, admin){
+
+    // the name of the methode
+    $temp: $index << 5
+    $pBase: Data.MethodeName_Pool[ $temp ]
+
+    $counter: HelpPri16.HpDot
+    if ($counter = 0){
+        // Name only
+        $pTemp: HelpName
+        $work: HelpPri16.HpLen
+        $work++
+        prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+        return
+    }
+
+    // Module.Name: the name behind the dot, the module in front of it
+    $pTemp: HelpName
+    $pTemp +: $counter
+    $work: HelpPri16.HpLen
+    $work -: $counter
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    goto_flag not_carry No
+
+    $slot: Data.MethodeIModulID[ $index ]
+    $slot <<: 5
+    $pBase: Data.ImportModulName_Pool[ $slot ]
+    $pTemp: HelpName
+    $work: $counter
+    $work--
+    prepare $base, $temp, $work call Basic.CompareByteMini(keep base, keep temp, keep work, admin)
+    goto_flag not_carry No
+    // the module name must end where the dot stands
+    _: $pBase[$work]
+    compare (_ != 0) goto_true No
+    set_carry
+    return
+
+    ->No
+        unset_carry
+}
+
+
+// Run: the tables are built; prints the methods with the wanted name and ends the compiler
+public methode Run(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+
+    // length of the name and position of the dot
+    $index: 0
+    HelpPri16.HpDot: 0
+    $pBase: HelpName
+    _: $pBase[$index]
+    loop (_ != 0){
+        if (_ = 46){
+            $temp: $index + 1
+            HelpPri16.HpDot: $temp
+        }
+        $index++
+        _: $pBase[$index]
+    }
+    HelpPri16.HpLen: $index
+    HelpPri16.HpFound: 0
+
+    $value: Data.DataPub16.MethodeIndex
+    $index: 0
+    loop ($index < $value){
+        prepare $index call IsWanted(_, base, temp, work, keep index, counter, slot, unit, admin)
+        if_flag carry{
+            HelpPri16.HpFound++
+            HelpPri16.HpCur: $index
+            prepare $index call Show(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+            $index: HelpPri16.HpCur
+            $value: Data.DataPub16.MethodeIndex
+        }
+        $index++
+    }
+
+    $work: HelpPri16.HpFound
+    if ($work = 0){
+        call NotFound(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta)
+    }
+    $base: 0
+    prepare $base call Sys.Exit(keep base, admin)
+}
+
+
+// Print the facts of the methode $index
+prepare $index@Method
+private methode Show(_, base, temp, work, index, counter, slot, value, unit, item, admin){
+
+    // headline: Module.Name
+    $slot: Data.MethodeIModulID[ $index ]
+    $temp: $slot << 5
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    prepare $pBase: Data.ImportModulName_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+    prepare $pBase: "." call Basic.Print(keep base, item, admin)
+    $temp: $index << 5
+    prepare $pBase: Data.MethodeName_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+
+    // kind
+    prepare $pBase: "    (" call Basic.Print(keep base, item, admin)
+    _: Data.MethodeIsPublic[ $index ]
+    if (_ = 1){
+        prepare $pBase: "public " call Basic.Print(keep base, item, admin)
+    } else{
+        prepare $pBase: "private " call Basic.Print(keep base, item, admin)
+    }
+    _: Data.MethodeIsASM[ $index ]
+    if (_ = 1){
+        prepare $pBase: "asm " call Basic.Print(keep base, item, admin)
+    }
+    _: Data.MethodeIsCodeblock[ $index ]
+    if (_ = 1){
+        prepare $pBase: "codeblock" call Basic.Print(keep base, item, admin)
+    } else{
+        prepare $pBase: "methode" call Basic.Print(keep base, item, admin)
+    }
+    prepare $pBase: ", line " call Basic.Print(keep base, item, admin)
+    prepare $base: Data.MethodeLine[ $index ] call Basic.PrintInt(keep base, item, admin)
+    prepare $pBase: ", " call Basic.Print(keep base, item, admin)
+    $temp: $slot << 7
+    _: Data.ImportModulPath_Pool[ $temp ]
+    if (_ = 0){
+        prepare $pBase: "./Main.ibyt" call Basic.Print(keep base, item, admin)
+    } else{
+        prepare $pBase: Data.ImportModulPath_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+    }
+    prepare $pBase: ")\n" call Basic.Print(keep base, item, admin)
+
+    // register list
+    prepare $pBase: "  List:     (" call Basic.Print(keep base, item, admin)
+    _: Data.MethodeListRax[ $index ]
+    if (_ = 1){
+        $counter: Data.MethodeRegisterListCount[ $index ]
+        prepare $pBase: "_" call Basic.Print(keep base, item, admin)
+        if ($counter != 0){ prepare $pBase: ", " call Basic.Print(keep base, item, admin) }
+    }
+    prepare $index call PrintRegs(_, base, temp, work, index, counter, unit, item, admin)
+    $index: HelpPri16.HpCur
+    prepare $pBase: ")\n" call Basic.Print(keep base, item, admin)
+
+    // prepare
+    prepare $pBase: "  prepare:  " call Basic.Print(keep base, item, admin)
+    $counter: Data.MethodePrepareCount[ $index ]
+    if ($counter = 0){
+        prepare $pBase: "none" call Basic.Print(keep base, item, admin)
+    } else{
+        prepare $index, $unit: 0 call PrintPrepareNames(_, base, temp, work, keep index, counter, keep unit, item, admin)
+    }
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    // the call line to copy
+    prepare $pBase: "  Call:     " call Basic.Print(keep base, item, admin)
+    $counter: Data.MethodePrepareCount[ $index ]
+    if ($counter != 0){
+        prepare $pBase: "prepare " call Basic.Print(keep base, item, admin)
+        prepare $index, $unit: 1 call PrintPrepareNames(_, base, temp, work, keep index, counter, keep unit, item, admin)
+        prepare $pBase: " " call Basic.Print(keep base, item, admin)
+    }
+    prepare $pBase: "call " call Basic.Print(keep base, item, admin)
+    $slot: Data.MethodeIModulID[ $index ]
+    $temp: $slot << 5
+    prepare $pBase: Data.ImportModulName_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+    prepare $pBase: "." call Basic.Print(keep base, item, admin)
+    $temp: $index << 5
+    prepare $pBase: Data.MethodeName_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+    prepare $pBase: "(" call Basic.Print(keep base, item, admin)
+    _: Data.MethodeListRax[ $index ]
+    if (_ = 1){
+        $counter: Data.MethodeRegisterListCount[ $index ]
+        prepare $pBase: "_" call Basic.Print(keep base, item, admin)
+        if ($counter != 0){ prepare $pBase: ", " call Basic.Print(keep base, item, admin) }
+    }
+    prepare $index call PrintRegs(_, base, temp, work, index, counter, unit, item, admin)
+    $index: HelpPri16.HpCur
+    prepare $pBase: ")\n" call Basic.Print(keep base, item, admin)
+
+    // the comment above the methode
+    $work: Data.MethodeLine[ $index ]
+    HelpPri32.HpLine: $work
+    $unit: Data.MethodeIModulID[ $index ]
+    prepare $unit call PrintComment(_, base, temp, work, index, counter, slot, value, unit, item, admin)
+}
+
+
+// The name does not exist: message and "Did you mean ...?", exit code 1
+private methode NotFound(_, base, temp, work, index, counter, slot, value, unit, item, admin, peta){
+    prepare $pBase: "No methode with this name was found among the modules that Main.ibyt imports: " call Basic.Print(keep base, item, admin)
+    prepare $pBase: HelpName call Basic.Print(keep base, item, admin)
+    prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+
+    // Did you mean ...? (the name behind the dot, or the whole name)
+    $pBase: HelpName
+    $work: HelpPri16.HpDot
+    $base +: $work
+    Suggest.sugg.Wanted: $base
+    Suggest.sugg.Hint: 0
+    Suggest.sugg.Modul: 0
+    call Suggest.Methode(_, base, temp, work, keep index, counter, slot, value, unit)
+    $base: Suggest.sugg.Result
+    if ($base != 0){
+        prepare $pBase: "  " call Basic.Print(keep base, item, admin)
+        prepare $base: Suggest.sugg.Result call Basic.Print(keep base, item, admin)
+        prepare $base: NEWLINE call Basic.PrintChar(keep base, item, admin)
+    }
+    // a typo in the module name: the module part in front of the dot is compared with the names of the imported modules
+    $work: HelpPri16.HpDot
+    if ($work != 0){
+        $pTemp: HelpMod
+        $index: 0
+        $work--
+        $pBase: HelpName
+        loop ($index < $work){
+            _: $pBase[$index]
+            $pTemp[$index]: _
+            $index++
+        }
+        $pTemp[$index]: 0
+        Suggest.sugg.BestDist: 99
+        $value: Data.DataPub8.ImportModulIndex
+        $counter: 0
+        loop ($counter < $value){
+            $unit: $counter << 5
+            $pBase: Data.ImportModulName_Pool[ $unit ]
+            Suggest.sugg.B: $base
+            $pBase: HelpMod
+            Suggest.sugg.A: $base
+            call Suggest.Distance()
+            $work: Suggest.sugg.Dist
+            $temp: Suggest.sugg.BestDist
+            if ($work < $temp){
+                Suggest.sugg.BestDist: $work
+                Suggest.sugg.BestAt: $counter
+            }
+            $counter++
+        }
+        $work: Suggest.sugg.BestDist
+        if ($work <= 2 and $work != 0){
+            $counter: Suggest.sugg.BestAt
+            $unit: $counter << 5
+            prepare $pBase: "  Did you mean the module: " call Basic.Print(keep base, item, admin)
+            prepare $pBase: Data.ImportModulName_Pool[ $unit ] call Basic.Print(keep base, item, admin)
+            prepare $pBase: "?\n" call Basic.Print(keep base, item, admin)
+        }
+    }
+    prepare $pBase: "  Import the module in Main.ibyt first (for example: import <Console.ibyt>) and write Module.Name.\n" call Basic.Print(keep base, item, admin)
+    $base: 1
+    prepare $base call Sys.Exit(keep base, admin)
+}
+
+
+// Watch (ibyt_watch): CallLookup searches the callee whose name HelpName holds (SetName). carry = 1: found.
+// CallPrint then prints the facts in ONE line (no line break at the end).
+//   found:      Module.Name (list)   prepare names
+//   not found:  NOT FOUND (not declared yet, or a typo?)   Did you mean: Name?
+public methode CallLookup(admin, base, counter, index, slot, temp, unit, value, work){
+
+    // length of the name and position of the dot (as in Run)
+    $index: 0
+    HelpPri16.HpDot: 0
+    $pBase: HelpName
+    _: $pBase[$index]
+    loop (_ != 0){
+        if (_ = 46){
+            $temp: $index + 1
+            HelpPri16.HpDot: $temp
+        }
+        $index++
+        _: $pBase[$index]
+    }
+    HelpPri16.HpLen: $index
+    HelpPri16.HpFound: 0
+    HelpPri16.HpLocal: 0
+
+    $value: Data.DataPub16.MethodeIndex
+    $index: 0
+    loop ($index < $value){
+        prepare $index call IsWanted(_, base, temp, work, keep index, counter, slot, unit, admin)
+        if_flag carry{
+            HelpPri16.HpFound++
+            _: HelpPri16.HpFound
+            if (_ = 1){
+                HelpPri16.HpCur: $index
+            }
+            // a callee in the module of the call wins
+            $slot: Data.MethodeIModulID[ $index ]
+            $temp: HelpPub16.Modul
+            if ($slot = $temp){
+                HelpPri16.HpCur: $index
+                HelpPri16.HpLocal: 1
+            }
+        }
+        $index++
+    }
+
+    $work: HelpPri16.HpCur
+    HelpPub16.Cur: $work
+    $work: HelpPri16.HpFound
+    HelpPub16.Found: $work
+    $work: HelpPri16.HpLocal
+    HelpPub16.Local: $work
+    $work: HelpPri16.HpFound
+    if ($work = 0){
+        unset_carry
+    } else{
+        set_carry
+    }
+}
+
+
+public methode CallPrint(admin, base, counter, index, item, slot, temp, unit, value, work){
+
+    $work: HelpPri16.HpFound
+    compare ($work = 0) goto_true Missing
+
+    // the first match: Module.Name (list)
+    $index: HelpPri16.HpCur
+    $slot: Data.MethodeIModulID[ $index ]
+    $temp: $slot << 5
+    prepare $pBase: Data.ImportModulName_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+    prepare $pBase: "." call Basic.Print(keep base, item, admin)
+    $temp: $index << 5
+    prepare $pBase: Data.MethodeName_Pool[ $temp ] call Basic.Print(keep base, item, admin)
+    prepare $pBase: " (" call Basic.Print(keep base, item, admin)
+    _: Data.MethodeListRax[ $index ]
+    if (_ = 1){
+        $counter: Data.MethodeRegisterListCount[ $index ]
+        prepare $pBase: "_" call Basic.Print(keep base, item, admin)
+        if ($counter != 0){ prepare $pBase: ", " call Basic.Print(keep base, item, admin) }
+    }
+    prepare $index call PrintRegs(_, base, temp, work, index, counter, unit, item, admin)
+    $index: HelpPri16.HpCur
+    prepare $pBase: ")" call Basic.Print(keep base, item, admin)
+
+    // prepare names
+    $counter: Data.MethodePrepareCount[ $index ]
+    if ($counter != 0){
+        prepare $pBase: "   prepare " call Basic.Print(keep base, item, admin)
+        prepare $index, $unit: 1 call PrintPrepareNames(_, base, temp, work, keep index, counter, keep unit, item, admin)
+    }
+
+    // more methods with the same name in other modules
+    $work: HelpPri16.HpFound
+    $temp: HelpPri16.HpLocal
+    if ($work > 1 and $temp = 0){
+        $work--
+        prepare $pBase: "   (and " call Basic.Print(keep base, item, admin)
+        prepare $base: $work call Basic.PrintInt(keep base, item, admin)
+        prepare $pBase: " more with this name)" call Basic.Print(keep base, item, admin)
+    }
+    return
+
+    ->Missing
+        prepare $pBase: "NOT FOUND (not declared yet, or a typo?)" call Basic.Print(keep base, item, admin)
+        $pBase: HelpName
+        $work: HelpPri16.HpDot
+        $base +: $work
+        Suggest.sugg.Wanted: $base
+        Suggest.sugg.Hint: 0
+        Suggest.sugg.Modul: 0
+        call Suggest.Methode(_, base, temp, work, keep index, counter, slot, value, unit)
+        $base: Suggest.sugg.Result
+        if ($base != 0){
+            prepare $pBase: "   " call Basic.Print(keep base, item, admin)
+            prepare $base: Suggest.sugg.Result call Basic.Print(keep base, item, admin)
+        }
+}

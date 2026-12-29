@@ -1,0 +1,1040 @@
+// ExFat — read files from exFAT drives (large USB sticks and SD cards; with ibyt_bare and ibyt_app).
+//
+// Purpose:    reads directories and files from sticks, cards and disks formatted with exFAT (this is how sticks over 32 GB and
+//             SD cards from 64 GB are usually formatted). Read only, nothing is written. The calls are the same as in Ntfs and Fat.
+// Structure:  Disk reads sectors (512 bytes). ExFat mounts a partition (Mount: drive and start sector, which Fat.Part supplies),
+//             reads directories as a sequence of 32-byte entries (file, data stream, name pieces) and files through their cluster chain
+//             in the FAT or, if the entry says so, as a contiguous area without the FAT.
+// Usage:      import <Disk.ibyt> and import <ExFat.ibyt> (libraries do not import each other). The partitions and their type
+//             (5 = exFAT) are found by Fat.Scan / Fat.Part, so Fat must be imported too.
+//             prepare $base: 0x81, $work: start sector call ExFat.Mount(keep base, keep work, keep temp, focus counter)  → Carry = 1: ok. Carry = 0: $counter = error
+//             call ExFat.Info(focus value, focus unit, focus counter)  → $counter = bytes per cluster, $value = number of clusters
+//             call ExFat.Label(focus base)                             → $pBase = name of the drive (0-terminated, may be empty)
+//             prepare $pBase: "/Photos" call ExFat.DirOpen(keep base, keep work, keep temp, focus counter)  → open a directory for walking through it ("/" or "" = root)
+//             call ExFat.DirNext(keep base, keep work, keep temp, focus value, focus unit, focus counter)
+//                    → Carry = 1: $counter = size, $value = first cluster, $unit = attributes (bit 4 = directory, bit 0 = read-only, 1 = hidden, 2 = system)
+//                      Carry = 0: end ($counter = 0) or error ($counter = number, see below)
+//             call ExFat.Name(focus base)                              → $pBase = name of the last entry (0-terminated)
+//             call ExFat.Stamp(focus counter)                          → $counter = time of the last change of the last entry (bits 0-4 seconds/2, 5-10 minute,
+//                                                                         11-15 hour, 16-20 day, 21-24 month, 25-31 year since 1980)
+//             prepare $pBase: "/Photos/a.jpg" call ExFat.Open(keep base, keep work, keep temp, focus counter)  → Carry = 1: $counter = size in bytes
+//             prepare $pTemp: buffer, $work: count call ExFat.Read(keep base, keep work, keep temp, focus counter)  → reads from the current position
+//                    $counter = bytes read (0 at the end of the file, fewer than asked only at the end)
+//             prepare $base: position call ExFat.Seek(keep base, focus counter)  → $counter = new position (at most the size)
+//             call ExFat.Size(focus counter)  /  call ExFat.Pos(focus counter)  → size / current position of the open file
+//             call ExFat.Unmount(_)  /  call ExFat.BiosError(focus counter)
+// Errors:     1 read error (ExFat.BiosError gives the code), 2 not exFAT, 3 layout not supported (sector not 512 bytes, cluster over
+//             32 MiB), 6 not found (path), 7 wrong kind (file instead of directory or the other way round), 8 nothing mounted or
+//             nothing open, 9 directory or cluster chain damaged.
+// Paths:      separator / or \, upper and lower case do not matter (ASCII). Names are Unicode: characters above 255 become ?, the German
+//             umlauts and the ß are given in the PC character set CP437 (as in Fat). "." in the path means here, ".." is not understood.
+//             Exactly one partition is always mounted, with one file and one directory open.
+// Notes:      Files with the "no FAT chain" flag (most of those written in one piece) are read by ExFat with a single
+//             access, even for large read requests. Bytes behind the valid length of a file (preallocated space) are read as zeros by ExFat.
+//             Deleted entries are skipped. Sectors of 512 bytes only. Buffers must be below 1 GiB. ExFat calls Disk.SetDrive
+//             itself. The methods leave base, work and temp unchanged (except what the list names with focus); all other
+//             registers can change.
+
+needs ibyt_bare
+
+define XF_DRIVE:    0
+define XF_ERR:      8
+define XF_BIOSERR:  16
+define XF_MOUNTED:  24
+define XF_VOL:      32
+define XF_CSH:      40
+define XF_FATSEC:   48
+define XF_HEAPB:    56
+define XF_CCOUNT:   64
+define XF_ROOT:     72
+define XF_FCSEC:    80
+define XF_DSTAGE:   88
+define XF_DPOS:     96
+define XF_DCSEC:    104
+define XF_EFIRST:   112
+define XF_ECONTIG:  120
+define XF_ESIZE:    128
+define XF_EVALID:   136
+define XF_EATTR:    144
+define XF_ETIME:    152
+define XF_OPEN:     160
+define XF_FSIZE:    168
+define XF_FPOS:     176
+define XF_FINIT:    184
+define XF_T0:       192
+define XF_T1:       200
+define XF_T2:       208
+define XF_T3:       216
+define XF_T4:       224
+define XF_T5:       232
+define XF_SCNT:     240
+define XF_SK:       248
+define XF_NAMEN:    256
+define XF_NAMEP:    264
+define XF_WP:       272
+define XF_SC:       280
+define XF_DS:       288
+define XF_FS:       328
+
+private int64 exfatPri64{ Drive: 128, Err: 0, BiosErr: 0, Mounted: 0, Vol: 0, Csh: 0, FatSec: 0, HeapB: 0, CCount: 0, Root: 0, FcSec: -1, DStage: -1, DPos: 0, DcSec: -1, EFirst: 0, EContig: 0, ESize: 0, EValid: 0, EAttr: 0, ETime: 0, Open: 0, FSize: 0, FPos: 0, FInit: 0, T0: 0, T1: 0, T2: 0, T3: 0, T4: 0, T5: 0, SCnt: 0, SK: 0, NameN: 0, NameP: 0, WP: 0, SC: 0, DsFirst: 0, DsContig: 0, DsSize: -1, DsCidx: 0, DsCclus: 0, FsFirst: 0, FsContig: 0, FsSize: 0, FsCidx: 0, FsCclus: 0 }
+private byte SecBuf[512]
+private byte FatBuf[512]
+private byte DirSecBuf[512]
+private byte NameU[528]             // name in UTF-16, assembled from the name pieces
+private byte NameBuf[272]
+private byte CompBuf[272]
+private byte LabelBuf[272]
+
+// ── Helpers (asm) ─────────────────────────────────────────────────
+
+// ReadSec: rax = sector (LBA, from the start of the drive), rdi = target, rcx = count → Carry = 1: read. Carry = 0: error, BiosErr set.
+// Changes: rax, rcx, rdx, rsi, rdi, r11 (everything else is kept).
+private asm methode ReadSec(_){
+    push r8
+    push r9
+    push r10
+    push r12
+    push r14
+    push r15
+    push rbx
+    mov  rbx, rcx
+    mov  r15, rdi
+    push rax
+    mov  r14, [ExFat_exfatPri64 + XF_DRIVE]
+    call Disk_SetDrive
+    pop  r14
+    call Disk_Read
+    jnc  .ExFat_ReadSec_fail
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    stc
+    ret
+.ExFat_ReadSec_fail:
+    mov  [ExFat_exfatPri64 + XF_BIOSERR], r12
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r12
+    pop  r10
+    pop  r9
+    pop  r8
+    clc
+    ret
+}
+
+// ReadBytes: rax = byte position in the partition, rdi = target, rcx = number of bytes → Carry = 1: read. Carry = 0: read error.
+// Whole sectors go straight to the target, start and end via SecBuf. Changes: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11.
+private asm methode ReadBytes(_){
+    mov  r8, rax
+    mov  r9, rcx
+    mov  r10, rdi
+.ExFat_ReadBytes_loop:
+    test r9, r9
+    jz   .ExFat_ReadBytes_ok
+    test r8d, 511
+    jnz  .ExFat_ReadBytes_part
+    cmp  r9, 512
+    jb   .ExFat_ReadBytes_part
+    mov  rax, r8
+    shr  rax, 9
+    add  rax, [ExFat_exfatPri64 + XF_VOL]
+    mov  rcx, r9
+    shr  rcx, 9
+    mov  rdi, r10
+    push rcx
+    call ExFat_ReadSec
+    pop  rcx
+    jnc  .ExFat_ReadBytes_fail
+    shl  rcx, 9
+    add  r8, rcx
+    add  r10, rcx
+    sub  r9, rcx
+    jmp  .ExFat_ReadBytes_loop
+.ExFat_ReadBytes_part:
+    mov  rax, r8
+    shr  rax, 9
+    add  rax, [ExFat_exfatPri64 + XF_VOL]
+    lea  rdi, [ExFat_SecBuf]
+    mov  ecx, 1
+    call ExFat_ReadSec
+    jnc  .ExFat_ReadBytes_fail
+    mov  eax, r8d
+    and  eax, 511
+    mov  ecx, 512
+    sub  ecx, eax
+    cmp  rcx, r9
+    jbe  .ExFat_ReadBytes_cp
+    mov  rcx, r9
+.ExFat_ReadBytes_cp:
+    lea  rsi, [ExFat_SecBuf]
+    add  rsi, rax
+    mov  rdi, r10
+    mov  rdx, rcx
+    cld
+    rep  movsb
+    add  r8, rdx
+    add  r10, rdx
+    sub  r9, rdx
+    jmp  .ExFat_ReadBytes_loop
+.ExFat_ReadBytes_ok:
+    stc
+    ret
+.ExFat_ReadBytes_fail:
+    clc
+    ret
+}
+
+// Decode: rsi = text in UTF-16, ecx = characters, rdi = target → text in ASCII/CP437, 0-terminated (at most 255 characters).
+// Changes: rax, rcx, rsi, rdi.
+private asm methode Decode(_){
+    cmp  ecx, 255
+    jbe  .ExFat_Decode_loop
+    mov  ecx, 255
+.ExFat_Decode_loop:
+    test ecx, ecx
+    jz   .ExFat_Decode_end
+    movzx eax, word [rsi]
+    add  rsi, 2
+    dec  ecx
+    cmp  eax, 128
+    jb   .ExFat_Decode_put
+    cmp  eax, 0xE4
+    jne  .ExFat_Decode_1
+    mov  eax, 0x84                      ; ä
+    jmp  .ExFat_Decode_put
+.ExFat_Decode_1:
+    cmp  eax, 0xF6
+    jne  .ExFat_Decode_2
+    mov  eax, 0x94                      ; ö
+    jmp  .ExFat_Decode_put
+.ExFat_Decode_2:
+    cmp  eax, 0xFC
+    jne  .ExFat_Decode_3
+    mov  eax, 0x81                      ; ü
+    jmp  .ExFat_Decode_put
+.ExFat_Decode_3:
+    cmp  eax, 0xC4
+    jne  .ExFat_Decode_4
+    mov  eax, 0x8E                      ; Ä
+    jmp  .ExFat_Decode_put
+.ExFat_Decode_4:
+    cmp  eax, 0xD6
+    jne  .ExFat_Decode_5
+    mov  eax, 0x99                      ; Ö
+    jmp  .ExFat_Decode_put
+.ExFat_Decode_5:
+    cmp  eax, 0xDC
+    jne  .ExFat_Decode_6
+    mov  eax, 0x9A                      ; Ü
+    jmp  .ExFat_Decode_put
+.ExFat_Decode_6:
+    cmp  eax, 0xDF
+    jne  .ExFat_Decode_7
+    mov  eax, 0xE1                      ; ß
+    jmp  .ExFat_Decode_put
+.ExFat_Decode_7:
+    mov  eax, '?'
+.ExFat_Decode_put:
+    mov  [rdi], al
+    inc  rdi
+    jmp  .ExFat_Decode_loop
+.ExFat_Decode_end:
+    mov  byte [rdi], 0
+    ret
+}
+
+// NameEq: compares NameBuf with CompBuf ignoring upper/lower case (ASCII) → Carry = 1: equal. Changes: rax, rcx, rsi, rdi.
+private asm methode NameEq(_){
+    lea  rsi, [ExFat_NameBuf]
+    lea  rdi, [ExFat_CompBuf]
+.ExFat_NameEq_loop:
+    movzx eax, byte [rsi]
+    movzx ecx, byte [rdi]
+    cmp  eax, 'A'
+    jb   .ExFat_NameEq_a
+    cmp  eax, 'Z'
+    ja   .ExFat_NameEq_a
+    add  eax, 32
+.ExFat_NameEq_a:
+    cmp  ecx, 'A'
+    jb   .ExFat_NameEq_b
+    cmp  ecx, 'Z'
+    ja   .ExFat_NameEq_b
+    add  ecx, 32
+.ExFat_NameEq_b:
+    cmp  eax, ecx
+    jne  .ExFat_NameEq_no
+    test eax, eax
+    jz   .ExFat_NameEq_yes
+    inc  rsi
+    inc  rdi
+    jmp  .ExFat_NameEq_loop
+.ExFat_NameEq_yes:
+    stc
+    ret
+.ExFat_NameEq_no:
+    clc
+    ret
+}
+
+// FatNext: eax = cluster → eax = next cluster of the chain, 0 = end of the chain (or invalid entry). Carry = 0: read error.
+// Changes: rax, rcx, rdx, rsi, rdi, r11.
+private asm methode FatNext(_){
+    mov  ecx, eax
+    shl  rcx, 2                         ; byte position of the entry in the FAT
+    mov  rdx, rcx
+    shr  rdx, 9
+    add  rdx, [ExFat_exfatPri64 + XF_FATSEC]    ; sector in the partition
+    and  ecx, 511
+    cmp  rdx, [ExFat_exfatPri64 + XF_FCSEC]
+    je   .ExFat_FatNext_cached
+    push rcx
+    push rdx
+    mov  rax, rdx
+    add  rax, [ExFat_exfatPri64 + XF_VOL]
+    lea  rdi, [ExFat_FatBuf]
+    mov  ecx, 1
+    call ExFat_ReadSec
+    pop  rdx
+    pop  rcx
+    jnc  .ExFat_FatNext_fail
+    mov  [ExFat_exfatPri64 + XF_FCSEC], rdx
+.ExFat_FatNext_cached:
+    lea  rsi, [ExFat_FatBuf]
+    mov  eax, [rsi + rcx]
+    cmp  eax, 2
+    jb   .ExFat_FatNext_end
+    cmp  eax, 0xFFFFFFF7
+    jae  .ExFat_FatNext_end
+    mov  rcx, [ExFat_exfatPri64 + XF_CCOUNT]
+    add  rcx, 2
+    cmp  rax, rcx
+    jae  .ExFat_FatNext_end
+    stc
+    ret
+.ExFat_FatNext_end:
+    xor  eax, eax
+    stc
+    ret
+.ExFat_FatNext_fail:
+    mov  qword [ExFat_exfatPri64 + XF_FCSEC], -1
+    clc
+    ret
+}
+
+// StreamRead: reads bytes from a cluster stream. rsi = stream (first cluster, 1 = contiguous, size or -1, position and cluster of the bookmark),
+// rax = position in the stream, rdi = target, rdx = number of bytes → Carry = 1: read. Carry = 0: Err = 0 behind the end of the stream (or the chain),
+// 1 read error, 9 invalid cluster. Changes: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, T0-T3, SC.
+private asm methode StreamRead(_){
+    mov  [ExFat_exfatPri64 + XF_T0], rsi
+    mov  [ExFat_exfatPri64 + XF_T1], rax
+    mov  [ExFat_exfatPri64 + XF_T2], rdi
+    mov  [ExFat_exfatPri64 + XF_T3], rdx
+.ExFat_StreamRead_loop:
+    cmp  qword [ExFat_exfatPri64 + XF_T3], 0
+    je   .ExFat_StreamRead_ok
+    mov  rsi, [ExFat_exfatPri64 + XF_T0]
+    mov  r8, [ExFat_exfatPri64 + XF_T1]         ; position
+.ExFat_StreamRead_nolimit:
+    mov  rcx, [ExFat_exfatPri64 + XF_CSH]
+    mov  r9, r8
+    shr  r9, cl                                 ; r9 = number of the cluster in the stream
+    mov  r10d, 1
+    shl  r10, cl
+    dec  r10
+    and  r10, r8                                ; r10 = position in the cluster
+    cmp  qword [rsi + 8], 0
+    jne  .ExFat_StreamRead_contig
+    mov  rax, [rsi]                             ; chain: bookmark from the start or on from the last position
+    test rax, rax
+    jz   .ExFat_StreamRead_end
+    cmp  qword [rsi + 32], 0
+    je   .ExFat_StreamRead_restart
+    cmp  r9, [rsi + 24]
+    jae  .ExFat_StreamRead_walk
+.ExFat_StreamRead_restart:
+    mov  [rsi + 32], rax
+    mov  qword [rsi + 24], 0
+.ExFat_StreamRead_walk:
+    mov  rsi, [ExFat_exfatPri64 + XF_T0]
+    cmp  r9, [rsi + 24]
+    jbe  .ExFat_StreamRead_have
+    mov  eax, [rsi + 32]
+    call ExFat_FatNext
+    jnc  .ExFat_StreamRead_rerr
+    test eax, eax
+    jz   .ExFat_StreamRead_end
+    mov  rsi, [ExFat_exfatPri64 + XF_T0]
+    mov  [rsi + 32], rax
+    inc  qword [rsi + 24]
+    jmp  .ExFat_StreamRead_walk
+.ExFat_StreamRead_have:
+    mov  rax, [rsi + 32]
+    jmp  .ExFat_StreamRead_clip
+.ExFat_StreamRead_contig:
+    mov  rax, [rsi]
+    add  rax, r9
+.ExFat_StreamRead_clip:                         ; rax = cluster; fix the length here (FatNext changes rdx)
+    mov  rsi, [ExFat_exfatPri64 + XF_T0]
+    mov  rdx, [ExFat_exfatPri64 + XF_T3]
+    mov  rcx, [rsi + 16]                        ; size of the stream or -1
+    cmp  rcx, -1
+    je   .ExFat_StreamRead_nl2
+    cmp  r8, rcx
+    jae  .ExFat_StreamRead_end
+    sub  rcx, r8
+    cmp  rdx, rcx
+    jbe  .ExFat_StreamRead_nl2
+    mov  rdx, rcx
+.ExFat_StreamRead_nl2:
+    cmp  qword [rsi + 8], 0
+    jne  .ExFat_StreamRead_chunk                ; contiguous: across cluster borders in one go
+    mov  rcx, [ExFat_exfatPri64 + XF_CSH]       ; chain: at most to the end of this cluster
+    mov  r11d, 1
+    shl  r11, cl
+    sub  r11, r10
+    cmp  rdx, r11
+    jbe  .ExFat_StreamRead_chunk
+    mov  rdx, r11
+.ExFat_StreamRead_chunk:
+    cmp  rax, 2
+    jb   .ExFat_StreamRead_bad
+    mov  rcx, [ExFat_exfatPri64 + XF_CCOUNT]
+    add  rcx, 2
+    cmp  rax, rcx
+    jae  .ExFat_StreamRead_bad
+    mov  [ExFat_exfatPri64 + XF_SC], rdx
+    sub  rax, 2
+    mov  rcx, [ExFat_exfatPri64 + XF_CSH]
+    shl  rax, cl
+    add  rax, [ExFat_exfatPri64 + XF_HEAPB]
+    add  rax, r10                               ; byte position in the partition
+    mov  rdi, [ExFat_exfatPri64 + XF_T2]
+    mov  rcx, rdx
+    call ExFat_ReadBytes
+    jnc  .ExFat_StreamRead_rerr
+    mov  rcx, [ExFat_exfatPri64 + XF_SC]
+    add  [ExFat_exfatPri64 + XF_T1], rcx
+    add  [ExFat_exfatPri64 + XF_T2], rcx
+    sub  [ExFat_exfatPri64 + XF_T3], rcx
+    jmp  .ExFat_StreamRead_loop
+.ExFat_StreamRead_ok:
+    stc
+    ret
+.ExFat_StreamRead_end:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 0
+    clc
+    ret
+.ExFat_StreamRead_rerr:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 1
+    clc
+    ret
+.ExFat_StreamRead_bad:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 9
+    clc
+    ret
+}
+
+// DirEnt: rax = position in the directory (multiple of 32) → rsi = the 32-byte entry (in the sector buffer, valid until the next DirEnt).
+// Carry = 0: Err = 0 end of the directory, 1, 9. Changes: like StreamRead, T4, T5.
+private asm methode DirEnt(_){
+    mov  [ExFat_exfatPri64 + XF_T4], rax
+    mov  rcx, rax
+    shr  rcx, 9
+    cmp  rcx, [ExFat_exfatPri64 + XF_DCSEC]
+    je   .ExFat_DirEnt_have
+    mov  [ExFat_exfatPri64 + XF_T5], rcx
+    mov  rax, rcx
+    shl  rax, 9
+    lea  rsi, [ExFat_exfatPri64 + XF_DS]
+    lea  rdi, [ExFat_DirSecBuf]
+    mov  edx, 512
+    call ExFat_StreamRead
+    jnc  .ExFat_DirEnt_fail
+    mov  rcx, [ExFat_exfatPri64 + XF_T5]
+    mov  [ExFat_exfatPri64 + XF_DCSEC], rcx
+.ExFat_DirEnt_have:
+    mov  rax, [ExFat_exfatPri64 + XF_T4]
+    and  eax, 511
+    lea  rsi, [ExFat_DirSecBuf]
+    add  rsi, rax
+    stc
+    ret
+.ExFat_DirEnt_fail:
+    clc
+    ret
+}
+
+// DirBegin: root or directory according to EFIRST, EContig and ESize → starts at the beginning to deliver its entries (DirStep). Changes: rax.
+private asm methode DirBegin(_){
+    mov  rax, [ExFat_exfatPri64 + XF_EFIRST]
+    mov  [ExFat_exfatPri64 + XF_DS], rax
+    mov  rax, [ExFat_exfatPri64 + XF_ECONTIG]
+    mov  [ExFat_exfatPri64 + XF_DS + 8], rax
+    mov  rax, [ExFat_exfatPri64 + XF_ESIZE]
+    mov  [ExFat_exfatPri64 + XF_DS + 16], rax
+    mov  qword [ExFat_exfatPri64 + XF_DS + 24], 0
+    mov  qword [ExFat_exfatPri64 + XF_DS + 32], 0
+    mov  qword [ExFat_exfatPri64 + XF_DPOS], 0
+    mov  qword [ExFat_exfatPri64 + XF_DCSEC], -1
+    mov  qword [ExFat_exfatPri64 + XF_DSTAGE], 0
+    ret
+}
+
+// DirStep: next entry of the directory (after DirBegin) → Carry = 1: EFirst, EContig, ESize, EValid, EAttr, ETime and NameBuf are set.
+// Carry = 0: Err = 0 end, otherwise error (1, 8, 9). Changes: like DirEnt, SCnt, SK, NameN, NameP.
+private asm methode DirStep(_){
+    cmp  qword [ExFat_exfatPri64 + XF_DSTAGE], 0
+    jl   .ExFat_DirStep_none
+.ExFat_DirStep_again:
+    mov  rax, [ExFat_exfatPri64 + XF_DPOS]
+    call ExFat_DirEnt
+    jnc  .ExFat_DirStep_fail
+    movzx eax, byte [rsi]
+    test eax, eax
+    jz   .ExFat_DirStep_end
+    cmp  eax, 0x85                      ; entry of a file or a directory
+    jne  .ExFat_DirStep_skip
+    movzx ecx, byte [rsi + 1]           ; number of follow-up entries
+    cmp  ecx, 2
+    jb   .ExFat_DirStep_skip
+    cmp  ecx, 18
+    ja   .ExFat_DirStep_skip
+    mov  [ExFat_exfatPri64 + XF_SCNT], rcx
+    movzx eax, word [rsi + 4]
+    and  eax, 0x17
+    mov  [ExFat_exfatPri64 + XF_EATTR], rax
+    mov  eax, [rsi + 12]
+    mov  [ExFat_exfatPri64 + XF_ETIME], rax
+    mov  rax, [ExFat_exfatPri64 + XF_DPOS]
+    add  rax, 32
+    call ExFat_DirEnt
+    jnc  .ExFat_DirStep_fail
+    cmp  byte [rsi], 0xC0               ; data stream
+    jne  .ExFat_DirStep_skip
+    movzx ecx, byte [rsi + 3]           ; characters in the name
+    test ecx, ecx
+    jz   .ExFat_DirStep_skip
+    mov  [ExFat_exfatPri64 + XF_NAMEN], rcx
+    movzx eax, byte [rsi + 1]
+    shr  eax, 1
+    and  eax, 1                         ; 1 = no FAT chain (contiguous)
+    mov  [ExFat_exfatPri64 + XF_ECONTIG], rax
+    mov  rax, [rsi + 8]
+    mov  [ExFat_exfatPri64 + XF_EVALID], rax
+    mov  rax, [rsi + 0x18]
+    mov  [ExFat_exfatPri64 + XF_ESIZE], rax
+    mov  eax, [rsi + 0x14]
+    mov  [ExFat_exfatPri64 + XF_EFIRST], rax
+    mov  qword [ExFat_exfatPri64 + XF_NAMEP], 0
+    mov  qword [ExFat_exfatPri64 + XF_SK], 2
+.ExFat_DirStep_nm:
+    mov  rcx, [ExFat_exfatPri64 + XF_SK]
+    cmp  rcx, [ExFat_exfatPri64 + XF_SCNT]
+    ja   .ExFat_DirStep_named
+    mov  rax, [ExFat_exfatPri64 + XF_NAMEP]
+    cmp  rax, [ExFat_exfatPri64 + XF_NAMEN]
+    jae  .ExFat_DirStep_named
+    mov  rax, [ExFat_exfatPri64 + XF_DPOS]
+    shl  rcx, 5
+    add  rax, rcx
+    call ExFat_DirEnt
+    jnc  .ExFat_DirStep_fail
+    cmp  byte [rsi], 0xC1               ; name piece with up to 15 characters
+    jne  .ExFat_DirStep_bad
+    mov  rcx, [ExFat_exfatPri64 + XF_NAMEN]
+    sub  rcx, [ExFat_exfatPri64 + XF_NAMEP]
+    cmp  rcx, 15
+    jbe  .ExFat_DirStep_c1
+    mov  ecx, 15
+.ExFat_DirStep_c1:
+    lea  rdi, [ExFat_NameU]
+    mov  rax, [ExFat_exfatPri64 + XF_NAMEP]
+    lea  rdi, [rdi + rax * 2]
+    add  [ExFat_exfatPri64 + XF_NAMEP], rcx
+    add  rsi, 2
+    cld
+    rep  movsw
+    inc  qword [ExFat_exfatPri64 + XF_SK]
+    jmp  .ExFat_DirStep_nm
+.ExFat_DirStep_named:
+    mov  rax, [ExFat_exfatPri64 + XF_SCNT]
+    inc  rax
+    shl  rax, 5
+    add  [ExFat_exfatPri64 + XF_DPOS], rax
+    lea  rsi, [ExFat_NameU]
+    mov  rcx, [ExFat_exfatPri64 + XF_NAMEP]
+    lea  rdi, [ExFat_NameBuf]
+    call ExFat_Decode
+    stc
+    ret
+.ExFat_DirStep_skip:
+    add  qword [ExFat_exfatPri64 + XF_DPOS], 32
+    jmp  .ExFat_DirStep_again
+.ExFat_DirStep_end:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 0
+    clc
+    ret
+.ExFat_DirStep_bad:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 9
+.ExFat_DirStep_fail:
+    clc
+    ret
+.ExFat_DirStep_none:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 8
+    clc
+    ret
+}
+
+// Walk: rsi = path (0-terminated) → EFirst, EContig, ESize, EValid, EAttr, ETime of the entry (without a path: the root).
+// Carry = 0: Err = 6 (not found), 7, 1, 9. Changes: like DirStep, WP.
+private asm methode Walk(_){
+    mov  rax, [ExFat_exfatPri64 + XF_ROOT]
+    mov  [ExFat_exfatPri64 + XF_EFIRST], rax
+    mov  qword [ExFat_exfatPri64 + XF_ECONTIG], 0
+    mov  qword [ExFat_exfatPri64 + XF_ESIZE], -1
+    mov  qword [ExFat_exfatPri64 + XF_EVALID], 0
+    mov  qword [ExFat_exfatPri64 + XF_EATTR], 0x10
+    mov  qword [ExFat_exfatPri64 + XF_ETIME], 0
+    mov  [ExFat_exfatPri64 + XF_WP], rsi
+.ExFat_Walk_comp:
+    mov  rsi, [ExFat_exfatPri64 + XF_WP]
+.ExFat_Walk_sep:
+    movzx eax, byte [rsi]
+    cmp  eax, '/'
+    je   .ExFat_Walk_adv
+    cmp  eax, '\'
+    je   .ExFat_Walk_adv
+    jmp  .ExFat_Walk_scan
+.ExFat_Walk_adv:
+    inc  rsi
+    jmp  .ExFat_Walk_sep
+.ExFat_Walk_scan:
+    test eax, eax
+    jz   .ExFat_Walk_done
+    lea  rdi, [ExFat_CompBuf]
+    xor  ecx, ecx
+.ExFat_Walk_cp:
+    movzx eax, byte [rsi]
+    test eax, eax
+    jz   .ExFat_Walk_cpend
+    cmp  eax, '/'
+    je   .ExFat_Walk_cpend
+    cmp  eax, '\'
+    je   .ExFat_Walk_cpend
+    cmp  ecx, 255
+    jae  .ExFat_Walk_nf
+    mov  [rdi + rcx], al
+    inc  ecx
+    inc  rsi
+    jmp  .ExFat_Walk_cp
+.ExFat_Walk_cpend:
+    mov  byte [rdi + rcx], 0
+    mov  [ExFat_exfatPri64 + XF_WP], rsi
+    cmp  ecx, 1
+    jne  .ExFat_Walk_look
+    cmp  byte [ExFat_CompBuf], '.'
+    je   .ExFat_Walk_comp
+.ExFat_Walk_look:
+    test qword [ExFat_exfatPri64 + XF_EATTR], 0x10
+    jz   .ExFat_Walk_notdir
+    call ExFat_DirBegin
+.ExFat_Walk_step:
+    call ExFat_DirStep
+    jnc  .ExFat_Walk_end
+    call ExFat_NameEq
+    jnc  .ExFat_Walk_step
+    jmp  .ExFat_Walk_comp
+.ExFat_Walk_end:
+    cmp  qword [ExFat_exfatPri64 + XF_ERR], 0
+    jne  .ExFat_Walk_fail
+.ExFat_Walk_nf:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 6
+    jmp  .ExFat_Walk_fail
+.ExFat_Walk_notdir:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 7
+.ExFat_Walk_fail:
+    clc
+    ret
+.ExFat_Walk_done:
+    stc
+    ret
+}
+
+// ── Public methods ─────────────────────────────────────────
+
+// Mount: $base = BIOS drive, $work = start sector of the partition (Fat.Part) → mounts the exFAT drive.
+// Carry = 1: ok. Carry = 0: $counter (r12) = error (1 read error, 2 not exFAT, 3 layout not supported).
+prepare $base@Drive, $work@Start
+public asm methode Mount(keep base, keep work, keep temp, focus counter){
+    push rbx
+    push r14
+    push r15
+    mov  [ExFat_exfatPri64 + XF_DRIVE], r14
+    mov  [ExFat_exfatPri64 + XF_VOL], rbx
+    mov  qword [ExFat_exfatPri64 + XF_MOUNTED], 0
+    mov  qword [ExFat_exfatPri64 + XF_OPEN], 0
+    mov  qword [ExFat_exfatPri64 + XF_DSTAGE], -1
+    mov  qword [ExFat_exfatPri64 + XF_FCSEC], -1
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 0
+    mov  byte [ExFat_LabelBuf], 0
+    mov  rax, rbx
+    lea  rdi, [ExFat_SecBuf]
+    mov  ecx, 1
+    call ExFat_ReadSec
+    jnc  .ExFat_Mount_rerr
+    cmp  dword [ExFat_SecBuf + 3], 0x41465845   ; 'EXFA'
+    jne  .ExFat_Mount_no
+    cmp  dword [ExFat_SecBuf + 7], 0x20202054   ; 'T   '
+    jne  .ExFat_Mount_no
+    cmp  word [ExFat_SecBuf + 510], 0xAA55
+    jne  .ExFat_Mount_no
+    cmp  byte [ExFat_SecBuf + 0x6C], 9          ; only 512-byte sectors
+    jne  .ExFat_Mount_geo
+    movzx eax, byte [ExFat_SecBuf + 0x6D]       ; sectors per cluster as a power of two
+    add  eax, 9
+    cmp  eax, 25
+    ja   .ExFat_Mount_geo
+    mov  [ExFat_exfatPri64 + XF_CSH], rax
+    mov  eax, [ExFat_SecBuf + 0x50]
+    mov  [ExFat_exfatPri64 + XF_FATSEC], rax
+    mov  eax, [ExFat_SecBuf + 0x58]
+    shl  rax, 9
+    mov  [ExFat_exfatPri64 + XF_HEAPB], rax
+    mov  eax, [ExFat_SecBuf + 0x5C]
+    mov  [ExFat_exfatPri64 + XF_CCOUNT], rax
+    mov  eax, [ExFat_SecBuf + 0x60]
+    mov  [ExFat_exfatPri64 + XF_ROOT], rax
+    cmp  eax, 2
+    jb   .ExFat_Mount_geo
+    mov  qword [ExFat_exfatPri64 + XF_MOUNTED], 1
+    ; name of the drive: entry 0x83 in the root
+    mov  rax, [ExFat_exfatPri64 + XF_ROOT]
+    mov  [ExFat_exfatPri64 + XF_EFIRST], rax
+    mov  qword [ExFat_exfatPri64 + XF_ECONTIG], 0
+    mov  qword [ExFat_exfatPri64 + XF_ESIZE], -1
+    call ExFat_DirBegin
+    xor  eax, eax
+.ExFat_Mount_lab:
+    cmp  eax, 4096
+    jae  .ExFat_Mount_done
+    mov  [ExFat_exfatPri64 + XF_SK], rax
+    shl  rax, 5
+    call ExFat_DirEnt
+    jnc  .ExFat_Mount_done
+    movzx eax, byte [rsi]
+    test eax, eax
+    jz   .ExFat_Mount_done
+    cmp  eax, 0x83
+    je   .ExFat_Mount_found
+    mov  rax, [ExFat_exfatPri64 + XF_SK]
+    inc  eax
+    jmp  .ExFat_Mount_lab
+.ExFat_Mount_found:
+    movzx ecx, byte [rsi + 1]
+    add  rsi, 2
+    lea  rdi, [ExFat_LabelBuf]
+    call ExFat_Decode
+.ExFat_Mount_done:
+    mov  qword [ExFat_exfatPri64 + XF_DSTAGE], -1
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 0
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+.ExFat_Mount_rerr:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 1
+    jmp  .ExFat_Mount_fail
+.ExFat_Mount_no:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 2
+    jmp  .ExFat_Mount_fail
+.ExFat_Mount_geo:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 3
+.ExFat_Mount_fail:
+    mov  r12, [ExFat_exfatPri64 + XF_ERR]
+    pop  r15
+    pop  r14
+    pop  rbx
+    clc
+    ret
+}
+
+// Unmount: forgets the mounted partition, the open file and the open directory.
+public asm methode Unmount(_){
+    mov  qword [ExFat_exfatPri64 + XF_MOUNTED], 0
+    mov  qword [ExFat_exfatPri64 + XF_OPEN], 0
+    mov  qword [ExFat_exfatPri64 + XF_DSTAGE], -1
+    ret
+}
+
+// BiosError: → $counter (r12) = BIOS error code of the last failed read.
+public asm methode BiosError(focus counter){
+    mov  r12, [ExFat_exfatPri64 + XF_BIOSERR]
+    ret
+}
+
+// Info: → Carry = 1: $counter = bytes per cluster, $value = number of clusters. Carry = 0: nothing mounted.
+public asm methode Info(focus value, focus counter){
+    cmp  qword [ExFat_exfatPri64 + XF_MOUNTED], 0
+    je   .ExFat_Info_no
+    mov  rcx, [ExFat_exfatPri64 + XF_CSH]
+    mov  r12d, 1
+    shl  r12, cl
+    mov  r8, [ExFat_exfatPri64 + XF_CCOUNT]
+    stc
+    ret
+.ExFat_Info_no:
+    clc
+    ret
+}
+
+// Label: → $pBase (r14) = name of the drive (0-terminated, may be empty). Changes: only r14.
+public asm methode Label(focus base){
+    lea  r14, [ExFat_LabelBuf]
+    ret
+}
+
+// DirOpen: $pBase = path (0-terminated) → opens the directory for walking through it ("/" or "" = root). Carry = 1: ok. Carry = 0: $counter (r12) = error.
+prepare $base@Path
+public asm methode DirOpen(keep base, keep work, keep temp, focus counter){
+    push rbx
+    push r14
+    push r15
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 0
+    cmp  qword [ExFat_exfatPri64 + XF_MOUNTED], 0
+    je   .ExFat_DirOpen_nomount
+    mov  rsi, r14
+    call ExFat_Walk
+    jnc  .ExFat_DirOpen_fail
+    test qword [ExFat_exfatPri64 + XF_EATTR], 0x10
+    jz   .ExFat_DirOpen_notdir
+    call ExFat_DirBegin
+    xor  r12d, r12d
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+.ExFat_DirOpen_nomount:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 8
+    jmp  .ExFat_DirOpen_fail
+.ExFat_DirOpen_notdir:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 7
+.ExFat_DirOpen_fail:
+    mov  qword [ExFat_exfatPri64 + XF_DSTAGE], -1
+    mov  r12, [ExFat_exfatPri64 + XF_ERR]
+    pop  r15
+    pop  r14
+    pop  rbx
+    clc
+    ret
+}
+
+// DirNext: → Carry = 1: next entry: $counter (r12) = size in bytes, $value (r8) = first cluster, $unit (r9) = attributes
+// (bit 4 = directory, bit 0 = read-only, 1 = hidden, 2 = system); the name is then at ExFat.Name.
+// Carry = 0: end ($counter = 0) or error ($counter = number) or nothing open (8).
+public asm methode DirNext(keep base, keep work, keep temp, focus value, focus unit, focus counter){
+    push rbx
+    push r14
+    push r15
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 0
+    call ExFat_DirStep
+    jnc  .ExFat_DirNext_end
+    mov  r12, [ExFat_exfatPri64 + XF_ESIZE]
+    mov  r8, [ExFat_exfatPri64 + XF_EFIRST]
+    mov  r9, [ExFat_exfatPri64 + XF_EATTR]
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+.ExFat_DirNext_end:
+    mov  r12, [ExFat_exfatPri64 + XF_ERR]
+    pop  r15
+    pop  r14
+    pop  rbx
+    clc
+    ret
+}
+
+// Name: → $pBase (r14) = name of the last entry from DirNext (0-terminated). Changes: only r14.
+public asm methode Name(focus base){
+    lea  r14, [ExFat_NameBuf]
+    ret
+}
+
+// Stamp: → $counter (r12) = time of the last change of the last entry (date and time as in FAT: bits 0-4 seconds/2, 5-10 minute,
+// 11-15 hour, 16-20 day, 21-24 month, 25-31 year since 1980). Changes: only r12.
+public asm methode Stamp(focus counter){
+    mov  r12, [ExFat_exfatPri64 + XF_ETIME]
+    ret
+}
+
+// Open: $pBase = path (0-terminated) → opens the file for reading (position 0). Carry = 1: $counter (r12) = size in bytes.
+// Carry = 0: $counter = error (6 not found, 7 is a directory, 8 nothing mounted).
+prepare $base@Path
+public asm methode Open(keep base, keep work, keep temp, focus counter){
+    push rbx
+    push r14
+    push r15
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 0
+    mov  qword [ExFat_exfatPri64 + XF_OPEN], 0
+    cmp  qword [ExFat_exfatPri64 + XF_MOUNTED], 0
+    je   .ExFat_Open_nomount
+    mov  rsi, r14
+    call ExFat_Walk
+    jnc  .ExFat_Open_fail
+    test qword [ExFat_exfatPri64 + XF_EATTR], 0x10
+    jnz  .ExFat_Open_isdir
+    mov  rax, [ExFat_exfatPri64 + XF_EFIRST]
+    mov  [ExFat_exfatPri64 + XF_FS], rax
+    mov  rax, [ExFat_exfatPri64 + XF_ECONTIG]
+    mov  [ExFat_exfatPri64 + XF_FS + 8], rax
+    mov  rax, [ExFat_exfatPri64 + XF_ESIZE]
+    mov  [ExFat_exfatPri64 + XF_FS + 16], rax
+    mov  [ExFat_exfatPri64 + XF_FSIZE], rax
+    mov  rax, [ExFat_exfatPri64 + XF_EVALID]
+    mov  [ExFat_exfatPri64 + XF_FINIT], rax
+    mov  qword [ExFat_exfatPri64 + XF_FS + 24], 0
+    mov  qword [ExFat_exfatPri64 + XF_FS + 32], 0
+    mov  qword [ExFat_exfatPri64 + XF_FPOS], 0
+    mov  qword [ExFat_exfatPri64 + XF_OPEN], 1
+    mov  r12, [ExFat_exfatPri64 + XF_FSIZE]
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+.ExFat_Open_nomount:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 8
+    jmp  .ExFat_Open_fail
+.ExFat_Open_isdir:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 7
+.ExFat_Open_fail:
+    mov  r12, [ExFat_exfatPri64 + XF_ERR]
+    pop  r15
+    pop  r14
+    pop  rbx
+    clc
+    ret
+}
+
+// Read: $pTemp = target (below 1 GiB), $work = number of bytes → reads from the current position of the open file. Carry = 1: $counter (r12) = bytes
+// read (smaller than asked only at the end of the file, 0 = end). Carry = 0: $counter = error (1 read error, 8 no file open, 9 damaged).
+// $pTemp and $work stay unchanged.
+prepare $temp@Target, $work@Count
+public asm methode Read(keep base, keep work, keep temp, focus counter){
+    push rbx
+    push r14
+    push r15
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 0
+    cmp  qword [ExFat_exfatPri64 + XF_OPEN], 0
+    je   .ExFat_Read_noopen
+    mov  rax, [ExFat_exfatPri64 + XF_FSIZE]
+    mov  rcx, [ExFat_exfatPri64 + XF_FPOS]
+    cmp  rcx, rax
+    jae  .ExFat_Read_zero
+    sub  rax, rcx                       ; bytes up to the end
+    cmp  rbx, rax
+    jae  .ExFat_Read_n
+    mov  rax, rbx
+.ExFat_Read_n:
+    test rax, rax
+    jz   .ExFat_Read_zero
+    mov  r12, rax                       ; r12 = bytes that are delivered
+    mov  rdx, [ExFat_exfatPri64 + XF_FINIT]     ; up to the valid length from the disk, after that zeros
+    sub  rdx, rcx
+    jbe  .ExFat_Read_zeros0
+    cmp  rdx, r12
+    jbe  .ExFat_Read_disk
+    mov  rdx, r12
+.ExFat_Read_disk:
+    push rdx
+    mov  rax, rcx
+    lea  rsi, [ExFat_exfatPri64 + XF_FS]
+    mov  rdi, r15
+    call ExFat_StreamRead
+    pop  rdx
+    jnc  .ExFat_Read_streamfail
+    mov  rcx, r12
+    sub  rcx, rdx                       ; rest: zeros
+    lea  rdi, [r15 + rdx]
+    jmp  .ExFat_Read_fill
+.ExFat_Read_zeros0:
+    mov  rcx, r12
+    mov  rdi, r15
+.ExFat_Read_fill:
+    xor  eax, eax
+    cld
+    rep  stosb
+    add  [ExFat_exfatPri64 + XF_FPOS], r12
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+.ExFat_Read_zero:
+    xor  r12d, r12d
+    pop  r15
+    pop  r14
+    pop  rbx
+    stc
+    ret
+.ExFat_Read_streamfail:
+    cmp  qword [ExFat_exfatPri64 + XF_ERR], 0   ; chain too short: damaged
+    jne  .ExFat_Read_fail
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 9
+    jmp  .ExFat_Read_fail
+.ExFat_Read_noopen:
+    mov  qword [ExFat_exfatPri64 + XF_ERR], 8
+.ExFat_Read_fail:
+    mov  r12, [ExFat_exfatPri64 + XF_ERR]
+    pop  r15
+    pop  r14
+    pop  rbx
+    clc
+    ret
+}
+
+// Seek: $base = new position in the open file → $counter (r12) = the position (at most the size). Without an open file: 0.
+prepare $base@Position
+public asm methode Seek(keep base, focus counter){
+    cmp  qword [ExFat_exfatPri64 + XF_OPEN], 0
+    je   .ExFat_Seek_none
+    mov  r12, r14
+    cmp  r12, [ExFat_exfatPri64 + XF_FSIZE]
+    jbe  .ExFat_Seek_set
+    mov  r12, [ExFat_exfatPri64 + XF_FSIZE]
+.ExFat_Seek_set:
+    mov  [ExFat_exfatPri64 + XF_FPOS], r12
+    ret
+.ExFat_Seek_none:
+    xor  r12d, r12d
+    ret
+}
+
+// Size: → $counter (r12) = size of the open file (0 without an open file).
+public asm methode Size(focus counter){
+    xor  r12d, r12d
+    cmp  qword [ExFat_exfatPri64 + XF_OPEN], 0
+    je   .ExFat_Size_ret
+    mov  r12, [ExFat_exfatPri64 + XF_FSIZE]
+.ExFat_Size_ret:
+    ret
+}
+
+// Pos: → $counter (r12) = current position in the open file (0 without an open file).
+public asm methode Pos(focus counter){
+    xor  r12d, r12d
+    cmp  qword [ExFat_exfatPri64 + XF_OPEN], 0
+    je   .ExFat_Pos_ret
+    mov  r12, [ExFat_exfatPri64 + XF_FPOS]
+.ExFat_Pos_ret:
+    ret
+}

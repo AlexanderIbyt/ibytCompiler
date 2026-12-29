@@ -1,21 +1,21 @@
-// IOBare — Ausgabe für ibyt_bare (ohne Betriebssystem)
+// IOBare — output for ibyt_bare (without an operating system)
 //
-// Wie IO, aber ohne Dateien und Syscalls. Es bleibt die Ausgabe: FPrint, FPrintInt, FPrintChar
-// schreiben direkt auf den Bildschirm (und COM1), AddBuf / AddBufInt / AddBufChar sammeln Text
-// in einem Puffer, SetBuf gibt den Puffer aus. Die Ausgabe selbst macht BasicBare.WriteBuf,
-// also zusammen benutzen:   import <BasicBare.ibyt>   import <IOBare.ibyt>
-// Nicht dabei (brauchen ein Betriebssystem): Open, Close, Read, MakeDir, GetLength, GetFileName, Source.
+// Like IO, but without files and syscalls. What remains is the output: FPrint, FPrintInt, FPrintChar
+// write directly to the screen (and COM1), AddBuf / AddBufInt / AddBufChar collect text
+// in a buffer, SetBuf outputs the buffer. The output itself is done by BasicBare.WriteBuf,
+// so use them together:   import <BasicBare.ibyt>   import <IOBare.ibyt>
+// Not included (they need an operating system): Open, Close, Read, MakeDir, GetLength, GetFileName, Source.
 // ══════════════════════════════════════════════════════
 
-// Interne Puffer
+// Internal buffers
 needs ibyt_bare
 
 private byte CharBuffer[1]
-private byte NumBuffer[24]   // FPrintInt: bis 20 Ziffern (int64) + Null-Byte
+private byte NumBuffer[24]   // FPrintInt: up to 20 digits (int64) + null byte
 private byte FileBuffer[8192]
 public int64 ioBarePub64{ Position: 0, InversePosition: 8192 }
 
-// r14 = Pointer auf Text (nullterminiert)
+// r14 = pointer to text (null-terminated)
 prepare $base@Text
 public asm methode FPrint(keep base, item){
     xor rcx, rcx
@@ -34,7 +34,7 @@ public asm methode FPrint(keep base, item){
     ret
 }
 
-// r14 = Zahl (int64, ohne Vorzeichen), wird als Dezimalzahl geschrieben
+// r14 = number (int64, unsigned), is written as a decimal number
 prepare $base@Number
 public asm methode FPrintInt(keep base, focus value, focus unit, item){
     mov rax, r14
@@ -79,17 +79,17 @@ public asm methode FPrintInt(keep base, focus value, focus unit, item){
     ret
 }
 
-// r14b = Zeichen
+// r14b = character
 prepare $base@Char
 public asm methode FPrintChar(_){
     jmp    BasicBare_PutChar
 }
 
 
-// r14 = Pointer auf Text (nullterminiert)
-// Kopiert nach FileBuffer+Position, bis 0-Byte.
-// Schutz: sind weniger als 1024 Byte frei, wird der Puffer vorher geschrieben (SetBuf).
-// Dadurch läuft der Puffer nie über; ein SetBuf am Schluss vor Close bleibt Pflicht.
+// r14 = pointer to text (null-terminated)
+// Copies to FileBuffer+position, up to the 0 byte.
+// Protection: if fewer than 1024 bytes are free, the buffer is written first (SetBuf).
+// So the buffer never overflows; a SetBuf at the end before Close remains mandatory.
 prepare $base@Text
 public asm methode AddBuf(keep base, item, admin){
     cmp qword [IOBare_ioBarePub64+8], 1024
@@ -117,7 +117,7 @@ public asm methode AddBuf(keep base, item, admin){
 }
 
 
-// r14 = Zahl (int64), wird als Dezimalstring in FileBuffer geschrieben
+// r14 = number (int64), is written as a decimal string into FileBuffer
 prepare $base@Number
 public asm methode AddBufInt(keep base, focus unit, admin){
     cmp qword [IOBare_ioBarePub64+8], 1024
@@ -172,7 +172,7 @@ public asm methode AddBufInt(keep base, focus unit, admin){
     ret
 }
 
-// AddBufChar: hängt das Zeichen $base (unterstes Byte) an den Ausgabepuffer. $base bleibt erhalten.
+// AddBufChar: appends the character $base (lowest byte) to the output buffer. $base is preserved.
 prepare $base@Char
 public asm methode AddBufChar(keep base, item, admin){
     cmp qword [IOBare_ioBarePub64+8], 1024
@@ -190,7 +190,7 @@ public asm methode AddBufChar(keep base, item, admin){
 }
 
 
-// SetBuf: schreibt den gesammelten Text des Puffers aus und leert ihn. Ohne Inhalt passiert nichts.
+// SetBuf: outputs the collected text of the buffer and empties it. Without content nothing happens.
 public asm methode SetBuf(_, item){
     cmp qword [IOBare_ioBarePub64+0], 0
     je .SetBuf_done

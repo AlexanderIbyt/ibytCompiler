@@ -1,27 +1,32 @@
-// FatWrite — Dateien auf FAT-Laufwerke speichern (FAT12, FAT16, FAT32; mit ibyt_bare und ibyt_app).
+// FatWrite — save files to FAT drives (FAT12, FAT16, FAT32; with ibyt_bare and ibyt_app).
 //
-// Aufgabe:    schreibt eine Datei auf die mit Fat eingebundene Partition: eine vorhandene Datei wird ersetzt, eine neue wird angelegt
-//             (kurzer Name 8.3 oder langer Name mit Kurznamen-Alias, wie Windows/Linux es tun). Nur ASCII-Namen. Ausserdem Mkdir (Ordner anlegen)
-//             und Delete (Datei oder leeren Ordner loeschen; r14 = Pfad, Fehler in r12, wie Save). Zeitstempel kommen von der Uhr des Rechners (CMOS).
-// Benutzen:   import <Disk.ibyt>  import <Fat.ibyt>  import <FatWrite.ibyt>   (Fat.Mount vorher, wie beim Lesen)
-//             prepare $pBase: "/text/notiz.txt", $pTemp: Daten, $work: Anzahl Byte call FatWrite.Save(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin)
-//             → Carry = 1: gespeichert. Carry = 0: $counter = Fehler:
-//               1 Lesefehler, 2 Pfad (Ordner) nicht gefunden, 3 Ziel ist ein Verzeichnis oder ein Teil davor ist keins, 8 nichts eingebunden,
-//               10 Platte voll, 11 Schreibfehler, 12 Verzeichnis voll, 13 Name nicht erlaubt, 14 Datei ist schreibgeschützt,
-//               15 Kurzname schon vergeben (zu viele ähnliche Namen)
-// Ablauf:     Bei einer vorhandenen Datei werden zuerst neue Cluster belegt und beschrieben, dann der Eintrag umgestellt, zuletzt die alten
-//             Cluster freigegeben. Bei einem Fehler davor bleibt die alte Datei unberührt.
-// Hinweise:   Puffer unter 1 GiB. Wirkt auf alle FAT-Kopien. FSInfo (FAT32) wird auf "unbekannt" gesetzt. Veraendert nur rax, rcx, rdx, rsi, rdi, r11
-//             und $counter. Nach dem Speichern ist keine Datei und kein Verzeichnis mehr geöffnet.
+// Purpose:    writes a file to the partition mounted with Fat: an existing file is replaced, a new one is created
+//             (short name 8.3 or long name with a short-name alias, as Windows/Linux do it). ASCII names only. Also Mkdir (create a folder)
+//             and Delete (delete a file or an empty folder; r14 = path, error in r12, like Save). Time stamps come from the clock of the computer (CMOS).
+// Usage:      Rename ($pBase = path, $pTemp = new name) renames a file or folder inside its folder.
+// Usage:      Append ($pBase = path, $pTemp = data, $work = number of bytes) appends data to an existing file, so that a big file can be written in pieces:
+//             Save the first piece (a multiple of the cluster size, for example 4 MiB), then Append the next ones. The file size must be a multiple of the
+//             cluster size (otherwise error 18). Errors as for Save; 10 also if the file would get bigger than 4 GiB - 1.
+// Usage:      import <Disk.ibyt>  import <Fat.ibyt>  import <FatWrite.ibyt>   (Fat.Mount first, as for reading)
+//             prepare $pBase: "/text/note.txt", $pTemp: data, $work: number of bytes call FatWrite.Save(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin)
+//             → Carry = 1: saved. Carry = 0: $counter = error:
+//               1 read error, 2 path (folder) not found, 3 target is a directory or a part before it is not one, 8 nothing mounted,
+//               10 disk full, 11 write error, 12 directory full, 13 name not allowed, 14 file is write-protected,
+//               15 short name already taken (too many similar names)
+// Flow:       For an existing file new clusters are allocated and written first, then the entry is switched over, and at the end the old
+//             clusters are freed. With an error before that the old file stays untouched.
+// Notes:      Buffers below 1 GiB. Affects all FAT copies. FSInfo (FAT32) is set to "unknown". Changes only rax, rcx, rdx, rsi, rdi, r11
+//             and $counter. After saving no file and no directory is open any more.
 
 needs ibyt_bare
 
-private int64 fatWritePri64{ Err: 0, WPath: 0, WData: 0, WSize: 0, WDirClus: 0, WEntLBA: 0, WEntIdx: 0, WOld: 0, WFirst: 0, WNumFats: 0, WFsInfo: 0, WTilde: 0, WK: 0, WNeed: 0, WLeafLen: 0, WNT: 0, WNeedLfn: 0, WDate: 0, WTime: 0, WRunStart: 0, WRunLen: 0, WCollide: 0, WRem: 0, WSrc: 0, WPrev: 0, WHint: 0, WEndFlag: 0, WFound: 0, WAttr: 32 }
+private int64 fatWritePri64{ Err: 0, WPath: 0, WData: 0, WSize: 0, WDirClus: 0, WEntLBA: 0, WEntIdx: 0, WOld: 0, WFirst: 0, WNumFats: 0, WFsInfo: 0, WTilde: 0, WK: 0, WNeed: 0, WLeafLen: 0, WNT: 0, WNeedLfn: 0, WDate: 0, WTime: 0, WRunStart: 0, WRunLen: 0, WCollide: 0, WRem: 0, WSrc: 0, WPrev: 0, WHint: 0, WEndFlag: 0, WFound: 0, WAttr: 32, WOldSize: 0, WLast: 0 }
 private byte Legal[16]: {33, 35, 36, 37, 38, 39, 40, 41, 45, 64, 94, 95, 96, 123, 125, 126}
 private byte LfnOfs[13]: {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30}
 private byte PathBuf[288]
 private byte ParBuf[288]
 private byte LeafBuf[288]
+private byte RnBuf[560]
 private byte Short11[16]
 private byte EBuf[704]
 private byte SBuf[512]
@@ -30,9 +35,9 @@ private byte FBuf[1024]
 private byte VBuf[512]
 private byte ZBuf[512]
 
-// ── Hilfen ───────────────────────────────────────────────────────────────────────────────────────────
+// ── Helpers ──────────────────────────────────────────────────────────────────────────────────────────
 
-// WriteSec: rax = Sektor, rsi = Quelle, rcx = Anzahl → Carry = 1 geschrieben. Carry = 0: Fehler (Fat_BiosErr). Verändert: rax, rcx, rdx, rsi, rdi, r11.
+// WriteSec: rax = sector, rsi = source, rcx = count → Carry = 1 written. Carry = 0: error (Fat_BiosErr). Changes: rax, rcx, rdx, rsi, rdi, r11.
 private asm methode WriteSec(keep base, keep work, keep temp, keep value, keep unit, keep counter, item){
     push r8
     push r9
@@ -71,7 +76,7 @@ private asm methode WriteSec(keep base, keep work, keep temp, keep value, keep u
     ret
 }
 
-// EocVal: edx = Endemarke der Kette für die Art der FAT.
+// EocVal: edx = end mark of the chain for the type of the FAT.
 private asm methode EocVal(_){
     mov  edx, 0xFFF
     cmp  qword [Fat_fatPri64+24], 12
@@ -84,7 +89,7 @@ private asm methode EocVal(_){
     ret
 }
 
-// SetFat: eax = Cluster, edx = Wert → trägt ihn in alle FAT-Kopien ein. Carry = 0: Fehler. Verändert: rax, rcx, rdx, rsi, rdi, r11.
+// SetFat: eax = cluster, edx = value → enters it into all FAT copies. Carry = 0: error. Changes: rax, rcx, rdx, rsi, rdi, r11.
 private asm methode SetFat(keep work, keep value, keep unit, keep counter, item, admin){
     push rbx
     push r8
@@ -199,7 +204,7 @@ private asm methode SetFat(keep work, keep value, keep unit, keep counter, item,
     ret
 }
 
-// FindFree: eax = Suchbeginn (Cluster) → eax = freier Cluster. Carry = 0: Err = 10 (voll) oder 1 (Lesefehler).
+// FindFree: eax = start of the search (cluster) → eax = free cluster. Carry = 0: Err = 10 (full) or 1 (read error).
 private asm methode FindFree(keep unit){
     push r9
     mov  r9d, eax
@@ -235,7 +240,7 @@ private asm methode FindFree(keep unit){
     ret
 }
 
-// FreeChain: eax = erster Cluster → gibt die ganze Kette frei. Carry = 0: Fehler.
+// FreeChain: eax = first cluster → frees the whole chain. Carry = 0: error.
 private asm methode FreeChain(keep unit){
     push r9
     mov  r9d, eax
@@ -264,7 +269,7 @@ private asm methode FreeChain(keep unit){
     ret
 }
 
-// DirSector: eax = Nummer des Sektors im Verzeichnis WDirClus (0 = Wurzel) → rax = Sektor (LBA). Carry = 0: WEndFlag = 1 hinter dem Ende, sonst Lesefehler (Err = 1).
+// DirSector: eax = number of the sector in the directory WDirClus (0 = root) → rax = sector (LBA). Carry = 0: WEndFlag = 1 behind the end, otherwise read error (Err = 1).
 private asm methode DirSector(keep unit){
     push r9
     push r10
@@ -331,7 +336,7 @@ private asm methode DirSector(keep unit){
     ret
 }
 
-// DirExtend: hängt an das Verzeichnis WDirClus einen leeren Cluster an (nicht beim festen Wurzelbereich von FAT12/16). Carry = 0: Err.
+// DirExtend: appends an empty cluster to the directory WDirClus (not for the fixed root area of FAT12/16). Carry = 0: Err.
 private asm methode DirExtend(keep unit, item){
     push r9
     push r10
@@ -401,7 +406,7 @@ private asm methode DirExtend(keep unit, item){
     ret
 }
 
-// GetStamp: liest die Uhr (CMOS) → WDate, WTime im FAT-Format (bei unsinnigen Werten 2026-01-01 00:00).
+// GetStamp: reads the clock (CMOS) → WDate, WTime in FAT format (2026-01-01 00:00 for nonsensical values).
 private asm methode GetStamp(keep work, focus value, item, admin){
     push rbx
     mov  ecx, 100000
@@ -417,13 +422,13 @@ private asm methode GetStamp(keep work, focus value, item, admin){
     mov  al, 0x0B
     out  0x70, al
     in   al, 0x71
-    mov  bl, al                         ; Statusregister B (Bit 2 = binär)
+    mov  bl, al                         ; status register B (bit 2 = binary)
     xor  edx, edx
     mov  al, 0x00
     out  0x70, al
     in   al, 0x71
     call .FatWrite_GetStamp_cv
-    mov  esi, eax                       ; Sekunde
+    mov  esi, eax                       ; second
     mov  al, 0x02
     out  0x70, al
     in   al, 0x71
@@ -434,21 +439,21 @@ private asm methode GetStamp(keep work, focus value, item, admin){
     in   al, 0x71
     and  al, 0x7F
     call .FatWrite_GetStamp_cv
-    mov  r11d, eax                      ; Stunde
+    mov  r11d, eax                      ; hour
     mov  al, 0x07
     out  0x70, al
     in   al, 0x71
     call .FatWrite_GetStamp_cv
-    mov  ecx, eax                       ; Tag
+    mov  ecx, eax                       ; day
     mov  al, 0x08
     out  0x70, al
     in   al, 0x71
     call .FatWrite_GetStamp_cv
-    mov  edx, eax                       ; Monat
+    mov  edx, eax                       ; month
     mov  al, 0x09
     out  0x70, al
     in   al, 0x71
-    call .FatWrite_GetStamp_cv          ; Jahr (zwei Stellen)
+    call .FatWrite_GetStamp_cv          ; year (two digits)
     test ecx, ecx
     jz   .FatWrite_GetStamp_bad
     cmp  ecx, 31
@@ -459,7 +464,7 @@ private asm methode GetStamp(keep work, focus value, item, admin){
     ja   .FatWrite_GetStamp_bad
     cmp  eax, 99
     ja   .FatWrite_GetStamp_bad
-    add  eax, 20                        ; 2000 + Jahr - 1980
+    add  eax, 20                        ; 2000 + year - 1980
     shl  eax, 9
     shl  edx, 5
     or   eax, edx
@@ -495,7 +500,7 @@ private asm methode GetStamp(keep work, focus value, item, admin){
     ret
 }
 
-// ReadVol: liest den Bootsektor der Partition → WNumFats, WFsInfo. Carry = 0: Lesefehler.
+// ReadVol: reads the boot sector of the partition → WNumFats, WFsInfo. Carry = 0: read error.
 private asm methode ReadVol(_, item, admin){
     mov  rax, [Fat_fatPri64+32]
     lea  rdi, [FatWrite_VBuf]
@@ -523,7 +528,7 @@ private asm methode ReadVol(_, item, admin){
     ret
 }
 
-// FsInfo: FAT32: freie Cluster und nächster freier Cluster auf "unbekannt" setzen (damit keine falschen Zahlen stehen bleiben).
+// FsInfo: FAT32: set the free cluster count and the next free cluster to "unknown" (so that no wrong numbers stay).
 private asm methode FsInfo(_, item, admin){
     mov  rax, [FatWrite_fatWritePri64+80]
     test rax, rax
@@ -547,7 +552,7 @@ private asm methode FsInfo(_, item, admin){
     ret
 }
 
-// SplitPath: WPath → ParBuf (Ordnerpfad), LeafBuf (Name), WLeafLen. Carry = 0: Err = 13 (Name nicht erlaubt).
+// SplitPath: WPath → ParBuf (folder path), LeafBuf (name), WLeafLen. Carry = 0: Err = 13 (name not allowed).
 private asm methode SplitPath(focus value, focus unit, item, admin){
     mov  rsi, [FatWrite_fatWritePri64+8]
     lea  rdi, [FatWrite_PathBuf]
@@ -570,15 +575,15 @@ private asm methode SplitPath(focus value, focus unit, item, admin){
     jb   .FatWrite_SplitPath_c
     jmp  .FatWrite_SplitPath_bad
 .FatWrite_SplitPath_cd:
-    mov  r9d, ecx                       ; Gesamtlänge
-    lea  r10d, [r8 + 1]                 ; Anfang des Namens
+    mov  r9d, ecx                       ; total length
+    lea  r10d, [r8 + 1]                 ; start of the name
     mov  eax, r9d
     sub  eax, r10d
     jz   .FatWrite_SplitPath_bad
     cmp  eax, 255
     ja   .FatWrite_SplitPath_bad
     mov  [FatWrite_fatWritePri64+112], rax
-    ; Ordnerpfad kopieren (r8 Zeichen)
+    ; copy the folder path (r8 characters)
     lea  rsi, [FatWrite_PathBuf]
     lea  rdi, [FatWrite_ParBuf]
     xor  ecx, ecx
@@ -592,7 +597,7 @@ private asm methode SplitPath(focus value, focus unit, item, admin){
     jb   .FatWrite_SplitPath_p
 .FatWrite_SplitPath_pz:
     mov  byte [rdi + rcx], 0
-    ; Name kopieren und prüfen
+    ; copy the name and check it
     lea  rsi, [FatWrite_PathBuf]
     add  rsi, r10
     lea  rdi, [FatWrite_LeafBuf]
@@ -642,7 +647,7 @@ private asm methode SplitPath(focus value, focus unit, item, admin){
     ret
 }
 
-// MakeShort: LeafBuf → Short11 (11 Byte), WNeedLfn (1 = langer Name nötig), WNT (Kleinschreibung-Merker für Name/Endung), WK (Namensstücke), WNeed (Einträge), WTilde.
+// MakeShort: LeafBuf → Short11 (11 bytes), WNeedLfn (1 = long name needed), WNT (lowercase flag for name/extension), WK (name pieces), WNeed (entries), WTilde.
 private asm methode MakeShort(keep base, keep work, keep temp, focus value, focus unit, keep counter, item, keep admin){
     push rbx
     push r12
@@ -772,7 +777,7 @@ private asm methode MakeShort(keep base, keep work, keep temp, focus value, focu
     xor  eax, eax
 .FatWrite_MakeShort_nt3:
     mov  [FatWrite_fatWritePri64+120], rax
-    ; Short11 mit Leerzeichen füllen
+    ; fill Short11 with spaces
     lea  rdi, [FatWrite_Short11]
     mov  eax, 0x20202020
     mov  [rdi], eax
@@ -780,7 +785,7 @@ private asm methode MakeShort(keep base, keep work, keep temp, focus value, focu
     mov  [rdi + 8], eax
     test r10d, r10d
     jnz  .FatWrite_MakeShort_alias
-    ; kurzer Name: Großbuchstaben
+    ; short name: capital letters
     xor  edx, edx
 .FatWrite_MakeShort_kb:
     cmp  edx, r12d
@@ -816,7 +821,7 @@ private asm methode MakeShort(keep base, keep work, keep temp, focus value, focu
     mov  qword [FatWrite_fatWritePri64+104], 1
     jmp  .FatWrite_MakeShort_end
 .FatWrite_MakeShort_alias:
-    ; Quelle für den Namensteil: Anfang/Länge in r14d/r15d, Endung: ebx/r11d
+    ; source for the name part: start/length in r14d/r15d, extension: ebx/r11d
     xor  r14d, r14d
     mov  r15d, r12d
     mov  ebx, r8d
@@ -824,7 +829,7 @@ private asm methode MakeShort(keep base, keep work, keep temp, focus value, focu
     mov  r11d, r13d
     test r15d, r15d
     jnz  .FatWrite_MakeShort_hasbase
-    mov  r14d, ebx                      ; ".bashrc": die Endung wird zum Namen
+    mov  r14d, ebx                      ; ".bashrc": the extension becomes the name
     mov  r15d, r11d
     xor  r11d, r11d
 .FatWrite_MakeShort_hasbase:
@@ -832,7 +837,7 @@ private asm methode MakeShort(keep base, keep work, keep temp, focus value, focu
     jne  .FatWrite_MakeShort_ab
     xor  r11d, r11d
 .FatWrite_MakeShort_ab:
-    xor  r9d, r9d                       ; Stelle im Kurznamen
+    xor  r9d, r9d                       ; position in the short name
     xor  edx, edx
 .FatWrite_MakeShort_al1:
     cmp  edx, r15d
@@ -891,7 +896,7 @@ private asm methode MakeShort(keep base, keep work, keep temp, focus value, focu
     pop  r12
     pop  rbx
     ret
-; cc: al = Zeichen → al = Zeichen für den Kurznamen (Großbuchstabe, unzulässige als _), 0 = überspringen (Punkt, Leerzeichen)
+; cc: al = character → al = character for the short name (capital letter, illegal ones as _), 0 = skip (dot, space)
 .FatWrite_MakeShort_cc:
     cmp  al, '.'
     je   .FatWrite_MakeShort_ccs
@@ -935,8 +940,8 @@ private asm methode MakeShort(keep base, keep work, keep temp, focus value, focu
     ret
 }
 
-// ScanDir: durchsucht das Verzeichnis WDirClus: WRunStart = Nummer des ersten Eintrags einer freien Folge von WNeed Einträgen (oder hinter dem letzten),
-// WCollide = 1, wenn Short11 schon als Kurzname vorkommt. Carry = 0: Lesefehler (Err = 1).
+// ScanDir: searches the directory WDirClus: WRunStart = number of the first entry of a free run of WNeed entries (or behind the last one),
+// WCollide = 1 if Short11 already exists as a short name. Carry = 0: read error (Err = 1).
 private asm methode ScanDir(keep work, keep unit, keep counter, item, admin){
     push rbx
     push r9
@@ -946,10 +951,10 @@ private asm methode ScanDir(keep work, keep unit, keep counter, item, admin){
     mov  qword [FatWrite_fatWritePri64+168], 0
     mov  qword [FatWrite_fatWritePri64+216], 0
     mov  qword [FatWrite_fatWritePri64+152], 0
-    xor  r12d, r12d                     ; Nummer des Eintrags
-    xor  r13d, r13d                     ; Länge der laufenden freien Folge
-    xor  r10d, r10d                     ; Anfang der laufenden Folge
-    mov  r9, -1                         ; Sektor im Puffer
+    xor  r12d, r12d                     ; number of the entry
+    xor  r13d, r13d                     ; length of the current free run
+    xor  r10d, r10d                     ; start of the current run
+    mov  r9, -1                         ; sector in the buffer
 .FatWrite_ScanDir_loop:
     mov  eax, r12d
     shr  eax, 4
@@ -1033,7 +1038,7 @@ private asm methode ScanDir(keep work, keep unit, keep counter, item, admin){
     ret
 }
 
-// BuildEntries: baut EBuf (WNeed Einträge zu 32 Byte): erst die Namensstücke (falls nötig), dann den Eintrag mit dem Kurznamen.
+// BuildEntries: builds EBuf (WNeed entries of 32 bytes): first the name pieces (if needed), then the entry with the short name.
 private asm methode BuildEntries(keep base, keep work, focus value, keep counter, item, admin){
     push rbx
     push r12
@@ -1043,7 +1048,7 @@ private asm methode BuildEntries(keep base, keep work, focus value, keep counter
     mov  ecx, 704
     xor  eax, eax
     rep  stosb
-    ; Prüfsumme des Kurznamens
+    ; checksum of the short name
     lea  rsi, [FatWrite_Short11]
     xor  r8d, r8d
     xor  ecx, ecx
@@ -1053,13 +1058,13 @@ private asm methode BuildEntries(keep base, keep work, focus value, keep counter
     inc  ecx
     cmp  ecx, 11
     jb   .FatWrite_BuildEntries_ck
-    mov  r14d, r8d                      ; Prüfsumme
-    xor  r12d, r12d                     ; m = Nummer des Namensstücks in EBuf
+    mov  r14d, r8d                      ; checksum
+    xor  r12d, r12d                     ; m = number of the name piece in EBuf
 .FatWrite_BuildEntries_lfn:
     cmp  r12, [FatWrite_fatWritePri64+96]
     jae  .FatWrite_BuildEntries_sfn
     mov  r13, [FatWrite_fatWritePri64+96]
-    sub  r13, r12                       ; j = Stück (1-basiert) = K - m
+    sub  r13, r12                       ; j = piece (1-based) = K - m
     mov  eax, r12d
     shl  eax, 5
     lea  rdi, [FatWrite_EBuf]
@@ -1073,7 +1078,7 @@ private asm methode BuildEntries(keep base, keep work, focus value, keep counter
     mov  byte [rdi + 11], 0x0F
     mov  [rdi + 13], r14b
     lea  eax, [r13 - 1]
-    imul eax, eax, 13                   ; Index des ersten Zeichens
+    imul eax, eax, 13                   ; index of the first character
     xor  ecx, ecx
 .FatWrite_BuildEntries_ch:
     lea  ebx, [rax + rcx]
@@ -1133,7 +1138,7 @@ private asm methode BuildEntries(keep base, keep work, focus value, keep counter
     ret
 }
 
-// PutEntries: schreibt die Einträge aus EBuf ab Eintrag WRunStart in das Verzeichnis (erweitert es bei Bedarf). Carry = 0: Err.
+// PutEntries: writes the entries from EBuf from entry WRunStart into the directory (extends it if needed). Carry = 0: Err.
 private asm methode PutEntries(keep unit, keep counter, item, admin){
     push r9
     push r12
@@ -1197,7 +1202,7 @@ private asm methode PutEntries(keep unit, keep counter, item, admin){
     ret
 }
 
-// AllocWrite: belegt Cluster für WSize Byte, schreibt WData hinein, verkettet sie. WFirst = erster Cluster (0 bei Größe 0). Carry = 0: Err (WFirst kann halb belegt sein).
+// AllocWrite: allocates clusters for WSize bytes, writes WData into them, chains them. WFirst = first cluster (0 for size 0). Carry = 0: Err (WFirst can be half allocated).
 private asm methode AllocWrite(keep unit, keep counter, item, admin){
     push r9
     push r10
@@ -1304,7 +1309,7 @@ private asm methode AllocWrite(keep unit, keep counter, item, admin){
 }
 
 
-// IsEmpty: Verzeichnis WDirClus enthaelt ausser . und .. nichts. Carry = 1: leer. Carry = 0: Err = 17 (nicht leer) oder 1 (Lesefehler).
+// IsEmpty: the directory WDirClus contains nothing except . and .. . Carry = 1: empty. Carry = 0: Err = 17 (not empty) or 1 (read error).
 private asm methode IsEmpty(keep work, keep counter, item, admin){
     push rbx
     push r12
@@ -1361,7 +1366,7 @@ private asm methode IsEmpty(keep work, keep counter, item, admin){
     ret
 }
 
-// DelMark: im Verzeichnis WDirClus den Eintrag (WEntLBA, WEntIdx) samt seinen Namenseintraegen davor als geloescht (0xE5) markieren. Carry = 0: Err.
+// DelMark: in the directory WDirClus mark the entry (WEntLBA, WEntIdx) together with its name entries in front of it as deleted (0xE5). Carry = 0: Err.
 private asm methode DelMark(keep work, keep unit, keep counter, item, admin){
     push rbx
     push r9
@@ -1464,9 +1469,9 @@ private asm methode DelMark(keep work, keep unit, keep counter, item, admin){
     ret
 }
 
-// ── Öffentlich ───────────────────────────────────────────────────────────────────────────────────────
+// ── Public ───────────────────────────────────────────────────────────────────────────────────────
 
-// Save: $pBase = Pfad, $pTemp = Daten, $work = Anzahl Byte → speichert die Datei. Carry = 1: fertig. Carry = 0: $counter = Fehler (siehe Kopf).
+// Save: $pBase = path, $pTemp = data, $work = number of bytes → saves the file. Carry = 1: done. Carry = 0: $counter = error (see header).
 prepare $base@Path, $temp@Data, $work@Count
 public asm methode Save(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin){
     push r8
@@ -1502,7 +1507,7 @@ public asm methode Save(keep base, keep work, keep temp, keep value, keep unit, 
     mov  rax, [Fat_fatPri64+8]
     cmp  rax, 2
     jne  .FatWrite_Save_wf
-    ; neue Datei: Ordner suchen
+    ; new file: look for the folder
     lea  rsi, [FatWrite_ParBuf]
     call Fat_Walk
     jnc  .FatWrite_Save_wf
@@ -1647,9 +1652,193 @@ public asm methode Save(keep base, keep work, keep temp, keep value, keep unit, 
 }
 
 
-// Gemeinsamer Schluss der oeffentlichen Methoden: ClearCache setzt Fat zurueck.
-// Delete: $pBase = Pfad einer Datei oder eines leeren Ordners -> loescht ihn. Carry = 1: fertig. Carry = 0: $counter = Fehler
-//         (wie Save; zusaetzlich 17 = Ordner ist nicht leer, 13 = Wurzel/kein Name, 14 = schreibgeschuetzt).
+// Append: $pBase = path of an existing file, $pTemp = data, $work = number of bytes → appends the data at the end of the file.
+// The size of the file must be a multiple of the cluster size (error 18), so no half-filled cluster has to be continued. New clusters are
+// allocated and written first, then linked to the old chain, and at last the size in the entry is changed. With an error before that the
+// file stays as it was. Carry = 1: done. Carry = 0: $counter = error (like Save; 18 = size not a multiple of the cluster size).
+prepare $base@Path, $temp@Data, $work@Count
+public asm methode Append(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin){
+    push r8
+    push r9
+    push r10
+    push r13
+    push r14
+    push r15
+    push rbx
+    mov  [FatWrite_fatWritePri64+8], r14
+    mov  [FatWrite_fatWritePri64+16], r15
+    mov  [FatWrite_fatWritePri64+24], rbx
+    mov  qword [FatWrite_fatWritePri64+0], 0
+    mov  qword [FatWrite_fatWritePri64+224], 0x20
+    cmp  qword [Fat_fatPri64+24], 0
+    jne  .FatWrite_Append_m
+    mov  qword [FatWrite_fatWritePri64+0], 8
+    jmp  .FatWrite_Append_fail
+.FatWrite_Append_m:
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
+    mov  qword [FatWrite_fatWritePri64+64], 0
+    call FatWrite_ReadVol
+    jnc  .FatWrite_Append_e1
+    call FatWrite_SplitPath
+    jnc  .FatWrite_Append_fail
+    call FatWrite_GetStamp
+    mov  rsi, [FatWrite_fatWritePri64+8]
+    call Fat_Walk
+    jnc  .FatWrite_Append_wf
+    test qword [Fat_fatPri64+208], 0x10
+    jnz  .FatWrite_Append_e3
+    test qword [Fat_fatPri64+208], 1
+    jnz  .FatWrite_Append_e14
+    mov  rax, [Fat_fatPri64+304]
+    mov  [FatWrite_fatWritePri64+40], rax
+    mov  rcx, [Fat_fatPri64+160]
+    mov  rax, rcx
+    dec  rax
+    test rcx, rcx
+    jnz  .FatWrite_Append_ix
+    mov  eax, 15
+.FatWrite_Append_ix:
+    mov  [FatWrite_fatWritePri64+48], rax
+    mov  rax, [Fat_fatPri64+224]
+    mov  [FatWrite_fatWritePri64+56], rax
+    mov  rax, [Fat_fatPri64+216]
+    mov  [FatWrite_fatWritePri64+232], rax
+    cmp  qword [FatWrite_fatWritePri64+56], 2
+    jb   .FatWrite_Append_e18
+    mov  r10, [Fat_fatPri64+40]
+    shl  r10, 9
+    mov  rax, [FatWrite_fatWritePri64+232]
+    xor  edx, edx
+    div  r10
+    test rdx, rdx
+    jnz  .FatWrite_Append_e18
+    cmp  qword [FatWrite_fatWritePri64+24], 0
+    je   .FatWrite_Append_ok
+    mov  rax, [FatWrite_fatWritePri64+232]
+    add  rax, [FatWrite_fatWritePri64+24]
+    mov  rcx, 0xFFFFFFFF
+    cmp  rax, rcx
+    ja   .FatWrite_Append_e10
+    mov  eax, [FatWrite_fatWritePri64+56]
+.FatWrite_Append_last:
+    mov  [FatWrite_fatWritePri64+240], rax
+    call Fat_NextClus
+    jnc  .FatWrite_Append_e1
+    test eax, eax
+    jnz  .FatWrite_Append_last
+    call FatWrite_AllocWrite
+    jnc  .FatWrite_Append_undo
+    mov  eax, [FatWrite_fatWritePri64+240]
+    mov  edx, [FatWrite_fatWritePri64+64]
+    call FatWrite_SetFat
+    jnc  .FatWrite_Append_linkfail
+    mov  rax, [FatWrite_fatWritePri64+40]
+    lea  rdi, [FatWrite_DBuf]
+    mov  ecx, 1
+    call Fat_ReadSec
+    jnc  .FatWrite_Append_rfail
+    mov  rax, [FatWrite_fatWritePri64+48]
+    shl  eax, 5
+    lea  rdi, [FatWrite_DBuf]
+    add  rdi, rax
+    mov  rax, [FatWrite_fatWritePri64+232]
+    add  rax, [FatWrite_fatWritePri64+24]
+    mov  [rdi + 28], eax
+    mov  rax, [FatWrite_fatWritePri64+144]
+    mov  [rdi + 22], ax
+    mov  rax, [FatWrite_fatWritePri64+136]
+    mov  [rdi + 24], ax
+    mov  [rdi + 18], ax
+    or   byte [rdi + 11], 0x20
+    mov  rax, [FatWrite_fatWritePri64+40]
+    lea  rsi, [FatWrite_DBuf]
+    mov  ecx, 1
+    call FatWrite_WriteSec
+    jnc  .FatWrite_Append_linkfail
+    jmp  .FatWrite_Append_ok
+.FatWrite_Append_rfail:
+    mov  qword [FatWrite_fatWritePri64+0], 1
+    jmp  .FatWrite_Append_unlink
+.FatWrite_Append_linkfail:
+    mov  qword [FatWrite_fatWritePri64+0], 11
+.FatWrite_Append_unlink:
+    mov  rax, [FatWrite_fatWritePri64+0]
+    push rax
+    call FatWrite_EocVal
+    mov  eax, [FatWrite_fatWritePri64+240]
+    call FatWrite_SetFat
+    pop  rax
+    mov  [FatWrite_fatWritePri64+0], rax
+.FatWrite_Append_undo:
+    mov  rax, [FatWrite_fatWritePri64+0]
+    push rax
+    mov  rax, [FatWrite_fatWritePri64+64]
+    cmp  rax, 2
+    jb   .FatWrite_Append_u2
+    call FatWrite_FreeChain
+.FatWrite_Append_u2:
+    pop  rax
+    mov  [FatWrite_fatWritePri64+0], rax
+    jmp  .FatWrite_Append_fail
+.FatWrite_Append_wf:
+    mov  rax, [Fat_fatPri64+8]
+    mov  [FatWrite_fatWritePri64+0], rax
+    jmp  .FatWrite_Append_fail
+.FatWrite_Append_e1:
+    mov  qword [FatWrite_fatWritePri64+0], 1
+    jmp  .FatWrite_Append_fail
+.FatWrite_Append_e3:
+    mov  qword [FatWrite_fatWritePri64+0], 3
+    jmp  .FatWrite_Append_fail
+.FatWrite_Append_e10:
+    mov  qword [FatWrite_fatWritePri64+0], 10
+    jmp  .FatWrite_Append_fail
+.FatWrite_Append_e14:
+    mov  qword [FatWrite_fatWritePri64+0], 14
+    jmp  .FatWrite_Append_fail
+.FatWrite_Append_e18:
+    mov  qword [FatWrite_fatWritePri64+0], 18
+    jmp  .FatWrite_Append_fail
+.FatWrite_Append_ok:
+    call FatWrite_FsInfo
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
+    xor  r12d, r12d
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r10
+    pop  r9
+    pop  r8
+    stc
+    ret
+.FatWrite_Append_fail:
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
+    mov  r12, [FatWrite_fatWritePri64+0]
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r10
+    pop  r9
+    pop  r8
+    clc
+    ret
+}
+
+
+// Common end of the public methods: ClearCache resets Fat.
+// Delete: $pBase = path of a file or an empty folder -> deletes it. Carry = 1: done. Carry = 0: $counter = error
+//         (like Save; in addition 17 = folder is not empty, 13 = root/no name, 14 = write-protected).
 prepare $base@Path
 public asm methode Delete(keep base, keep work, keep temp, keep value, keep unit, focus counter, item){
     push r8
@@ -1753,8 +1942,209 @@ public asm methode Delete(keep base, keep work, keep temp, keep value, keep unit
     ret
 }
 
-// Mkdir: $pBase = Pfad des neuen Ordners (der Ordner davor muss es geben) -> legt ihn an (mit . und ..). Carry = 1: fertig.
-//        Carry = 0: $counter = Fehler (wie Save; zusaetzlich 16 = gibt es schon).
+// Rename: $pBase = path of a file or folder, $pTemp = the new name (the name only, no folder: the entry stays in its folder) -> renames it.
+//         Carry = 1: done. Carry = 0: $counter = error (like Save; in addition 16 = a file or folder with the new name exists already,
+//         13 = root or name not allowed (also: the new name contains / or \), 14 = write-protected).
+//         The new entry is written first, the old one is marked as deleted last. The clusters and the time stamp of the file stay.
+//         Only a change of case ("Note.TXT" to "note.txt") is refused with 16, because the name exists.
+prepare $base@Path, $temp@NewName
+public asm methode Rename(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin){
+    push r8
+    push r9
+    push r10
+    push r13
+    push r14
+    push r15
+    push rbx
+    mov  [FatWrite_fatWritePri64+8], r14
+    mov  [FatWrite_fatWritePri64+16], r15
+    mov  qword [FatWrite_fatWritePri64+0], 0
+    mov  qword [FatWrite_fatWritePri64+224], 0x20
+    cmp  qword [Fat_fatPri64+24], 0
+    jne  .FatWrite_Rename_m
+    mov  qword [FatWrite_fatWritePri64+0], 8
+    jmp  .FatWrite_Rename_fail
+.FatWrite_Rename_m:
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
+    call FatWrite_ReadVol
+    jnc  .FatWrite_Rename_e1
+    call FatWrite_SplitPath
+    jnc  .FatWrite_Rename_fail
+    mov  rsi, [FatWrite_fatWritePri64+8]
+    call Fat_Walk
+    jnc  .FatWrite_Rename_wf
+    test qword [Fat_fatPri64+208], 1
+    jnz  .FatWrite_Rename_e14
+    mov  rax, [Fat_fatPri64+304]
+    mov  [FatWrite_fatWritePri64+40], rax
+    mov  rcx, [Fat_fatPri64+160]
+    mov  rax, rcx
+    dec  rax
+    test rcx, rcx
+    jnz  .FatWrite_Rename_ix
+    mov  eax, 15
+.FatWrite_Rename_ix:
+    mov  [FatWrite_fatWritePri64+48], rax
+    ; take attribute, time stamp, first cluster and size over from the old entry
+    mov  rax, [FatWrite_fatWritePri64+40]
+    lea  rdi, [FatWrite_DBuf]
+    mov  ecx, 1
+    call Fat_ReadSec
+    jnc  .FatWrite_Rename_e1
+    mov  rax, [FatWrite_fatWritePri64+48]
+    shl  eax, 5
+    lea  rdi, [FatWrite_DBuf]
+    add  rdi, rax
+    movzx eax, byte [rdi + 11]
+    mov  [FatWrite_fatWritePri64+224], rax
+    movzx eax, word [rdi + 22]
+    mov  [FatWrite_fatWritePri64+144], rax
+    movzx eax, word [rdi + 24]
+    mov  [FatWrite_fatWritePri64+136], rax
+    movzx eax, word [rdi + 20]
+    shl  eax, 16
+    movzx ecx, word [rdi + 26]
+    or   eax, ecx
+    mov  [FatWrite_fatWritePri64+64], rax
+    mov  eax, [rdi + 28]
+    mov  [FatWrite_fatWritePri64+24], rax
+    ; the new name: no folder part allowed, not empty
+    mov  rsi, [FatWrite_fatWritePri64+16]
+    xor  ecx, ecx
+.FatWrite_Rename_chk:
+    mov  al, [rsi + rcx]
+    test al, al
+    jz   .FatWrite_Rename_chd
+    cmp  al, '/'
+    je   .FatWrite_Rename_e13
+    cmp  al, 0x5C
+    je   .FatWrite_Rename_e13
+    inc  ecx
+    cmp  ecx, 255
+    jb   .FatWrite_Rename_chk
+    jmp  .FatWrite_Rename_e13
+.FatWrite_Rename_chd:
+    test ecx, ecx
+    jz   .FatWrite_Rename_e13
+    ; RnBuf = folder of the old entry + "/" + new name
+    lea  rsi, [FatWrite_ParBuf]
+    lea  rdi, [FatWrite_RnBuf]
+.FatWrite_Rename_cp:
+    mov  al, [rsi]
+    test al, al
+    jz   .FatWrite_Rename_cpd
+    mov  [rdi], al
+    inc  rsi
+    inc  rdi
+    jmp  .FatWrite_Rename_cp
+.FatWrite_Rename_cpd:
+    mov  byte [rdi], '/'
+    inc  rdi
+    mov  rsi, [FatWrite_fatWritePri64+16]
+.FatWrite_Rename_cn:
+    mov  al, [rsi]
+    mov  [rdi], al
+    inc  rsi
+    inc  rdi
+    test al, al
+    jnz  .FatWrite_Rename_cn
+    lea  rax, [FatWrite_RnBuf]
+    mov  [FatWrite_fatWritePri64+8], rax
+    call FatWrite_SplitPath
+    jnc  .FatWrite_Rename_fail
+    mov  rsi, [FatWrite_fatWritePri64+8]
+    call Fat_Walk
+    jc   .FatWrite_Rename_e16
+    mov  rax, [Fat_fatPri64+8]
+    cmp  rax, 2
+    jne  .FatWrite_Rename_wf
+    lea  rsi, [FatWrite_ParBuf]
+    call Fat_Walk
+    jnc  .FatWrite_Rename_wf
+    test qword [Fat_fatPri64+208], 0x10
+    jz   .FatWrite_Rename_e3
+    mov  rax, [Fat_fatPri64+224]
+    mov  [FatWrite_fatWritePri64+32], rax
+    call FatWrite_MakeShort
+.FatWrite_Rename_scan:
+    call FatWrite_ScanDir
+    jnc  .FatWrite_Rename_fail
+    cmp  qword [FatWrite_fatWritePri64+168], 0
+    je   .FatWrite_Rename_put
+    cmp  qword [FatWrite_fatWritePri64+128], 0
+    je   .FatWrite_Rename_e15
+    mov  rax, [FatWrite_fatWritePri64+88]
+    lea  rsi, [FatWrite_Short11]
+    cmp  byte [rsi + rax + 1], '9'
+    jae  .FatWrite_Rename_e15
+    inc  byte [rsi + rax + 1]
+    jmp  .FatWrite_Rename_scan
+.FatWrite_Rename_put:
+    call FatWrite_BuildEntries
+    call FatWrite_PutEntries
+    jnc  .FatWrite_Rename_fail
+    call FatWrite_DelMark
+    jnc  .FatWrite_Rename_fail
+    jmp  .FatWrite_Rename_ok
+.FatWrite_Rename_wf:
+    mov  rax, [Fat_fatPri64+8]
+    mov  [FatWrite_fatWritePri64+0], rax
+    jmp  .FatWrite_Rename_fail
+.FatWrite_Rename_e1:
+    mov  qword [FatWrite_fatWritePri64+0], 1
+    jmp  .FatWrite_Rename_fail
+.FatWrite_Rename_e3:
+    mov  qword [FatWrite_fatWritePri64+0], 3
+    jmp  .FatWrite_Rename_fail
+.FatWrite_Rename_e13:
+    mov  qword [FatWrite_fatWritePri64+0], 13
+    jmp  .FatWrite_Rename_fail
+.FatWrite_Rename_e14:
+    mov  qword [FatWrite_fatWritePri64+0], 14
+    jmp  .FatWrite_Rename_fail
+.FatWrite_Rename_e15:
+    mov  qword [FatWrite_fatWritePri64+0], 15
+    jmp  .FatWrite_Rename_fail
+.FatWrite_Rename_e16:
+    mov  qword [FatWrite_fatWritePri64+0], 16
+    jmp  .FatWrite_Rename_fail
+.FatWrite_Rename_ok:
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
+    xor  r12d, r12d
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r10
+    pop  r9
+    pop  r8
+    stc
+    ret
+.FatWrite_Rename_fail:
+    mov  qword [Fat_fatPri64+248], 0
+    mov  qword [Fat_fatPri64+312], -1
+    mov  qword [Fat_fatPri64+304], -1
+    mov  qword [Fat_fatPri64+296], -1
+    mov  r12, [FatWrite_fatWritePri64+0]
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r10
+    pop  r9
+    pop  r8
+    clc
+    ret
+}
+
+// Mkdir: $pBase = path of the new folder (the folder before it must exist) -> creates it (with . and ..). Carry = 1: done.
+//        Carry = 0: $counter = error (like Save; in addition 16 = exists already).
 prepare $base@Path
 public asm methode Mkdir(keep base, keep work, keep temp, keep value, keep unit, focus counter, item, admin){
     push r8
@@ -1806,7 +2196,7 @@ public asm methode Mkdir(keep base, keep work, keep temp, keep value, keep unit,
     call FatWrite_SetFat
     jnc  .FatWrite_Mkdir_fail
     mov  [FatWrite_fatWritePri64+64], r13
-    ; erster Sektor des Ordners: . und ..
+    ; first sector of the folder: . and ..
     lea  rdi, [FatWrite_SBuf]
     mov  ecx, 512
     xor  eax, eax

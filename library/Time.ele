@@ -1,0 +1,11 @@
+// Time.ele — time elements (UTC). Now, NowMs and Monotonic start a chain and deliver a number.
+//   element | Time.Now | Console.PrintInt
+//   element 500 | Time.Sleep
+needs <Time.ibyt>
+
+element Now: > number | =call Time.Now(_, item, admin) ${OUT}: _
+element NowMs: > number | =call Time.NowMs(_, item, admin) ${OUT}: _
+element Monotonic: > number | =call Time.Monotonic(_, item, admin) ${OUT}: _
+
+// milliseconds
+element Sleep: number | Time.SleepMs(_, keep value{CT}, item, admin)

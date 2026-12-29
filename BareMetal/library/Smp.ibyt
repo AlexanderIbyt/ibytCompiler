@@ -1,0 +1,406 @@
+// Smp — starts the second processor core for `core` (ibyt_multicore) under ibyt_bare: BIOS image (ibyt_img), ibytBMS program (ibyt_app) and UEFI (ibyt_efi) alike.
+//
+// Purpose:    Under Linux the compiler starts the worker with clone(). Without an operating system there is no clone: the program
+//             has to wake the core itself. Smp.CoreStart does that. The compiler calls it at the start of Main (Main_Start) when the
+//             program has ibyt_multicore, a program never calls it by hand. The principle is the same as under Linux: the worker
+//             core runs WorkerCore, polls the flag word of every core methode (pause, lock bts/btr) and runs the methode when
+//             `core call` sets the flag. Main waits for the flag as under Linux.
+//             The program has to import this module: import <Smp.ibyt>. If it is missing, the compiler says so.
+// Method:     1. MADT (Acpi.Table "APIC") lists the cores, the first enabled one that is not the running core is taken.
+//             2. The Local APIC is reached through the MSR (x2APIC) or the memory area at its address (xAPIC, mapped here as 2 MiB page
+//                without cache if the program has not mapped it).
+//             3. Start-up code (174 bytes, real mode to 64 bit mode) is copied to 0x6000, the core gets INIT and two start-up IPIs (SIPI, vector 6),
+//                the old content of the page is put back when the core runs. The core uses the page tables of the first core.
+// Result:     $counter = 0: the worker runs. Otherwise a code that the compiler writes as `ibyt: multicore could not start (code N)`:
+//               103 no ACPI root pointer found (or its tables lie above 4 GiB)   110 root pointer found, but no MADT in reach         104 only one core
+//               106 Local APIC not reachable                        107 the second core did not answer (about 1 second)
+//               109 the page tables lie above 4 GiB (the start-up code can only load a 32 bit CR3)
+//               108 the stack of the first core lies in 0x5800 to 0x7000 (the start-up code needs that page)
+// Notes:      - The worker core has no interrupt table: an exception in a core methode stops the machine (triple fault).
+//             - Start the core after Paging.MapAll, not before: the worker keeps the page tables it was started with.
+//             - A core methode must not call Basic.Print and the like at the same time as Main (one screen, one keyboard).
+//             - Not yet tested on real hardware.
+
+needs ibyt_bare
+
+private byte ApStack[65536]         // stack of the worker core
+private byte PdBuf[16384]           // page directories for the 2nd to 4th GiB (4096-aligned inside) so that the ACPI tables can be read
+private byte Save[4096]             // content of the start-up page while the second core is woken
+
+// CoreFail: the compiler calls it when CoreStart did not work: $counter (r12) = code. Writes `ibyt: multicore could not start (code N)` and stops the machine. Does not return.
+public asm methode CoreFail(keep counter){
+    lea  r14, [rel .Smp_CoreFail_text1]
+    call BasicBare_Print
+    mov  r14, r12
+    call BasicBare_PrintInt
+    lea  r14, [rel .Smp_CoreFail_text2]
+    call BasicBare_Print
+.Smp_CoreFail_halt:
+    cli
+    hlt
+    jmp  .Smp_CoreFail_halt
+.Smp_CoreFail_text1:
+    db   "ibyt: multicore could not start (code ", 0
+.Smp_CoreFail_text2:
+    db   ")", 10, 0
+}
+
+// CoreStart: $base = address of WorkerCore → $counter (r12) = 0 ok, otherwise the code above. Everything but r12 and the flags is kept.
+public asm methode CoreStart(keep base, focus counter){
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r13
+    push r14
+    push r15
+    mov  r15, r14                       ; entry of the worker
+    mov  r12d, 108
+    mov  rax, rsp
+    sub  rax, 0x5800
+    cmp  rax, 0x1800
+    jb   .Smp_CoreStart_end
+    mov  rax, cr3
+    shr  rax, 32
+    jz   .Smp_CoreStart_below4
+    mov  r12d, 109
+    jmp  .Smp_CoreStart_fail
+.Smp_CoreStart_below4:
+    ; The ACPI tables often lie above 1 GiB, where only the first GiB is mapped: map the 2nd to 4th GiB (2 MiB pages)
+    mov  r13, [0x4C18]
+    mov  rcx, 0x000FFFFFFFFFF000
+    mov  rax, cr3
+    and  rax, rcx
+    mov  rax, [rax]
+    test al, 1
+    jz   .Smp_CoreStart_acpi
+    and  rax, rcx
+    mov  rsi, rax                       ; PDPT
+    lea  rdi, [Smp_PdBuf]
+    add  rdi, 4095
+    and  rdi, -4096                     ; page directories for the 2nd to 4th GiB
+    mov  edx, 1
+.Smp_CoreStart_gib:
+    mov  r8, rdx
+    shl  r8, 30
+    or   r8, 0x83                       ; 2 MiB pages
+    cmp  edx, 3
+    jne  .Smp_CoreStart_gibset
+    or   r8, 0x18                       ; 3 to 4 GiB holds the Local APIC and other devices: no cache
+.Smp_CoreStart_gibset:
+    mov  rax, [rsi + rdx * 8]
+    test al, 1
+    jnz  .Smp_CoreStart_gibhave
+    mov  r9, rdi                        ; new page directory from the pool
+    add  rdi, 4096
+    mov  rax, r9
+    or   rax, 3
+    mov  [rsi + rdx * 8], rax
+    jmp  .Smp_CoreStart_gibfill
+.Smp_CoreStart_gibhave:
+    test al, 0x80
+    jnz  .Smp_CoreStart_gibnx           ; one 1 GiB page: nothing to add
+    and  rax, rcx
+    mov  r9, rax                        ; the loader (Efi.Boot) may have entered only a few pages here: fill the empty ones
+.Smp_CoreStart_gibfill:
+    xor  ebx, ebx
+.Smp_CoreStart_fill:
+    test byte [r9 + rbx * 8], 1
+    jnz  .Smp_CoreStart_fillnx
+    mov  [r9 + rbx * 8], r8
+.Smp_CoreStart_fillnx:
+    add  r8, 0x200000
+    inc  ebx
+    cmp  ebx, 512
+    jb   .Smp_CoreStart_fill
+.Smp_CoreStart_gibnx:
+    inc  edx
+    cmp  edx, 4
+    jb   .Smp_CoreStart_gib
+    mov  rax, 0x100000000
+    cmp  rax, r13
+    jbe  .Smp_CoreStart_acpi
+    mov  [0x4C18], rax
+    mov  rax, cr3
+    mov  cr3, rax
+.Smp_CoreStart_acpi:
+    mov  r14d, 0x43495041               ; "APIC"
+    call Acpi_Table
+    test r12, r12
+    jnz  .Smp_CoreStart_gotmadt
+    call Acpi_Find                      ; to tell the two failures apart
+    mov  [0x4C18], r13
+    mov  eax, 103
+    mov  edx, 110
+    test r12, r12
+    cmovnz eax, edx
+    mov  r12d, eax
+    jmp  .Smp_CoreStart_fail
+.Smp_CoreStart_gotmadt:
+    mov  [0x4C18], r13                  ; the limit of the program stays as it was
+.Smp_CoreStart_madt:
+    ; id of the running core → r9d
+    xor  eax, eax
+    cpuid
+    cmp  eax, 0xB
+    jb   .Smp_CoreStart_leaf1
+    mov  eax, 0xB
+    xor  ecx, ecx
+    cpuid
+    test ebx, ebx
+    jz   .Smp_CoreStart_leaf1
+    mov  r9d, edx
+    jmp  .Smp_CoreStart_idok
+.Smp_CoreStart_leaf1:
+    mov  eax, 1
+    cpuid
+    shr  ebx, 24
+    mov  r9d, ebx
+.Smp_CoreStart_idok:
+    ; first enabled core that is not this one → r10d
+    mov  rsi, r12
+    mov  ecx, [rsi + 4]
+    lea  rdi, [rsi + 44]
+    add  rcx, rsi
+    mov  r12d, 104
+.Smp_CoreStart_ent:
+    lea  rax, [rdi + 2]
+    cmp  rax, rcx
+    ja   .Smp_CoreStart_fail
+    movzx eax, byte [rdi]
+    movzx edx, byte [rdi + 1]
+    test edx, edx
+    jz   .Smp_CoreStart_fail
+    test eax, eax
+    jnz  .Smp_CoreStart_t9
+    test byte [rdi + 4], 1
+    jz   .Smp_CoreStart_nx
+    movzx r10d, byte [rdi + 3]
+    cmp  r10d, r9d
+    jne  .Smp_CoreStart_found
+    jmp  .Smp_CoreStart_nx
+.Smp_CoreStart_t9:
+    cmp  eax, 9
+    jne  .Smp_CoreStart_nx
+    test byte [rdi + 8], 1
+    jz   .Smp_CoreStart_nx
+    mov  r10d, [rdi + 4]
+    cmp  r10d, r9d
+    jne  .Smp_CoreStart_found
+.Smp_CoreStart_nx:
+    add  rdi, rdx
+    jmp  .Smp_CoreStart_ent
+.Smp_CoreStart_found:
+    ; Local APIC: x2APIC (MSR) or xAPIC (memory)
+    mov  r12d, 106
+    mov  ecx, 0x1B                      ; IA32_APIC_BASE
+    db   0x0F, 0x32                     ; rdmsr
+    mov  r11d, eax
+    test eax, 0x400
+    jnz  .Smp_CoreStart_go
+    and  eax, 0xFFFFF000
+    and  edx, 0x000FFFFF
+    shl  rdx, 32
+    or   rax, rdx
+    mov  r8, rax
+    cmp  r10d, 255
+    ja   .Smp_CoreStart_fail
+    lea  rax, [r8 + 0x1000]
+    cmp  rax, [0x4C18]
+    jbe  .Smp_CoreStart_go
+    ; not mapped: enter it as a 2 MiB page without cache
+    mov  rcx, 0x000FFFFFFFFFF000
+    mov  rax, cr3
+    and  rax, rcx
+    mov  rdx, r8
+    shr  rdx, 39
+    and  edx, 511
+    mov  rax, [rax + rdx * 8]
+    test al, 1
+    jz   .Smp_CoreStart_fail
+    and  rax, rcx
+    mov  rdx, r8
+    shr  rdx, 30
+    and  edx, 511
+    lea  rsi, [rax + rdx * 8]
+    mov  rax, [rsi]
+    test al, 1
+    jnz  .Smp_CoreStart_havepd
+    lea  rdi, [Smp_PdBuf]
+    add  rdi, 4095
+    and  rdi, -4096
+    mov  rax, rdi
+    xor  edx, edx
+.Smp_CoreStart_clr:
+    mov  qword [rdi + rdx * 8], 0
+    inc  edx
+    cmp  edx, 512
+    jb   .Smp_CoreStart_clr
+    or   rax, 3
+    mov  [rsi], rax
+.Smp_CoreStart_havepd:
+    test al, 0x80
+    jnz  .Smp_CoreStart_go
+    and  rax, rcx
+    mov  rdx, r8
+    shr  rdx, 21
+    and  edx, 511
+    lea  rsi, [rax + rdx * 8]
+    mov  rax, [rsi]
+    test al, 1
+    jnz  .Smp_CoreStart_go
+    mov  rax, r8
+    and  rax, -0x200000
+    or   rax, 0x9B                      ; present, writable, write-through, no cache, 2 MiB
+    mov  [rsi], rax
+    mov  rax, cr3
+    mov  cr3, rax
+.Smp_CoreStart_go:
+    ; memory protection of Guard: the page 0x6000 must be executable while the core starts
+    mov  ecx, 0
+    call .Smp_CoreStart_guard
+    ; save the page 0x6000 and put the start-up code there
+    lea  rdi, [Smp_Save]
+    mov  esi, 0x6000
+    mov  ecx, 4096
+    rep movsb
+    lea  rsi, [rel .Smp_CoreStart_code]
+    mov  edi, 0x6000
+    mov  ecx, 174
+    rep movsb
+    mov  rax, cr3
+    mov  [0x6F00], eax
+    mov  ecx, 0xC0000080                ; EFER
+    db   0x0F, 0x32
+    mov  [0x6F04], eax
+    mov  [0x6F08], edx
+    lea  rax, [Smp_ApStack]
+    add  rax, 65536
+    mov  [0x6F10], rax
+    mov  [0x6F18], r15
+    mov  dword [0x6F20], 0
+    ; INIT
+    mov  eax, 0x4500
+    call .Smp_CoreStart_ipi
+    mov  ecx, 20000
+    call .Smp_CoreStart_wait
+    ; SIPI, twice
+    mov  eax, 0x4606
+    call .Smp_CoreStart_ipi
+    mov  ecx, 400
+    call .Smp_CoreStart_wait
+    mov  eax, 0x4606
+    call .Smp_CoreStart_ipi
+    ; wait until the core is up (about 1 second at most)
+    mov  r12d, 107
+    mov  ebx, 1000
+.Smp_CoreStart_poll:
+    cmp  dword [0x6F20], 1
+    je   .Smp_CoreStart_up
+    mov  ecx, 1000
+    call .Smp_CoreStart_wait
+    dec  ebx
+    jnz  .Smp_CoreStart_poll
+    jmp  .Smp_CoreStart_back
+.Smp_CoreStart_up:
+    xor  r12d, r12d
+.Smp_CoreStart_back:
+    lea  rsi, [Smp_Save]
+    mov  edi, 0x6000
+    mov  ecx, 4096
+    rep movsb
+    mov  ecx, 1
+    call .Smp_CoreStart_guard
+    jmp  .Smp_CoreStart_end
+.Smp_CoreStart_fail:
+.Smp_CoreStart_end:
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r11
+    pop  r10
+    pop  r9
+    pop  r8
+    pop  rdi
+    pop  rsi
+    pop  rdx
+    pop  rcx
+    pop  rbx
+    pop  rax
+    ret
+
+; ipi: eax = command (0x4500 INIT, 0x46vv SIPI), r10d = id of the target core, r11d = IA32_APIC_BASE (bit 10 = x2APIC), r8 = address of the Local APIC (xAPIC)
+.Smp_CoreStart_guard:                  ; ecx = 0: page 0x6000 executable, 1: not executable again (only with Guard)
+    push rax
+    push rdx
+    mov  rdx, 0x000FFFFFFFFFF000
+    mov  rax, cr3
+    and  rax, rdx
+    mov  rax, [rax]
+    and  rax, rdx
+    mov  rax, [rax]
+    and  rax, rdx                        ; directory of the first GiB
+    mov  rax, [rax]
+    push rax
+    and  eax, 0x281
+    cmp  eax, 0x201                      ; a table marked by Guard
+    pop  rax
+    jne  .Smp_CoreStart_guardend
+    and  rax, rdx                        ; the table
+    btr  qword [rax + 6 * 8], 63
+    test ecx, ecx
+    jz   .Smp_CoreStart_guardflush
+    bts  qword [rax + 6 * 8], 63
+.Smp_CoreStart_guardflush:
+    mov  rax, cr3
+    mov  cr3, rax
+.Smp_CoreStart_guardend:
+    pop  rdx
+    pop  rax
+    ret
+.Smp_CoreStart_ipi:
+    test r11d, 0x400
+    jnz  .Smp_CoreStart_ipi2
+    mov  rdx, r8
+    mov  ecx, r10d
+    shl  ecx, 24
+    mov  [rdx + 0x310], ecx
+    mov  [rdx + 0x300], eax
+.Smp_CoreStart_ipiw:
+    pause
+    test dword [rdx + 0x300], 0x1000    ; delivery status
+    jnz  .Smp_CoreStart_ipiw
+    ret
+.Smp_CoreStart_ipi2:
+    mov  edx, r10d
+    mov  ecx, 0x830                     ; ICR (x2APIC)
+    db   0x0F, 0x30                     ; wrmsr
+    ret
+
+; wait: about ecx times one microsecond (a read of port 0x80 takes about that long)
+.Smp_CoreStart_wait:
+    in   al, 0x80
+    dec  ecx
+    jnz  .Smp_CoreStart_wait
+    ret
+
+; start-up code of the second core (copied to 0x6000): real mode → protected mode → 64 bit mode, stack and entry from 0x6F10 and 0x6F18, then 0x6F20 = 1
+.Smp_CoreStart_code:
+    db 0xFA,0xFC,0x8C,0xC8,0x8E,0xD8,0x0F,0x01,0x16,0xA8,0x00,0x0F,0x20,0xC0,0x66,0x83
+    db 0xC8,0x01,0x0F,0x22,0xC0,0x66,0xEA,0x1D,0x60,0x00,0x00,0x08,0x00,0x66,0xB8,0x10
+    db 0x00,0x8E,0xD8,0x8E,0xC0,0x8E,0xD0,0xB8,0x20,0x06,0x00,0x00,0x0F,0x22,0xE0,0xA1
+    db 0x00,0x6F,0x00,0x00,0x0F,0x22,0xD8,0xB9,0x80,0x00,0x00,0xC0,0xA1,0x04,0x6F,0x00
+    db 0x00,0x25,0x01,0x08,0x00,0x00,0x0D,0x00,0x01,0x00,0x00,0x31,0xD2,0x0F,0x30,0xB8
+    db 0x23,0x00,0x00,0x80,0x0F,0x22,0xC0,0xEA,0x5E,0x60,0x00,0x00,0x18,0x00,0x66,0xB8
+    db 0x10,0x00,0x8E,0xD8,0x8E,0xC0,0x8E,0xD0,0x48,0x8B,0x24,0x25,0x10,0x6F,0x00,0x00
+    db 0x48,0x8B,0x04,0x25,0x18,0x6F,0x00,0x00,0xC7,0x04,0x25,0x20,0x6F,0x00,0x00,0x01
+    db 0x00,0x00,0x00,0xFF,0xE0,0x90,0x90,0x90,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+    db 0xFF,0xFF,0x00,0x00,0x00,0x9A,0xCF,0x00,0xFF,0xFF,0x00,0x00,0x00,0x92,0xCF,0x00
+    db 0xFF,0xFF,0x00,0x00,0x00,0x9A,0xAF,0x00,0x1F,0x00,0x88,0x60,0x00,0x00
+}

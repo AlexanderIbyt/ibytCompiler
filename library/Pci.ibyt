@@ -1,21 +1,21 @@
-// Pci — PCI-Geräte finden und ihre Konfiguration lesen und schreiben (nur mit ibyt_bare und ibyt_app).
+// Pci — find PCI devices and read and write their configuration (only with ibyt_bare and ibyt_app).
 //
-// Aufgabe:    Fast alle Geräte eines PCs (USB-Controller, Netzwerk, Grafik, SATA) melden sich über den PCI-Konfigurationsraum.
-//             Pci liest und schreibt ihn und sucht Geräte nach ihrer Klasse. Damit finden Treiber ihre Hardware.
-// Verfahren:  Zugriffsmechanismus 1: Adresse nach Port 0xCF8, Daten über Port 0xCFC. Eine Geräteadresse ist eine Zahl
-//             (Bus << 16) | (Gerät << 11) | (Funktion << 8) | Register; das Register ist ein Vielfaches von 4 (ein dword).
-//             Find geht die Busse 0 bis 255, Geräte 0 bis 31, Funktionen 0 bis 7 durch.
-// Benutzen:   prepare $base: Adresse call Pci.Read(keep base, focus counter)            → $counter = dword aus dem Konfigurationsraum
-//             prepare $base: Adresse, $work: Wert call Pci.Write(keep base, keep work)
-//             prepare $base: Klasse, $work: Nummer call Pci.Find(keep base, keep work, keep value, keep unit, focus counter, item, admin)   → Carry = 1: $counter = Adresse (Register 0) des Geräts
-//                                                          Carry = 0: es gibt kein Gerät mit dieser Nummer
-//             Klasse: (Klassencode << 16) | (Unterklasse << 8) | Programmierschnittstelle, zum Beispiel 0x0C0330 für xHCI
-//             (USB 3). Nummer 0 ist das erste Gerät, 1 das zweite usw.
-// Hinweise:   Nur Konfigurationsraum, keine Interrupts. Auf echter Hardware noch nicht getestet.
+// Purpose:    Almost all devices of a PC (USB controller, network, graphics, SATA) report through the PCI configuration space.
+//             Pci reads and writes it and searches for devices by their class. This is how drivers find their hardware.
+// Method:     Access mechanism 1: address to port 0xCF8, data through port 0xCFC. A device address is a number
+//             (bus << 16) | (device << 11) | (function << 8) | register; the register is a multiple of 4 (one dword).
+//             Find goes through buses 0 to 255, devices 0 to 31, functions 0 to 7.
+// Usage:      prepare $base: address call Pci.Read(keep base, focus counter)            → $counter = dword from the configuration space
+//             prepare $base: address, $work: value call Pci.Write(keep base, keep work)
+//             prepare $base: class, $work: number call Pci.Find(keep base, keep work, keep value, keep unit, focus counter, item, admin)   → Carry = 1: $counter = address (register 0) of the device
+//                                                          Carry = 0: there is no device with this number
+//             Class: (class code << 16) | (subclass << 8) | programming interface, for example 0x0C0330 for xHCI
+//             (USB 3). Number 0 is the first device, 1 the second and so on.
+// Notes:      Configuration space only, no interrupts. Not yet tested on real hardware.
 
 needs ibyt_bare
 
-// Read: $base = Adresse → $counter (r12) = dword. $base bleibt erhalten. Verändert: rax, rdx, r12.
+// Read: $base = address → $counter (r12) = dword. $base is preserved. Changes: rax, rdx, r12.
 prepare $base@Address
 public asm methode Read(keep base, focus counter){
     mov  eax, r14d
@@ -29,7 +29,7 @@ public asm methode Read(keep base, focus counter){
     ret
 }
 
-// Write: $base = Adresse, $work = Wert (dword). Verändert: rax, rdx.
+// Write: $base = address, $work = value (dword). Changes: rax, rdx.
 prepare $base@Address, $work@Value
 public asm methode Write(keep base, keep work){
     mov  eax, r14d
@@ -43,19 +43,19 @@ public asm methode Write(keep base, keep work){
     ret
 }
 
-// Find: $base = Klasse, $work = Nummer → Carry = 1: $counter (r12) = Adresse des Geräts. Carry = 0: keines.
-// $base und $work bleiben erhalten. Verändert: rax, rcx, rdx, rsi, rdi, r11, r12.
+// Find: $base = class, $work = number → Carry = 1: $counter (r12) = address of the device. Carry = 0: none.
+// $base and $work are preserved. Changes: rax, rcx, rdx, rsi, rdi, r11, r12.
 prepare $base@Class, $work@Number
 public asm methode Find(keep base, keep work, keep value, keep unit, focus counter, item, admin){
     push r8
     push r9
-    mov  r9, rbx                        ; r9 = noch zu überspringende Treffer
-    xor  r8d, r8d                       ; r8 = Bus << 8 | Gerät << 3 | Funktion
+    mov  r9, rbx                        ; r9 = hits still to skip
+    xor  r8d, r8d                       ; r8 = bus << 8 | device << 3 | function
 .Pci_Find_next:
     cmp  r8d, 0x10000
     jae  .Pci_Find_none
     mov  esi, r8d
-    shl  esi, 8                         ; Adresse im Konfigurationsraum
+    shl  esi, 8                         ; address in the configuration space
     mov  edi, esi
     or   edi, 0x80000000
     mov  eax, edi
@@ -63,14 +63,14 @@ public asm methode Find(keep base, keep work, keep value, keep unit, focus count
     out  dx, eax
     mov  dx, 0xCFC
     in   eax, dx
-    cmp  ax, 0xFFFF                     ; Hersteller 0xFFFF: kein Gerät
+    cmp  ax, 0xFFFF                     ; vendor 0xFFFF: no device
     jne  .Pci_Find_present
     test r8d, 7
     jnz  .Pci_Find_inc
-    or   r8d, 7                         ; Funktion 0 fehlt: das ganze Gerät fehlt
+    or   r8d, 7                         ; function 0 missing: the whole device is missing
     jmp  .Pci_Find_inc
 .Pci_Find_present:
-    lea  eax, [rdi + 8]                 ; Register 8: Klasse, Unterklasse, Schnittstelle, Revision
+    lea  eax, [rdi + 8]                 ; register 8: class, subclass, interface, revision
     mov  dx, 0xCF8
     out  dx, eax
     mov  dx, 0xCFC

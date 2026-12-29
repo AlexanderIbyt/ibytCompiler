@@ -1,0 +1,399 @@
+// Game — building blocks for BareMetal games: frame timing, key polling, tile and sprite sheet, tile map, collision (graphics only).
+//
+// Purpose:    Takes the always-the-same work off a game: switch on the back buffer, draw with a fixed frame rate, poll keys as a
+//             bit mask, set tiles from a picture sheet and check rectangles for collision.
+// Usage:      import <Basic.ibyt> <Keyboard.ibyt> <Bios.ibyt> <Paging.ibyt> <Vbe.ibyt> <Gfx.ibyt> <Clock.ibyt> <Game.ibyt>
+//             prepare $temp: 0x800000 call Gfx.OpenBest(...)          graphics mode (page tables at 0x800000)
+//             prepare $base: 0x2000000 call Game.Init(keep base)     back buffer there, start the clock and the keyboard
+//             Loop:  call Game.Poll(focus base, focus counter)    keys (GK_... bit mask in $base)
+//                        ... draw (Gfx.Fill, Game.Tile, Game.DrawMap ...)
+//                        prepare $base: 60 call Game.Frame(keep base)  show the image and wait for the next tick
+// Notes:      The tiles are in memory as a picture (0x00RRGGBB per pixel, row by row), all tiles of the same size, in a grid.
+//             Tile number 0 is the first. A tile map has one byte per cell: 0 = empty, n = tile n-1.
+//             Keys come as single key strokes including the repeat of the keyboard, not as held/released.
+
+needs ibyt_bare
+
+public define GK_LEFT:  1
+public define GK_RIGHT: 2
+public define GK_UP:    4
+public define GK_DOWN:  8
+public define GK_FIRE:  16       // space bar
+public define GK_ESC:   32
+public define GK_ENTER: 64
+public define GK_PAUSE: 128      // P
+
+private int64 gamePri64{ FrameMs: 16, NextMs: 0, ImgPtr: 0, SheetW: 0, TileW: 0, TileH: 0, MapPtr: 0, MapCols: 0, MapRows: 0, MapX: 0, MapY: 0 }
+
+// Init: $base = back buffer (Gfx.BackSize bytes in mapped memory). Starts keyboard and clock, from now on draws into the buffer.
+// Carry = 0: no graphics mode open. Changes: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@Buffer
+public asm methode Init(keep base){
+    call Gfx_BackOn
+    jnc  .Game_Init_end
+    call Keyboard_Init
+    call Clock_Init
+    call Clock_Ms
+    add  rax, 16
+    mov  [Game_gamePri64+8], rax
+    mov  qword [Game_gamePri64+0], 16
+    stc
+.Game_Init_end:
+    ret
+}
+
+// Frame: $base = frames per second (1..1000). Shows the back buffer (Gfx.Present) and waits until the next tick.
+// If the game is more than one frame behind, the timing starts anew. Changes: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@Fps
+public asm methode Frame(keep base){
+    mov  rax, r14
+    test rax, rax
+    jg   .Game_Frame_pos
+    mov  eax, 1
+.Game_Frame_pos:
+    mov  ecx, 1000
+    xchg rax, rcx
+    xor  edx, edx
+    div  rcx
+    mov  [Game_gamePri64+0], rax
+    call Gfx_Present
+.Game_Frame_wait:
+    call Clock_Ms
+    cmp  rax, [Game_gamePri64+8]
+    jb   .Game_Frame_wait
+    mov  rcx, [Game_gamePri64+8]
+    add  rcx, [Game_gamePri64+0]
+    mov  rdx, rax
+    sub  rdx, rcx
+    cmp  rdx, [Game_gamePri64+0]
+    jbe  .Game_Frame_ok
+    mov  rcx, rax
+    add  rcx, [Game_gamePri64+0]
+.Game_Frame_ok:
+    mov  [Game_gamePri64+8], rcx
+    ret
+}
+
+// Tick and Due: like Frame, but the program does the waiting for the next frame (e.g. to read the keyboard meanwhile).
+// Tick: $base = frames per second → image to the screen (Present). Due: $counter = 1 if the next frame is due (the timing then goes on), otherwise 0.
+// Usage: prepare $base: 25 call Game.Tick(keep base)   then repeatedly: call Game.Due(focus counter) until $counter = 1.
+prepare $base@Fps
+public asm methode Tick(keep base){
+    mov  rax, r14
+    test rax, rax
+    jg   .Game_Tick_pos
+    mov  eax, 1
+.Game_Tick_pos:
+    mov  ecx, 1000
+    xchg rax, rcx
+    xor  edx, edx
+    div  rcx
+    mov  [Game_gamePri64+0], rax
+    call Gfx_Present
+    ret
+}
+
+public asm methode Due(focus counter){
+    call Clock_Ms
+    xor  r12d, r12d
+    cmp  rax, [Game_gamePri64+8]
+    jb   .Game_Due_end
+    mov  rcx, [Game_gamePri64+8]
+    add  rcx, [Game_gamePri64+0]
+    mov  rdx, rax
+    sub  rdx, rcx
+    cmp  rdx, [Game_gamePri64+0]
+    jbe  .Game_Due_ok
+    mov  rcx, rax
+    add  rcx, [Game_gamePri64+0]
+.Game_Due_ok:
+    mov  [Game_gamePri64+8], rcx
+    mov  r12d, 1
+.Game_Due_end:
+    ret
+}
+
+// Poll: fetches all waiting keys. $base = bit mask of the keys since the last Poll (GK_...),
+// $counter = last key as a character or KB_ code (0 = none). Changes: rax, rcx, rdx, rsi, rdi, r11.
+public asm methode Poll(focus base, focus counter){
+    push r13
+    xor  r13d, r13d
+    mov  qword [Game_gamePri64+72], 0
+.Game_Poll_next:
+    call Keyboard_TryKey
+    jnc  .Game_Poll_done
+    mov  [Game_gamePri64+72], r14
+    xor  eax, eax
+    cmp  r14, 258
+    jne  .Game_Poll_1
+    mov  eax, 1
+.Game_Poll_1:
+    cmp  r14, 259
+    jne  .Game_Poll_2
+    mov  eax, 2
+.Game_Poll_2:
+    cmp  r14, 256
+    jne  .Game_Poll_3
+    mov  eax, 4
+.Game_Poll_3:
+    cmp  r14, 257
+    jne  .Game_Poll_4
+    mov  eax, 8
+.Game_Poll_4:
+    cmp  r14, 32
+    jne  .Game_Poll_5
+    mov  eax, 16
+.Game_Poll_5:
+    cmp  r14, 27
+    jne  .Game_Poll_6
+    mov  eax, 32
+.Game_Poll_6:
+    cmp  r14, 10
+    jne  .Game_Poll_7
+    mov  eax, 64
+.Game_Poll_7:
+    mov  ecx, r14d
+    or   ecx, 0x20
+    cmp  ecx, 'p'
+    jne  .Game_Poll_8
+    mov  eax, 128
+.Game_Poll_8:
+    cmp  ecx, 'b'
+    jne  .Game_Poll_9
+    mov  eax, 256
+.Game_Poll_9:
+    cmp  r14, '0'
+    jne  .Game_Poll_10
+    mov  eax, 256
+.Game_Poll_10:
+    or   r13, rax
+    jmp  .Game_Poll_next
+.Game_Poll_done:
+    mov  r14, r13
+    mov  r12, [Game_gamePri64+72]
+    pop  r13
+    ret
+}
+
+// Sheet: $base = picture with all tiles, $work = width of the picture in pixels, $temp = width of a tile, $value = height of a tile.
+// Remembers the sheet for Tile and DrawMap. Changes: nothing.
+prepare $base@Image, $work@SheetWidth, $temp@TileWidth, $value@TileHeight
+public asm methode Sheet(keep base, keep work, keep temp, keep value){
+    mov  [Game_gamePri64+16], r14
+    mov  [Game_gamePri64+24], rbx
+    mov  [Game_gamePri64+32], r15
+    mov  [Game_gamePri64+40], r8
+    ret
+}
+
+// Tile: $base = x, $work = y, $temp = tile number (0 = first) → draws the tile as a sprite (Gfx.Key counts as the transparent color).
+// Changes: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@X, $work@Y, $temp@Index
+public asm methode Tile(keep base, keep work, keep temp){
+    cmp  qword [Game_gamePri64+32], 0
+    je   .Game_Tile_none
+    push r8
+    push r9
+    push r14
+    push r15
+    push rbx
+    mov  rax, [Game_gamePri64+24]
+    xor  edx, edx
+    div  qword [Game_gamePri64+32]
+    mov  rcx, rax                       ; tiles per row
+    mov  rax, r15
+    xor  edx, edx
+    div  rcx                            ; rax = row, rdx = column
+    imul rdx, [Game_gamePri64+32]
+    imul rax, [Game_gamePri64+40]
+    imul rax, [Game_gamePri64+24]
+    add  rax, rdx
+    shl  rax, 2
+    add  rax, [Game_gamePri64+16]
+    mov  r15, rax
+    mov  r8, [Game_gamePri64+32]
+    mov  r9, [Game_gamePri64+40]
+    push r14
+    mov  r14, [Game_gamePri64+24]
+    call Gfx_SrcWidth
+    pop  r14
+    call Gfx_Blit
+    push r14
+    xor  r14d, r14d
+    call Gfx_SrcWidth
+    pop  r14
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r9
+    pop  r8
+.Game_Tile_none:
+    ret
+}
+
+// Map: $base = map (one byte per cell, row by row), $work = columns, $temp = rows. Changes: nothing.
+prepare $base@Cells, $work@Columns, $temp@Rows
+public asm methode Map(keep base, keep work, keep temp){
+    mov  [Game_gamePri64+48], r14
+    mov  [Game_gamePri64+56], rbx
+    mov  [Game_gamePri64+64], r15
+    ret
+}
+
+// DrawMap: $base = x, $work = y of the top left corner → draws all cells of the map (0 = empty, n = tile n-1).
+// Changes: rax, rcx, rdx, rsi, rdi, r11.
+prepare $base@X, $work@Y
+public asm methode DrawMap(keep base, keep work){
+    cmp  qword [Game_gamePri64+48], 0
+    je   .Game_DrawMap_end
+    push r10
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbx
+    mov  [Game_gamePri64+72], r14
+    mov  [Game_gamePri64+80], rbx
+    xor  r13d, r13d                     ; row
+.Game_DrawMap_row:
+    cmp  r13, [Game_gamePri64+64]
+    jae  .Game_DrawMap_done
+    xor  r12d, r12d                     ; column
+.Game_DrawMap_col:
+    cmp  r12, [Game_gamePri64+56]
+    jae  .Game_DrawMap_nextrow
+    mov  rax, r13
+    imul rax, [Game_gamePri64+56]
+    add  rax, r12
+    add  rax, [Game_gamePri64+48]
+    movzx r15d, byte [rax]
+    test r15d, r15d
+    jz   .Game_DrawMap_skip
+    dec  r15
+    mov  r14, r12
+    imul r14, [Game_gamePri64+32]
+    add  r14, [Game_gamePri64+72]
+    mov  rbx, r13
+    imul rbx, [Game_gamePri64+40]
+    add  rbx, [Game_gamePri64+80]
+    call Game_Tile
+.Game_DrawMap_skip:
+    inc  r12
+    jmp  .Game_DrawMap_col
+.Game_DrawMap_nextrow:
+    inc  r13
+    jmp  .Game_DrawMap_row
+.Game_DrawMap_done:
+    pop  rbx
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  r10
+.Game_DrawMap_end:
+    ret
+}
+
+// Cell: $base = column, $work = row → $counter = cell of the map (255 outside). Changes: rax.
+prepare $base@Column, $work@Row
+public asm methode Cell(keep base, keep work, focus counter){
+    mov  r12d, 255
+    cmp  r14, [Game_gamePri64+56]
+    jae  .Game_Cell_end
+    cmp  rbx, [Game_gamePri64+64]
+    jae  .Game_Cell_end
+    mov  rax, rbx
+    imul rax, [Game_gamePri64+56]
+    add  rax, r14
+    add  rax, [Game_gamePri64+48]
+    movzx r12d, byte [rax]
+.Game_Cell_end:
+    ret
+}
+
+// CellSet: $base = column, $work = row, $value = new value; outside nothing happens. Changes: rax.
+prepare $base@Column, $work@Row, $value@Cell
+public asm methode CellSet(keep base, keep work, keep value){
+    cmp  r14, [Game_gamePri64+56]
+    jae  .Game_CellSet_end
+    cmp  rbx, [Game_gamePri64+64]
+    jae  .Game_CellSet_end
+    mov  rax, rbx
+    imul rax, [Game_gamePri64+56]
+    add  rax, r14
+    add  rax, [Game_gamePri64+48]
+    mov  [rax], r8b
+.Game_CellSet_end:
+    ret
+}
+
+// Hit: $base = pointer to rectangle A, $temp = pointer to rectangle B (four int32 each: x, y, width, height).
+// Carry = 1: the rectangles overlap. Changes: rax, rcx.
+prepare $base@RectA, $temp@RectB
+public asm methode Hit(keep base, keep temp){
+    mov  eax, [r14]                     ; ax < bx + bw
+    mov  ecx, [r15]
+    add  ecx, [r15 + 8]
+    cmp  eax, ecx
+    jge  .Game_Hit_no
+    mov  eax, [r15]                     ; bx < ax + aw
+    mov  ecx, [r14]
+    add  ecx, [r14 + 8]
+    cmp  eax, ecx
+    jge  .Game_Hit_no
+    mov  eax, [r14 + 4]                 ; ay < by + bh
+    mov  ecx, [r15 + 4]
+    add  ecx, [r15 + 12]
+    cmp  eax, ecx
+    jge  .Game_Hit_no
+    mov  eax, [r15 + 4]                 ; by < ay + ah
+    mov  ecx, [r14 + 4]
+    add  ecx, [r14 + 12]
+    cmp  eax, ecx
+    jge  .Game_Hit_no
+    stc
+    ret
+.Game_Hit_no:
+    clc
+    ret
+}
+
+// Held: $base = bit mask of the keys that are pressed right now (GK_...). Call Poll first (it keeps the key state up to date).
+// Changes: rax, rcx.
+public asm methode Held(focus base){
+    xor  r14d, r14d
+    lea  rcx, [Keyboard_Down]
+    cmp  byte [rcx + 203], 0
+    je   .Game_Held_1
+    or   r14d, 1
+.Game_Held_1:
+    cmp  byte [rcx + 205], 0
+    je   .Game_Held_2
+    or   r14d, 2
+.Game_Held_2:
+    cmp  byte [rcx + 200], 0
+    je   .Game_Held_3
+    or   r14d, 4
+.Game_Held_3:
+    cmp  byte [rcx + 208], 0
+    je   .Game_Held_4
+    or   r14d, 8
+.Game_Held_4:
+    cmp  byte [rcx + 57], 0
+    je   .Game_Held_5
+    or   r14d, 16
+.Game_Held_5:
+    cmp  byte [rcx + 1], 0
+    je   .Game_Held_6
+    or   r14d, 32
+.Game_Held_6:
+    cmp  byte [rcx + 28], 0
+    je   .Game_Held_7
+    or   r14d, 64
+.Game_Held_7:
+    cmp  byte [rcx + 25], 0
+    je   .Game_Held_8
+    or   r14d, 128
+.Game_Held_8:
+    ret
+}
